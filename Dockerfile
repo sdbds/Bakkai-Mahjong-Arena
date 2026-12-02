@@ -5,12 +5,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl build-essential pkg-config ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Rust toolchain for building `bakkai_arena._native`
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+# Install pinned Rust toolchain matching rust-toolchain.toml for building `bakkai_arena._native`
+ARG RUST_TOOLCHAIN=1.92.0
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain ${RUST_TOOLCHAIN}
 ENV PATH="/root/.cargo/bin:${PATH}"
 
 WORKDIR /build
-COPY Cargo.toml Cargo.lock pyproject.toml README.md LICENSE NOTICE ./
+COPY Cargo.toml Cargo.lock rust-toolchain.toml pyproject.toml README.md LICENSE NOTICE ./
 COPY LICENSES ./LICENSES
 COPY crates ./crates
 COPY python ./python
@@ -27,7 +28,7 @@ RUN groupadd --system --gid 10001 arena && \
 COPY --from=builder /build/LICENSE /build/NOTICE /app/
 COPY --from=builder /build/LICENSES /app/LICENSES
 COPY --from=builder /wheels /wheels
-RUN pip install --no-cache-dir /wheels/*.whl "fastapi>=0.110" "uvicorn>=0.35.0" "websockets>=12.0" "httpx>=0.27" "orjson>=3.10" && \
+RUN pip install --no-cache-dir /wheels/*.whl "fastapi>=0.110" "uvicorn>=0.35.0" "websockets>=12.0" "httpx>=0.27" && \
     rm -rf /wheels && \
     mkdir -p /data && \
     chown -R arena:arena /app /data

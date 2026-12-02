@@ -59,9 +59,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--max-rooms", type=int, default=int(os.environ.get("ARENA_MAX_ROOMS", "32")))
     p.add_argument(
+        "--ws-max-size",
+        type=int,
+        default=int(os.environ.get("ARENA_WS_MAX_SIZE", str(256 * 1024))),
+        help="Maximum inbound WebSocket frame size in bytes (default: 262144 / 256 KiB)",
+    )
+    p.add_argument(
         "--admin-token",
         default=os.environ.get("ARENA_ADMIN_TOKEN") or None,
-        help="Optional X-Admin-Token required to call POST /api/bots/register",
+        help="X-Admin-Token required to call POST /api/bots/register",
+    )
+    p.add_argument(
+        "--allow-open-registration",
+        action="store_true",
+        default=os.environ.get("ARENA_ALLOW_OPEN_REGISTRATION", "").strip().lower()
+        in ("1", "true", "yes", "on"),
+        help="Explicitly allow unauthenticated POST /api/bots/register without admin_token or require_account",
     )
     p.add_argument(
         "--root-path",
@@ -80,6 +93,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=int(os.environ.get("ARENA_MAX_BOTS_PER_USER", "10")),
         help="Maximum number of bots each user account can create",
     )
+    p.add_argument(
+        "--replay-retention-days",
+        type=int,
+        default=int(os.environ.get("ARENA_REPLAY_RETENTION_DAYS", "30")),
+        help="Delete .bkr replays older than N days (0 disables age pruning; default: 30)",
+    )
+    p.add_argument(
+        "--replay-max-mb",
+        type=int,
+        default=int(os.environ.get("ARENA_REPLAY_MAX_MB", "2048")),
+        help="Maximum total .bkr replay storage in MiB (0 disables size cap; default: 2048)",
+    )
     return p
 
 
@@ -90,6 +115,8 @@ def resolve_rule_preset(mode: str, rule: str | None) -> str:
 
 
 def config_from_args(args: argparse.Namespace) -> ArenaServerConfig:
+    retention_days = int(args.replay_retention_days)
+    max_mb = int(args.replay_max_mb)
     return ArenaServerConfig(
         mode=args.mode,
         round_mode=args.round_mode,
@@ -101,10 +128,14 @@ def config_from_args(args: argparse.Namespace) -> ArenaServerConfig:
         disconnect_auto_win=bool(args.disconnect_auto_win),
         anchor_fill_after_sec=args.anchor_fill_sec,
         max_concurrent_rooms=args.max_rooms,
+        ws_max_size=max(1024, int(args.ws_max_size)),
         admin_token=args.admin_token,
+        allow_open_registration=bool(args.allow_open_registration),
         root_path=args.root_path,
         require_account=bool(args.require_account),
         max_bots_per_user=max(1, int(args.max_bots_per_user)),
+        replay_retention_days=retention_days if retention_days > 0 else None,
+        replay_max_total_bytes=max_mb * 1024 * 1024 if max_mb > 0 else None,
     )
 
 
@@ -125,6 +156,7 @@ def main(argv: list[str] | None = None) -> int:
         host=args.host,
         port=args.port,
         ws=resolve_ws_backend(),
+        ws_max_size=cfg.ws_max_size,
         root_path=cfg.root_path,
         log_level="info",
     )

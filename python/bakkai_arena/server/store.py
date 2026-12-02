@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import hashlib
 import hmac
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -26,6 +27,9 @@ from .openskill import (
     ordinal as openskill_ordinal,
     rate_ffa,
 )
+
+logger = logging.getLogger(__name__)
+_UNSET: Any = object()
 
 
 PT_SCALE = 1000.0  # 1,000 raw Mahjong score points == 1.0 leaderboard pt
@@ -195,11 +199,27 @@ class ArenaStore:
     with independent Yonma (4P) and Sanma (3P) OpenSkill Plackett-Luce ratings.
     """
 
-    def __init__(self, data_dir: str | Path) -> None:
+    def __init__(
+        self,
+        data_dir: str | Path,
+        *,
+        replay_retention_days: int | None = None,
+        replay_max_total_bytes: int | None = None,
+    ) -> None:
         self.data_dir = Path(data_dir)
         self.replays_dir = self.data_dir / "replays"
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.replays_dir.mkdir(parents=True, exist_ok=True)
+        self.replay_retention_days: int | None = (
+            int(replay_retention_days)
+            if replay_retention_days is not None and int(replay_retention_days) > 0
+            else None
+        )
+        self.replay_max_total_bytes: int | None = (
+            int(replay_max_total_bytes)
+            if replay_max_total_bytes is not None and int(replay_max_total_bytes) > 0
+            else None
+        )
         self.db_path = self.data_dir / "arena.db"
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
@@ -308,6 +328,7 @@ class ArenaStore:
 
                 CREATE INDEX IF NOT EXISTS idx_matches_ended ON matches(ended_at_ms DESC);
                 CREATE INDEX IF NOT EXISTS idx_matches_mode_ended ON matches(mode, ended_at_ms DESC);
+                CREATE INDEX IF NOT EXISTS idx_matches_bkr_active ON matches(ended_at_ms ASC) WHERE bkr_relpath != '';
                 CREATE INDEX IF NOT EXISTS idx_bot_ratings_mode ON bot_ratings(mode);
                 CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id);
                 CREATE INDEX IF NOT EXISTS idx_user_sessions_exp ON user_sessions(expires_at_ms);
@@ -874,6 +895,19 @@ class ArenaStore:
         with self._lock:
             return self._get_bot_locked(bot_id, mode)
 
+    def get_bots_batch(self, bot_ids: list[str], *, mode: str = "yonma") -> dict[str, BotProfile]:
+        """Fetch multiple mode-scoped bot profiles under a single lock acquisition."""
+        m = normalize_mode(mode)
+        out: dict[str, BotProfile] = {}
+        with self._lock:
+            for bid in bot_ids:
+                if bid in out:
+                    continue
+                prof = self._get_bot_locked(bid, m)
+                if prof is not None:
+                    out[bid] = prof
+        return out
+
     def list_leaderboard(
         self,
         *,
@@ -1174,6 +1208,12 @@ class ArenaStore:
                     created_bkr_path.unlink(missing_ok=True)
                 raise
 
+        if self.replay_retention_days is not None or self.replay_max_total_bytes is not None:
+            try:
+                self.prune_replays(exclude_match_id=match_id)
+            except Exception:
+                logger.warning("replay retention pruning failed after match %s", match_id, exc_info=True)
+
         return {
             "matchId": match_id,
             "mode": arena_mode,
@@ -1188,6 +1228,160 @@ class ArenaStore:
             "ptUnit": "pt",
             "ptScale": int(PT_SCALE),
             "seats": seat_records,
+        }
+
+    def _unlink_replay_relpath(self, rel_path: str) -> tuple[bool, int]:
+        if not rel_path:
+            return False, 0
+        path = self.data_dir / rel_path
+        removed = False
+        freed = 0
+        try:
+            if path.is_file():
+                freed = int(path.stat().st_size)
+                path.unlink(missing_ok=True)
+                removed = True
+        except OSError:
+            logger.warning("failed to remove expired replay file %s", path, exc_info=True)
+        parent = path.parent
+        try:
+            if parent != self.replays_dir and parent.is_dir():
+                parent.rmdir()
+        except OSError:
+            pass
+        return removed, freed
+
+    def prune_replays(
+        self,
+        *,
+        now_ms: int | None = None,
+        max_age_days: int | None = _UNSET,
+        max_total_bytes: int | None = _UNSET,
+        exclude_match_id: str | None = None,
+        sweep_orphans: bool = False,
+    ) -> dict[str, int]:
+        """Enforce replay retention limits (age in days and/or total byte cap) by removing
+        oldest `.bkr` files from disk while preserving match metadata and OpenSkill ratings.
+        """
+        age_days = self.replay_retention_days if max_age_days is _UNSET else max_age_days
+        if age_days is not None and int(age_days) <= 0:
+            age_days = None
+        max_bytes = self.replay_max_total_bytes if max_total_bytes is _UNSET else max_total_bytes
+        if max_bytes is not None and int(max_bytes) <= 0:
+            max_bytes = None
+
+        cur_ms = _now_ms() if now_ms is None else int(now_ms)
+        deleted_files = 0
+        freed_bytes = 0
+
+        with self._lock:
+            pruned_ids: list[str] = []
+            # 1. Age-based retention pruning
+            if age_days is not None:
+                cutoff_ms = cur_ms - int(age_days) * 86_400_000
+                rows = self._conn.execute(
+                    """
+                    SELECT match_id, bkr_relpath, bkr_size_bytes
+                    FROM matches
+                    WHERE bkr_relpath != '' AND ended_at_ms < ?
+                    ORDER BY ended_at_ms ASC, match_id ASC
+                    """,
+                    (cutoff_ms,),
+                ).fetchall()
+                for row in rows:
+                    mid = str(row["match_id"])
+                    if exclude_match_id is not None and mid == exclude_match_id:
+                        continue
+                    removed, f_bytes = self._unlink_replay_relpath(str(row["bkr_relpath"]))
+                    if removed:
+                        deleted_files += 1
+                        freed_bytes += f_bytes
+                    pruned_ids.append(mid)
+                if pruned_ids:
+                    with self._conn:
+                        self._conn.executemany(
+                            "UPDATE matches SET bkr_relpath = '' WHERE match_id = ?",
+                            [(mid,) for mid in pruned_ids],
+                        )
+                    pruned_ids.clear()
+
+            # 2. Total-size retention pruning (oldest matches first)
+            total_bytes = int(
+                self._conn.execute(
+                    "SELECT COALESCE(SUM(bkr_size_bytes), 0) FROM matches WHERE bkr_relpath != ''"
+                ).fetchone()[0]
+            )
+            if max_bytes is not None and total_bytes > int(max_bytes):
+                rows = self._conn.execute(
+                    """
+                    SELECT match_id, bkr_relpath, bkr_size_bytes
+                    FROM matches
+                    WHERE bkr_relpath != ''
+                    ORDER BY ended_at_ms ASC, match_id ASC
+                    """
+                ).fetchall()
+                for row in rows:
+                    if total_bytes <= int(max_bytes):
+                        break
+                    mid = str(row["match_id"])
+                    if exclude_match_id is not None and mid == exclude_match_id:
+                        continue
+                    removed, f_bytes = self._unlink_replay_relpath(str(row["bkr_relpath"]))
+                    if removed:
+                        deleted_files += 1
+                        freed_bytes += f_bytes
+                    total_bytes = max(0, total_bytes - int(row["bkr_size_bytes"]))
+                    pruned_ids.append(mid)
+                if pruned_ids:
+                    with self._conn:
+                        self._conn.executemany(
+                            "UPDATE matches SET bkr_relpath = '' WHERE match_id = ?",
+                            [(mid,) for mid in pruned_ids],
+                        )
+
+            # 3. Optional startup orphan/tmp file sweep (respects a 5-minute grace period)
+            if sweep_orphans and self.replays_dir.is_dir():
+                known = {
+                    str(r["bkr_relpath"]).replace("\\", "/")
+                    for r in self._conn.execute(
+                        "SELECT bkr_relpath FROM matches WHERE bkr_relpath != ''"
+                    ).fetchall()
+                }
+                grace_cutoff_sec = (cur_ms / 1000.0) - 300.0
+                for p in list(self.replays_dir.rglob("*")):
+                    if not p.is_file():
+                        continue
+                    try:
+                        st = p.stat()
+                    except OSError:
+                        continue
+                    rel = p.relative_to(self.data_dir).as_posix()
+                    if p.name.endswith(".tmp") and st.st_mtime < grace_cutoff_sec:
+                        try:
+                            p.unlink(missing_ok=True)
+                            deleted_files += 1
+                            freed_bytes += int(st.st_size)
+                        except OSError:
+                            pass
+                    elif p.suffix == ".bkr" and rel not in known and st.st_mtime < grace_cutoff_sec:
+                        if age_days is not None or max_bytes is not None:
+                            try:
+                                p.unlink(missing_ok=True)
+                                deleted_files += 1
+                                freed_bytes += int(st.st_size)
+                            except OSError:
+                                pass
+                for d in sorted(self.replays_dir.rglob("*"), reverse=True):
+                    if d.is_dir():
+                        try:
+                            d.rmdir()
+                        except OSError:
+                            pass
+
+        return {
+            "deletedFiles": deleted_files,
+            "freedBytes": freed_bytes,
+            "remainingBytes": total_bytes,
         }
 
     def list_recent_matches(
@@ -1218,7 +1412,10 @@ class ArenaStore:
             ).fetchone()
         if row is None:
             return None
-        path = self.data_dir / str(row["bkr_relpath"])
+        rel = str(row["bkr_relpath"] or "")
+        if not rel:
+            return None
+        path = self.data_dir / rel
         if not path.is_file():
             return None
         raw = path.read_bytes()

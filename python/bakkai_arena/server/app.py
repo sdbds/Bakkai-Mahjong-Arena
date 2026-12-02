@@ -7,6 +7,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 import hmac
 import json
+import logging
 from pathlib import Path
 import threading
 import time
@@ -38,6 +39,9 @@ from .store import (
 
 _SESSION_COOKIE_NAME = "bakkai_session"
 _OAUTH_STATE_COOKIE_NAME = "bakkai_oauth_state"
+_WS_BEARER_SUBPROTOCOL_PREFIX = "bakkai.bearer."
+
+logger = logging.getLogger(__name__)
 
 
 class RegisterBotRequest(BaseModel):
@@ -194,13 +198,43 @@ def _app_home_url(root_path: str, query: dict[str, str], *, return_to: str = "")
     return f"{base}?{urlencode(query)}" if query else base
 
 
-def _extract_ws_token(ws: WebSocket, token_query: str | None) -> str:
+def _extract_ws_token(ws: WebSocket) -> tuple[str, str | None]:
+    """Extract a Bot API key from ``Authorization: Bearer <key>`` or the
+    ``Sec-WebSocket-Protocol`` header (``bakkai.bearer.<key>``).
+
+    Query-string tokens (``?token=...``) are intentionally rejected so long-lived
+    credentials never leak into access logs, proxy logs, or browser referrers.
+    """
     auth = ws.headers.get("authorization", "")
     if auth.lower().startswith("bearer "):
-        return auth[7:].strip()
-    if token_query:
-        return token_query.strip()
-    return ""
+        return auth[7:].strip(), None
+    raw_protos = ws.headers.get("sec-websocket-protocol", "")
+    if raw_protos:
+        protos = [p.strip() for p in raw_protos.split(",") if p.strip()]
+        matched_proto: str | None = None
+        token = ""
+        preferred_reply: str | None = None
+        for proto in protos:
+            if proto.lower().startswith(_WS_BEARER_SUBPROTOCOL_PREFIX):
+                cand = proto[len(_WS_BEARER_SUBPROTOCOL_PREFIX) :].strip()
+                if cand and not token:
+                    token = cand
+                    matched_proto = proto
+            elif preferred_reply is None:
+                preferred_reply = proto
+        if token:
+            return token, (preferred_reply or matched_proto)
+    return "", None
+
+
+def _ws_message_size_bytes(msg: dict[str, Any]) -> int:
+    raw_b = msg.get("bytes")
+    if raw_b is not None:
+        return len(raw_b)
+    txt = msg.get("text")
+    if txt is not None:
+        return len(txt.encode("utf-8"))
+    return 0
 
 
 def create_arena_app(
@@ -208,7 +242,11 @@ def create_arena_app(
     config: ArenaServerConfig | None = None,
 ) -> FastAPI:
     cfg = config or ArenaServerConfig()
-    store = ArenaStore(data_dir)
+    store = ArenaStore(
+        data_dir,
+        replay_retention_days=cfg.replay_retention_days,
+        replay_max_total_bytes=cfg.replay_max_total_bytes,
+    )
     coordinator = ArenaCoordinator(store, cfg)
     limiter = _SlidingWindowLimiter()
 
@@ -234,18 +272,37 @@ def create_arena_app(
             },
         }
 
-    def _current_user(request: Request) -> UserAccount | None:
+    async def _current_user(request: Request) -> UserAccount | None:
         tok = _extract_session_token(request)
-        return store.authenticate_session(tok) if tok else None
+        if not tok:
+            return None
+        return await asyncio.to_thread(store.authenticate_session, tok)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        if cfg.admin_token is None and not cfg.require_account:
+            if cfg.allow_open_registration:
+                logger.warning(
+                    "SECURITY WARNING: open anonymous bot registration is enabled "
+                    "(allow_open_registration=True without admin_token or require_account); "
+                    "anyone can register bots on POST /api/bots/register."
+                )
+            else:
+                logger.warning(
+                    "Bot registration is disabled by default (403) because neither admin_token, "
+                    "require_account, nor allow_open_registration is configured."
+                )
+        if cfg.replay_retention_days is not None or cfg.replay_max_total_bytes is not None:
+            try:
+                await asyncio.to_thread(store.prune_replays, sweep_orphans=True)
+            except Exception:
+                logger.warning("startup replay retention sweep failed", exc_info=True)
         await coordinator.start()
         try:
             yield
         finally:
             await coordinator.stop()
-            store.close()
+            await asyncio.to_thread(store.close)
 
     app = FastAPI(
         title="Bakkai Mahjong AI Arena",
@@ -309,7 +366,12 @@ def create_arena_app(
             "queuedBots": coordinator.queued_count(None if mode is None else selected),
             "activeRooms": len(coordinator.active_rooms) if mode is None else sel_info["activeRooms"],
             "arenas": arenas,
-            "registrationProtected": cfg.admin_token is not None,
+            "registrationProtected": bool(
+                cfg.admin_token is not None or cfg.require_account or not cfg.allow_open_registration
+            ),
+            "openRegistration": bool(
+                cfg.allow_open_registration and cfg.admin_token is None and not cfg.require_account
+            ),
             "requireAccount": cfg.require_account,
             "maxBotsPerUser": cfg.max_bots_per_user,
             "oauthProviders": cfg.oauth.enabled_map(),
@@ -352,12 +414,15 @@ def create_arena_app(
         if res is None:
             raise HTTPException(status_code=401, detail="invalid username or password")
         user, session_token = res
+        bots, identities = await asyncio.to_thread(
+            lambda: (store.list_user_bots(user.user_id), store.list_user_identities(user.user_id))
+        )
         _set_session_cookie(response, session_token, request, cfg.root_path)
         return {
             "user": user.to_dict(),
             "sessionToken": session_token,
-            "bots": store.list_user_bots(user.user_id),
-            "identities": store.list_user_identities(user.user_id),
+            "bots": bots,
+            "identities": identities,
             "oauthProviders": cfg.oauth.enabled_map(),
             "maxBotsPerUser": cfg.max_bots_per_user,
         }
@@ -366,18 +431,23 @@ def create_arena_app(
     async def auth_logout(request: Request, response: Response) -> dict[str, Any]:
         tok = _extract_session_token(request)
         if tok:
-            store.revoke_session(tok)
+            await asyncio.to_thread(store.revoke_session, tok)
         _clear_session_cookie(response, request, cfg.root_path)
         return {"ok": True}
 
     @app.get("/api/auth/me")
     async def auth_me(request: Request) -> dict[str, Any]:
-        user = _current_user(request)
+        user = await _current_user(request)
         providers_map = cfg.oauth.enabled_map()
         common = {
             "oauthProviders": providers_map,
             "requireAccount": cfg.require_account,
-            "registrationProtected": cfg.admin_token is not None,
+            "registrationProtected": bool(
+                cfg.admin_token is not None or cfg.require_account or not cfg.allow_open_registration
+            ),
+            "openRegistration": bool(
+                cfg.allow_open_registration and cfg.admin_token is None and not cfg.require_account
+            ),
             "maxBotsPerUser": cfg.max_bots_per_user,
             "endpoints": _endpoints_payload(),
         }
@@ -389,11 +459,14 @@ def create_arena_app(
                 "identities": [],
                 **common,
             }
+        bots, identities = await asyncio.to_thread(
+            lambda: (store.list_user_bots(user.user_id), store.list_user_identities(user.user_id))
+        )
         return {
             "authenticated": True,
             "user": user.to_dict(),
-            "bots": store.list_user_bots(user.user_id),
-            "identities": store.list_user_identities(user.user_id),
+            "bots": bots,
+            "identities": identities,
             **common,
         }
 
@@ -414,9 +487,10 @@ def create_arena_app(
             )
         limiter.check("oauth_start", _client_ip(request), limit=40, window_sec=300.0)
 
-        current = _current_user(request)
+        current = await _current_user(request)
         code_verifier = generate_code_verifier()
-        state = store.create_oauth_state(
+        state = await asyncio.to_thread(
+            store.create_oauth_state,
             p,
             code_verifier,
             link_user_id=current.user_id if current is not None else None,
@@ -466,7 +540,7 @@ def create_arena_app(
         cookie_state = request.cookies.get(_OAUTH_STATE_COOKIE_NAME, "")
         if error:
             if state and cookie_state and hmac.compare_digest(cookie_state, state):
-                consumed = store.consume_oauth_state(state, p)
+                consumed = await asyncio.to_thread(store.consume_oauth_state, state, p)
                 if consumed is not None:
                     dest_return = consumed.get("return_to", "")
             return _err_redirect("cancelled" if error == "access_denied" else "provider_error")
@@ -476,14 +550,14 @@ def create_arena_app(
         if not cookie_state or not hmac.compare_digest(cookie_state, state):
             return _err_redirect("invalid_state")
 
-        state_rec = store.consume_oauth_state(state, p)
+        state_rec = await asyncio.to_thread(store.consume_oauth_state, state, p)
         if state_rec is None:
             return _err_redirect("invalid_state")
         dest_return = state_rec.get("return_to", "")
 
         link_user_id: str | None = state_rec["link_user_id"]
         if link_user_id is not None:
-            cur = _current_user(request)
+            cur = await _current_user(request)
             if cur is None or cur.user_id != link_user_id:
                 return _err_redirect("session_changed")
 
@@ -500,7 +574,8 @@ def create_arena_app(
             return _err_redirect(exc.code)
 
         try:
-            _user, session_token, _created = store.upsert_oauth_user(
+            _user, session_token, _created = await asyncio.to_thread(
+                store.upsert_oauth_user,
                 profile,
                 link_user_id=link_user_id,
             )
@@ -527,13 +602,15 @@ def create_arena_app(
         include_unranked: bool = Query(default=True),
     ) -> dict[str, Any]:
         arena_mode = normalize_mode(mode, default=cfg.mode)
-        rows = []
-        official_rank = 0
-        for prof in store.list_leaderboard(
+        profiles = await asyncio.to_thread(
+            store.list_leaderboard,
             mode=arena_mode,
             limit=limit,
             include_unranked=include_unranked,
-        ):
+        )
+        rows = []
+        official_rank = 0
+        for prof in profiles:
             d = prof.to_dict()
             if prof.games_played > 0:
                 official_rank += 1
@@ -574,7 +651,15 @@ def create_arena_app(
         if cfg.admin_token is not None and not is_admin:
             limiter.check("admin_token_fail", client_ip, limit=15, window_sec=300.0)
             raise HTTPException(status_code=403, detail="invalid or missing X-Admin-Token")
-        user = _current_user(request)
+        if cfg.admin_token is None and not cfg.require_account and not cfg.allow_open_registration:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "bot registration is disabled by default; configure admin_token, "
+                    "require_account, or explicitly enable allow_open_registration"
+                ),
+            )
+        user = await _current_user(request)
         if cfg.require_account and not is_admin and user is None:
             raise HTTPException(
                 status_code=401,
@@ -583,7 +668,8 @@ def create_arena_app(
         if not is_admin:
             limiter.check("bot_register", client_ip, limit=30, window_sec=600.0)
         try:
-            prof, api_key = store.register_bot(
+            prof, api_key = await asyncio.to_thread(
+                store.register_bot,
                 body.name,
                 protocol_hint=body.protocolHint,
                 mode_hint=body.modeHint,
@@ -600,12 +686,14 @@ def create_arena_app(
 
     @app.post("/api/bots/{bot_id}/rotate-key")
     async def rotate_bot_key(bot_id: str, request: Request) -> dict[str, Any]:
-        user = _current_user(request)
+        user = await _current_user(request)
         if user is None:
             raise HTTPException(status_code=401, detail="account sign-in required")
         limiter.check("bot_rotate", _client_ip(request), limit=30, window_sec=600.0)
         try:
-            prof, api_key = store.rotate_bot_api_key(bot_id, owner_user_id=user.user_id)
+            prof, api_key = await asyncio.to_thread(
+                store.rotate_bot_api_key, bot_id, owner_user_id=user.user_id
+            )
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except PermissionError as exc:
@@ -633,17 +721,21 @@ def create_arena_app(
         mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
         limit: int = Query(default=30, ge=1, le=200),
     ) -> dict[str, Any]:
+        matches = await asyncio.to_thread(store.list_recent_matches, limit=limit, mode=mode)
         return {
             "mode": mode,
             "ratingSystem": RATING_SYSTEM_NAME,
             "ptUnit": "pt",
             "ptScale": 1000,
-            "matches": store.list_recent_matches(limit=limit, mode=mode),
+            "matches": matches,
         }
 
     @app.get("/api/matches/{match_id}/bkr")
     async def download_match_bkr(match_id: str) -> Response:
-        raw = store.get_match_bkr_bytes(match_id)
+        try:
+            raw = await asyncio.to_thread(store.get_match_bkr_bytes, match_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=f"corrupt replay payload: {exc}") from exc
         if not raw:
             raise HTTPException(status_code=404, detail="replay not found")
         return Response(
@@ -655,7 +747,10 @@ def create_arena_app(
     @app.get("/api/matches/{match_id}/mjai", response_class=PlainTextResponse)
     async def download_match_mjai(match_id: str, request: Request) -> PlainTextResponse:
         limiter.check("match_mjai", _client_ip(request), limit=60, window_sec=60.0)
-        raw = store.get_match_bkr_bytes(match_id)
+        try:
+            raw = await asyncio.to_thread(store.get_match_bkr_bytes, match_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=f"corrupt replay payload: {exc}") from exc
         if not raw:
             raise HTTPException(status_code=404, detail="replay not found")
         try:
@@ -667,12 +762,17 @@ def create_arena_app(
     async def _handle_bot_ws(
         ws: WebSocket,
         wire_mode: str,
-        token: str | None,
         auto_queue: bool,
         mode: str | None,
     ) -> None:
-        key = _extract_ws_token(ws, token)
-        prof = store.authenticate_bot(key, mode=mode)
+        if "token" in ws.query_params:
+            await ws.close(
+                code=4401,
+                reason="query token not allowed; use Authorization header or Sec-WebSocket-Protocol",
+            )
+            return
+        key, chosen_subprotocol = _extract_ws_token(ws)
+        prof = await asyncio.to_thread(store.authenticate_bot, key, mode=mode)
         if prof is None:
             await ws.close(code=4401, reason="invalid api key")
             return
@@ -683,9 +783,12 @@ def create_arena_app(
             arena_mode = prof.mode_hint
         else:
             arena_mode = cfg.mode
-        prof = store.get_bot(prof.bot_id, mode=arena_mode) or prof
+        prof = await asyncio.to_thread(store.get_bot, prof.bot_id, mode=arena_mode) or prof
 
-        await ws.accept()
+        if chosen_subprotocol is not None:
+            await ws.accept(subprotocol=chosen_subprotocol)
+        else:
+            await ws.accept()
         conn = RemoteBotConnection(
             profile=prof,
             wire_mode=wire_mode,
@@ -718,6 +821,12 @@ def create_arena_app(
                     break
                 msg_type = msg.get("type")
                 if msg_type == "websocket.disconnect":
+                    break
+                if _ws_message_size_bytes(msg) > cfg.ws_max_size:
+                    try:
+                        await ws.close(code=1009, reason="message too big")
+                    except Exception:
+                        pass
                     break
                 if msg.get("bytes") is not None:
                     raw_b: bytes = msg["bytes"]
@@ -771,30 +880,27 @@ def create_arena_app(
     @app.websocket("/ws/bap1")
     async def ws_bap1_endpoint(
         ws: WebSocket,
-        token: str | None = Query(default=None),
         auto_queue: bool = Query(default=True),
         mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
     ) -> None:
-        await _handle_bot_ws(ws, "bap1", token, auto_queue, mode)
+        await _handle_bot_ws(ws, "bap1", auto_queue, mode)
 
     @app.websocket("/ws/mjai")
     async def ws_mjai_endpoint(
         ws: WebSocket,
-        token: str | None = Query(default=None),
         auto_queue: bool = Query(default=True),
         mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
     ) -> None:
-        await _handle_bot_ws(ws, "mjai", token, auto_queue, mode)
+        await _handle_bot_ws(ws, "mjai", auto_queue, mode)
 
     @app.websocket("/ws/play")
     async def ws_play_endpoint(
         ws: WebSocket,
         wire: str = Query(default="json", pattern="^(bap1|json|mjai)$"),
-        token: str | None = Query(default=None),
         auto_queue: bool = Query(default=True),
         mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
     ) -> None:
-        await _handle_bot_ws(ws, wire, token, auto_queue, mode)
+        await _handle_bot_ws(ws, wire, auto_queue, mode)
 
     @app.websocket("/ws/spectate")
     async def ws_spectate_global(
@@ -805,35 +911,42 @@ def create_arena_app(
             await ws.close(code=1013, reason="spectator capacity reached")
             return
         await ws.accept()
-        coordinator.spectators_global[ws] = mode
+        coordinator.register_global_spectator(ws, mode)
+        spectator_max_bytes = min(cfg.ws_max_size, 4096)
         try:
             rooms = [
                 r.spectator_summary()
                 for r in coordinator.active_rooms.values()
                 if mode is None or r.mode == mode
             ]
-            await asyncio.wait_for(
-                ws.send_text(
-                    json.dumps(
-                        {
-                            "type": "initial_rooms",
-                            "mode": mode,
-                            "rooms": rooms,
-                        },
-                        separators=(",", ":"),
-                        ensure_ascii=False,
-                    )
+            await coordinator.send_spectator_text(
+                ws,
+                json.dumps(
+                    {
+                        "type": "initial_rooms",
+                        "mode": mode,
+                        "rooms": rooms,
+                    },
+                    separators=(",", ":"),
+                    ensure_ascii=False,
                 ),
                 timeout=cfg.send_timeout_sec,
+                is_global=True,
             )
             while True:
                 msg = await ws.receive()
                 if msg.get("type") == "websocket.disconnect":
                     break
+                if _ws_message_size_bytes(msg) > spectator_max_bytes:
+                    try:
+                        await ws.close(code=1009, reason="message too big")
+                    except Exception:
+                        pass
+                    break
         except (WebSocketDisconnect, asyncio.TimeoutError, RuntimeError):
             pass
         finally:
-            coordinator.spectators_global.pop(ws, None)
+            coordinator.unregister_global_spectator(ws)
 
     @app.websocket("/ws/spectate/{match_id}")
     async def ws_spectate_room(ws: WebSocket, match_id: str) -> None:
@@ -846,30 +959,34 @@ def create_arena_app(
             await ws.close(code=1013, reason="room spectator capacity reached")
             return
         await ws.accept()
-        subs = coordinator.spectators_room.setdefault(match_id, set())
-        subs.add(ws)
+        subs = coordinator.register_room_spectator(match_id, ws)
+        spectator_max_bytes = min(cfg.ws_max_size, 4096)
         try:
             cur_room = coordinator.active_rooms.get(match_id)
             if cur_room is not None:
-                await asyncio.wait_for(
-                    ws.send_text(
-                        json.dumps(
-                            {"type": "room_snapshot", "room": cur_room.spectator_summary()},
-                            separators=(",", ":"),
-                            ensure_ascii=False,
-                        )
+                await coordinator.send_spectator_text(
+                    ws,
+                    json.dumps(
+                        {"type": "room_snapshot", "room": cur_room.spectator_summary()},
+                        separators=(",", ":"),
+                        ensure_ascii=False,
                     ),
                     timeout=cfg.send_timeout_sec,
+                    match_id=match_id,
                 )
             while True:
                 msg = await ws.receive()
                 if msg.get("type") == "websocket.disconnect":
                     break
+                if _ws_message_size_bytes(msg) > spectator_max_bytes:
+                    try:
+                        await ws.close(code=1009, reason="message too big")
+                    except Exception:
+                        pass
+                    break
         except (WebSocketDisconnect, asyncio.TimeoutError, RuntimeError):
             pass
         finally:
-            subs.discard(ws)
-            if not subs and coordinator.spectators_room.get(match_id) is subs:
-                coordinator.spectators_room.pop(match_id, None)
+            coordinator.unregister_room_spectator(match_id, ws, subs)
 
     return app

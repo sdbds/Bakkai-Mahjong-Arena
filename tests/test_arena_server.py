@@ -745,6 +745,7 @@ def test_mjai_single_event_react_receives_terminal_events_and_shares_reach_timer
             base_turn_ms=1500,
             bank_ms=2000,
             anchor_fill_after_sec=0.05,
+            allow_open_registration=True,
         )
         app = create_arena_app(data_dir=tmp_path / "arena_mjai_strict", config=cfg)
         uv_cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
@@ -919,6 +920,7 @@ def test_sdk_uses_bearer_header_not_url_query_and_never_leaks_key_to_uvicorn_log
             base_turn_ms=1500,
             bank_ms=2000,
             anchor_fill_after_sec=0.05,
+            allow_open_registration=True,
         )
         app = create_arena_app(data_dir=tmp_path / "arena_bearer_logs", config=cfg)
 
@@ -986,7 +988,10 @@ def test_sdk_uses_bearer_header_not_url_query_and_never_leaks_key_to_uvicorn_log
 def test_leaderboard_marks_zero_game_bots_unranked_without_official_rank(tmp_path: Path) -> None:
     async def _scenario() -> None:
         port = _free_port()
-        app = create_arena_app(data_dir=tmp_path / "arena_unranked")
+        app = create_arena_app(
+            data_dir=tmp_path / "arena_unranked",
+            config=ArenaServerConfig(allow_open_registration=True),
+        )
         uv_cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
         server = uvicorn.Server(uv_cfg)
         srv_task = asyncio.create_task(server.serve())
@@ -1391,6 +1396,7 @@ def test_dual_yonma_and_sanma_arenas_and_openskill_ratings(tmp_path: Path) -> No
         yonma_rule_preset="tenhou",
         sanma_rule_preset="sanma_tenhou",
         anchor_fill_after_sec=0.05,
+        allow_open_registration=True,
     )
     app = create_arena_app(data_dir=tmp_path / "dual_data", config=cfg)
 

@@ -43,7 +43,7 @@ Choose the lightweight dependency profile matching your environment:
 | **CPU Server / Battle** | `pip install ".[cpu]"` *(alias: `.[server-cpu]`)* | `onnxruntime`, `orjson` | Pure-CPU server deployment & match-testing without training dependencies |
 | **Dataset Cache** | `pip install ".[cache]"` | `pyarrow`, `pylance`, `orjson` | Reading `CompactV4` caches & building Lance 2.2 datasets (no PyTorch needed) |
 | **CUDA GPU** | `pip install ".[gpu]"` | `torch`, `cupy-cuda12x` | CUDA MahJax LUT kernels & fused GPU `CompactV4` decoding |
-| **Online AI Arena** | `pip install ".[arena]"` | `fastapi`, `uvicorn`, `websockets`, `httpx`, `orjson` | Headless AI Arena server (`BAP1`/JSON/MJAI + SQLite WAL + OpenSkill ladder) |
+| **Online AI Arena** | `pip install ".[arena]"` | `fastapi`, `uvicorn`, `websockets`, `httpx` | Headless AI Arena server (`BAP1`/JSON/MJAI + SQLite WAL + OpenSkill ladder) |
 
 Start the arena server locally, or use Docker Compose:
 

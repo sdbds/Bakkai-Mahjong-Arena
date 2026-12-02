@@ -43,7 +43,7 @@ Python SDK：`bakkai_arena`。モデルには依存せず、ニューラルネ�
 | **CPU サーバー / 対戦評価** | `pip install ".[cpu]"` *（エイリアス：`.[server-cpu]`）* | `onnxruntime`、`orjson` | 学習依存なしの純 CPU サーバーデプロイ・対戦テスト |
 | **データセットキャッシュ** | `pip install ".[cache]"` | `pyarrow`、`pylance`、`orjson` | `CompactV4` キャッシュ読み込み・Lance 2.2 構築（PyTorch 不要） |
 | **CUDA GPU アクセラレーション** | `pip install ".[gpu]"` | `torch`、`cupy-cuda12x` | CUDA MahJax LUT カーネル・GPU 融合 `CompactV4` デコード |
-| **オンライン AI アリーナサーバー** | `pip install ".[arena]"` | `fastapi`、`uvicorn`、`websockets`、`httpx`、`orjson` | ヘッドレス AI アリーナサーバー（`BAP1`/JSON/MJAI + SQLite WAL + OpenSkill ラダー） |
+| **オンライン AI アリーナサーバー** | `pip install ".[arena]"` | `fastapi`、`uvicorn`、`websockets`、`httpx` | ヘッドレス AI アリーナサーバー（`BAP1`/JSON/MJAI + SQLite WAL + OpenSkill ラダー） |
 
 アリーナサーバーはローカルまたは Docker Compose で起動できます。
 

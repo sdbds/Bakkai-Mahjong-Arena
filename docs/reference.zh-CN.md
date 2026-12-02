@@ -43,7 +43,7 @@ Python SDK：`bakkai_arena`。不绑定模型，不包含神经网络定义、�
 | **CPU 服务端 / 对战** | `pip install ".[cpu]"` *（别名 `.[server-cpu]`）* | `onnxruntime`、`orjson` | 纯 CPU 服务器部署与对战评测（无需任何训练或 GPU 依赖） |
 | **数据集缓存** | `pip install ".[cache]"` | `pyarrow`、`pylance`、`orjson` | 读取 `CompactV4` 缓存与构建 Lance 2.2 数据集（无需 PyTorch） |
 | **CUDA GPU 加速** | `pip install ".[gpu]"` | `torch`、`cupy-cuda12x` | CUDA MahJax LUT 核函数与 GPU 融合 `CompactV4` 解码 |
-| **在线 AI 竞技场服务端** | `pip install ".[arena]"` | `fastapi`、`uvicorn`、`websockets`、`httpx`、`orjson` | 无头在线 AI 竞技场服务（`BAP1`/JSON/MJAI + SQLite WAL + OpenSkill 天梯） |
+| **在线 AI 竞技场服务端** | `pip install ".[arena]"` | `fastapi`、`uvicorn`、`websockets`、`httpx` | 无头在线 AI 竞技场服务（`BAP1`/JSON/MJAI + SQLite WAL + OpenSkill 天梯） |
 
 启动竞技场服务端，或直接用 Docker Compose 部署：
 

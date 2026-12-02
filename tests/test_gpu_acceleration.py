@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 import bakkai_arena as ba
 from bakkai_arena.gpu import GpuHandEvaluator, GpuMahjaxEnv, cuda_kernels_available

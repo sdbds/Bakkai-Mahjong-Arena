@@ -23,9 +23,13 @@ from ..protocol import (
 from ..rules import preset_rule
 from ..vec_env import ArenaGame
 from .oauth import OAuthConfig
-from .store import BUILTIN_ANCHORS, VALID_ARENA_MODES, ArenaStore, BotProfile, normalize_mode
+from .store import BUILTIN_ANCHORS, PT_SCALE, RATING_SYSTEM_NAME, VALID_ARENA_MODES, ArenaStore, BotProfile, normalize_mode
 
 logger = logging.getLogger(__name__)
+
+
+class _BotDisconnectedError(ConnectionError):
+    """Internal signal raised when a remote bot connection closes mid-turn."""
 
 # Heuristic middle-tile utility matching `battle.FastShantenAgent`
 _TILE_PENALTY = [
@@ -53,12 +57,16 @@ class ArenaServerConfig:
     anchor_fill_after_sec: float = 0.8  # Fill remaining ladder seats with built-in anchors after wait
     max_concurrent_rooms: int = 32
     send_timeout_sec: float = 2.0    # Per-frame WebSocket write timeout (Slowloris protection)
+    ws_max_size: int = 256 * 1024    # Max inbound WebSocket frame size in bytes (256 KiB)
     max_spectators_global: int = 256
     max_spectators_per_room: int = 128
-    admin_token: str | None = None   # Optional admin token for `/api/bots/register` (open if None)
+    admin_token: str | None = None   # Admin token for `/api/bots/register` (closed by default unless configured)
+    allow_open_registration: bool = False  # Explicit opt-in to allow unauthenticated bot registration
     root_path: str = ""              # Optional reverse-proxy URL prefix (e.g. "/arena")
     require_account: bool = False    # Require user account login before creating a Bot API key
     max_bots_per_user: int = 10      # Max bots a single user account may own
+    replay_retention_days: int | None = 30  # Delete `.bkr` files older than N days (None/0 disables)
+    replay_max_total_bytes: int | None = 2 * 1024 * 1024 * 1024  # Total `.bkr` disk cap (2 GiB; None/0 disables)
     oauth: OAuthConfig = field(default_factory=OAuthConfig.from_env)
     oauth_http_transport: Any = None  # Optional httpx.AsyncBaseTransport for deterministic testing
 
@@ -77,6 +85,11 @@ class ArenaServerConfig:
         if rp and not rp.startswith("/"):
             rp = "/" + rp
         self.root_path = rp.rstrip("/")
+        self.ws_max_size = max(1024, int(self.ws_max_size))
+        if self.replay_retention_days is not None and int(self.replay_retention_days) <= 0:
+            self.replay_retention_days = None
+        if self.replay_max_total_bytes is not None and int(self.replay_max_total_bytes) <= 0:
+            self.replay_max_total_bytes = None
 
     def rule_for_mode(self, mode: str) -> str:
         m = normalize_mode(mode, default=self.mode)
@@ -177,7 +190,6 @@ class RemoteBotConnection:
     pending_reply: asyncio.Future[Any] | None = None
     incoming_replies: asyncio.Queue[Any] = field(default_factory=lambda: asyncio.Queue(maxsize=32))
     accepting_replies: bool = False
-    mjai_cursor: int = 0
     closed: bool = False
 
     def deliver_reply(self, payload: Any) -> None:
@@ -280,9 +292,70 @@ class ArenaCoordinator:
         self.room_tasks: dict[str, asyncio.Task[None]] = {}
         self.spectators_global: dict[Any, str | None] = {}
         self.spectators_room: dict[str, set[Any]] = {}
+        self._spectator_locks: dict[Any, asyncio.Lock] = {}
         self._anchors = {bid: BuiltinAnchorPlayer(bid) for bid, _, _, _, _ in BUILTIN_ANCHORS}
         self._matchmaker_task: asyncio.Task[None] | None = None
         self._shutdown = False
+
+    def _cleanup_spectator_lock(self, ws: Any) -> None:
+        if ws in self.spectators_global:
+            return
+        for subs in self.spectators_room.values():
+            if ws in subs:
+                return
+        self._spectator_locks.pop(ws, None)
+
+    def register_global_spectator(self, ws: Any, mode: str | None) -> None:
+        self.spectators_global[ws] = mode
+        self._spectator_locks.setdefault(ws, asyncio.Lock())
+
+    def unregister_global_spectator(self, ws: Any) -> None:
+        self.spectators_global.pop(ws, None)
+        self._cleanup_spectator_lock(ws)
+
+    def register_room_spectator(self, match_id: str, ws: Any) -> set[Any]:
+        subs = self.spectators_room.setdefault(match_id, set())
+        subs.add(ws)
+        self._spectator_locks.setdefault(ws, asyncio.Lock())
+        return subs
+
+    def unregister_room_spectator(
+        self,
+        match_id: str,
+        ws: Any,
+        subs: set[Any] | None = None,
+    ) -> None:
+        target_subs = subs if subs is not None else self.spectators_room.get(match_id)
+        if target_subs is not None:
+            target_subs.discard(ws)
+            if not target_subs and self.spectators_room.get(match_id) is target_subs:
+                self.spectators_room.pop(match_id, None)
+        self._cleanup_spectator_lock(ws)
+
+    async def send_spectator_text(
+        self,
+        ws: Any,
+        payload: str,
+        *,
+        timeout: float | None = None,
+        match_id: str | None = None,
+        is_global: bool = False,
+    ) -> None:
+        """Serialize sends per spectator WebSocket with an `asyncio.Lock` and bounded timeout."""
+        lock = self._spectator_locks.setdefault(ws, asyncio.Lock())
+        send_to = self.config.send_timeout_sec if timeout is None else timeout
+
+        async def _do_send() -> None:
+            async with lock:
+                if is_global and ws not in self.spectators_global:
+                    return
+                if match_id is not None:
+                    cur_subs = self.spectators_room.get(match_id)
+                    if cur_subs is None or ws not in cur_subs:
+                        return
+                await ws.send_text(payload)
+
+        await asyncio.wait_for(_do_send(), timeout=max(0.05, send_to))
 
     @property
     def ladder_queue(self) -> dict[str, float]:
@@ -344,7 +417,7 @@ class ArenaCoordinator:
             old.accepting_replies = False
             old.drain_replies()
             if old.pending_reply is not None and not old.pending_reply.done():
-                old.pending_reply.cancel()
+                old.pending_reply.set_exception(_BotDisconnectedError("replaced by newer connection"))
             try:
                 await asyncio.wait_for(
                     old.ws.close(code=4409, reason="replaced by newer connection"),
@@ -390,7 +463,7 @@ class ArenaCoordinator:
         conn.accepting_replies = False
         conn.drain_replies()
         if conn.pending_reply is not None and not conn.pending_reply.done():
-            conn.pending_reply.cancel()
+            conn.pending_reply.set_exception(_BotDisconnectedError("connection closed"))
         bid = conn.profile.bot_id
         if self.connections.get(bid) is conn:
             self.connections.pop(bid, None)
@@ -422,25 +495,37 @@ class ArenaCoordinator:
             return
 
         now_mono = time.monotonic()
-        # Sort queued bots by OpenSkill conservative ordinal (with slight jitter for diverse pairings)
+        queued_snapshot = list(queue.items())
+        profiles_by_id = await asyncio.to_thread(
+            self.store.get_bots_batch,
+            [bid for bid, _ in queued_snapshot],
+            mode=arena_mode,
+        )
+        # Re-verify eligibility after thread hop so disconnected or unqueued bots are skipped
         queued_profiles: list[tuple[float, BotProfile, float]] = []
-        for bid, q_ts in list(queue.items()):
-            prof = self.store.get_bot(bid, mode=arena_mode)
+        for bid, q_ts in queued_snapshot:
+            if bid not in queue:
+                continue
+            c = self.connections.get(bid)
+            if c is None or c.closed or c.active_match_id is not None or c.mode != arena_mode:
+                queue.pop(bid, None)
+                continue
+            prof = profiles_by_id.get(bid)
             if prof is not None:
                 jitter = (secrets.randbelow(40) - 20) / 10.0
                 queued_profiles.append((prof.rating + jitter, prof, q_ts))
         queued_profiles.sort(key=lambda x: x[0], reverse=True)
 
-        # Launch full human/external-bot tables immediately
+        # Launch full human/external-bot tables immediately (pop only after spawn_room succeeds!)
         while (
             len(queued_profiles) >= np_needed
             and len(self.active_rooms) < self.config.max_concurrent_rooms
         ):
             group = [item[1] for item in queued_profiles[:np_needed]]
             queued_profiles = queued_profiles[np_needed:]
+            await self.spawn_room(group, mode=arena_mode)
             for p in group:
                 queue.pop(p.bot_id, None)
-            await self.spawn_room(group, mode=arena_mode)
 
         # If 1..np_needed-1 external bots have waited >= `anchor_fill_after_sec`, fill remaining seats with Anchors!
         if (
@@ -449,17 +534,35 @@ class ArenaCoordinator:
         ):
             oldest_wait = max(now_mono - item[2] for item in queued_profiles)
             if oldest_wait >= self.config.anchor_fill_after_sec:
-                chosen = [item[1] for item in queued_profiles]
-                for p in chosen:
-                    queue.pop(p.bot_id, None)
+                human_chosen = [item[1] for item in queued_profiles]
                 anchor_ids = [bid for bid, _, _, _, _ in BUILTIN_ANCHORS]
+                anchors_by_id = await asyncio.to_thread(
+                    self.store.get_bots_batch,
+                    anchor_ids,
+                    mode=arena_mode,
+                )
+                # Re-verify still queued & eligible after thread hop
+                human_chosen = [
+                    p
+                    for p in human_chosen
+                    if p.bot_id in queue
+                    and (c := self.connections.get(p.bot_id)) is not None
+                    and not c.closed
+                    and c.active_match_id is None
+                    and c.mode == arena_mode
+                ]
+                if not human_chosen:
+                    return
+                chosen = list(human_chosen)
                 idx = 0
                 while len(chosen) < np_needed:
-                    a_prof = self.store.get_bot(anchor_ids[idx % len(anchor_ids)], mode=arena_mode)
+                    a_prof = anchors_by_id.get(anchor_ids[idx % len(anchor_ids)])
                     assert a_prof is not None
                     chosen.append(a_prof)
                     idx += 1
                 await self.spawn_room(chosen, mode=arena_mode)
+                for p in human_chosen:
+                    queue.pop(p.bot_id, None)
 
     async def spawn_room(
         self,
@@ -471,8 +574,13 @@ class ArenaCoordinator:
         np_cnt = len(profiles)
         inferred_mode = "sanma" if np_cnt == 3 else "yonma"
         arena_mode = normalize_mode(mode, default=inferred_mode if mode is None else self.config.mode)
-        # Refresh per-arena OpenSkill ratings so snapshots carry exact mode-scoped mu/sigma
-        refreshed = [self.store.get_bot(p.bot_id, mode=arena_mode) or p for p in profiles]
+        # Refresh per-arena OpenSkill ratings off the event loop so snapshots carry exact mode-scoped mu/sigma
+        refreshed_map = await asyncio.to_thread(
+            self.store.get_bots_batch,
+            [p.bot_id for p in profiles],
+            mode=arena_mode,
+        )
+        refreshed = [refreshed_map.get(p.bot_id, p) for p in profiles]
         # Randomize seat assignment so East/South/West/North seat wind is unbiased!
         order = list(range(np_cnt))
         for i in range(np_cnt - 1, 0, -1):
@@ -518,16 +626,20 @@ class ArenaCoordinator:
                 if conn is not None and not conn.closed:
                     conn.active_match_id = match_id
                     conn.active_seat = seat_idx
-                    conn.mjai_cursor = 0
                     conn.drain_replies()
                     bound_conns.append(conn)
 
             task = asyncio.create_task(self._run_room_lifecycle(room))
             self.room_tasks[match_id] = task
+            for p in seated:
+                self.leave_queue(p.bot_id)
         except BaseException:
             self.active_rooms.pop(match_id, None)
             self.room_tasks.pop(match_id, None)
-            self.spectators_room.pop(match_id, None)
+            popped_subs = self.spectators_room.pop(match_id, None)
+            if popped_subs:
+                for ws in popped_subs:
+                    self._cleanup_spectator_lock(ws)
             for conn in bound_conns:
                 if conn.active_match_id == match_id:
                     conn.active_match_id = None
@@ -595,26 +707,68 @@ class ArenaCoordinator:
                 ended_ms = _now_ms()
                 snap = game.snapshot()
                 m_res = snap["matchResult"]
-                bkr_obj = game.export_bkr(ended_at_ms=ended_ms)
-                bkr_bytes = b"" if bkr_obj is None else bkr_obj.to_bytes()
+                scores = list(m_res["scores"])
+                ranks = list(m_res["ranks"])
+                payoffs = list(m_res["payoffsPt"])
 
-                summary = await asyncio.to_thread(
-                    self.store.record_finished_match,
-                    match_id=mid,
-                    mode=room.mode,
-                    round_mode=room.round_mode,
-                    rule_preset=room.rule_preset,
-                    seed_hex=room.seed_hex,
-                    started_at_ms=room.started_at_ms,
-                    ended_at_ms=ended_ms,
-                    total_steps=room.total_steps,
-                    seat_bot_ids=[p.bot_id for p in room.seat_profiles],
-                    scores=list(m_res["scores"]),
-                    ranks_1based=list(m_res["ranks"]),
-                    payoffs_pt=list(m_res["payoffsPt"]),
-                    seat_timeouts=list(room.timeouts),
-                    bkr_bytes=bkr_bytes,
-                )
+                try:
+                    bkr_obj = game.export_bkr(ended_at_ms=ended_ms)
+                    bkr_bytes = b"" if bkr_obj is None else bkr_obj.to_bytes()
+
+                    summary = await asyncio.to_thread(
+                        self.store.record_finished_match,
+                        match_id=mid,
+                        mode=room.mode,
+                        round_mode=room.round_mode,
+                        rule_preset=room.rule_preset,
+                        seed_hex=room.seed_hex,
+                        started_at_ms=room.started_at_ms,
+                        ended_at_ms=ended_ms,
+                        total_steps=room.total_steps,
+                        seat_bot_ids=[p.bot_id for p in room.seat_profiles],
+                        scores=scores,
+                        ranks_1based=ranks,
+                        payoffs_pt=payoffs,
+                        seat_timeouts=list(room.timeouts),
+                        bkr_bytes=bkr_bytes,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("failed to persist finished match %s; continuing room teardown", mid)
+                    summary = {
+                        "matchId": mid,
+                        "mode": room.mode,
+                        "roundMode": room.round_mode,
+                        "rulePreset": room.rule_preset,
+                        "startedAtMs": room.started_at_ms,
+                        "endedAtMs": ended_ms,
+                        "totalSteps": int(room.total_steps),
+                        "bkrSizeBytes": 0,
+                        "bkrSha256": "",
+                        "persisted": False,
+                        "ratingSystem": RATING_SYSTEM_NAME,
+                        "ptUnit": "pt",
+                        "ptScale": int(PT_SCALE),
+                        "seats": [
+                            {
+                                "seat": i,
+                                "botId": p.bot_id,
+                                "name": p.name,
+                                "isAnchor": p.is_anchor,
+                                "score": int(scores[i]),
+                                "rank": int(ranks[i]),
+                                "payoffPt": int(payoffs[i]),
+                                "payoffRawPoints": int(payoffs[i]),
+                                "payoffPtUnit": "raw_points",
+                                "pt": round(int(payoffs[i]) / PT_SCALE, 1),
+                                "ptUnit": "pt",
+                                "ptScale": int(PT_SCALE),
+                                "timeouts": int(room.timeouts[i]),
+                            }
+                            for i, p in enumerate(room.seat_profiles)
+                        ],
+                    }
 
                 # Notify connected bots concurrently with per-socket send timeouts & auto-requeue!
                 send_to = self.config.send_timeout_sec
@@ -635,9 +789,10 @@ class ArenaCoordinator:
                                 since_mjai_idx=room.mjai_cursors[seat_idx],
                             )
                             trailing_events = list(view.get("mjaiEvents", ()))
-                            room.mjai_cursors[seat_idx] = int(
+                            next_mjai_idx = int(
                                 view.get("nextLogIndex", room.mjai_cursors[seat_idx])
                             )
+                            consumed_skip_reach = False
                             if room.mjai_skip_own_reach[seat_idx] and trailing_events:
                                 first_ev = trailing_events[0]
                                 if (
@@ -645,7 +800,7 @@ class ArenaCoordinator:
                                     and first_ev.get("actor") == seat_idx
                                 ):
                                     trailing_events.pop(0)
-                                room.mjai_skip_own_reach[seat_idx] = False
+                                consumed_skip_reach = True
                             if not trailing_events or trailing_events[-1].get("type") != "end_game":
                                 trailing_events.append({"type": "end_game"})
                             await conn.send_json(
@@ -657,6 +812,9 @@ class ArenaCoordinator:
                                 },
                                 timeout=send_to,
                             )
+                            room.mjai_cursors[seat_idx] = next_mjai_idx
+                            if consumed_skip_reach:
+                                room.mjai_skip_own_reach[seat_idx] = False
                     except Exception:
                         self.detach_connection(conn)
                         return
@@ -669,10 +827,17 @@ class ArenaCoordinator:
                 )
 
                 await self._broadcast_global_event({"type": "match_finished", "match": summary})
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("unhandled room lifecycle error for match %s", mid)
         finally:
             self.active_rooms.pop(mid, None)
             self.room_tasks.pop(mid, None)
-            self.spectators_room.pop(mid, None)
+            popped_subs = self.spectators_room.pop(mid, None)
+            if popped_subs:
+                for ws in popped_subs:
+                    self._cleanup_spectator_lock(ws)
             for p in room.seat_profiles:
                 conn = self.connections.get(p.bot_id)
                 if conn is not None and conn.active_match_id == mid:
@@ -759,8 +924,8 @@ class ArenaCoordinator:
             over_base = max(0, spent_ms - self.config.base_turn_ms)
             room.bank_remaining_ms[seat] = max(0, room.bank_remaining_ms[seat] - over_base)
         except asyncio.CancelledError:
-            if self._shutdown:
-                raise
+            raise
+        except _BotDisconnectedError:
             # Mid-turn disconnect or reconnect: preserve remaining bank and auto-win if tenpai win is legal
             room.timeouts[seat] += 1
             self._apply_disconnect_fallback(room, rev, seat, allow_auto_win=True)
@@ -780,7 +945,7 @@ class ArenaCoordinator:
 
     async def _await_ws_reply(self, conn: RemoteBotConnection, timeout_sec: float) -> Any:
         if conn.closed:
-            raise asyncio.CancelledError("connection closed")
+            raise _BotDisconnectedError("connection closed")
         if not conn.incoming_replies.empty():
             return conn.incoming_replies.get_nowait()
         loop = asyncio.get_running_loop()
@@ -880,13 +1045,15 @@ class ArenaCoordinator:
         )
         if req is None:
             return
-        room.event_cursors[seat] = int(req["view"]["nextEventIndex"])
+        next_event_idx = int(req["view"]["nextEventIndex"])
         conn.drain_replies()
         conn.accepting_replies = True
         try:
             deadline_mono = time.monotonic() + max(0.02, budget_ms / 1000.0)
             send_to = min(self.config.send_timeout_sec, max(0.05, budget_ms / 1000.0))
             await conn.send_json({"type": "decision_request", "request": req}, timeout=send_to)
+            if not conn.closed and self.connections.get(conn.profile.bot_id) is conn:
+                room.event_cursors[seat] = next_event_idx
             stale_ignored = 0
             max_stale_ignored = 16
             while room.game.revision == rev:
@@ -953,12 +1120,13 @@ class ArenaCoordinator:
             return
         view = req["view"]
         events = list(view.get("mjaiEvents", ()))
-        room.mjai_cursors[seat] = int(view.get("nextLogIndex", room.mjai_cursors[seat]))
+        next_mjai_idx = int(view.get("nextLogIndex", room.mjai_cursors[seat]))
+        consumed_skip_reach = False
         if room.mjai_skip_own_reach[seat] and events:
             first_ev = events[0]
             if first_ev.get("type") == "reach" and first_ev.get("actor") == seat:
                 events.pop(0)
-            room.mjai_skip_own_reach[seat] = False
+            consumed_skip_reach = True
 
         conn.drain_replies()
         conn.accepting_replies = True
@@ -966,6 +1134,10 @@ class ArenaCoordinator:
             deadline_mono = time.monotonic() + max(0.02, budget_ms / 1000.0)
             send_to = min(self.config.send_timeout_sec, max(0.05, budget_ms / 1000.0))
             await conn.send_json({"type": "mjai_batch", "seat": seat, "events": events}, timeout=send_to)
+            if not conn.closed and self.connections.get(conn.profile.bot_id) is conn:
+                room.mjai_cursors[seat] = next_mjai_idx
+                if consumed_skip_reach:
+                    room.mjai_skip_own_reach[seat] = False
             remaining = deadline_mono - time.monotonic()
             if remaining <= 0:
                 raise asyncio.TimeoutError("decision clock expired")
@@ -1010,16 +1182,28 @@ class ArenaCoordinator:
         ws: Any,
         payload: str,
         *,
+        match_id: str | None = None,
         room_subs: set[Any] | None = None,
         is_global: bool = False,
     ) -> None:
         try:
-            await asyncio.wait_for(ws.send_text(payload), timeout=self.config.send_timeout_sec)
+            await self.send_spectator_text(
+                ws,
+                payload,
+                timeout=self.config.send_timeout_sec,
+                match_id=match_id,
+                is_global=is_global,
+            )
+        except asyncio.CancelledError:
+            raise
         except Exception:
-            if room_subs is not None:
+            if match_id is not None:
+                self.unregister_room_spectator(match_id, ws, room_subs)
+            elif room_subs is not None:
                 room_subs.discard(ws)
+                self._cleanup_spectator_lock(ws)
             if is_global:
-                self.spectators_global.pop(ws, None)
+                self.unregister_global_spectator(ws)
             try:
                 await asyncio.wait_for(ws.close(code=1008, reason="slow consumer"), timeout=0.5)
             except Exception:
@@ -1035,7 +1219,9 @@ class ArenaCoordinator:
             ensure_ascii=False,
         )
         tasks = [
-            self._send_spectator_bounded(ws, payload, room_subs=room_subs)
+            self._send_spectator_bounded(
+                ws, payload, match_id=room.match_id, room_subs=room_subs
+            )
             for ws in list(room_subs or ())
         ]
         for ws, mode_filter in list(self.spectators_global.items()):

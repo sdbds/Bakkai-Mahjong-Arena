@@ -15,5 +15,10 @@ services:
       ARENA_BASE_TURN_MS: "5000"
       ARENA_BANK_MS: "15000"
       ARENA_ANCHOR_FILL_SEC: "1.0"
-      # Optional: set to protect POST /api/bots/register
+      ARENA_WS_MAX_SIZE: "262144"
+      ARENA_REPLAY_RETENTION_DAYS: "30"
+      ARENA_REPLAY_MAX_MB: "2048"
+      # Bot registration is closed (403) by default; configure one of:
       # ARENA_ADMIN_TOKEN: "change-me"
+      # ARENA_REQUIRE_ACCOUNT: "true"
+      # ARENA_ALLOW_OPEN_REGISTRATION: "true"

@@ -43,7 +43,7 @@ Python SDK: `bakkai_arena`. 특정 모델에 의존하지 않으며 신경망 �
 | **CPU 서버 / 대국 평가** | `pip install ".[cpu]"` *(별칭: `.[server-cpu]`)* | `onnxruntime`, `orjson` | 학습 의존성 없는 순수 CPU 서버 배포 및 매치 테스트 |
 | **데이터셋 캐시** | `pip install ".[cache]"` | `pyarrow`, `pylance`, `orjson` | `CompactV4` 캐시 읽기 및 Lance 2.2 데이터셋 구축(PyTorch 불필요) |
 | **CUDA GPU 가속** | `pip install ".[gpu]"` | `torch`, `cupy-cuda12x` | CUDA MahJax LUT 커널 및 GPU 퓨전 `CompactV4` 디코딩 |
-| **온라인 AI 아레나 서버** | `pip install ".[arena]"` | `fastapi`, `uvicorn`, `websockets`, `httpx`, `orjson` | 헤드리스 AI 아레나 서버(`BAP1`/JSON/MJAI + SQLite WAL + OpenSkill 래더) |
+| **온라인 AI 아레나 서버** | `pip install ".[arena]"` | `fastapi`, `uvicorn`, `websockets`, `httpx` | 헤드리스 AI 아레나 서버(`BAP1`/JSON/MJAI + SQLite WAL + OpenSkill 래더) |
 
 아레나 서버는 로컬에서 실행하거나 Docker Compose로 배포할 수 있습니다.
 
