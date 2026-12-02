@@ -1,0 +1,33 @@
+# Rust build artifacts
+target/
+**/*.rs.bk
+*.pdb
+
+# Git & IDE metadata
+.git/
+.gitignore
+.idea/
+.vscode/
+
+# Python caches & prebuilt host binaries
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyd
+*.so
+*.whl
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+build/
+dist/
+out/
+
+# Runtime SQLite / replays & local private WebUI / web frontend assets
+arena_data/
+web/
+frontend/
+webui/
+python/bakkai_arena/server/static/

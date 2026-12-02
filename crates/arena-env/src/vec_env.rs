@@ -1,0 +1,1960 @@
+//! Rayon-parallel vectorized Mahjong environment supporting 4P & 3P, arbitrary `GameRule`,
+//! fixed-seed paired evaluation (`stop_on_done`), optional fused Riichi+Discard, zero-JSON
+//! `OnlineV5Tracker` feature batching, lazy per-seat MJAI delta rendering, and `MatchKyokuStats`.
+
+use std::collections::HashMap;
+
+use arena_engine::event::EngineEvent;
+use arena_engine::state_3p::legal_actions::GameState3PLegalActions;
+use arena_engine::state_4p::legal_actions::GameStateLegalActions;
+use arena_engine::variant::GameStateVariant;
+use arena_lut::action::{
+    ACTION_SPACE_3P, ACTION_SPACE_3P_AKA, ACTION_SPACE_4P, Action, ActionEncoder, ActionType, Phase,
+};
+use arena_lut::lut::{POW34, luts};
+use arena_lut::rule::GameRule;
+use arena_obs::mjai_select::{ParsedMjai, select_action as select_mjai_action};
+use arena_obs::v5_tracker::{OnlineV5Tracker, V5DecisionPayload, V5Features};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+pub const MAX_MELDS: usize = 4;
+pub const MELD_STRIDE: usize = 5;
+pub const MAX_DISCARDS: usize = 28;
+pub const MAX_DORA: usize = 5;
+pub const MAX_KITA: usize = 4;
+pub const MAX_CONCEALED: usize = 14;
+pub const FUSED_RIICHI_SLOTS: usize = 37;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct ArenaEnvConfig {
+    /// `0=4p-single, 1=4p-east, 2=4p-south, 3=3p-single, 4=3p-east, 5=3p-south`.
+    pub game_mode: u8,
+    pub rule: GameRule,
+    /// Auto-advance seats that only have 1 legal action (e.g. forced post-riichi tsumogiri).
+    pub skip_single_action: bool,
+    /// Automatically take legal Tsumo / Ron wins when available.
+    pub auto_win: bool,
+    /// Render MJAI event log onto `FinishedMatch` (`false` avoids string allocation at match end).
+    pub record_mjai_log: bool,
+    /// Map red-five discards to distinct discrete action slots (`34..=36` in 4P, `60..=61` in 3P).
+    #[serde(default)]
+    pub preserve_aka_actions: bool,
+    /// When `true`, completed envs stay finished instead of auto-resetting (for fixed-seed paired eval).
+    #[serde(default)]
+    pub stop_on_done: bool,
+    /// When `true`, replace 2-step `Riichi -> Discard` with 1-step fused slots `[base..base+37]`.
+    #[serde(default)]
+    pub fuse_riichi_discard: bool,
+    /// Maintain per-seat zero-JSON `OnlineV5Tracker` instances directly fed from `EngineEvent`s (4P).
+    #[serde(default)]
+    pub enable_v5_tracker: bool,
+    /// Keep typed `EngineEvent` log inside `FinishedMatch` (zero JSON).
+    #[serde(default)]
+    pub record_events: bool,
+    /// Track incremental per-kyoku statistics (`MatchKyokuStats`) on every finished match.
+    #[serde(default = "default_true")]
+    pub track_kyoku_stats: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl Default for ArenaEnvConfig {
+    fn default() -> Self {
+        Self {
+            game_mode: 2,
+            rule: GameRule::default_tenhou(),
+            skip_single_action: false,
+            auto_win: false,
+            record_mjai_log: false,
+            preserve_aka_actions: false,
+            stop_on_done: false,
+            fuse_riichi_discard: false,
+            enable_v5_tracker: false,
+            record_events: false,
+            track_kyoku_stats: true,
+        }
+    }
+}
+
+impl ArenaEnvConfig {
+    pub const fn num_players(&self) -> usize {
+        if self.game_mode >= 3 { 3 } else { 4 }
+    }
+
+    pub const fn base_action_space(&self) -> usize {
+        if self.game_mode >= 3 {
+            if self.preserve_aka_actions {
+                ACTION_SPACE_3P_AKA
+            } else {
+                ACTION_SPACE_3P
+            }
+        } else {
+            ACTION_SPACE_4P
+        }
+    }
+
+    pub const fn action_space(&self) -> usize {
+        let base = self.base_action_space();
+        if self.fuse_riichi_discard {
+            base + FUSED_RIICHI_SLOTS
+        } else {
+            base
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn needs_event_log(&self) -> bool {
+        self.record_mjai_log
+            || self.record_events
+            || self.enable_v5_tracker
+            || self.track_kyoku_stats
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingSeat {
+    pub env: u32,
+    pub seat: u8,
+}
+
+/// Comprehensive per-seat kyoku & avoidance statistics computed directly from typed `EngineEvent`s.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchKyokuStats {
+    pub kyokus: [u32; 4],
+    pub riichi: [u32; 4],
+    pub furo: [u32; 4],
+    pub wins: [u32; 4],
+    pub dealins: [u32; 4],
+    pub furo_wins: [u32; 4],
+    pub mangan_dealins: [u32; 4],
+    pub win_pts_sum: [i64; 4],
+    pub win_pts_cnt: [u32; 4],
+    pub dealin_pts_sum: [i64; 4],
+    pub dealin_pts_cnt: [u32; 4],
+    pub south_mid_kyokus: [u32; 4],
+    pub south_mid_dealins: [u32; 4],
+    pub south_4th_kyokus: [u32; 4],
+    pub south_4th_wins: [u32; 4],
+    pub south_4th_dealins: [u32; 4],
+    pub zero_win: [bool; 4],
+}
+
+#[derive(Clone, Debug, Default)]
+struct MatchStatsAccumulator {
+    stats: MatchKyokuStats,
+    cursor: usize,
+    in_hand: bool,
+    is_south: bool,
+    num_players: usize,
+    start_ranks: [u8; 4],
+    riichi_in_hand: [bool; 4],
+    furo_in_hand: [bool; 4],
+    win_in_hand: [bool; 4],
+    di_in_hand: [bool; 4],
+    mangan_di_in_hand: [bool; 4],
+}
+
+impl MatchStatsAccumulator {
+    fn new(num_players: usize) -> Self {
+        Self {
+            num_players,
+            ..Default::default()
+        }
+    }
+
+    fn flush_hand(&mut self) {
+        if !self.in_hand {
+            return;
+        }
+        let np = self.num_players.min(4);
+        for s in 0..np {
+            self.stats.kyokus[s] += 1;
+            if self.riichi_in_hand[s] {
+                self.stats.riichi[s] += 1;
+            }
+            if self.furo_in_hand[s] {
+                self.stats.furo[s] += 1;
+            }
+            if self.furo_in_hand[s] && self.win_in_hand[s] {
+                self.stats.furo_wins[s] += 1;
+            }
+            if self.mangan_di_in_hand[s] {
+                self.stats.mangan_dealins[s] += 1;
+            }
+            if self.is_south {
+                let r = self.start_ranks[s];
+                if r == 2 || r == 3 {
+                    self.stats.south_mid_kyokus[s] += 1;
+                    if self.di_in_hand[s] {
+                        self.stats.south_mid_dealins[s] += 1;
+                    }
+                } else if r == np as u8 {
+                    self.stats.south_4th_kyokus[s] += 1;
+                    if self.win_in_hand[s] {
+                        self.stats.south_4th_wins[s] += 1;
+                    }
+                    if self.di_in_hand[s] {
+                        self.stats.south_4th_dealins[s] += 1;
+                    }
+                }
+            }
+        }
+        self.in_hand = false;
+    }
+
+    fn ingest(&mut self, events: &[EngineEvent]) {
+        if self.cursor >= events.len() {
+            return;
+        }
+        for ev in &events[self.cursor..] {
+            match ev {
+                EngineEvent::StartKyoku {
+                    bakaze,
+                    scores,
+                    num_players,
+                    ..
+                } => {
+                    if self.in_hand {
+                        self.flush_hand();
+                    }
+                    self.in_hand = true;
+                    self.is_south = *bakaze == 1;
+                    let np = (*num_players as usize).min(4);
+                    self.num_players = np;
+                    for s in 0..np {
+                        let my = scores[s];
+                        let mut rank = 1u8;
+                        for (ii, &other) in scores.iter().take(np).enumerate() {
+                            if other > my || (other == my && ii < s) {
+                                rank += 1;
+                            }
+                        }
+                        self.start_ranks[s] = rank;
+                    }
+                    self.riichi_in_hand = [false; 4];
+                    self.furo_in_hand = [false; 4];
+                    self.win_in_hand = [false; 4];
+                    self.di_in_hand = [false; 4];
+                    self.mangan_di_in_hand = [false; 4];
+                }
+                EngineEvent::ReachAccepted { actor } => {
+                    let a = usize::from(*actor);
+                    if a < 4 {
+                        self.riichi_in_hand[a] = true;
+                    }
+                }
+                EngineEvent::Chi { actor, .. }
+                | EngineEvent::Pon { actor, .. }
+                | EngineEvent::Daiminkan { actor, .. } => {
+                    let a = usize::from(*actor);
+                    if a < 4 {
+                        self.furo_in_hand[a] = true;
+                    }
+                }
+                EngineEvent::Hora {
+                    actor,
+                    target,
+                    deltas,
+                    ..
+                } => {
+                    let a = usize::from(*actor);
+                    let tgt = usize::from(*target);
+                    if a < 4 {
+                        self.win_in_hand[a] = true;
+                        self.stats.wins[a] += 1;
+                        self.stats.win_pts_sum[a] += i64::from(deltas[a].max(0));
+                        self.stats.win_pts_cnt[a] += 1;
+                    }
+                    if tgt < 4 && tgt != a {
+                        self.di_in_hand[tgt] = true;
+                        self.stats.dealins[tgt] += 1;
+                        let lost = (-deltas[tgt]).max(0);
+                        self.stats.dealin_pts_sum[tgt] += i64::from(lost);
+                        self.stats.dealin_pts_cnt[tgt] += 1;
+                        if lost >= 8000 {
+                            self.mangan_di_in_hand[tgt] = true;
+                        }
+                    }
+                }
+                EngineEvent::EndKyoku => {
+                    self.flush_hand();
+                }
+                _ => {}
+            }
+        }
+        self.cursor = events.len();
+    }
+
+    fn finalize(mut self) -> MatchKyokuStats {
+        if self.in_hand {
+            self.flush_hand();
+        }
+        let np = self.num_players.min(4);
+        for s in 0..np {
+            self.stats.zero_win[s] = self.stats.wins[s] == 0;
+        }
+        self.stats
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinishedMatch {
+    pub env: u32,
+    pub game_id: u64,
+    pub seed: u64,
+    pub scores: Vec<i32>,
+    /// 0-based final placement (`0 = 1st`).
+    pub ranks: Vec<u8>,
+    /// Final settlement points including return score (`oka`) + `uma` in points.
+    pub payoffs_pt: Vec<i32>,
+    /// Per-seat kyoku/riichi/furo/win/dealin/avoid-4th stats computed zero-JSON.
+    pub stats: MatchKyokuStats,
+    /// Optional lazily rendered omniscient MJAI lines (populated only when `record_mjai_log == true`).
+    pub mjai_log: Vec<String>,
+    /// Optional typed `EngineEvent` log (populated only when `record_events == true`).
+    pub events: Vec<EngineEvent>,
+}
+
+/// Flat row-major observation batch across all waiting `(env, seat)` rows (`N` rows total).
+#[derive(Clone, Debug, Default)]
+pub struct ArenaBatch {
+    pub num_players: usize,
+    pub action_space: usize,
+    pub rows: Vec<PendingSeat>,
+    pub game_id: Vec<u64>,
+    pub phase: Vec<u8>,
+    pub round_wind: Vec<u8>,
+    pub kyoku: Vec<u8>,
+    pub honba: Vec<u8>,
+    pub riichi_sticks: Vec<u32>,
+    pub oya: Vec<u8>,
+    pub wall_remaining: Vec<u8>,
+    pub drawn_tile: Vec<i16>,
+    pub last_discard: Vec<i16>,
+    /// `[N] i8`: viewer-relative seat of last discarder (`-1` if none).
+    pub last_discard_seat: Vec<i8>,
+    /// `[N, 34] u8`: viewer's concealed tile counts.
+    pub hand_counts: Vec<u8>,
+    /// `[N, 3] u8`: viewer's concealed red 5m/5p/5s counts.
+    pub hand_aka: Vec<u8>,
+    /// `[N, 14] i16`: viewer's exact physical concealed 136-ids (`-1` padded).
+    pub concealed_tids: Vec<i16>,
+    /// `[N] i8`: viewer's current shanten (`-1..=8`) via MahJax LUT (4P or 3P).
+    pub shanten: Vec<i8>,
+    /// `[N, 34] bool`: viewer's 34-tile structural tenpai wait mask (when 13-tile tenpai).
+    pub wait_mask: Vec<bool>,
+    /// `[N, P] i32`: viewer-relative scores (`0 = viewer, 1 = shimocha, ...`).
+    pub scores: Vec<i32>,
+    /// `[N, P] bool`: viewer-relative riichi declaration flags.
+    pub riichi_declared: Vec<bool>,
+    /// `[N, P] bool`: viewer-relative double-riichi flags.
+    pub double_riichi: Vec<bool>,
+    /// `[N, P] bool`: viewer-relative ippatsu active flags.
+    pub ippatsu: Vec<bool>,
+    /// `[N] bool`: whether viewer is in 2-step post-riichi discard sub-stage.
+    pub riichi_stage: Vec<bool>,
+    /// `[N] bool`: viewer same-turn (doujun) furiten flag.
+    pub furiten_doujun: Vec<bool>,
+    /// `[N] bool`: viewer permanent post-riichi furiten flag.
+    pub furiten_riichi: Vec<bool>,
+    /// `[N, 34] bool`: kuikae forbidden discard tile34 mask for viewer.
+    pub forbidden_discards: Vec<bool>,
+    /// `[N, 34] bool`: legal Kan (Ankan/Kakan/Daiminkan) tile34 mask for viewer.
+    pub kan_mask: Vec<bool>,
+    /// `[N, P] u8`: viewer-relative meld counts.
+    pub meld_counts: Vec<u8>,
+    /// `[N, P, 4, 5] i16`: `[meld_type, t0, t1, t2, t3]` in physical 136-ids (`-1` empty).
+    pub melds: Vec<i16>,
+    /// `[N, P, 4] i8`: viewer-relative meld source seat (`-1` if closed/empty).
+    pub meld_from_who: Vec<i8>,
+    /// `[N, P, 4] bool`: whether each meld is open.
+    pub meld_opened: Vec<bool>,
+    /// `[N, P, 4] i16`: called physical 136-id for each meld (`-1` if none).
+    pub meld_called_tile: Vec<i16>,
+    /// `[N, P, 4] i16`: extracted Kita physical 136-ids (`-1` padded), viewer-relative.
+    pub kita_tiles: Vec<i16>,
+    /// `[N, P, 28] i16`: physical 136-ids of river discards (`-1` padded), viewer-relative.
+    pub discards: Vec<i16>,
+    /// `[N, P, 28] bool`: whether each river discard was tsumogiri.
+    pub discard_tsumogiri: Vec<bool>,
+    /// `[N, P, 28] bool`: whether each river discard was the riichi declaration tile.
+    pub discard_riichi: Vec<bool>,
+    /// `[N, 5] i16`: visible dora indicator physical 136-ids (`-1` padded).
+    pub dora_indicators: Vec<i16>,
+    /// `[N, A] bool`: discrete legal action mask encoded by `ActionEncoder` (+ optional fused riichi slots).
+    pub legal_mask: Vec<bool>,
+    /// `[N]` optional engine `last_error` diagnostics per row.
+    pub last_errors: Vec<Option<String>>,
+}
+
+impl ArenaBatch {
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+}
+
+/// Output of `OnlineV5Tracker::prepare_decision` for a single pending `(env, seat)` row.
+#[derive(Debug, Clone)]
+pub struct V5RowPayload {
+    pub row_idx: usize,
+    pub env: u32,
+    pub seat: u8,
+    /// Immediate auto-action (`Some`) if forced single action or Tsumo/Ron win.
+    pub immediate_action_id: Option<u16>,
+    /// Full `V5Features` (`Some`) when neural inference is required.
+    pub features: Option<V5Features>,
+}
+
+/// Rayon-parallel batched V5 feature bundle across requested pending rows.
+#[derive(Debug, Clone, Default)]
+pub struct V5Batch {
+    pub rows: Vec<V5RowPayload>,
+}
+
+#[derive(Clone)]
+pub(crate) enum EncodedChoice {
+    Single(Action),
+    FusedRiichiDiscard { riichi: Action, discard: Action },
+}
+
+#[derive(Clone)]
+pub(crate) struct SeatDecision {
+    pub seat: u8,
+    pub actions_by_id: Vec<Option<EncodedChoice>>,
+    pub raw_legals: Vec<Action>,
+}
+
+#[derive(Clone)]
+struct EnvSlot {
+    variant: GameStateVariant,
+    game_id: u64,
+    seed: u64,
+    pending: Vec<SeatDecision>,
+    done: bool,
+    event_word_cursor: usize,
+    mjai_cursors: [usize; 4],
+    v5_trackers: Option<Box<[OnlineV5Tracker; 4]>>,
+    v5_cursors: [usize; 4],
+    stats_acc: Option<MatchStatsAccumulator>,
+}
+
+impl EnvSlot {
+    fn sync_trackers_and_stats(&mut self) {
+        if let Some(ref mut acc) = self.stats_acc {
+            acc.ingest(self.variant.events());
+        }
+        if let Some(ref mut trackers) = self.v5_trackers {
+            let events = self.variant.events();
+            let rule = *self.variant.rule();
+            let now = events.len();
+            for s in 0..4 {
+                let cur = self.v5_cursors[s];
+                if cur < now {
+                    trackers[s].feed_engine_events(&events[cur..now], &rule);
+                    self.v5_cursors[s] = now;
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn compute_ranks_and_payoffs(scores: &[i32], rule: &GameRule) -> (Vec<u8>, Vec<i32>) {
+    let (ranks_0based, payoffs) = rule.compute_ranks_and_payoffs(scores);
+    let ranks = ranks_0based.into_iter().map(|r| r as u8).collect();
+    (ranks, payoffs)
+}
+
+pub(crate) fn legal_actions_of(variant: &GameStateVariant, seat: u8) -> Vec<Action> {
+    match variant {
+        GameStateVariant::FourPlayer(s) => {
+            if s.is_done {
+                Vec::new()
+            } else if (s.phase == Phase::WaitAct && s.current_player == seat)
+                || (s.phase == Phase::WaitResponse && s.active_players.contains(&seat))
+            {
+                s._get_legal_actions_internal(seat)
+            } else {
+                Vec::new()
+            }
+        }
+        GameStateVariant::ThreePlayer(s) => {
+            if s.is_done {
+                Vec::new()
+            } else if (s.phase == Phase::WaitAct && s.current_player == seat)
+                || (s.phase == Phase::WaitResponse && s.active_players.contains(&seat))
+            {
+                s._get_legal_actions_internal(seat)
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
+pub(crate) fn is_variant_done(variant: &GameStateVariant) -> bool {
+    variant.is_done()
+}
+
+pub(crate) fn step_variant(variant: &mut GameStateVariant, actions: &HashMap<u8, Action>) {
+    variant.step(actions);
+}
+
+fn aka_exposure_cost(act: &Action, rule: &GameRule) -> usize {
+    let disc_aka = usize::from(
+        act.action_type == ActionType::Discard && act.tile.is_some_and(|t| rule.is_aka_tile(t)),
+    );
+    let cons_aka = act
+        .consume_tiles
+        .iter()
+        .filter(|&&t| rule.is_aka_tile(t))
+        .count();
+    disc_aka + cons_aka
+}
+
+fn riichi_discard_tids_for_seat(variant: &GameStateVariant, seat: u8) -> Vec<u8> {
+    let mahjax = luts();
+    match variant {
+        GameStateVariant::FourPlayer(s) => {
+            let p = &s.players[seat as usize];
+            let n_meld = p.melds.len();
+            let mut counts = p.counts34;
+            let mut codes = p.base5_codes;
+            let mut out = Vec::new();
+            for &tid in &p.hand {
+                let k = usize::from(tid / 4);
+                let g = (k / 9).min(3);
+                counts[k] -= 1;
+                codes[g] -= POW34[k];
+                let sh = mahjax.shanten(&counts, &codes, n_meld);
+                counts[k] += 1;
+                codes[g] += POW34[k];
+                if sh == 0 {
+                    out.push(tid);
+                }
+            }
+            out
+        }
+        GameStateVariant::ThreePlayer(s) => {
+            let p = &s.players[seat as usize];
+            let n_meld = p.melds.len();
+            let mut counts = p.counts34;
+            let mut codes = p.base5_codes;
+            let mut out = Vec::new();
+            for &tid in &p.hand {
+                let k = usize::from(tid / 4);
+                let g = (k / 9).min(3);
+                counts[k] -= 1;
+                codes[g] -= POW34[k];
+                let sh = mahjax.shanten_3p(&counts, &codes, n_meld);
+                counts[k] += 1;
+                codes[g] += POW34[k];
+                if sh == 0 {
+                    out.push(tid);
+                }
+            }
+            out
+        }
+    }
+}
+
+pub(crate) fn build_seat_decisions(
+    variant: &GameStateVariant,
+    config: &ArenaEnvConfig,
+) -> Vec<SeatDecision> {
+    let np = variant.num_players();
+    let encoder = ActionEncoder::from_num_players(config.num_players() as u8);
+    let base_space = config.base_action_space();
+    let action_space = config.action_space();
+    let mut out = Vec::new();
+    for seat in 0..np {
+        let legals = legal_actions_of(variant, seat);
+        if legals.is_empty() {
+            continue;
+        }
+        let mut actions_by_id: Vec<Option<EncodedChoice>> = vec![None; action_space];
+        let mut riichi_action: Option<Action> = None;
+        let drawn_tile = match variant {
+            GameStateVariant::FourPlayer(s)
+                if s.phase == Phase::WaitAct && s.current_player == seat =>
+            {
+                s.drawn_tile
+            }
+            GameStateVariant::ThreePlayer(s)
+                if s.phase == Phase::WaitAct && s.current_player == seat =>
+            {
+                s.drawn_tile
+            }
+            _ => None,
+        };
+
+        for act in &legals {
+            if config.fuse_riichi_discard && act.action_type == ActionType::Riichi {
+                riichi_action = Some(act.clone());
+                continue;
+            }
+            if let Ok(code) =
+                encoder.encode_with_rule(act, &config.rule, config.preserve_aka_actions)
+            {
+                let idx = code as usize;
+                if idx < base_space {
+                    let replace = match &actions_by_id[idx] {
+                        None => true,
+                        Some(EncodedChoice::Single(existing)) => {
+                            let new_cost = aka_exposure_cost(act, &config.rule);
+                            let old_cost = aka_exposure_cost(existing, &config.rule);
+                            let new_is_drawn = act.action_type == ActionType::Discard
+                                && drawn_tile.is_some()
+                                && act.tile == drawn_tile;
+                            let old_is_drawn = existing.action_type == ActionType::Discard
+                                && drawn_tile.is_some()
+                                && existing.tile == drawn_tile;
+                            new_cost < old_cost
+                                || (new_cost == old_cost && new_is_drawn && !old_is_drawn)
+                        }
+                        Some(EncodedChoice::FusedRiichiDiscard { .. }) => false,
+                    };
+                    if replace {
+                        actions_by_id[idx] = Some(EncodedChoice::Single(act.clone()));
+                    }
+                }
+            }
+        }
+
+        if let Some(r_act) = riichi_action {
+            for tid in riichi_discard_tids_for_seat(variant, seat) {
+                let disc_act = Action::new(ActionType::Discard, Some(tid), Vec::new(), Some(seat));
+                let slot_offset = if config.rule.is_aka_tile(tid) {
+                    match tid / 4 {
+                        4 => 34,
+                        13 => 35,
+                        22 => 36,
+                        k => usize::from(k),
+                    }
+                } else {
+                    usize::from(tid / 4)
+                };
+                let fused_idx = base_space + slot_offset;
+                if fused_idx < action_space {
+                    let replace = match &actions_by_id[fused_idx] {
+                        None => true,
+                        Some(EncodedChoice::FusedRiichiDiscard { discard, .. }) => {
+                            let new_cost = aka_exposure_cost(&disc_act, &config.rule);
+                            let old_cost = aka_exposure_cost(discard, &config.rule);
+                            let new_is_drawn = drawn_tile == Some(tid);
+                            let old_is_drawn = drawn_tile.is_some() && discard.tile == drawn_tile;
+                            new_cost < old_cost
+                                || (new_cost == old_cost && new_is_drawn && !old_is_drawn)
+                        }
+                        Some(EncodedChoice::Single(_)) => false,
+                    };
+                    if replace {
+                        actions_by_id[fused_idx] = Some(EncodedChoice::FusedRiichiDiscard {
+                            riichi: r_act.clone(),
+                            discard: disc_act,
+                        });
+                    }
+                }
+            }
+        }
+
+        if actions_by_id.iter().any(Option::is_some) {
+            out.push(SeatDecision {
+                seat,
+                actions_by_id,
+                raw_legals: legals,
+            });
+        }
+    }
+    out
+}
+
+pub(crate) fn advance_until_decision(variant: &mut GameStateVariant, config: &ArenaEnvConfig) {
+    for _ in 0..512 {
+        if is_variant_done(variant) {
+            return;
+        }
+        let needs_next = match variant {
+            GameStateVariant::FourPlayer(s) => s.needs_initialize_next_round,
+            GameStateVariant::ThreePlayer(s) => s.needs_initialize_next_round,
+        };
+        if needs_next {
+            step_variant(variant, &HashMap::new());
+            continue;
+        }
+
+        if !config.auto_win && !config.skip_single_action {
+            return;
+        }
+
+        let decisions = build_seat_decisions(variant, config);
+        if decisions.is_empty() {
+            return;
+        }
+
+        let mut auto_map: HashMap<u8, Action> = HashMap::new();
+        let mut all_auto = true;
+        for d in &decisions {
+            let valid: Vec<&EncodedChoice> =
+                d.actions_by_id.iter().filter_map(Option::as_ref).collect();
+            let win_act = if config.auto_win {
+                d.raw_legals
+                    .iter()
+                    .find(|a| matches!(a.action_type, ActionType::Tsumo | ActionType::Ron))
+            } else {
+                None
+            };
+            if let Some(w) = win_act {
+                auto_map.insert(d.seat, w.clone());
+            } else if config.skip_single_action && valid.len() == 1 {
+                if let EncodedChoice::Single(a) = valid[0] {
+                    auto_map.insert(d.seat, a.clone());
+                } else {
+                    all_auto = false;
+                }
+            } else {
+                all_auto = false;
+            }
+        }
+
+        if all_auto && !auto_map.is_empty() {
+            step_variant(variant, &auto_map);
+        } else {
+            return;
+        }
+    }
+}
+
+/// Shared per-row snapshot packed on a Rayon worker thread (zero shared mutation).
+pub(crate) struct PackedRow {
+    pub pending: PendingSeat,
+    pub game_id: u64,
+    pub phase: u8,
+    pub round_wind: u8,
+    pub kyoku: u8,
+    pub honba: u8,
+    pub riichi_sticks: u32,
+    pub oya: u8,
+    pub wall_remaining: u8,
+    pub drawn_tile: i16,
+    pub last_discard: i16,
+    pub last_discard_seat: i8,
+    pub hand_counts: [u8; 34],
+    pub hand_aka: [u8; 3],
+    pub concealed_tids: [i16; MAX_CONCEALED],
+    pub shanten: i8,
+    pub wait_mask: [bool; 34],
+    pub scores: Vec<i32>,
+    pub riichi_declared: Vec<bool>,
+    pub double_riichi: Vec<bool>,
+    pub ippatsu: Vec<bool>,
+    pub riichi_stage: bool,
+    pub furiten_doujun: bool,
+    pub furiten_riichi: bool,
+    pub forbidden_discards: [bool; 34],
+    pub kan_mask: [bool; 34],
+    pub meld_counts: Vec<u8>,
+    pub melds: Vec<i16>,
+    pub meld_from_who: Vec<i8>,
+    pub meld_opened: Vec<bool>,
+    pub meld_called_tile: Vec<i16>,
+    pub kita_tiles: Vec<i16>,
+    pub discards: Vec<i16>,
+    pub discard_tsumogiri: Vec<bool>,
+    pub discard_riichi: Vec<bool>,
+    pub dora_indicators: [i16; MAX_DORA],
+    pub legal_mask: Vec<bool>,
+    pub last_error: Option<String>,
+}
+
+pub(crate) fn pack_single_row(
+    env_id: u32,
+    game_id: u64,
+    variant: &GameStateVariant,
+    decision: &SeatDecision,
+    np: usize,
+    action_space: usize,
+) -> PackedRow {
+    let mahjax = luts();
+    let viewer = decision.seat as usize;
+
+    let hand_counts;
+    let mut hand_aka = [0u8; 3];
+    let mut concealed_tids = [-1i16; MAX_CONCEALED];
+    let mut wait_mask = [false; 34];
+    let mut scores = vec![0i32; np];
+    let mut riichi_declared = vec![false; np];
+    let mut double_riichi = vec![false; np];
+    let mut ippatsu = vec![false; np];
+    let mut forbidden_discards = [false; 34];
+    let mut kan_mask = [false; 34];
+    let mut meld_counts = vec![0u8; np];
+    let mut melds = vec![-1i16; np * MAX_MELDS * MELD_STRIDE];
+    let mut meld_from_who = vec![-1i8; np * MAX_MELDS];
+    let mut meld_opened = vec![false; np * MAX_MELDS];
+    let mut meld_called_tile = vec![-1i16; np * MAX_MELDS];
+    let mut kita_tiles = vec![-1i16; np * MAX_KITA];
+    let mut discards = vec![-1i16; np * MAX_DISCARDS];
+    let mut discard_tsumogiri = vec![false; np * MAX_DISCARDS];
+    let mut discard_riichi = vec![false; np * MAX_DISCARDS];
+    let mut dora_indicators = [-1i16; MAX_DORA];
+    let mut legal_mask = vec![false; action_space];
+
+    for (aid, opt) in decision.actions_by_id.iter().enumerate() {
+        if opt.is_some() {
+            legal_mask[aid] = true;
+        }
+    }
+    for act in &decision.raw_legals {
+        if matches!(
+            act.action_type,
+            ActionType::Ankan | ActionType::Kakan | ActionType::Daiminkan
+        ) {
+            if let Some(t) = act.tile.or_else(|| act.consume_tiles.first().copied()) {
+                let k = usize::from(t / 4);
+                if k < 34 {
+                    kan_mask[k] = true;
+                }
+            }
+        }
+    }
+
+    macro_rules! extract_from_state {
+        ($s:expr, $is_3p:expr) => {{
+            let s = $s;
+            let phase = s.phase as u8;
+            let round_wind = s.round_wind;
+            let kyoku = s.kyoku_idx;
+            let honba = s.honba;
+            let riichi_sticks = s.riichi_sticks;
+            let oya = ((s.oya as usize + np - viewer) % np) as u8;
+            let wall_remaining = s.wall.drawable_count;
+            let drawn_tile = if s.current_player == decision.seat && s.phase == Phase::WaitAct {
+                s.drawn_tile.map_or(-1, i16::from)
+            } else {
+                -1
+            };
+            let (last_discard, last_discard_seat) = match s.last_discard {
+                Some((actor, tid)) => (
+                    i16::from(tid),
+                    ((actor as usize + np - viewer) % np) as i8,
+                ),
+                None => (-1, -1),
+            };
+
+            let vp = &s.players[viewer];
+            hand_counts = vp.counts34;
+            let mut owned = vp.counts34;
+            for (ci, &t) in vp.hand.iter().take(MAX_CONCEALED).enumerate() {
+                concealed_tids[ci] = i16::from(t);
+                if s.rule.is_aka_tile(t) {
+                    match t / 4 {
+                        4 => hand_aka[0] += 1,
+                        13 => hand_aka[1] += 1,
+                        22 => hand_aka[2] += 1,
+                        _ => {}
+                    }
+                }
+            }
+            for m in &vp.melds {
+                for &t in &m.tiles {
+                    let k = usize::from(t / 4);
+                    if k < 34 {
+                        owned[k] = owned[k].saturating_add(1).min(4);
+                    }
+                }
+            }
+            for &ft in &vp.forbidden_discards {
+                let k = usize::from(ft / 4);
+                if k < 34 {
+                    forbidden_discards[k] = true;
+                }
+            }
+            let riichi_stage = vp.riichi_stage;
+            let furiten_doujun = vp.missed_agari_doujun;
+            let furiten_riichi = vp.missed_agari_riichi;
+
+            let n_meld = vp.melds.len();
+            let shanten = if $is_3p {
+                mahjax.shanten_3p(&vp.counts34, &vp.base5_codes, n_meld)
+            } else {
+                mahjax.shanten(&vp.counts34, &vp.base5_codes, n_meld)
+            };
+            let hand_sum: usize = vp.hand.len();
+            if hand_sum + n_meld * 3 == 13 && shanten <= 0 {
+                let wmask = if $is_3p {
+                    mahjax.wait_mask_34_3p(&vp.counts34, &vp.base5_codes, n_meld, &owned)
+                } else {
+                    mahjax.wait_mask_34(&vp.counts34, &vp.base5_codes, n_meld, &owned)
+                };
+                let mut rem = wmask;
+                while rem != 0 {
+                    let k = rem.trailing_zeros() as usize;
+                    wait_mask[k] = true;
+                    rem &= rem - 1;
+                }
+            }
+
+            for rel in 0..np {
+                let abs = (viewer + rel) % np;
+                let p = &s.players[abs];
+                scores[rel] = p.score;
+                riichi_declared[rel] = p.riichi_declared;
+                double_riichi[rel] = p.double_riichi_declared;
+                ippatsu[rel] = p.ippatsu_cycle;
+                meld_counts[rel] = p.melds.len().min(MAX_MELDS) as u8;
+
+                for (mi, m) in p.melds.iter().take(MAX_MELDS).enumerate() {
+                    let slot = rel * MAX_MELDS + mi;
+                    let m_base = slot * MELD_STRIDE;
+                    melds[m_base] = m.meld_type as i16;
+                    for (ti, &tid) in m.tiles.iter().take(4).enumerate() {
+                        melds[m_base + 1 + ti] = i16::from(tid);
+                    }
+                    meld_from_who[slot] = if m.from_who >= 0 {
+                        ((m.from_who as usize + np - viewer) % np) as i8
+                    } else {
+                        -1
+                    };
+                    meld_opened[slot] = m.opened;
+                    meld_called_tile[slot] = m.called_tile.map_or(-1, i16::from);
+                }
+
+                for (ki, &kt) in p.kita_tiles.iter().take(MAX_KITA).enumerate() {
+                    kita_tiles[rel * MAX_KITA + ki] = i16::from(kt);
+                }
+
+                let d_base = rel * MAX_DISCARDS;
+                for (di, &tid) in p.discards.iter().take(MAX_DISCARDS).enumerate() {
+                    discards[d_base + di] = i16::from(tid);
+                    discard_tsumogiri[d_base + di] =
+                        !p.discard_from_hand.get(di).copied().unwrap_or(false);
+                    discard_riichi[d_base + di] =
+                        p.discard_is_riichi.get(di).copied().unwrap_or(false);
+                }
+            }
+
+            for (di, &ind) in s.wall.dora_indicators.iter().take(MAX_DORA).enumerate() {
+                dora_indicators[di] = i16::from(ind);
+            }
+
+            (
+                phase,
+                round_wind,
+                kyoku,
+                honba,
+                riichi_sticks,
+                oya,
+                wall_remaining,
+                drawn_tile,
+                last_discard,
+                last_discard_seat,
+                shanten,
+                riichi_stage,
+                furiten_doujun,
+                furiten_riichi,
+                s.last_error.clone(),
+            )
+        }};
+    }
+
+    let (
+        phase,
+        round_wind,
+        kyoku,
+        honba,
+        riichi_sticks,
+        oya,
+        wall_remaining,
+        drawn_tile,
+        last_discard,
+        last_discard_seat,
+        shanten,
+        riichi_stage,
+        furiten_doujun,
+        furiten_riichi,
+        last_error,
+    ) = match variant {
+        GameStateVariant::FourPlayer(s) => extract_from_state!(s, false),
+        GameStateVariant::ThreePlayer(s) => extract_from_state!(s, true),
+    };
+
+    PackedRow {
+        pending: PendingSeat {
+            env: env_id,
+            seat: decision.seat,
+        },
+        game_id,
+        phase,
+        round_wind,
+        kyoku,
+        honba,
+        riichi_sticks,
+        oya,
+        wall_remaining,
+        drawn_tile,
+        last_discard,
+        last_discard_seat,
+        hand_counts,
+        hand_aka,
+        concealed_tids,
+        shanten,
+        wait_mask,
+        scores,
+        riichi_declared,
+        double_riichi,
+        ippatsu,
+        riichi_stage,
+        furiten_doujun,
+        furiten_riichi,
+        forbidden_discards,
+        kan_mask,
+        meld_counts,
+        melds,
+        meld_from_who,
+        meld_opened,
+        meld_called_tile,
+        kita_tiles,
+        discards,
+        discard_tsumogiri,
+        discard_riichi,
+        dora_indicators,
+        legal_mask,
+        last_error,
+    }
+}
+
+pub(crate) fn assemble_batch(
+    packed: Vec<PackedRow>,
+    np: usize,
+    action_space: usize,
+) -> ArenaBatch {
+    let n = packed.len();
+    let mut batch = ArenaBatch {
+        num_players: np,
+        action_space,
+        rows: Vec::with_capacity(n),
+        game_id: Vec::with_capacity(n),
+        phase: Vec::with_capacity(n),
+        round_wind: Vec::with_capacity(n),
+        kyoku: Vec::with_capacity(n),
+        honba: Vec::with_capacity(n),
+        riichi_sticks: Vec::with_capacity(n),
+        oya: Vec::with_capacity(n),
+        wall_remaining: Vec::with_capacity(n),
+        drawn_tile: Vec::with_capacity(n),
+        last_discard: Vec::with_capacity(n),
+        last_discard_seat: Vec::with_capacity(n),
+        hand_counts: Vec::with_capacity(n * 34),
+        hand_aka: Vec::with_capacity(n * 3),
+        concealed_tids: Vec::with_capacity(n * MAX_CONCEALED),
+        shanten: Vec::with_capacity(n),
+        wait_mask: Vec::with_capacity(n * 34),
+        scores: Vec::with_capacity(n * np),
+        riichi_declared: Vec::with_capacity(n * np),
+        double_riichi: Vec::with_capacity(n * np),
+        ippatsu: Vec::with_capacity(n * np),
+        riichi_stage: Vec::with_capacity(n),
+        furiten_doujun: Vec::with_capacity(n),
+        furiten_riichi: Vec::with_capacity(n),
+        forbidden_discards: Vec::with_capacity(n * 34),
+        kan_mask: Vec::with_capacity(n * 34),
+        meld_counts: Vec::with_capacity(n * np),
+        melds: Vec::with_capacity(n * np * MAX_MELDS * MELD_STRIDE),
+        meld_from_who: Vec::with_capacity(n * np * MAX_MELDS),
+        meld_opened: Vec::with_capacity(n * np * MAX_MELDS),
+        meld_called_tile: Vec::with_capacity(n * np * MAX_MELDS),
+        kita_tiles: Vec::with_capacity(n * np * MAX_KITA),
+        discards: Vec::with_capacity(n * np * MAX_DISCARDS),
+        discard_tsumogiri: Vec::with_capacity(n * np * MAX_DISCARDS),
+        discard_riichi: Vec::with_capacity(n * np * MAX_DISCARDS),
+        dora_indicators: Vec::with_capacity(n * MAX_DORA),
+        legal_mask: Vec::with_capacity(n * action_space),
+        last_errors: Vec::with_capacity(n),
+    };
+
+    for row in packed {
+        batch.rows.push(row.pending);
+        batch.game_id.push(row.game_id);
+        batch.phase.push(row.phase);
+        batch.round_wind.push(row.round_wind);
+        batch.kyoku.push(row.kyoku);
+        batch.honba.push(row.honba);
+        batch.riichi_sticks.push(row.riichi_sticks);
+        batch.oya.push(row.oya);
+        batch.wall_remaining.push(row.wall_remaining);
+        batch.drawn_tile.push(row.drawn_tile);
+        batch.last_discard.push(row.last_discard);
+        batch.last_discard_seat.push(row.last_discard_seat);
+        batch.hand_counts.extend_from_slice(&row.hand_counts);
+        batch.hand_aka.extend_from_slice(&row.hand_aka);
+        batch.concealed_tids.extend_from_slice(&row.concealed_tids);
+        batch.shanten.push(row.shanten);
+        batch.wait_mask.extend_from_slice(&row.wait_mask);
+        batch.scores.extend_from_slice(&row.scores);
+        batch.riichi_declared.extend_from_slice(&row.riichi_declared);
+        batch.double_riichi.extend_from_slice(&row.double_riichi);
+        batch.ippatsu.extend_from_slice(&row.ippatsu);
+        batch.riichi_stage.push(row.riichi_stage);
+        batch.furiten_doujun.push(row.furiten_doujun);
+        batch.furiten_riichi.push(row.furiten_riichi);
+        batch
+            .forbidden_discards
+            .extend_from_slice(&row.forbidden_discards);
+        batch.kan_mask.extend_from_slice(&row.kan_mask);
+        batch.meld_counts.extend_from_slice(&row.meld_counts);
+        batch.melds.extend_from_slice(&row.melds);
+        batch.meld_from_who.extend_from_slice(&row.meld_from_who);
+        batch.meld_opened.extend_from_slice(&row.meld_opened);
+        batch
+            .meld_called_tile
+            .extend_from_slice(&row.meld_called_tile);
+        batch.kita_tiles.extend_from_slice(&row.kita_tiles);
+        batch.discards.extend_from_slice(&row.discards);
+        batch
+            .discard_tsumogiri
+            .extend_from_slice(&row.discard_tsumogiri);
+        batch.discard_riichi.extend_from_slice(&row.discard_riichi);
+        batch
+            .dora_indicators
+            .extend_from_slice(&row.dora_indicators);
+        batch.legal_mask.extend_from_slice(&row.legal_mask);
+        batch.last_errors.push(row.last_error);
+    }
+
+    batch
+}
+
+fn new_slot(seed: u64, game_id: u64, config: &ArenaEnvConfig) -> EnvSlot {
+    let mut variant = GameStateVariant::new(
+        config.game_mode,
+        !config.needs_event_log(),
+        Some(seed),
+        0,
+        config.rule,
+    );
+    advance_until_decision(&mut variant, config);
+    let done = is_variant_done(&variant);
+    let pending = if done {
+        Vec::new()
+    } else {
+        build_seat_decisions(&variant, config)
+    };
+    let v5_trackers = if config.enable_v5_tracker && config.num_players() == 4 {
+        Some(Box::new([
+            OnlineV5Tracker::new(0),
+            OnlineV5Tracker::new(1),
+            OnlineV5Tracker::new(2),
+            OnlineV5Tracker::new(3),
+        ]))
+    } else {
+        None
+    };
+    let stats_acc = if config.track_kyoku_stats {
+        Some(MatchStatsAccumulator::new(config.num_players()))
+    } else {
+        None
+    };
+    let mut slot = EnvSlot {
+        variant,
+        game_id,
+        seed,
+        pending,
+        done,
+        event_word_cursor: 0,
+        mjai_cursors: [0; 4],
+        v5_trackers,
+        v5_cursors: [0; 4],
+        stats_acc,
+    };
+    slot.sync_trackers_and_stats();
+    slot
+}
+
+/// Resolve a V5 46-class action (`0..46`) + optional `kan_t34` against raw legal actions,
+/// matching `fast_vs_mortal_v5.py` (including preferring red-5 meld consumption on ties).
+pub fn resolve_v5_raw_action(
+    raw_legals: &[Action],
+    act46: u8,
+    kan_t34: Option<u8>,
+    rule: &GameRule,
+) -> Option<Action> {
+    let mut cands: Vec<&Action> = Vec::new();
+    for act in raw_legals {
+        let code = map_action_to_v5_code(act, rule);
+        if code == Some(act46) {
+            cands.push(act);
+        }
+    }
+    if cands.is_empty() {
+        return None;
+    }
+    if act46 == 42 && cands.len() > 1 {
+        if let Some(target_t34) = kan_t34 {
+            if let Some(matched) = cands.iter().find(|a| {
+                a.tile
+                    .or_else(|| a.consume_tiles.first().copied())
+                    .is_some_and(|t| t / 4 == target_t34)
+            }) {
+                return Some((*matched).clone());
+            }
+        }
+    }
+    if cands.len() > 1 {
+        // Prefer consuming red-5 into Chi/Pon melds so 5r isn't stranded in hand.
+        cands.sort_by_key(|a| {
+            std::cmp::Reverse(
+                a.consume_tiles
+                    .iter()
+                    .filter(|&&t| rule.is_aka_tile(t))
+                    .count(),
+            )
+        });
+    }
+    Some(cands[0].clone())
+}
+
+fn map_action_to_v5_code(act: &Action, rule: &GameRule) -> Option<u8> {
+    match act.action_type {
+        ActionType::Discard => {
+            let t = act.tile?;
+            if rule.is_aka_tile(t) {
+                match t / 4 {
+                    4 => Some(34),
+                    13 => Some(35),
+                    22 => Some(36),
+                    k => Some(k),
+                }
+            } else {
+                Some(t / 4)
+            }
+        }
+        ActionType::Riichi => Some(37),
+        ActionType::Chi => {
+            let called_t34 = act.tile? / 4;
+            let mut ks: Vec<u8> = act.consume_tiles.iter().map(|&c| c / 4).collect();
+            ks.push(called_t34);
+            ks.sort_unstable();
+            if ks.len() == 3 {
+                if called_t34 == ks[0] {
+                    Some(38) // chi_low (e.g. call 1 with 2,3)
+                } else if called_t34 == ks[1] {
+                    Some(39) // chi_mid
+                } else {
+                    Some(40) // chi_high
+                }
+            } else {
+                Some(38)
+            }
+        }
+        ActionType::Pon => Some(41),
+        ActionType::Ankan | ActionType::Kakan | ActionType::Daiminkan => Some(42),
+        ActionType::Tsumo | ActionType::Ron => Some(43),
+        ActionType::KyushuKyuhai => Some(44),
+        ActionType::Pass => Some(45),
+        _ => None,
+    }
+}
+
+pub struct ArenaVecEnv {
+    slots: Vec<EnvSlot>,
+    config: ArenaEnvConfig,
+    seed_stride: u64,
+    next_seed: u64,
+    next_game_id: u64,
+    games_finished: u64,
+    illegal_action_count: u64,
+}
+
+impl ArenaVecEnv {
+    pub fn new(num_envs: usize, base_seed: u64, config: ArenaEnvConfig) -> Self {
+        Self::new_with_stride(num_envs, base_seed, 1_000, config)
+    }
+
+    pub fn new_with_stride(
+        num_envs: usize,
+        base_seed: u64,
+        seed_stride: u64,
+        config: ArenaEnvConfig,
+    ) -> Self {
+        let _ = luts();
+        let stride = seed_stride.max(1);
+        let slots: Vec<EnvSlot> = (0..num_envs)
+            .into_par_iter()
+            .map(|env| {
+                let seed = base_seed.wrapping_add((env as u64).wrapping_mul(stride));
+                new_slot(seed, env as u64, &config)
+            })
+            .collect();
+        Self {
+            slots,
+            config,
+            seed_stride: stride,
+            next_seed: base_seed.wrapping_add((num_envs as u64).wrapping_mul(stride)),
+            next_game_id: num_envs as u64,
+            games_finished: 0,
+            illegal_action_count: 0,
+        }
+    }
+
+    /// Construct an `ArenaVecEnv` with an explicit seed per environment slot (for paired evaluation).
+    pub fn new_with_seeds(seeds: &[u64], config: ArenaEnvConfig) -> Self {
+        let _ = luts();
+        let slots: Vec<EnvSlot> = seeds
+            .par_iter()
+            .enumerate()
+            .map(|(env, &seed)| new_slot(seed, env as u64, &config))
+            .collect();
+        let last_seed = seeds.last().copied().unwrap_or(0);
+        Self {
+            slots,
+            config,
+            seed_stride: 1,
+            next_seed: last_seed.wrapping_add(1),
+            next_game_id: seeds.len() as u64,
+            games_finished: 0,
+            illegal_action_count: 0,
+        }
+    }
+
+    /// Reset specific environment slots in parallel (optionally supplying exact new seeds).
+    pub fn reset_envs(
+        &mut self,
+        env_indices: &[usize],
+        seeds: Option<&[u64]>,
+    ) -> Result<(), String> {
+        if let Some(s) = seeds
+            && s.len() != env_indices.len()
+        {
+            return Err(format!(
+                "seeds len ({}) must match env_indices len ({})",
+                s.len(),
+                env_indices.len()
+            ));
+        }
+        for &idx in env_indices {
+            if idx >= self.slots.len() {
+                return Err(format!("env index {idx} out of range ({})", self.slots.len()));
+            }
+        }
+        let mut plan: Vec<(usize, u64, u64)> = Vec::with_capacity(env_indices.len());
+        for (i, &env_idx) in env_indices.iter().enumerate() {
+            let seed = match seeds {
+                Some(s) => s[i],
+                None => {
+                    let s = self.next_seed;
+                    self.next_seed = self.next_seed.wrapping_add(self.seed_stride);
+                    s
+                }
+            };
+            let gid = self.next_game_id;
+            self.next_game_id += 1;
+            plan.push((env_idx, seed, gid));
+        }
+        let config = self.config;
+        let built: Vec<(usize, EnvSlot)> = plan
+            .into_par_iter()
+            .map(|(env_idx, seed, gid)| (env_idx, new_slot(seed, gid, &config)))
+            .collect();
+        for (env_idx, slot) in built {
+            self.slots[env_idx] = slot;
+        }
+        Ok(())
+    }
+
+    pub fn num_envs(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub const fn config(&self) -> &ArenaEnvConfig {
+        &self.config
+    }
+
+    pub const fn games_finished(&self) -> u64 {
+        self.games_finished
+    }
+
+    pub const fn illegal_action_count(&self) -> u64 {
+        self.illegal_action_count
+    }
+
+    /// Returns `true` when every env slot has finished (meaningful when `stop_on_done == true`).
+    pub fn all_done(&self) -> bool {
+        self.slots.iter().all(|s| s.done)
+    }
+
+    /// Returns current pending `(env, seat)` rows in canonical order.
+    pub fn pending_rows(&self) -> Vec<PendingSeat> {
+        self.slots
+            .iter()
+            .enumerate()
+            .flat_map(|(env, slot)| {
+                slot.pending.iter().map(move |d| PendingSeat {
+                    env: env as u32,
+                    seat: d.seat,
+                })
+            })
+            .collect()
+    }
+
+    pub fn clone_variant(&self, env: usize) -> Option<GameStateVariant> {
+        self.slots.get(env).map(|s| s.variant.clone())
+    }
+
+    /// Drain incremental `EventWord32`s (`u32`) per env since the previous call.
+    pub fn drain_event_words(&mut self) -> Vec<Vec<u32>> {
+        self.slots
+            .iter_mut()
+            .map(|slot| {
+                let words = slot.variant.event_words();
+                let start = slot.event_word_cursor.min(words.len());
+                let out: Vec<u32> = words[start..].iter().map(|w| w.0).collect();
+                slot.event_word_cursor = words.len();
+                out
+            })
+            .collect()
+    }
+
+    /// Lazily render masked MJAI JSON lines for `(env, seat)` since the previous drain.
+    /// Ideal for mixed-seat evaluation where only external MJAI bots (e.g. Mortal) need JSON strings.
+    pub fn drain_mjai_for_seat(&mut self, env: usize, seat: u8) -> Result<Vec<String>, String> {
+        let slot = self
+            .slots
+            .get_mut(env)
+            .ok_or_else(|| format!("env index {env} out of range"))?;
+        let s = usize::from(seat);
+        if s >= 4 {
+            return Err(format!("invalid seat {seat}"));
+        }
+        let events = slot.variant.events();
+        let rule = slot.variant.rule();
+        let start = slot.mjai_cursors[s].min(events.len());
+        let out: Vec<String> = events[start..]
+            .iter()
+            .map(|ev| ev.render_mjai(Some(seat), rule))
+            .collect();
+        slot.mjai_cursors[s] = events.len();
+        Ok(out)
+    }
+
+    /// Batch-drain masked MJAI lines in parallel for a list of `(env, seat)` pairs.
+    pub fn drain_mjai_batch(&mut self, targets: &[(u32, u8)]) -> Result<Vec<Vec<String>>, String> {
+        for &(env, seat) in targets {
+            if (env as usize) >= self.slots.len() || seat >= 4 {
+                return Err(format!("invalid target ({env}, {seat})"));
+            }
+        }
+        let mut out = Vec::with_capacity(targets.len());
+        for &(env, seat) in targets {
+            out.push(self.drain_mjai_for_seat(env as usize, seat)?);
+        }
+        Ok(out)
+    }
+
+    /// Get the raw legal `Action`s for a pending `(env, seat)`.
+    pub fn raw_legal_actions(&self, env: usize, seat: u8) -> Option<&[Action]> {
+        let slot = self.slots.get(env)?;
+        slot.pending
+            .iter()
+            .find(|d| d.seat == seat)
+            .map(|d| d.raw_legals.as_slice())
+    }
+
+    /// Build a flat row-major observation batch across all waiting seats using Rayon parallelism.
+    pub fn observe(&self) -> ArenaBatch {
+        let np = self.config.num_players();
+        let action_space = self.config.action_space();
+
+        let refs: Vec<(u32, &EnvSlot, &SeatDecision)> = self
+            .slots
+            .iter()
+            .enumerate()
+            .flat_map(|(env, slot)| slot.pending.iter().map(move |d| (env as u32, slot, d)))
+            .collect();
+
+        let packed: Vec<PackedRow> = if refs.len() >= 8 {
+            refs.par_iter()
+                .map(|&(env_id, slot, decision)| {
+                    pack_single_row(env_id, slot.game_id, &slot.variant, decision, np, action_space)
+                })
+                .collect()
+        } else {
+            refs.iter()
+                .map(|&(env_id, slot, decision)| {
+                    pack_single_row(env_id, slot.game_id, &slot.variant, decision, np, action_space)
+                })
+                .collect()
+        };
+
+        assemble_batch(packed, np, action_space)
+    }
+
+    /// Compute V5 features in parallel via Rayon for all pending rows (or only `row_filter` indices).
+    /// Requires `config.enable_v5_tracker == true` on 4P environments.
+    pub fn observe_v5_batch(&self, row_filter: Option<&[usize]>) -> Result<V5Batch, String> {
+        if !self.config.enable_v5_tracker || self.config.num_players() != 4 {
+            return Err("observe_v5_batch requires 4P env with enable_v5_tracker=true".to_owned());
+        }
+        let all_refs: Vec<(usize, u32, &EnvSlot, &SeatDecision)> = self
+            .slots
+            .iter()
+            .enumerate()
+            .flat_map(|(env, slot)| slot.pending.iter().map(move |d| (env as u32, slot, d)))
+            .enumerate()
+            .map(|(row_idx, (env, slot, d))| (row_idx, env, slot, d))
+            .collect();
+
+        let selected: Vec<(usize, u32, &EnvSlot, &SeatDecision)> = match row_filter {
+            Some(indices) => {
+                let mut v = Vec::with_capacity(indices.len());
+                for &idx in indices {
+                    let item = *all_refs.get(idx).ok_or_else(|| {
+                        format!("row_filter index {idx} out of range ({})", all_refs.len())
+                    })?;
+                    v.push(item);
+                }
+                v
+            }
+            None => all_refs,
+        };
+
+        let encoder = ActionEncoder::FourPlayer;
+        let rule = self.config.rule;
+        let preserve_aka = self.config.preserve_aka_actions;
+
+        let rows: Vec<V5RowPayload> = selected
+            .par_iter()
+            .map(|&(row_idx, env_id, slot, decision)| {
+                let seat = decision.seat;
+                let trackers = slot
+                    .v5_trackers
+                    .as_ref()
+                    .expect("v5_trackers initialized when enable_v5_tracker=true");
+                let V5DecisionPayload {
+                    immediate_action,
+                    features,
+                } = trackers[usize::from(seat)].prepare_decision(&decision.raw_legals, &rule);
+
+                let immediate_action_id = immediate_action.and_then(|act| {
+                    encoder
+                        .encode_with_rule(&act, &rule, preserve_aka)
+                        .ok()
+                        .map(|c| c as u16)
+                });
+                V5RowPayload {
+                    row_idx,
+                    env: env_id,
+                    seat,
+                    immediate_action_id,
+                    features,
+                }
+            })
+            .collect();
+
+        Ok(V5Batch { rows })
+    }
+
+    /// Resolve a discrete MJAI JSON action string into the matching `ActionEncoder` id for `(env, seat)`.
+    pub fn resolve_mjai_action_id(
+        &self,
+        env: usize,
+        seat: u8,
+        mjai_json: &str,
+    ) -> Result<u16, String> {
+        let slot = self
+            .slots
+            .get(env)
+            .ok_or_else(|| format!("env {env} out of range"))?;
+        let dec = slot
+            .pending
+            .iter()
+            .find(|d| d.seat == seat)
+            .ok_or_else(|| format!("env {env} seat {seat} has no pending decision"))?;
+        let parsed = ParsedMjai::from_json_str(mjai_json)
+            .ok_or_else(|| format!("invalid mjai json: {mjai_json}"))?;
+        let drawn_tile = match &slot.variant {
+            GameStateVariant::FourPlayer(s) => s.drawn_tile,
+            GameStateVariant::ThreePlayer(s) => s.drawn_tile,
+        };
+        let act = select_mjai_action(
+            &dec.raw_legals,
+            &parsed,
+            drawn_tile,
+            slot.variant.is_three_player(),
+            slot.variant.rule(),
+        )
+        .ok_or_else(|| format!("mjai action not legal for env {env} seat {seat}"))?;
+        let encoder = ActionEncoder::from_num_players(self.config.num_players() as u8);
+        let code = encoder
+            .encode_with_rule(act, &self.config.rule, self.config.preserve_aka_actions)
+            .map_err(|e| e.to_string())?;
+        Ok(code as u16)
+    }
+
+    /// Step all active environments in parallel given one encoded `action_id` per row in the latest `ArenaBatch`.
+    pub fn step(&mut self, action_ids: &[u16]) -> Result<Vec<FinishedMatch>, String> {
+        let total_pending: usize = self.slots.iter().map(|s| s.pending.len()).sum();
+        if action_ids.len() != total_pending {
+            return Err(format!(
+                "expected {total_pending} action_ids for pending rows, got {}",
+                action_ids.len()
+            ));
+        }
+
+        let mut env_slices: Vec<(usize, &[u16])> = Vec::with_capacity(self.slots.len());
+        let mut cursor = 0usize;
+        for (env_idx, slot) in self.slots.iter().enumerate() {
+            let k = slot.pending.len();
+            env_slices.push((env_idx, &action_ids[cursor..cursor + k]));
+            cursor += k;
+        }
+
+        let config = self.config;
+        // Phase 1: Validate all pending action IDs atomically before mutating any environment.
+        let mut validated: Vec<(HashMap<u8, Action>, Vec<(u8, Action)>)> =
+            Vec::with_capacity(self.slots.len());
+        for (slot, &(env_idx, acts)) in self.slots.iter().zip(env_slices.iter()) {
+            let mut action_map: HashMap<u8, Action> = HashMap::with_capacity(acts.len());
+            let mut follow_up_discards: Vec<(u8, Action)> = Vec::new();
+            for (d, &aid) in slot.pending.iter().zip(acts.iter()) {
+                let chosen = d
+                    .actions_by_id
+                    .get(aid as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| {
+                        format!(
+                            "env {env_idx} seat {}: illegal action id {aid}",
+                            d.seat
+                        )
+                    })?;
+                match chosen {
+                    EncodedChoice::Single(act) => {
+                        action_map.insert(d.seat, act.clone());
+                    }
+                    EncodedChoice::FusedRiichiDiscard { riichi, discard } => {
+                        action_map.insert(d.seat, riichi.clone());
+                        follow_up_discards.push((d.seat, discard.clone()));
+                    }
+                }
+            }
+            validated.push((action_map, follow_up_discards));
+        }
+
+        // Phase 2: Step all active environments in parallel without partial-error corruption.
+        let results: Vec<(bool, Option<FinishedMatch>)> = self
+            .slots
+            .par_iter_mut()
+            .zip(validated.into_par_iter().enumerate())
+            .map(|(slot, (env_idx, (action_map, follow_up_discards)))| {
+                if action_map.is_empty() {
+                    return (false, None);
+                }
+
+                step_variant(&mut slot.variant, &action_map);
+                let mut had_err = slot.variant.last_error().is_some();
+
+                for (seat, disc) in follow_up_discards {
+                    if !is_variant_done(&slot.variant) {
+                        let mut m = HashMap::with_capacity(1);
+                        m.insert(seat, disc);
+                        step_variant(&mut slot.variant, &m);
+                        had_err |= slot.variant.last_error().is_some();
+                    }
+                }
+
+                advance_until_decision(&mut slot.variant, &config);
+                slot.sync_trackers_and_stats();
+
+                if is_variant_done(&slot.variant) {
+                    slot.done = true;
+                    slot.pending.clear();
+                    let fm = finalize_slot(env_idx, slot, &config);
+                    (had_err, Some(fm))
+                } else {
+                    slot.pending = build_seat_decisions(&slot.variant, &config);
+                    (had_err, None)
+                }
+            })
+            .collect();
+
+        self.collect_finished_and_maybe_reset(results)
+    }
+
+    /// Step all active environments in parallel given one exact `Action` per pending row.
+    /// Ideal for mixed-seat evaluation (e.g. V5 exact red-5 Chi/Pon/Kan selection + Mortal exact `Action`).
+    pub fn step_actions(&mut self, actions: &[Action]) -> Result<Vec<FinishedMatch>, String> {
+        let total_pending: usize = self.slots.iter().map(|s| s.pending.len()).sum();
+        if actions.len() != total_pending {
+            return Err(format!(
+                "expected {total_pending} actions for pending rows, got {}",
+                actions.len()
+            ));
+        }
+
+        let mut env_slices: Vec<(usize, &[Action])> = Vec::with_capacity(self.slots.len());
+        let mut cursor = 0usize;
+        for (env_idx, slot) in self.slots.iter().enumerate() {
+            let k = slot.pending.len();
+            env_slices.push((env_idx, &actions[cursor..cursor + k]));
+            cursor += k;
+        }
+
+        let config = self.config;
+        let results: Result<Vec<(bool, Option<FinishedMatch>)>, String> = self
+            .slots
+            .par_iter_mut()
+            .zip(env_slices.into_par_iter())
+            .map(|(slot, (env_idx, acts))| {
+                if acts.is_empty() {
+                    return Ok((false, None));
+                }
+                let mut action_map: HashMap<u8, Action> = HashMap::with_capacity(acts.len());
+                for (d, act) in slot.pending.iter().zip(acts.iter()) {
+                    action_map.insert(d.seat, act.clone());
+                }
+                step_variant(&mut slot.variant, &action_map);
+                let had_err = slot.variant.last_error().is_some();
+                advance_until_decision(&mut slot.variant, &config);
+                slot.sync_trackers_and_stats();
+
+                if is_variant_done(&slot.variant) {
+                    slot.done = true;
+                    slot.pending.clear();
+                    let fm = finalize_slot(env_idx, slot, &config);
+                    Ok((had_err, Some(fm)))
+                } else {
+                    slot.pending = build_seat_decisions(&slot.variant, &config);
+                    Ok((had_err, None))
+                }
+            })
+            .collect();
+
+        self.collect_finished_and_maybe_reset(results?)
+    }
+
+    fn collect_finished_and_maybe_reset(
+        &mut self,
+        done_list: Vec<(bool, Option<FinishedMatch>)>,
+    ) -> Result<Vec<FinishedMatch>, String> {
+        let mut finished = Vec::new();
+        let mut to_reset = Vec::new();
+        for (had_err, opt_fm) in done_list {
+            if had_err {
+                self.illegal_action_count += 1;
+            }
+            if let Some(fm) = opt_fm {
+                let env_idx = fm.env as usize;
+                self.games_finished += 1;
+                if !self.config.stop_on_done {
+                    let new_seed = self.next_seed;
+                    self.next_seed = self.next_seed.wrapping_add(self.seed_stride);
+                    let new_gid = self.next_game_id;
+                    self.next_game_id += 1;
+                    to_reset.push((env_idx, new_seed, new_gid));
+                }
+                finished.push(fm);
+            }
+        }
+        if !to_reset.is_empty() {
+            let config = self.config;
+            let rebuilt: Vec<(usize, EnvSlot)> = to_reset
+                .into_par_iter()
+                .map(|(env_idx, seed, gid)| (env_idx, new_slot(seed, gid, &config)))
+                .collect();
+            for (env_idx, slot) in rebuilt {
+                self.slots[env_idx] = slot;
+            }
+        }
+        Ok(finished)
+    }
+}
+
+fn finalize_slot(env_idx: usize, slot: &mut EnvSlot, config: &ArenaEnvConfig) -> FinishedMatch {
+    let scores = slot.variant.scores();
+    let (ranks, payoffs_pt) = compute_ranks_and_payoffs(&scores, &config.rule);
+    let stats = slot
+        .stats_acc
+        .take()
+        .map(MatchStatsAccumulator::finalize)
+        .unwrap_or_default();
+    let mjai_log = if config.record_mjai_log {
+        slot.variant.render_mjai_log()
+    } else {
+        Vec::new()
+    };
+    let events = if config.record_events {
+        slot.variant.events().to_vec()
+    } else {
+        Vec::new()
+    };
+    FinishedMatch {
+        env: env_idx as u32,
+        game_id: slot.game_id,
+        seed: slot.seed,
+        scores,
+        ranks,
+        payoffs_pt,
+        stats,
+        mjai_log,
+        events,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vec_env_stop_on_done_and_v5_tracker_and_kyoku_stats_work() {
+        let cfg = ArenaEnvConfig {
+            game_mode: 0, // 4p single round for quick unit test
+            rule: GameRule::default_tenhou(),
+            stop_on_done: true,
+            enable_v5_tracker: true,
+            track_kyoku_stats: true,
+            record_mjai_log: true,
+            ..Default::default()
+        };
+        let mut env = ArenaVecEnv::new_with_seeds(&[101, 202, 303, 404], cfg);
+        let mut all_finished = Vec::new();
+        let mut v5_calls = 0usize;
+
+        for _ in 0..500 {
+            if env.all_done() {
+                break;
+            }
+            let batch = env.observe();
+            assert!(!batch.is_empty());
+            let v5 = env.observe_v5_batch(None).unwrap();
+            assert_eq!(v5.rows.len(), batch.len());
+            v5_calls += v5.rows.len();
+
+            let mut acts = Vec::with_capacity(batch.len());
+            for row_idx in 0..batch.len() {
+                if let Some(imm) = v5.rows[row_idx].immediate_action_id {
+                    acts.push(imm);
+                } else {
+                    let base = row_idx * batch.action_space;
+                    let aid = (0..batch.action_space)
+                        .find(|&a| batch.legal_mask[base + a])
+                        .unwrap() as u16;
+                    acts.push(aid);
+                }
+            }
+            all_finished.extend(env.step(&acts).unwrap());
+        }
+
+        assert!(env.all_done());
+        assert_eq!(all_finished.len(), 4);
+        assert_eq!(env.illegal_action_count(), 0);
+        assert!(v5_calls > 40);
+        for fm in &all_finished {
+            assert_eq!(fm.scores.len(), 4);
+            assert!(fm.stats.kyokus.iter().all(|&k| k >= 1));
+            assert!(!fm.mjai_log.is_empty());
+        }
+
+        // Manual reset of 2 slots with explicit seeds
+        env.reset_envs(&[0, 2], Some(&[999, 1000])).unwrap();
+        assert!(!env.all_done());
+        assert!(!env.observe().is_empty());
+    }
+
+    #[test]
+    fn vec_env_fused_riichi_discard_and_3p_work() {
+        for (mode, fused) in [(0u8, true), (3u8, false), (3u8, true)] {
+            let cfg = ArenaEnvConfig {
+                game_mode: mode,
+                rule: GameRule::default_tenhou(),
+                stop_on_done: true,
+                fuse_riichi_discard: fused,
+                ..Default::default()
+            };
+            let mut env = ArenaVecEnv::new_with_seeds(&[7, 13], cfg);
+            let mut finished = Vec::new();
+            for _ in 0..500 {
+                if env.all_done() {
+                    break;
+                }
+                let b = env.observe();
+                let mut acts = Vec::with_capacity(b.len());
+                for r in 0..b.len() {
+                    let base = r * b.action_space;
+                    // Prefer fused riichi discard if available to exercise the fused path!
+                    let aid = if fused {
+                        (cfg.base_action_space()..b.action_space)
+                            .find(|&a| b.legal_mask[base + a])
+                            .or_else(|| (0..b.action_space).find(|&a| b.legal_mask[base + a]))
+                            .unwrap()
+                    } else {
+                        (0..b.action_space)
+                            .find(|&a| b.legal_mask[base + a])
+                            .unwrap()
+                    } as u16;
+                    acts.push(aid);
+                }
+                finished.extend(env.step(&acts).unwrap());
+            }
+            assert!(env.all_done(), "mode={mode} fused={fused} did not finish");
+            assert_eq!(finished.len(), 2);
+            assert_eq!(env.illegal_action_count(), 0);
+        }
+    }
+
+    #[test]
+    fn vec_env_kuikae_forbidden_discards_uses_tile34_and_tsumogiri_prefers_drawn_tile() {
+        let cfg = ArenaEnvConfig {
+            game_mode: 0,
+            rule: GameRule::default_tenhou(),
+            stop_on_done: true,
+            record_mjai_log: true,
+            ..Default::default()
+        };
+        let mut env = ArenaVecEnv::new_with_seeds(&[42], cfg);
+
+        // 1. Force a kuikae forbidden_discards entry with physical tid >= 34 (e.g. 1p=36, 4p=48)
+        if let GameStateVariant::FourPlayer(s) = &mut env.slots[0].variant {
+            let p0 = &mut s.players[0];
+            p0.forbidden_discards.clear();
+            p0.forbidden_discards.push(36); // 1p -> tile34 = 9
+            p0.forbidden_discards.push(48); // 4p -> tile34 = 12
+        }
+        env.slots[0].pending = build_seat_decisions(&env.slots[0].variant, &cfg);
+        let b = env.observe();
+        assert!(b.forbidden_discards[9], "1p (tid=36) must set forbidden_discards[9]");
+        assert!(b.forbidden_discards[12], "4p (tid=48) must set forbidden_discards[12]");
+        assert!(!b.forbidden_discards[0], "must not mark unrelated tile34");
+
+        // 2. Duplicate tile kind in hand + drawn_tile: picking that slot must discard drawn_tile (tsumogiri=true)
+        let mut env2 = ArenaVecEnv::new_with_seeds(&[7], cfg);
+        if let GameStateVariant::FourPlayer(s) = &mut env2.slots[0].variant {
+            let p0 = &mut s.players[0];
+            // Seat 0 holds 1m copy 0 (tid=0) in hand and drew 1m copy 1 (tid=1)
+            p0.hand = vec![0, 1, 8, 12, 20, 24, 36, 40, 44, 60, 72, 84, 108, 112];
+            p0.sync_cache();
+            s.drawn_tile = Some(1);
+            s.current_player = 0;
+            s.active_players = vec![0];
+            s.phase = Phase::WaitAct;
+        }
+        env2.slots[0].pending = build_seat_decisions(&env2.slots[0].variant, &cfg);
+        let b2 = env2.observe();
+        assert_eq!(b2.drawn_tile[0], 1);
+        assert!(b2.legal_mask[0], "discard 1m (slot 0) must be legal");
+        env2.step(&[0]).unwrap();
+        if let GameStateVariant::FourPlayer(s) = &env2.slots[0].variant {
+            assert_eq!(s.players[0].discards.last().copied(), Some(1), "must discard drawn_tile tid=1");
+            assert_eq!(
+                s.players[0].discard_from_hand.last().copied(),
+                Some(false),
+                "discarding drawn duplicate must be tsumogiri (discard_from_hand == false)"
+            );
+        }
+    }
+}

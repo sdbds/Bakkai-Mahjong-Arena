@@ -1,0 +1,122 @@
+"""Replay toolkit supporting MJAI JSONL/gzip, Majsoul, Tenhou XML & archives, and SHA-256 journals."""
+
+from __future__ import annotations
+
+import gzip
+import json
+from pathlib import Path
+from typing import Any
+
+from . import _native
+from .rules import GameRule, preset_rule
+
+MjaiReplay = _native.MjaiReplay
+MjSoulReplay = _native.MjSoulReplay
+
+
+def load_mjai(path: str | Path) -> list[dict[str, Any]]:
+    p = Path(path)
+    if p.suffix.lower() == ".gz":
+        with gzip.open(p, "rt", encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+    with p.open("r", encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def save_mjai(path: str | Path, events: list[dict[str, Any]]) -> None:
+    p = Path(path)
+    text = "".join(json.dumps(ev, ensure_ascii=False, separators=(",", ":")) + "\n" for ev in events)
+    if p.suffix.lower() == ".gz":
+        with gzip.open(p, "wt", encoding="utf-8") as f:
+            f.write(text)
+    else:
+        p.write_text(text, encoding="utf-8")
+
+
+def events_to_jsonl(events: list[dict[str, Any]]) -> str:
+    return "".join(json.dumps(ev, ensure_ascii=False, separators=(",", ":")) + "\n" for ev in events)
+
+
+def jsonl_to_events(jsonl_text: str) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in jsonl_text.splitlines() if line.strip()]
+
+
+def validate_mjai(
+    events_or_jsonl: list[dict[str, Any]] | str,
+    *,
+    rule: GameRule | str | None = None,
+) -> int:
+    text = events_or_jsonl if isinstance(events_or_jsonl, str) else events_to_jsonl(events_or_jsonl)
+    resolved = preset_rule(rule) if isinstance(rule, str) else rule
+    return int(_native.validate_mjai_jsonl(text, resolved))
+
+
+def mask_mjai_for_seat(events_or_jsonl: list[dict[str, Any]] | str, viewer_seat: int) -> list[dict[str, Any]]:
+    text = events_or_jsonl if isinstance(events_or_jsonl, str) else events_to_jsonl(events_or_jsonl)
+    masked_text = _native.mask_mjai_for_seat_jsonl(text, int(viewer_seat))
+    return jsonl_to_events(masked_text)
+
+
+def deal_fingerprint(events_or_jsonl: list[dict[str, Any]] | str) -> str | None:
+    text = events_or_jsonl if isinstance(events_or_jsonl, str) else events_to_jsonl(events_or_jsonl)
+    return _native.deal_fingerprint_jsonl(text)
+
+
+def convert_tenhou_xml(xml_text: str) -> list[dict[str, Any]]:
+    """Convert a native Tenhou ``<mjloggm>`` XML string into standard MJAI event dicts."""
+    jsonl = _native.tenhou_xml_to_mjai_jsonl(xml_text)
+    return jsonl_to_events(jsonl)
+
+
+def parse_tenhou_archive_line(line: str) -> dict[str, Any]:
+    """Parse one Tenhou JSONL archive row ``{"game_id": ..., "log": ...}``."""
+    return json.loads(_native.parse_tenhou_archive_json(line))
+
+
+class ReplayJournal:
+    """Tamper-evident SHA-256 hash-chained replay journal."""
+
+    def __init__(self) -> None:
+        self._writer = _native.ReplayJournalWriter()
+
+    def push(self, row: dict[str, Any]) -> str:
+        return str(self._writer.push_json(json.dumps(row, ensure_ascii=False)))
+
+    @property
+    def chain_hash(self) -> str:
+        return str(self._writer.chain_hash())
+
+    @property
+    def status(self) -> str:
+        return str(self._writer.status())
+
+    def to_bytes(self) -> bytes:
+        return bytes(self._writer.to_bytes())
+
+    @staticmethod
+    def verify(journal_bytes: bytes | bytearray) -> dict[str, Any]:
+        return json.loads(_native.verify_replay_journal_json(bytes(journal_bytes)))
+
+
+from .bkr import BkrReplay, BkrSidecarBatch, batch_extract_bkr_sidecars, load_bkr, save_bkr  # noqa: E402
+
+
+__all__ = [
+    "BkrReplay",
+    "BkrSidecarBatch",
+    "MjSoulReplay",
+    "MjaiReplay",
+    "ReplayJournal",
+    "batch_extract_bkr_sidecars",
+    "convert_tenhou_xml",
+    "deal_fingerprint",
+    "events_to_jsonl",
+    "jsonl_to_events",
+    "load_bkr",
+    "load_mjai",
+    "mask_mjai_for_seat",
+    "parse_tenhou_archive_line",
+    "save_bkr",
+    "save_mjai",
+    "validate_mjai",
+]

@@ -1,0 +1,95 @@
+[build-system]
+requires = ["maturin>=1.9,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "bakkai-mahjong-arena"
+version = "0.1.0"
+description = "High-speed Riichi Mahjong engine, customizable rules, MahJax LUTs, replay formats, CompactV4 Lance cache, parallel CPU VecEnv, and CUDA GPU acceleration"
+readme = "README.md"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE", "NOTICE", "LICENSES/Apache-2.0.txt"]
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+cpu = [
+    "onnxruntime>=1.18",
+    "orjson>=3.10",
+]
+server-cpu = [
+    "onnxruntime>=1.18",
+    "orjson>=3.10",
+]
+arena = [
+    "fastapi>=0.110",
+    "uvicorn>=0.35.0",
+    "websockets>=12.0",
+    "httpx>=0.27",
+    "orjson>=3.10",
+]
+cache = [
+    "pyarrow>=15.0",
+    "pylance>=0.14",
+    "orjson>=3.10",
+]
+torch = [
+    "torch>=2.2",
+]
+gpu = [
+    "torch>=2.2",
+    "cupy-cuda12x>=13.0",
+]
+dev = [
+    "pytest>=8.0",
+    "httpx>=0.27",
+]
+
+[project.scripts]
+bakkai-arena-server = "bakkai_arena.server.cli:main"
+
+[tool.maturin]
+manifest-path = "crates/arena-py/Cargo.toml"
+python-source = "python"
+module-name = "bakkai_arena._native"
+features = ["extension-module"]
+exclude = [
+    "web/**",
+    "frontend/**",
+    "webui/**",
+    "python/bakkai_arena/server/static/**",
+    "python/bakkai_arena/**/*.html",
+    "python/bakkai_arena/**/*.css",
+    "python/bakkai_arena/**/*.js",
+    "python/bakkai_arena/**/*.svg",
+    "python/bakkai_arena/**/*.png",
+    "python/bakkai_arena/**/*.jpg",
+    "python/bakkai_arena/**/*.jpeg",
+    "python/bakkai_arena/*.pdb",
+    "python/bakkai_arena/_native*.pyd",
+    "python/bakkai_arena/_native*.so",
+]
+
+[tool.maturin.sbom]
+rust = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = [
+    ".git",
+    ".pytest_cache",
+    "__pycache__",
+    "target",
+    ".venv",
+    "venv",
+    "build",
+    "dist",
+    "out",
+    "web",
+]
+markers = [
+    "slow: slow integration or large rollout benchmarks",
+    "cuda: tests requiring an NVIDIA CUDA GPU",
+]

@@ -1,0 +1,18 @@
+[package]
+name = "arena-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Zero-JSON, zero-PyO3, MahJax-LUT-driven 4-player and 3-player Riichi Mahjong game state machine."
+
+[dependencies]
+arena-lut.workspace = true
+hex.workspace = true
+rand.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

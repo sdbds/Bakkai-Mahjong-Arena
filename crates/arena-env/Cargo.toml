@@ -1,0 +1,17 @@
+[package]
+name = "arena-env"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arena-engine.workspace = true
+arena-lut.workspace = true
+arena-obs.workspace = true
+arena-replay.workspace = true
+arena-rules.workspace = true
+rand.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true

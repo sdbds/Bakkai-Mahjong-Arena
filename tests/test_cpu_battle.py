@@ -1,0 +1,172 @@
+"""Unit tests for the pure-CPU server battle harness (`bakkai_arena.battle`) and torch-free imports."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+import bakkai_arena as ba
+from bakkai_arena.battle import (
+    FastShantenAgent,
+    FirstLegalAgent,
+    RandomLegalAgent,
+    TsumogiriAgent,
+    mask_illegal_logits,
+    run_cpu_battle,
+    run_duplicate_battle,
+)
+
+
+def test_pure_cpu_battle_4p_and_3p_zero_sum() -> None:
+    # Under WRC rules (starting_score=30000 == min_win_score=30000, zero-sum uma), total payoffs sum to 0
+    wrc = ba.preset_rule("wrc")
+    agents_4p = [
+        FastShantenAgent(declare_riichi=True),
+        TsumogiriAgent(),
+        RandomLegalAgent(seed=7),
+        FirstLegalAgent(),
+    ]
+    summary = run_cpu_battle(
+        agents_4p,
+        num_games=8,
+        num_envs=4,
+        game_mode="4p-red-east",
+        rule=wrc,
+        base_seed=100,
+        threads=2,
+        agent_names=["FastShanten", "Tsumogiri", "Random", "FirstLegal"],
+    )
+    assert summary.num_games == 8
+    assert len(summary.matches) == 8
+    assert sum(st.games for st in summary.standings) == 32
+    assert "FastShanten" in summary.format_table()
+
+    # Deterministic repeatability check across different num_envs!
+    summary_rep = run_cpu_battle(
+        [
+            FastShantenAgent(declare_riichi=True),
+            TsumogiriAgent(),
+            RandomLegalAgent(seed=7),
+            FirstLegalAgent(),
+        ],
+        num_games=8,
+        num_envs=8,
+        game_mode="4p-red-east",
+        rule=wrc,
+        base_seed=100,
+        threads=2,
+    )
+    # Note: RandomLegalAgent depends on batch call order if num_envs changes, so check deterministic agents with same num_envs
+    summary_exact = run_cpu_battle(
+        [
+            FastShantenAgent(declare_riichi=True),
+            TsumogiriAgent(),
+            RandomLegalAgent(seed=7),
+            FirstLegalAgent(),
+        ],
+        num_games=8,
+        num_envs=4,
+        game_mode="4p-red-east",
+        rule=wrc,
+        base_seed=100,
+        threads=2,
+    )
+    assert [m.scores for m in summary.matches] == [m.scores for m in summary_exact.matches]
+    assert len(summary_rep.matches) == 8
+
+    # 3-player battle check (`sanma_tenhou`)
+    agents_3p = [
+        FastShantenAgent(declare_riichi=True, extract_kita=True),
+        TsumogiriAgent(),
+        FirstLegalAgent(),
+    ]
+    sum_3p = run_cpu_battle(
+        agents_3p,
+        num_games=6,
+        num_envs=3,
+        game_mode="3p-red-east",
+        rule="sanma_tenhou",
+        base_seed=55,
+        threads=2,
+    )
+    assert sum_3p.num_players == 3
+    assert sum_3p.num_games == 6
+    assert all(st.games == 6 for st in sum_3p.standings)
+
+
+def test_duplicate_battle_rotates_all_seats_and_cancels_identical_agents() -> None:
+    # When all 4 seats run identical deterministic agents across all 4 rotations of every deal,
+    # every agent plays the exact same sequence of hands and must achieve identical mean_pt & mean_rank!
+    agents = [FastShantenAgent() for _ in range(4)]
+    dup = run_duplicate_battle(
+        agents,
+        num_deals=3,
+        num_envs=3,
+        game_mode="4p-red-single",
+        rule="mleague",
+        base_seed=2026,
+        threads=2,
+    )
+    assert dup.duplicate is True
+    assert dup.num_deals == 3
+    assert dup.num_games == 12
+    mean_pts = [st.mean_pt for st in dup.standings]
+    mean_ranks = [st.mean_rank for st in dup.standings]
+    assert np.allclose(mean_pts, mean_pts[0])
+    assert np.allclose(mean_ranks, 2.5)
+
+
+def test_mask_illegal_logits_blocks_invalid_actions() -> None:
+    logits = np.array([[1.0, 100.0, 2.0], [-5.0, -2.0, 50.0]], dtype=np.float32)
+    mask = np.array([[True, False, True], [False, True, False]], dtype=bool)
+    masked = mask_illegal_logits(logits, mask)
+    chosen = np.argmax(masked, axis=1).tolist()
+    assert chosen == [2, 1]
+
+
+def test_subprocess_runs_completely_without_torch_or_pyarrow() -> None:
+    """Simulate a pure-CPU battle server where `torch`, `cupy`, `pyarrow`, and `lance` are absent."""
+    import bakkai_arena as _ba
+
+    pkg_dir = str(Path(_ba.__file__).resolve().parent.parent)
+    code = f"""
+import sys
+for blocked in ("torch", "cupy", "pyarrow", "lance"):
+    sys.modules[blocked] = None
+sys.path.insert(0, {pkg_dir!r})
+
+import bakkai_arena as ba
+from bakkai_arena.battle import FastShantenAgent, TsumogiriAgent, run_cpu_battle
+
+# Ensure core battle & cache codec work with zero PyTorch / Arrow
+res = run_cpu_battle(
+    [FastShantenAgent(), TsumogiriAgent(), FastShantenAgent(), TsumogiriAgent()],
+    num_games=4,
+    num_envs=2,
+    game_mode="4p-red-single",
+    rule="mleague",
+    base_seed=9,
+)
+assert res.num_games == 4
+
+env = ba.RiichiEnv("4p-red-single", seed=11, rule="tenhou")
+obs = env.reset()
+while not env.done():
+    obs = env.step({{pid: o.legal_actions()[0] for pid, o in obs.items() if o.legal_actions()}})
+mjai_jsonl = "\\n".join(__import__("json").dumps(ev) for ev in env.mjai_log) + "\\n"
+
+dtb4 = ba.cache.export_tenhou_game_dtb4("cpu-only-game", mjai_jsonl, split="train", per_kyoku=4)
+pkts = list(ba.cache.iter_dtb4_packets(dtb4))
+assert len(pkts) >= 1
+hdrs, v_blobs, e_blobs = ba.cache.unpack_dtb4_packet_blobs(pkts[0])
+decoded = ba.cache.CompactV4Codec().decode(hdrs, v_blobs, e_blobs, compact=True, as_torch=False)
+assert decoded["tiles"].shape[1:] == (3, 34, 92)
+print("PURE_CPU_OK", res.total_decisions, len(hdrs))
+"""
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Pure-CPU subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "PURE_CPU_OK" in proc.stdout

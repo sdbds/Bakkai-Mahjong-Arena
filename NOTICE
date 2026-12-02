@@ -1,0 +1,29 @@
+Bakkai-Mahjong-Arena
+Copyright (c) 2026 Bakkai-Mahjong-Arena Contributors
+
+This project is distributed under the GNU Affero General Public License v3.0 or later
+(AGPL-3.0-or-later). See the LICENSE file for the full AGPL-3.0 license text.
+
+================================================================================
+THIRD-PARTY SOFTWARE NOTICES AND MODIFICATION RECORD
+================================================================================
+
+1. RiichiEnv (riichienv-core)
+   - Upstream repository: https://github.com/smly/RiichiEnv
+   - Upstream version / revision: v0.4.11 (commit 479c1faeb33d082965eef8198f63261a79c0fce3)
+   - Upstream license: Apache License, Version 2.0 (see LICENSES/Apache-2.0.txt)
+   - Copyright: Copyright (c) Kohei Ozaki (smly) and RiichiEnv contributors
+
+   Notice of modifications (Apache License 2.0, Section 4(b)):
+   Portions of the Rust core derived from `riichienv-core` have been refactored,
+   extended, and modified in Bakkai-Mahjong-Arena, including:
+   - `crates/arena-lut/`: Separated pure-Rust MahJax Base-5 LUTs, 4P/3P scoring
+     and evaluator logic, custom `GameRule` presets (Tenhou, Majsoul, M-League,
+     WRC, EMA, Sanma), bit-packed `EventWord32`/`MeldPack32`/`TileSet64` types.
+   - `crates/arena-engine/`: Zero-JSON `EngineEvent` stream, incremental Base-5
+     and discard bitmask caches, customizable M-League/WRC/Sanma rule handling,
+     end-game deposit settlement, and lazy rule-aware MJAI rendering.
+   - `crates/arena-obs/`: Rule-aware 4P/3P observations, `KawaOverview`, and
+     zero-JSON `OnlineV5Tracker`.
+   - `crates/arena-replay/`: Legacy replay parser adaptations alongside new
+     `BKR1` binary replay container, sidecar frames, and MJAI/Tenhou converters.

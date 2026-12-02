@@ -1,0 +1,19 @@
+services:
+  bakkai-arena:
+    build: .
+    container_name: bakkai-mahjong-arena
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    volumes:
+      - ./arena_data:/data
+    environment:
+      ARENA_MODE: "yonma"
+      ARENA_ROUND_MODE: "south"
+      # Leave empty to auto-select by mode: tenhou (yonma) / sanma_tenhou (sanma)
+      ARENA_RULE: ""
+      ARENA_BASE_TURN_MS: "5000"
+      ARENA_BANK_MS: "15000"
+      ARENA_ANCHOR_FILL_SEC: "1.0"
+      # Optional: set to protect POST /api/bots/register
+      # ARENA_ADMIN_TOKEN: "change-me"

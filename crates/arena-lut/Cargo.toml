@@ -1,0 +1,19 @@
+[package]
+name = "arena-lut"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure Rust Mahjong domain primitives, bit-packed structures, O(1) MahJax Base-5 LUTs, zero-allocation 4P/3P hand evaluator, and batch tactical lookahead solvers."
+
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon"]
+
+[dependencies]
+rayon = { workspace = true, optional = true }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rand.workspace = true

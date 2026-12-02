@@ -1,0 +1,875 @@
+"""Headless FastAPI HTTP + Dual-Mode (`BAP1` Binary / JSON / MJAI) WebSocket AI Arena Gateway."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from contextlib import asynccontextmanager
+import hmac
+import json
+from pathlib import Path
+import threading
+import time
+from typing import Any
+from urllib.parse import urlencode
+
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import PlainTextResponse, RedirectResponse
+from pydantic import BaseModel, Field
+
+from ..bkr import BkrReplay
+from .matchmaker import ArenaCoordinator, ArenaServerConfig, RemoteBotConnection
+from .oauth import (
+    OAUTH_PROVIDERS,
+    OAUTH_STATE_TTL_MS,
+    OAuthError,
+    build_authorize_url,
+    exchange_code_and_fetch_profile,
+    generate_code_verifier,
+)
+from .store import (
+    RATING_SYSTEM_NAME,
+    SESSION_TTL_MS,
+    VALID_ARENA_MODES,
+    ArenaStore,
+    UserAccount,
+    normalize_mode,
+)
+
+_SESSION_COOKIE_NAME = "bakkai_session"
+_OAUTH_STATE_COOKIE_NAME = "bakkai_oauth_state"
+
+
+class RegisterBotRequest(BaseModel):
+    name: str = Field(..., min_length=2, max_length=48)
+    protocolHint: str = Field(default="bap1", pattern="^(bap1|json|mjai)$")
+    modeHint: str = Field(default="yonma", pattern="^(yonma|sanma|both)$")
+
+
+class AuthCredentialsRequest(BaseModel):
+    username: str = Field(..., min_length=3, max_length=32)
+    password: str = Field(..., min_length=8, max_length=128)
+
+
+class _SlidingWindowLimiter:
+    """Bounded in-memory per-IP rate limiter for public auth and registration endpoints."""
+
+    def __init__(self, *, max_buckets: int = 16_384) -> None:
+        self._lock = threading.Lock()
+        self._max_buckets = max(256, int(max_buckets))
+        self._buckets: dict[tuple[str, str], tuple[deque[float], float]] = {}
+        self._last_prune = time.monotonic()
+
+    def _prune_locked(self, now: float) -> None:
+        stale = [
+            k
+            for k, (q, win) in self._buckets.items()
+            if not q or q[-1] <= now - win
+        ]
+        for k in stale:
+            self._buckets.pop(k, None)
+        while len(self._buckets) >= self._max_buckets:
+            # Drop the oldest inserted bucket to keep memory strictly bounded
+            oldest_key = next(iter(self._buckets))
+            self._buckets.pop(oldest_key, None)
+        self._last_prune = now
+
+    def check(self, bucket: str, key: str, *, limit: int, window_sec: float) -> None:
+        now = time.monotonic()
+        cutoff = now - window_sec
+        with self._lock:
+            if now - self._last_prune >= 60.0 or len(self._buckets) >= self._max_buckets:
+                self._prune_locked(now)
+            bkey = (bucket, key)
+            entry = self._buckets.get(bkey)
+            if entry is None:
+                q: deque[float] = deque()
+                self._buckets[bkey] = (q, window_sec)
+            else:
+                q, prev_win = entry
+                if window_sec > prev_win:
+                    self._buckets[bkey] = (q, window_sec)
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= limit:
+                raise HTTPException(
+                    status_code=429,
+                    detail="too many requests; please try again later",
+                )
+            q.append(now)
+
+
+def _client_ip(request: Request) -> str:
+    peer = request.client.host if request.client else "unknown"
+    if peer in ("127.0.0.1", "::1"):
+        xff = request.headers.get("x-forwarded-for", "").strip()
+        if xff:
+            # Use rightmost hop appended by the trusted local reverse proxy (blocks client-side XFF spoofing)
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            if parts:
+                return parts[-1]
+        xri = request.headers.get("x-real-ip", "").strip()
+        if xri:
+            return xri
+    return peer
+
+
+def _is_https_request(request: Request) -> bool:
+    if request.url.scheme == "https":
+        return True
+    proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    return proto == "https"
+
+
+def _extract_session_token(request: Request) -> str:
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    cookie_tok = request.cookies.get(_SESSION_COOKIE_NAME, "")
+    return cookie_tok.strip() if cookie_tok else ""
+
+
+def _set_session_cookie(response: Response, token: str, request: Request, root_path: str) -> None:
+    response.set_cookie(
+        key=_SESSION_COOKIE_NAME,
+        value=token,
+        max_age=SESSION_TTL_MS // 1000,
+        httponly=True,
+        samesite="lax",
+        secure=_is_https_request(request),
+        path=root_path or "/",
+    )
+
+
+def _clear_session_cookie(response: Response, request: Request, root_path: str) -> None:
+    response.delete_cookie(
+        key=_SESSION_COOKIE_NAME,
+        httponly=True,
+        samesite="lax",
+        secure=_is_https_request(request),
+        path=root_path or "/",
+    )
+
+
+def _set_oauth_state_cookie(response: Response, state: str, request: Request, root_path: str) -> None:
+    response.set_cookie(
+        key=_OAUTH_STATE_COOKIE_NAME,
+        value=state,
+        max_age=OAUTH_STATE_TTL_MS // 1000,
+        httponly=True,
+        samesite="lax",
+        secure=_is_https_request(request),
+        path=root_path or "/",
+    )
+
+
+def _clear_oauth_state_cookie(response: Response, request: Request, root_path: str) -> None:
+    response.delete_cookie(
+        key=_OAUTH_STATE_COOKIE_NAME,
+        httponly=True,
+        samesite="lax",
+        secure=_is_https_request(request),
+        path=root_path or "/",
+    )
+
+
+def _resolve_public_base_url(request: Request, cfg: ArenaServerConfig) -> str:
+    if cfg.oauth.public_base_url:
+        return cfg.oauth.public_base_url
+    peer = request.client.host if request.client else ""
+    scheme = "https" if _is_https_request(request) else request.url.scheme
+    host = ""
+    if peer in ("127.0.0.1", "::1"):
+        host = request.headers.get("x-forwarded-host", "").split(",")[0].strip()
+    if not host:
+        host = request.headers.get("host", "").strip() or request.url.netloc
+    return f"{scheme}://{host}{cfg.root_path}".rstrip("/")
+
+
+def _app_home_url(root_path: str, query: dict[str, str], *, return_to: str = "") -> str:
+    if return_to in ("bots", "console"):
+        base = f"{root_path}/{return_to}" if root_path else f"/{return_to}"
+    else:
+        base = f"{root_path}/" if root_path else "/"
+    return f"{base}?{urlencode(query)}" if query else base
+
+
+def _extract_ws_token(ws: WebSocket, token_query: str | None) -> str:
+    auth = ws.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    if token_query:
+        return token_query.strip()
+    return ""
+
+
+def create_arena_app(
+    data_dir: str | Path = "./arena_data",
+    config: ArenaServerConfig | None = None,
+) -> FastAPI:
+    cfg = config or ArenaServerConfig()
+    store = ArenaStore(data_dir)
+    coordinator = ArenaCoordinator(store, cfg)
+    limiter = _SlidingWindowLimiter()
+
+    def _endpoints_payload(mode_hint: str | None = None) -> dict[str, Any]:
+        prefix = cfg.root_path
+        default_m = mode_hint if mode_hint in VALID_ARENA_MODES else cfg.mode
+        return {
+            "bap1": f"{prefix}/ws/bap1",
+            "json": f"{prefix}/ws/play?wire=json",
+            "mjai": f"{prefix}/ws/mjai",
+            "defaultMode": default_m,
+            "byMode": {
+                "yonma": {
+                    "bap1": f"{prefix}/ws/bap1?mode=yonma",
+                    "json": f"{prefix}/ws/play?wire=json&mode=yonma",
+                    "mjai": f"{prefix}/ws/mjai?mode=yonma",
+                },
+                "sanma": {
+                    "bap1": f"{prefix}/ws/bap1?mode=sanma",
+                    "json": f"{prefix}/ws/play?wire=json&mode=sanma",
+                    "mjai": f"{prefix}/ws/mjai?mode=sanma",
+                },
+            },
+        }
+
+    def _current_user(request: Request) -> UserAccount | None:
+        tok = _extract_session_token(request)
+        return store.authenticate_session(tok) if tok else None
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        await coordinator.start()
+        try:
+            yield
+        finally:
+            await coordinator.stop()
+            store.close()
+
+    app = FastAPI(
+        title="Bakkai Mahjong AI Arena",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+    app.state.store = store
+    app.state.coordinator = coordinator
+    app.state.config = cfg
+
+    @app.get("/")
+    async def index_metadata() -> dict[str, Any]:
+        return {
+            "service": "bakkai-mahjong-arena",
+            "version": "0.1.0",
+            "headless": True,
+            "defaultMode": cfg.mode,
+            "roundMode": cfg.round_mode,
+            "ratingSystem": RATING_SYSTEM_NAME,
+            "rootPath": cfg.root_path,
+            "requireAccount": cfg.require_account,
+            "maxBotsPerUser": cfg.max_bots_per_user,
+            "oauthProviders": cfg.oauth.enabled_map(),
+            "endpoints": _endpoints_payload(),
+        }
+
+    @app.get("/api/status")
+    async def get_status(
+        mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
+    ) -> dict[str, Any]:
+        arenas: dict[str, dict[str, Any]] = {}
+        for m in VALID_ARENA_MODES:
+            online_m = sum(
+                1 for c in coordinator.connections.values() if not c.closed and c.mode == m
+            )
+            rooms_m = sum(1 for r in coordinator.active_rooms.values() if r.mode == m)
+            arenas[m] = {
+                "mode": m,
+                "seatCount": 3 if m == "sanma" else 4,
+                "roundMode": cfg.round_mode,
+                "rulePreset": cfg.rule_for_mode(m),
+                "onlineBots": online_m,
+                "queuedBots": coordinator.queued_count(m),
+                "activeRooms": rooms_m,
+            }
+        selected = normalize_mode(mode, default=cfg.mode)
+        sel_info = arenas[selected]
+        return {
+            "service": "bakkai-mahjong-arena",
+            "headless": True,
+            "mode": selected,
+            "defaultMode": cfg.mode,
+            "roundMode": cfg.round_mode,
+            "rulePreset": sel_info["rulePreset"],
+            "ratingSystem": RATING_SYSTEM_NAME,
+            "baseTurnMs": cfg.base_turn_ms,
+            "bankMs": cfg.bank_ms,
+            "disconnectAutoWin": cfg.disconnect_auto_win,
+            "anchorFillAfterSec": cfg.anchor_fill_after_sec,
+            "onlineBots": len(coordinator.connections) if mode is None else sel_info["onlineBots"],
+            "queuedBots": coordinator.queued_count(None if mode is None else selected),
+            "activeRooms": len(coordinator.active_rooms) if mode is None else sel_info["activeRooms"],
+            "arenas": arenas,
+            "registrationProtected": cfg.admin_token is not None,
+            "requireAccount": cfg.require_account,
+            "maxBotsPerUser": cfg.max_bots_per_user,
+            "oauthProviders": cfg.oauth.enabled_map(),
+            "rootPath": cfg.root_path,
+        }
+
+    @app.post("/api/auth/register")
+    async def auth_register(
+        body: AuthCredentialsRequest,
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
+        limiter.check("auth_register", _client_ip(request), limit=20, window_sec=600.0)
+        try:
+            user, session_token = await asyncio.to_thread(
+                store.register_user, body.username, body.password
+            )
+        except ValueError as exc:
+            msg = str(exc)
+            code = 409 if "already registered" in msg else 400
+            raise HTTPException(status_code=code, detail=msg) from exc
+        _set_session_cookie(response, session_token, request, cfg.root_path)
+        return {
+            "user": user.to_dict(),
+            "sessionToken": session_token,
+            "bots": [],
+            "identities": [],
+            "oauthProviders": cfg.oauth.enabled_map(),
+            "maxBotsPerUser": cfg.max_bots_per_user,
+        }
+
+    @app.post("/api/auth/login")
+    async def auth_login(
+        body: AuthCredentialsRequest,
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
+        limiter.check("auth_login", _client_ip(request), limit=30, window_sec=300.0)
+        res = await asyncio.to_thread(store.login_user, body.username, body.password)
+        if res is None:
+            raise HTTPException(status_code=401, detail="invalid username or password")
+        user, session_token = res
+        _set_session_cookie(response, session_token, request, cfg.root_path)
+        return {
+            "user": user.to_dict(),
+            "sessionToken": session_token,
+            "bots": store.list_user_bots(user.user_id),
+            "identities": store.list_user_identities(user.user_id),
+            "oauthProviders": cfg.oauth.enabled_map(),
+            "maxBotsPerUser": cfg.max_bots_per_user,
+        }
+
+    @app.post("/api/auth/logout")
+    async def auth_logout(request: Request, response: Response) -> dict[str, Any]:
+        tok = _extract_session_token(request)
+        if tok:
+            store.revoke_session(tok)
+        _clear_session_cookie(response, request, cfg.root_path)
+        return {"ok": True}
+
+    @app.get("/api/auth/me")
+    async def auth_me(request: Request) -> dict[str, Any]:
+        user = _current_user(request)
+        providers_map = cfg.oauth.enabled_map()
+        common = {
+            "oauthProviders": providers_map,
+            "requireAccount": cfg.require_account,
+            "registrationProtected": cfg.admin_token is not None,
+            "maxBotsPerUser": cfg.max_bots_per_user,
+            "endpoints": _endpoints_payload(),
+        }
+        if user is None:
+            return {
+                "authenticated": False,
+                "user": None,
+                "bots": [],
+                "identities": [],
+                **common,
+            }
+        return {
+            "authenticated": True,
+            "user": user.to_dict(),
+            "bots": store.list_user_bots(user.user_id),
+            "identities": store.list_user_identities(user.user_id),
+            **common,
+        }
+
+    @app.get("/api/auth/oauth/{provider}/start")
+    async def oauth_start(
+        provider: str,
+        request: Request,
+        return_to: str = Query(default="", pattern="^(|bots|console)$"),
+    ) -> RedirectResponse:
+        p = provider.strip().lower()
+        if p not in OAUTH_PROVIDERS:
+            raise HTTPException(status_code=404, detail="unsupported oauth provider")
+        prov_cfg = cfg.oauth.get(p)
+        if prov_cfg is None:
+            raise HTTPException(
+                status_code=503,
+                detail=f"oauth provider {p!r} is not configured on this server",
+            )
+        limiter.check("oauth_start", _client_ip(request), limit=40, window_sec=300.0)
+
+        current = _current_user(request)
+        code_verifier = generate_code_verifier()
+        state = store.create_oauth_state(
+            p,
+            code_verifier,
+            link_user_id=current.user_id if current is not None else None,
+            return_to=return_to,
+        )
+        redirect_uri = f"{_resolve_public_base_url(request, cfg)}/api/auth/oauth/{p}/callback"
+        authorize_url = build_authorize_url(
+            prov_cfg,
+            redirect_uri=redirect_uri,
+            state=state,
+            code_verifier=code_verifier,
+        )
+        resp = RedirectResponse(url=authorize_url, status_code=302)
+        _set_oauth_state_cookie(resp, state, request, cfg.root_path)
+        return resp
+
+    @app.get("/api/auth/oauth/{provider}/callback")
+    async def oauth_callback(
+        provider: str,
+        request: Request,
+        code: str | None = Query(default=None),
+        state: str | None = Query(default=None),
+        error: str | None = Query(default=None),
+    ) -> RedirectResponse:
+        p = provider.strip().lower()
+        dest_return = ""
+
+        def _err_redirect(err_code: str, ret: str = "") -> RedirectResponse:
+            r = RedirectResponse(
+                url=_app_home_url(
+                    cfg.root_path,
+                    {"auth_error": err_code, "auth_provider": p},
+                    return_to=ret or dest_return,
+                ),
+                status_code=302,
+            )
+            _clear_oauth_state_cookie(r, request, cfg.root_path)
+            return r
+
+        if p not in OAUTH_PROVIDERS:
+            return _err_redirect("unsupported_provider")
+        prov_cfg = cfg.oauth.get(p)
+        if prov_cfg is None:
+            return _err_redirect("provider_unconfigured")
+        limiter.check("oauth_callback", _client_ip(request), limit=40, window_sec=300.0)
+
+        cookie_state = request.cookies.get(_OAUTH_STATE_COOKIE_NAME, "")
+        if error:
+            if state and cookie_state and hmac.compare_digest(cookie_state, state):
+                consumed = store.consume_oauth_state(state, p)
+                if consumed is not None:
+                    dest_return = consumed.get("return_to", "")
+            return _err_redirect("cancelled" if error == "access_denied" else "provider_error")
+        if not code or not state:
+            return _err_redirect("invalid_state")
+
+        if not cookie_state or not hmac.compare_digest(cookie_state, state):
+            return _err_redirect("invalid_state")
+
+        state_rec = store.consume_oauth_state(state, p)
+        if state_rec is None:
+            return _err_redirect("invalid_state")
+        dest_return = state_rec.get("return_to", "")
+
+        link_user_id: str | None = state_rec["link_user_id"]
+        if link_user_id is not None:
+            cur = _current_user(request)
+            if cur is None or cur.user_id != link_user_id:
+                return _err_redirect("session_changed")
+
+        redirect_uri = f"{_resolve_public_base_url(request, cfg)}/api/auth/oauth/{p}/callback"
+        try:
+            profile = await exchange_code_and_fetch_profile(
+                prov_cfg,
+                code=code,
+                code_verifier=state_rec["code_verifier"],
+                redirect_uri=redirect_uri,
+                transport=cfg.oauth_http_transport,
+            )
+        except OAuthError as exc:
+            return _err_redirect(exc.code)
+
+        try:
+            _user, session_token, _created = store.upsert_oauth_user(
+                profile,
+                link_user_id=link_user_id,
+            )
+        except PermissionError as exc:
+            return _err_redirect(str(exc) or "identity_in_use")
+        except LookupError:
+            return _err_redirect("session_changed")
+
+        query = {"auth_ok": p}
+        if link_user_id is not None:
+            query["auth_linked"] = "1"
+        resp = RedirectResponse(
+            url=_app_home_url(cfg.root_path, query, return_to=dest_return),
+            status_code=302,
+        )
+        _clear_oauth_state_cookie(resp, request, cfg.root_path)
+        _set_session_cookie(resp, session_token, request, cfg.root_path)
+        return resp
+
+    @app.get("/api/leaderboard")
+    async def get_leaderboard(
+        mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
+        limit: int = Query(default=100, ge=1, le=500),
+        include_unranked: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        arena_mode = normalize_mode(mode, default=cfg.mode)
+        rows = []
+        official_rank = 0
+        for prof in store.list_leaderboard(
+            mode=arena_mode,
+            limit=limit,
+            include_unranked=include_unranked,
+        ):
+            d = prof.to_dict()
+            if prof.games_played > 0:
+                official_rank += 1
+                d["ranked"] = True
+                d["rank"] = official_rank
+            else:
+                d["ranked"] = False
+                d["rank"] = None
+            conn = coordinator.connections.get(prof.bot_id)
+            in_this_arena = conn is not None and not conn.closed and conn.mode == arena_mode
+            d["online"] = bool(prof.is_anchor or in_this_arena)
+            d["inQueue"] = coordinator.is_queued(prof.bot_id, arena_mode)
+            d["activeMatchId"] = (
+                conn.active_match_id if (in_this_arena and conn is not None) else None
+            )
+            rows.append(d)
+        return {
+            "mode": arena_mode,
+            "rulePreset": cfg.rule_for_mode(arena_mode),
+            "ratingSystem": RATING_SYSTEM_NAME,
+            "ptUnit": "pt",
+            "ptScale": 1000,
+            "bots": rows,
+        }
+
+    @app.post("/api/bots/register")
+    async def register_bot(
+        body: RegisterBotRequest,
+        request: Request,
+        x_admin_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        client_ip = _client_ip(request)
+        is_admin = (
+            cfg.admin_token is not None
+            and x_admin_token is not None
+            and hmac.compare_digest(x_admin_token, cfg.admin_token)
+        )
+        if cfg.admin_token is not None and not is_admin:
+            limiter.check("admin_token_fail", client_ip, limit=15, window_sec=300.0)
+            raise HTTPException(status_code=403, detail="invalid or missing X-Admin-Token")
+        user = _current_user(request)
+        if cfg.require_account and not is_admin and user is None:
+            raise HTTPException(
+                status_code=401,
+                detail="please register and sign in to an account before creating a bot API key",
+            )
+        if not is_admin:
+            limiter.check("bot_register", client_ip, limit=30, window_sec=600.0)
+        try:
+            prof, api_key = store.register_bot(
+                body.name,
+                protocol_hint=body.protocolHint,
+                mode_hint=body.modeHint,
+                owner_user_id=user.user_id if user is not None else None,
+                max_bots_per_user=cfg.max_bots_per_user if user is not None else None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {
+            "bot": prof.to_dict(),
+            "apiKey": api_key,
+            "endpoints": _endpoints_payload(body.modeHint),
+        }
+
+    @app.post("/api/bots/{bot_id}/rotate-key")
+    async def rotate_bot_key(bot_id: str, request: Request) -> dict[str, Any]:
+        user = _current_user(request)
+        if user is None:
+            raise HTTPException(status_code=401, detail="account sign-in required")
+        limiter.check("bot_rotate", _client_ip(request), limit=30, window_sec=600.0)
+        try:
+            prof, api_key = store.rotate_bot_api_key(bot_id, owner_user_id=user.user_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        await coordinator.revoke_bot_connection(bot_id, reason="api key rotated")
+        return {
+            "bot": prof.to_dict(),
+            "apiKey": api_key,
+            "endpoints": _endpoints_payload(prof.mode_hint),
+        }
+
+    @app.get("/api/rooms")
+    async def list_active_rooms(
+        mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
+    ) -> dict[str, Any]:
+        rooms = [
+            r.spectator_summary()
+            for r in coordinator.active_rooms.values()
+            if mode is None or r.mode == mode
+        ]
+        return {"mode": mode, "rooms": rooms}
+
+    @app.get("/api/matches")
+    async def list_matches(
+        mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
+        limit: int = Query(default=30, ge=1, le=200),
+    ) -> dict[str, Any]:
+        return {
+            "mode": mode,
+            "ratingSystem": RATING_SYSTEM_NAME,
+            "ptUnit": "pt",
+            "ptScale": 1000,
+            "matches": store.list_recent_matches(limit=limit, mode=mode),
+        }
+
+    @app.get("/api/matches/{match_id}/bkr")
+    async def download_match_bkr(match_id: str) -> Response:
+        raw = store.get_match_bkr_bytes(match_id)
+        if not raw:
+            raise HTTPException(status_code=404, detail="replay not found")
+        return Response(
+            content=raw,
+            media_type="application/octet-stream",
+            headers={"Content-Disposition": f'attachment; filename="{match_id}.bkr"'},
+        )
+
+    @app.get("/api/matches/{match_id}/mjai", response_class=PlainTextResponse)
+    async def download_match_mjai(match_id: str, request: Request) -> PlainTextResponse:
+        limiter.check("match_mjai", _client_ip(request), limit=60, window_sec=60.0)
+        raw = store.get_match_bkr_bytes(match_id)
+        if not raw:
+            raise HTTPException(status_code=404, detail="replay not found")
+        try:
+            jsonl = await asyncio.to_thread(lambda: BkrReplay(raw).to_mjai_jsonl())
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=f"corrupt replay payload: {exc}") from exc
+        return PlainTextResponse(content=jsonl, media_type="application/x-ndjson")
+
+    async def _handle_bot_ws(
+        ws: WebSocket,
+        wire_mode: str,
+        token: str | None,
+        auto_queue: bool,
+        mode: str | None,
+    ) -> None:
+        key = _extract_ws_token(ws, token)
+        prof = store.authenticate_bot(key, mode=mode)
+        if prof is None:
+            await ws.close(code=4401, reason="invalid api key")
+            return
+
+        if mode is not None:
+            arena_mode = normalize_mode(mode, default=cfg.mode)
+        elif prof.mode_hint in VALID_ARENA_MODES:
+            arena_mode = prof.mode_hint
+        else:
+            arena_mode = cfg.mode
+        prof = store.get_bot(prof.bot_id, mode=arena_mode) or prof
+
+        await ws.accept()
+        conn = RemoteBotConnection(
+            profile=prof,
+            wire_mode=wire_mode,
+            ws=ws,
+            mode=arena_mode,
+            auto_queue=auto_queue,
+        )
+        await coordinator.attach_connection(conn)
+        if wire_mode == "json":
+            try:
+                await conn.send_json(
+                    {
+                        "type": "welcome",
+                        "mode": conn.mode,
+                        "rulePreset": cfg.rule_for_mode(conn.mode),
+                        "bot": prof.to_dict(),
+                        "queued": coordinator.is_queued(prof.bot_id, conn.mode),
+                        "reconnectedMatchId": conn.active_match_id,
+                    },
+                    timeout=cfg.send_timeout_sec,
+                )
+            except Exception:
+                coordinator.detach_connection(conn)
+                return
+
+        try:
+            while not conn.closed and coordinator.connections.get(prof.bot_id) is conn:
+                msg = await ws.receive()
+                if conn.closed or coordinator.connections.get(prof.bot_id) is not conn:
+                    break
+                msg_type = msg.get("type")
+                if msg_type == "websocket.disconnect":
+                    break
+                if msg.get("bytes") is not None:
+                    raw_b: bytes = msg["bytes"]
+                    conn.deliver_reply(raw_b)
+                elif msg.get("text") is not None:
+                    txt: str = msg["text"]
+                    # Check lightweight control commands first (`ping` / `enqueue` / `leave_queue`)
+                    if txt.startswith("{"):
+                        try:
+                            parsed = json.loads(txt)
+                        except Exception:
+                            parsed = None
+                        if isinstance(parsed, dict):
+                            m_kind = parsed.get("type")
+                            if m_kind == "ping":
+                                await conn.send_json({"type": "pong"}, timeout=cfg.send_timeout_sec)
+                                continue
+                            if m_kind == "enqueue":
+                                conn.auto_queue = True
+                                req_mode = parsed.get("mode")
+                                ok = coordinator.enqueue_bot(
+                                    prof.bot_id,
+                                    mode=req_mode if req_mode in VALID_ARENA_MODES else conn.mode,
+                                )
+                                await conn.send_json(
+                                    {"type": "enqueued", "queued": ok, "mode": conn.mode},
+                                    timeout=cfg.send_timeout_sec,
+                                )
+                                continue
+                            if m_kind == "stop_auto_queue":
+                                conn.auto_queue = False
+                                await conn.send_json(
+                                    {"type": "auto_queue_stopped"},
+                                    timeout=cfg.send_timeout_sec,
+                                )
+                                continue
+                            if m_kind == "leave_queue":
+                                conn.auto_queue = False
+                                coordinator.leave_queue(prof.bot_id)
+                                await conn.send_json(
+                                    {"type": "left_queue"},
+                                    timeout=cfg.send_timeout_sec,
+                                )
+                                continue
+                    conn.deliver_reply(txt)
+        except (WebSocketDisconnect, asyncio.TimeoutError, RuntimeError):
+            pass
+        finally:
+            coordinator.detach_connection(conn)
+
+    @app.websocket("/ws/bap1")
+    async def ws_bap1_endpoint(
+        ws: WebSocket,
+        token: str | None = Query(default=None),
+        auto_queue: bool = Query(default=True),
+        mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
+    ) -> None:
+        await _handle_bot_ws(ws, "bap1", token, auto_queue, mode)
+
+    @app.websocket("/ws/mjai")
+    async def ws_mjai_endpoint(
+        ws: WebSocket,
+        token: str | None = Query(default=None),
+        auto_queue: bool = Query(default=True),
+        mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
+    ) -> None:
+        await _handle_bot_ws(ws, "mjai", token, auto_queue, mode)
+
+    @app.websocket("/ws/play")
+    async def ws_play_endpoint(
+        ws: WebSocket,
+        wire: str = Query(default="json", pattern="^(bap1|json|mjai)$"),
+        token: str | None = Query(default=None),
+        auto_queue: bool = Query(default=True),
+        mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
+    ) -> None:
+        await _handle_bot_ws(ws, wire, token, auto_queue, mode)
+
+    @app.websocket("/ws/spectate")
+    async def ws_spectate_global(
+        ws: WebSocket,
+        mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
+    ) -> None:
+        if len(coordinator.spectators_global) >= cfg.max_spectators_global:
+            await ws.close(code=1013, reason="spectator capacity reached")
+            return
+        await ws.accept()
+        coordinator.spectators_global[ws] = mode
+        try:
+            rooms = [
+                r.spectator_summary()
+                for r in coordinator.active_rooms.values()
+                if mode is None or r.mode == mode
+            ]
+            await asyncio.wait_for(
+                ws.send_text(
+                    json.dumps(
+                        {
+                            "type": "initial_rooms",
+                            "mode": mode,
+                            "rooms": rooms,
+                        },
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    )
+                ),
+                timeout=cfg.send_timeout_sec,
+            )
+            while True:
+                msg = await ws.receive()
+                if msg.get("type") == "websocket.disconnect":
+                    break
+        except (WebSocketDisconnect, asyncio.TimeoutError, RuntimeError):
+            pass
+        finally:
+            coordinator.spectators_global.pop(ws, None)
+
+    @app.websocket("/ws/spectate/{match_id}")
+    async def ws_spectate_room(ws: WebSocket, match_id: str) -> None:
+        room = coordinator.active_rooms.get(match_id)
+        if room is None:
+            await ws.close(code=4404, reason="room not found")
+            return
+        existing_subs = coordinator.spectators_room.get(match_id)
+        if existing_subs is not None and len(existing_subs) >= cfg.max_spectators_per_room:
+            await ws.close(code=1013, reason="room spectator capacity reached")
+            return
+        await ws.accept()
+        subs = coordinator.spectators_room.setdefault(match_id, set())
+        subs.add(ws)
+        try:
+            cur_room = coordinator.active_rooms.get(match_id)
+            if cur_room is not None:
+                await asyncio.wait_for(
+                    ws.send_text(
+                        json.dumps(
+                            {"type": "room_snapshot", "room": cur_room.spectator_summary()},
+                            separators=(",", ":"),
+                            ensure_ascii=False,
+                        )
+                    ),
+                    timeout=cfg.send_timeout_sec,
+                )
+            while True:
+                msg = await ws.receive()
+                if msg.get("type") == "websocket.disconnect":
+                    break
+        except (WebSocketDisconnect, asyncio.TimeoutError, RuntimeError):
+            pass
+        finally:
+            subs.discard(ws)
+            if not subs and coordinator.spectators_room.get(match_id) is subs:
+                coordinator.spectators_room.pop(match_id, None)
+
+    return app

@@ -1,0 +1,29 @@
+[package]
+name = "arena-py"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "_native"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+arena-cache.workspace = true
+arena-engine.workspace = true
+arena-env.workspace = true
+arena-json.workspace = true
+arena-lut.workspace = true
+arena-obs.workspace = true
+arena-p2p.workspace = true
+arena-replay.workspace = true
+arena-rules.workspace = true
+pyo3.workspace = true
+rand.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true

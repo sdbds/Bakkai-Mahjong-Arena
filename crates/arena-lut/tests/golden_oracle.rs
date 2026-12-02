@@ -1,0 +1,324 @@
+//! Self-contained regression suite for `arena-lut`:
+//! - Randomized 4P and 3P shanten/wait consistency (wait iff adding tile yields shanten == -1)
+//! - Guaranteed-winning 4P & 3P hand scoring invariants (melds, riichi, dora, nukidora)
+//! - Post-riichi okuri-kan prohibition & legal isolated-triplet ankan
+//! - Batch tactical lookahead & deep self-feature sanity checks
+
+use arena_lut::evaluator::{HandEvaluator, HandEvaluator3P};
+use arena_lut::lut::{
+    calc_shanten_from_counts, calc_shanten_from_counts_3p, encode34, luts,
+};
+use arena_lut::rule::GameRule;
+use arena_lut::tactical::{
+    CallLookaheadInput, DeepSelfInput, batch_shanten_3p, batch_shanten_4p, batch_ukeire_4p,
+    compute_call_lookahead, compute_deep_self_features,
+};
+use arena_lut::types::{Conditions, Meld, MeldType, SANMA_VALID_TILE_TYPES, Wind};
+use rand::prelude::*;
+use rand::rngs::StdRng;
+
+#[test]
+fn regression_4p_shanten_waits_and_scoring() {
+    let mut rng = StdRng::seed_from_u64(0x2026_1201_0004);
+    let mut deck: Vec<u8> = (0..136u8).collect();
+    let lut = luts();
+    let mut batch_flat = Vec::with_capacity(256 * 34);
+    let mut expected_sh = Vec::with_capacity(256);
+
+    for iter in 0..20_000usize {
+        deck.shuffle(&mut rng);
+        let n_melds = match iter % 10 {
+            0..=5 => 0usize,
+            6..=7 => 1,
+            8 => 2,
+            _ => 3,
+        };
+        let concealed_len = if iter % 2 == 0 {
+            13 - n_melds * 3
+        } else {
+            14 - n_melds * 3
+        };
+        let hand_136 = deck[..concealed_len].to_vec();
+        let mut counts = [0u8; 34];
+        for &t in &hand_136 {
+            counts[(t / 4) as usize] += 1;
+        }
+        let div3 = (concealed_len / 3) as u8;
+        let sh = calc_shanten_from_counts(&counts, div3);
+        assert!((-1..=8).contains(&sh), "out-of-range 4P shanten {sh}");
+        if batch_flat.len() < 256 * 34 {
+            batch_flat.extend_from_slice(&counts);
+            expected_sh.push(sh);
+        }
+
+        // Wait invariant on 13-tile tenpai hands
+        if concealed_len == 13 && sh == 0 {
+            let he = HandEvaluator::new(hand_136.clone(), vec![]);
+            assert!(he.is_tenpai());
+            let waits = he.get_waits_u8();
+            assert!(!waits.is_empty());
+            let codes = encode34(&counts);
+            let mask = lut.wait_mask_34(&counts, &codes, 0, &counts);
+            for t34 in 0..34u8 {
+                let is_wait = waits.contains(&t34);
+                assert_eq!(is_wait, ((mask >> t34) & 1) != 0);
+                if counts[t34 as usize] < 4 {
+                    let mut c2 = counts;
+                    c2[t34 as usize] += 1;
+                    let sh2 = calc_shanten_from_counts(&c2, 4);
+                    assert_eq!(is_wait, sh2 == -1);
+                }
+            }
+        }
+    }
+
+    assert_eq!(batch_shanten_4p(&batch_flat, None), expected_sh);
+
+    // Guaranteed-winning 4P hands
+    let mut won = 0usize;
+    for iter in 0..5_000usize {
+        let mut used = [0u8; 34];
+        let mut melds = Vec::new();
+        let mut concealed = Vec::new();
+        let n_melds = iter % 5;
+        let take = |used: &mut [u8; 34], t34: usize| -> Option<u8> {
+            if used[t34] >= 4 {
+                return None;
+            }
+            let tid = (t34 as u8) * 4 + used[t34];
+            used[t34] += 1;
+            Some(tid)
+        };
+        let mut ok = true;
+        for _ in 0..n_melds {
+            let t34 = (rng.random::<u32>() as usize) % 34;
+            if used[t34] + 3 <= 4 {
+                let ts = vec![
+                    take(&mut used, t34).unwrap(),
+                    take(&mut used, t34).unwrap(),
+                    take(&mut used, t34).unwrap(),
+                ];
+                melds.push(Meld::new(MeldType::Pon, ts, true, -1, None));
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        for _ in 0..(4 - n_melds) {
+            let s = ((rng.random::<u32>() as usize) % 3) * 9;
+            let r = (rng.random::<u32>() as usize) % 7;
+            if used[s + r] < 4 && used[s + r + 1] < 4 && used[s + r + 2] < 4 {
+                concealed.push(take(&mut used, s + r).unwrap());
+                concealed.push(take(&mut used, s + r + 1).unwrap());
+                concealed.push(take(&mut used, s + r + 2).unwrap());
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let head = (rng.random::<u32>() as usize) % 34;
+        if used[head] + 2 > 4 {
+            continue;
+        }
+        concealed.push(take(&mut used, head).unwrap());
+        concealed.push(take(&mut used, head).unwrap());
+        let win_tid = concealed.pop().unwrap();
+        let he = HandEvaluator::new(concealed, melds);
+        assert!(he.is_tenpai());
+        let cond = Conditions {
+            tsumo: true,
+            riichi: n_melds == 0,
+            player_wind: Wind::East,
+            round_wind: Wind::East,
+            ..Default::default()
+        };
+        let res = he.calc(win_tid, vec![], vec![], Some(cond));
+        if n_melds == 0 {
+            assert!(res.is_win && res.han >= 1 && res.tsumo_agari_ko > 0);
+        }
+        won += 1;
+    }
+    assert!(won > 3_000);
+}
+
+#[test]
+fn regression_3p_sanma_shanten_and_scoring() {
+    let mut rng = StdRng::seed_from_u64(0x2026_1201_0003);
+    let mut deck: Vec<u8> = SANMA_VALID_TILE_TYPES
+        .iter()
+        .flat_map(|&t34| (0..4u8).map(move |c| t34 * 4 + c))
+        .collect();
+    let mut batch_flat = Vec::with_capacity(128 * 34);
+    let mut expected_sh = Vec::with_capacity(128);
+
+    for _iter in 0..10_000usize {
+        deck.shuffle(&mut rng);
+        let hand_136 = deck[..13].to_vec();
+        let mut counts = [0u8; 34];
+        for &t in &hand_136 {
+            counts[(t / 4) as usize] += 1;
+        }
+        let sh = calc_shanten_from_counts_3p(&counts, 4);
+        assert!((-1..=8).contains(&sh));
+        if batch_flat.len() < 128 * 34 {
+            batch_flat.extend_from_slice(&counts);
+            expected_sh.push(sh);
+        }
+        if sh == 0 {
+            let he = HandEvaluator3P::new(hand_136, vec![]);
+            assert!(he.is_tenpai());
+            let waits = he.get_waits_u8();
+            assert!(!waits.is_empty());
+            for &w in &waits {
+                assert!(SANMA_VALID_TILE_TYPES.contains(&w));
+            }
+        }
+    }
+    assert_eq!(batch_shanten_3p(&batch_flat, None), expected_sh);
+}
+
+#[test]
+fn post_riichi_ankan_forbids_okuri_kan_and_tactical_solvers() {
+    let lut = luts();
+    // Classic okuri-kan: 333444555m 23p 77s + drawn 4th 4m (`t34 = 3`)
+    let mut c_okuri = [0u8; 34];
+    c_okuri[2] = 3;
+    c_okuri[3] = 4;
+    c_okuri[4] = 3;
+    c_okuri[10] = 1;
+    c_okuri[11] = 1;
+    c_okuri[24] = 2;
+    let codes = encode34(&c_okuri);
+    assert!(!lut.can_post_riichi_ankan(&c_okuri, &codes, 3, 0, false));
+
+    // Legal post-riichi Ankan: 1111m 456m 789m 23p 77s
+    let mut c_legal = [0u8; 34];
+    c_legal[0] = 4;
+    c_legal[3] = 1;
+    c_legal[4] = 1;
+    c_legal[5] = 1;
+    c_legal[6] = 1;
+    c_legal[7] = 1;
+    c_legal[8] = 1;
+    c_legal[10] = 1;
+    c_legal[11] = 1;
+    c_legal[24] = 2;
+    let codes_legal = encode34(&c_legal);
+    assert!(lut.can_post_riichi_ankan(&c_legal, &codes_legal, 0, 0, false));
+
+    // Tactical ukeire + deep self features + call lookahead smoke checks
+    let mut c13 = c_legal;
+    c13[0] = 3; // 13 tiles, tenpai waiting on 1p/4p
+    let mut rem = [4u8; 34];
+    for t in 0..34 {
+        rem[t] = 4 - c13[t];
+    }
+    let (shs, uks) = batch_ukeire_4p(&c13, &rem, None);
+    assert_eq!(shs, vec![0]);
+    assert_eq!(uks, vec![8]); // 4x 1p + 4x 4p
+
+    let mut legal_disc = [false; 34];
+    for t in 0..34 {
+        if c_legal[t] > 0 {
+            legal_disc[t] = true;
+        }
+    }
+    let (tile_f, glob_f) = compute_deep_self_features(&DeepSelfInput {
+        counts34: c_legal,
+        aka_hand: [false; 3],
+        own_melds: vec![],
+        unseen34: rem,
+        dora_inds37: vec![0],
+        dora_mult: [0u8; 34],
+        legal_disc34: legal_disc,
+        own_river_mask34: 0,
+        seat: 0,
+        oya: 0,
+        bakaze_idx: 0,
+        kyoku: 0,
+        scores: [25_000; 4],
+        cur_sh: 0,
+        own_mid_tedashi: 0,
+        own_early_honors: 0,
+    });
+    assert_eq!(tile_f.len(), 12);
+    assert_eq!(glob_f.len(), 28);
+
+    let mut mask46 = [false; 46];
+    mask46[41] = true; // pon
+    let call_feats = compute_call_lookahead(&CallLookaheadInput {
+        counts34: c13,
+        aka_hand: [false; 3],
+        own_melds: vec![],
+        unseen34: rem,
+        dora_inds37: vec![0],
+        dora_mult: [0u8; 34],
+        mask46,
+        is_call_response: true,
+        offered_t34: Some(24),
+        offered_is_red: false,
+        seat: 0,
+        oya: 0,
+        bakaze_idx: 0,
+        cur_sh: 0,
+        kan_mask: None,
+        is_riichi: false,
+    });
+    assert_eq!(call_feats.len(), 5);
+
+    let ml = GameRule::default_mleague();
+    assert!(ml.kiriage_mangan);
+    assert!(!ml.kazoe_yakuman);
+}
+
+#[test]
+fn p0_yakuman_precedence_double_yakuman_and_invalid_inputs_never_panic() {
+    // 1. Yakuman precedence + double-yakuman rule flag (Suuankou Tanki: 111m 222m 333m 444p 5s, win on 5s)
+    let hand_13 = vec![0u8, 1, 2, 4, 5, 6, 8, 9, 10, 48, 49, 50, 88];
+    let win_tile = 89u8; // 5s
+    let cond = Conditions {
+        tsumo: true,
+        player_wind: Wind::East,
+        round_wind: Wind::East,
+        ..Default::default()
+    };
+
+    let he_double = HandEvaluator::with_rule(hand_13.clone(), vec![], GameRule::default_mjsoul());
+    let res_double = he_double.calc(win_tile, vec![], vec![], Some(cond.clone()));
+    assert!(res_double.is_win && res_double.yakuman);
+    assert_eq!(res_double.han, 26, "Majsoul double-yakuman Suuankou Tanki must score 26 han");
+    assert_eq!(
+        res_double.yaku.len(),
+        1,
+        "yakuman hand must not include normal yaku alongside yakuman: {:?}",
+        res_double.yaku
+    );
+
+    let he_single = HandEvaluator::with_rule(hand_13, vec![], GameRule::default_tenhou());
+    let res_single = he_single.calc(win_tile, vec![], vec![], Some(cond));
+    assert!(res_single.is_win && res_single.yakuman);
+    assert_eq!(res_single.han, 13, "Tenhou single-yakuman Suuankou Tanki must score 13 han");
+    assert_eq!(res_single.yaku.len(), 1);
+
+    // 2. Invalid / out-of-range inputs must NEVER panic
+    let bad_eval = HandEvaluator::new(vec![0, 0, 0, 0, 0, 200], vec![]);
+    let bad_res = bad_eval.calc(250, vec![255], vec![255], None);
+    assert!(!bad_res.is_win);
+    assert!(bad_eval.get_waits_u8().is_empty());
+
+    let _ = arena_lut::lut::calculate_shanten(&[0, 0, 0, 0, 0, 999]);
+    let _ = arena_lut::lut::calculate_shanten_3p(&[0, 0, 0, 0, 0, 999]);
+    assert!(
+        arena_lut::lut::check_riichi_candidates(&[0, 0, 0, 0, 0, 4, 8, 12, 16, 20, 24, 28, 32, 36])
+            .is_empty()
+    );
+    assert!(arena_lut::parser::parse_tile("8z").is_err());
+    assert!(arena_lut::parser::parse_tile("9z").is_err());
+    assert_eq!(arena_lut::bitpack::MeldPack32(0xFFFF_FFFF).unpack_tids().1, 0);
+}

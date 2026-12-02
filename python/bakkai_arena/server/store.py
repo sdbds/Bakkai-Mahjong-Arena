@@ -1,0 +1,1228 @@
+"""SQLite WAL Persistence, `.bkr` Replay Archive, and Dual-Arena OpenSkill (Plackett-Luce) Rating Store."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import hmac
+import json
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from typing import Any
+
+from .oauth import OAUTH_STATE_TTL_MS, OAuthProfile
+from .openskill import (
+    ANCHOR_PINNED_MU,
+    ANCHOR_PINNED_SIGMA,
+    MU_DEFAULT,
+    SIGMA_DEFAULT,
+    OpenSkillRating,
+    ordinal as openskill_ordinal,
+    rate_ffa,
+)
+
+
+PT_SCALE = 1000.0  # 1,000 raw Mahjong score points == 1.0 leaderboard pt
+SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000  # 30 days
+VALID_ARENA_MODES: tuple[str, str] = ("yonma", "sanma")
+RATING_SYSTEM_NAME = "openskill-plackett-luce"
+_USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{2,31}$")
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def normalize_mode(mode: str | None, default: str = "yonma") -> str:
+    m = (mode or default).strip().lower()
+    if m not in VALID_ARENA_MODES:
+        raise ValueError(f"unsupported arena mode {mode!r}; expected 'yonma' or 'sanma'")
+    return m
+
+
+def hash_api_key(api_key: str) -> str:
+    return hashlib.sha256(f"bakkai.arena.key.v1:{api_key}".encode("utf-8")).hexdigest()
+
+
+def hash_session_token(session_token: str) -> str:
+    return hashlib.sha256(f"bakkai.arena.session.v1:{session_token}".encode("utf-8")).hexdigest()
+
+
+def hash_oauth_state(state: str) -> str:
+    return hashlib.sha256(f"bakkai.arena.oauth_state.v1:{state}".encode("utf-8")).hexdigest()
+
+
+def _sanitize_oauth_username(raw: str, provider: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", (raw or "").strip())
+    cleaned = re.sub(r"^[^A-Za-z0-9]+", "", cleaned)
+    cleaned = cleaned[:26]
+    if len(cleaned) >= 3 and _USERNAME_RE.match(cleaned):
+        return cleaned
+    return f"{provider}_{secrets.token_hex(4)}"
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+    return f"scrypt${salt.hex()}${dk.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    parts = stored_hash.split("$")
+    if len(parts) != 3 or parts[0] != "scrypt":
+        return False
+    try:
+        salt = bytes.fromhex(parts[1])
+        expected = bytes.fromhex(parts[2])
+    except ValueError:
+        return False
+    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=len(expected))
+    return hmac.compare_digest(dk, expected)
+
+
+@dataclass(frozen=True)
+class UserAccount:
+    user_id: str
+    username: str
+    created_at_ms: int
+    last_login_ms: int
+    has_password: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "userId": self.user_id,
+            "username": self.username,
+            "createdAtMs": self.created_at_ms,
+            "lastLoginMs": self.last_login_ms,
+            "hasPassword": self.has_password,
+        }
+
+
+@dataclass(frozen=True)
+class BotProfile:
+    bot_id: str
+    name: str
+    is_anchor: bool
+    pinned_rating: bool
+    protocol_hint: str
+    mode: str
+    mode_hint: str
+    mu: float
+    sigma: float
+    games_played: int
+    total_pt: float
+    mean_pt: float
+    ci95_pt: float
+    avg_rank: float
+    rank_counts: tuple[int, int, int, int]
+    timeouts: int
+    created_at_ms: int
+    last_seen_ms: int
+    owner_user_id: str | None = None
+
+    @property
+    def ordinal(self) -> float:
+        return openskill_ordinal(self.mu, self.sigma)
+
+    @property
+    def rating(self) -> float:
+        """Conservative OpenSkill skill rating ``mu - 3 * sigma``."""
+        return self.ordinal
+
+    @property
+    def rating_rd(self) -> float:
+        """OpenSkill skill uncertainty ``sigma``."""
+        return self.sigma
+
+    def to_dict(self) -> dict[str, Any]:
+        g = max(1, self.games_played)
+        ord_val = self.ordinal
+        return {
+            "botId": self.bot_id,
+            "name": self.name,
+            "isAnchor": self.is_anchor,
+            "pinnedRating": self.pinned_rating,
+            "protocolHint": self.protocol_hint,
+            "mode": self.mode,
+            "modeHint": self.mode_hint,
+            "ownerUserId": self.owner_user_id,
+            "ratingSystem": RATING_SYSTEM_NAME,
+            "mu": round(self.mu, 2),
+            "sigma": round(self.sigma, 2),
+            "ordinal": round(ord_val, 2),
+            "rating": round(ord_val, 2),
+            "ratingRd": round(self.sigma, 2),
+            "games": self.games_played,
+            "ranked": self.games_played > 0,
+            "ptUnit": "pt",
+            "ptScale": int(PT_SCALE),
+            "totalPt": round(self.total_pt / PT_SCALE, 1),
+            "meanPt": round(self.mean_pt / PT_SCALE, 2),
+            "ci95Pt": round(self.ci95_pt / PT_SCALE, 2),
+            "totalRawPoints": round(self.total_pt, 1),
+            "meanRawPoints": round(self.mean_pt, 2),
+            "ci95RawPoints": round(self.ci95_pt, 2),
+            "avgRank": round(self.avg_rank, 3) if self.games_played > 0 else 0.0,
+            "rankCounts": list(self.rank_counts),
+            "top1Rate": round(self.rank_counts[0] / g, 4) if self.games_played > 0 else 0.0,
+            "fourthRate": round(self.rank_counts[3] / g, 4) if self.games_played > 0 else 0.0,
+            "lastPlaceRate": round(
+                (self.rank_counts[2] if self.mode == "sanma" else self.rank_counts[3]) / g, 4
+            )
+            if self.games_played > 0
+            else 0.0,
+            "timeouts": self.timeouts,
+            "lastSeenMs": self.last_seen_ms,
+        }
+
+
+BUILTIN_ANCHORS: tuple[tuple[str, str, float, float, bool], ...] = (
+    # (bot_id, display_name, initial_mu, initial_sigma, pinned_rating)
+    ("anchor-fast-shanten", "Anchor-FastShanten", ANCHOR_PINNED_MU, ANCHOR_PINNED_SIGMA, True),
+    ("anchor-shanten-dama", "Anchor-ShantenDama", 23.0, 4.0, False),
+    ("anchor-tsumogiri", "Anchor-Tsumogiri", 18.0, 4.0, False),
+)
+
+
+class ArenaStore:
+    """Thread-safe SQLite WAL database + `.bkr` binary replay directory manager
+    with independent Yonma (4P) and Sanma (3P) OpenSkill Plackett-Luce ratings.
+    """
+
+    def __init__(self, data_dir: str | Path) -> None:
+        self.data_dir = Path(data_dir)
+        self.replays_dir = self.data_dir / "replays"
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.replays_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.data_dir / "arena.db"
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+        self._ensure_builtin_anchors()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _init_schema(self) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute("PRAGMA busy_timeout=5000;")
+            self._conn.executescript(
+                f"""
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id TEXT PRIMARY KEY,
+                    username TEXT NOT NULL,
+                    username_lower TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    last_login_ms INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS user_sessions (
+                    session_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS user_identities (
+                    provider TEXT NOT NULL,
+                    provider_user_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    provider_username TEXT NOT NULL DEFAULT '',
+                    display_name TEXT NOT NULL DEFAULT '',
+                    email TEXT NOT NULL DEFAULT '',
+                    avatar_url TEXT NOT NULL DEFAULT '',
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (provider, provider_user_id),
+                    UNIQUE (user_id, provider),
+                    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS oauth_states (
+                    state_hash TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    code_verifier TEXT NOT NULL,
+                    link_user_id TEXT,
+                    return_to TEXT NOT NULL DEFAULT '',
+                    created_at_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS bots (
+                    bot_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    api_key_hash TEXT UNIQUE,
+                    owner_user_id TEXT,
+                    is_anchor INTEGER NOT NULL DEFAULT 0,
+                    pinned_rating INTEGER NOT NULL DEFAULT 0,
+                    protocol_hint TEXT NOT NULL DEFAULT 'bap1',
+                    mode_hint TEXT NOT NULL DEFAULT 'yonma',
+                    created_at_ms INTEGER NOT NULL,
+                    last_seen_ms INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS bot_ratings (
+                    bot_id TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    mu REAL NOT NULL DEFAULT {MU_DEFAULT},
+                    sigma REAL NOT NULL DEFAULT {SIGMA_DEFAULT},
+                    games_played INTEGER NOT NULL DEFAULT 0,
+                    total_pt REAL NOT NULL DEFAULT 0.0,
+                    sum_sq_pt REAL NOT NULL DEFAULT 0.0,
+                    rank1 INTEGER NOT NULL DEFAULT 0,
+                    rank2 INTEGER NOT NULL DEFAULT 0,
+                    rank3 INTEGER NOT NULL DEFAULT 0,
+                    rank4 INTEGER NOT NULL DEFAULT 0,
+                    timeouts INTEGER NOT NULL DEFAULT 0,
+                    last_seen_ms INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (bot_id, mode),
+                    FOREIGN KEY (bot_id) REFERENCES bots(bot_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS matches (
+                    match_id TEXT PRIMARY KEY,
+                    mode TEXT NOT NULL,
+                    round_mode TEXT NOT NULL,
+                    rule_preset TEXT NOT NULL,
+                    seed_hex TEXT NOT NULL,
+                    started_at_ms INTEGER NOT NULL,
+                    ended_at_ms INTEGER NOT NULL,
+                    total_steps INTEGER NOT NULL,
+                    bkr_relpath TEXT NOT NULL,
+                    bkr_size_bytes INTEGER NOT NULL,
+                    bkr_sha256 TEXT NOT NULL DEFAULT '',
+                    seats_json TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_matches_ended ON matches(ended_at_ms DESC);
+                CREATE INDEX IF NOT EXISTS idx_matches_mode_ended ON matches(mode, ended_at_ms DESC);
+                CREATE INDEX IF NOT EXISTS idx_bot_ratings_mode ON bot_ratings(mode);
+                CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id);
+                CREATE INDEX IF NOT EXISTS idx_user_sessions_exp ON user_sessions(expires_at_ms);
+                CREATE INDEX IF NOT EXISTS idx_user_identities_user ON user_identities(user_id);
+                CREATE INDEX IF NOT EXISTS idx_oauth_states_exp ON oauth_states(expires_at_ms);
+                """
+            )
+            match_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(matches)").fetchall()
+            }
+            if "bkr_sha256" not in match_cols:
+                self._conn.execute("ALTER TABLE matches ADD COLUMN bkr_sha256 TEXT NOT NULL DEFAULT ''")
+
+            bot_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(bots)").fetchall()
+            }
+            if "owner_user_id" not in bot_cols:
+                self._conn.execute("ALTER TABLE bots ADD COLUMN owner_user_id TEXT")
+            if "mode_hint" not in bot_cols:
+                self._conn.execute("ALTER TABLE bots ADD COLUMN mode_hint TEXT NOT NULL DEFAULT 'yonma'")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_bots_owner ON bots(owner_user_id)")
+
+            oauth_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(oauth_states)").fetchall()
+            }
+            if "return_to" not in oauth_cols:
+                self._conn.execute("ALTER TABLE oauth_states ADD COLUMN return_to TEXT NOT NULL DEFAULT ''")
+
+    def _ensure_builtin_anchors(self) -> None:
+        now = _now_ms()
+        with self._lock, self._conn:
+            for bid, name, mu, sigma, pinned in BUILTIN_ANCHORS:
+                self._conn.execute(
+                    """
+                    INSERT INTO bots (
+                        bot_id, name, api_key_hash, is_anchor, pinned_rating,
+                        protocol_hint, mode_hint, created_at_ms, last_seen_ms
+                    ) VALUES (?, ?, NULL, 1, ?, 'builtin', 'both', ?, ?)
+                    ON CONFLICT(bot_id) DO NOTHING
+                    """,
+                    (bid, name, int(pinned), now, now),
+                )
+                for arena_mode in VALID_ARENA_MODES:
+                    self._conn.execute(
+                        """
+                        INSERT INTO bot_ratings (
+                            bot_id, mode, mu, sigma, last_seen_ms
+                        ) VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(bot_id, mode) DO NOTHING
+                        """,
+                        (bid, arena_mode, float(mu), float(sigma), now),
+                    )
+
+    @staticmethod
+    def _row_to_user(r: sqlite3.Row) -> UserAccount:
+        return UserAccount(
+            user_id=str(r["user_id"]),
+            username=str(r["username"]),
+            created_at_ms=int(r["created_at_ms"]),
+            last_login_ms=int(r["last_login_ms"]),
+            has_password=str(r["password_hash"]).startswith("scrypt$"),
+        )
+
+    @staticmethod
+    def _row_to_profile(r: sqlite3.Row, *, mode: str = "yonma") -> BotProfile:
+        keys = set(r.keys())
+        g = int(r["games_played"]) if "games_played" in keys and r["games_played"] is not None else 0
+        tot_pt = float(r["total_pt"]) if "total_pt" in keys and r["total_pt"] is not None else 0.0
+        sq_pt = float(r["sum_sq_pt"]) if "sum_sq_pt" in keys and r["sum_sq_pt"] is not None else 0.0
+        mean_pt = tot_pt / g if g > 0 else 0.0
+        if g > 1:
+            var = max(0.0, (sq_pt - g * mean_pt * mean_pt) / (g - 1))
+            ci95 = 1.96 * math.sqrt(var / g)
+        else:
+            ci95 = 0.0
+        rc = (
+            int(r["rank1"]) if "rank1" in keys and r["rank1"] is not None else 0,
+            int(r["rank2"]) if "rank2" in keys and r["rank2"] is not None else 0,
+            int(r["rank3"]) if "rank3" in keys and r["rank3"] is not None else 0,
+            int(r["rank4"]) if "rank4" in keys and r["rank4"] is not None else 0,
+        )
+        avg_rk = (rc[0] * 1 + rc[1] * 2 + rc[2] * 3 + rc[3] * 4) / g if g > 0 else 0.0
+        owner_uid = r["owner_user_id"] if "owner_user_id" in keys else None
+        mu_val = float(r["mu"]) if "mu" in keys and r["mu"] is not None else MU_DEFAULT
+        sigma_val = float(r["sigma"]) if "sigma" in keys and r["sigma"] is not None else SIGMA_DEFAULT
+        mode_val = str(r["mode"]) if "mode" in keys and r["mode"] is not None else mode
+        mode_hint = str(r["mode_hint"]) if "mode_hint" in keys and r["mode_hint"] is not None else "yonma"
+        last_seen = (
+            int(r["rating_last_seen_ms"])
+            if "rating_last_seen_ms" in keys and r["rating_last_seen_ms"]
+            else int(r["last_seen_ms"])
+        )
+        return BotProfile(
+            bot_id=str(r["bot_id"]),
+            name=str(r["name"]),
+            is_anchor=bool(r["is_anchor"]),
+            pinned_rating=bool(r["pinned_rating"]),
+            protocol_hint=str(r["protocol_hint"]),
+            mode=mode_val,
+            mode_hint=mode_hint,
+            mu=mu_val,
+            sigma=sigma_val,
+            games_played=g,
+            total_pt=tot_pt,
+            mean_pt=mean_pt,
+            ci95_pt=ci95,
+            avg_rank=avg_rk,
+            rank_counts=rc,
+            timeouts=int(r["timeouts"]) if "timeouts" in keys and r["timeouts"] is not None else 0,
+            created_at_ms=int(r["created_at_ms"]),
+            last_seen_ms=last_seen,
+            owner_user_id=str(owner_uid) if owner_uid is not None else None,
+        )
+
+    def _ensure_rating_row_locked(self, bot_id: str, mode: str, now: int) -> None:
+        m = normalize_mode(mode)
+        anchor_defaults = {bid: (mu, sigma) for bid, _, mu, sigma, _ in BUILTIN_ANCHORS}
+        mu0, sigma0 = anchor_defaults.get(bot_id, (MU_DEFAULT, SIGMA_DEFAULT))
+        self._conn.execute(
+            """
+            INSERT INTO bot_ratings (bot_id, mode, mu, sigma, last_seen_ms)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(bot_id, mode) DO NOTHING
+            """,
+            (bot_id, m, float(mu0), float(sigma0), now),
+        )
+
+    def _issue_session_locked(self, user_id: str, now: int) -> str:
+        self._conn.execute("DELETE FROM user_sessions WHERE expires_at_ms <= ?", (now,))
+        session_token = f"bks_{secrets.token_urlsafe(32)}"
+        sess_hash = hash_session_token(session_token)
+        self._conn.execute(
+            """
+            INSERT INTO user_sessions (session_hash, user_id, created_at_ms, expires_at_ms)
+            VALUES (?, ?, ?, ?)
+            """,
+            (sess_hash, user_id, now, now + SESSION_TTL_MS),
+        )
+        return session_token
+
+    def register_user(self, username: str, password: str) -> tuple[UserAccount, str]:
+        """Register a new user account and return ``(user, plaintext_session_token)``."""
+        clean_user = username.strip()
+        if not _USERNAME_RE.match(clean_user):
+            raise ValueError(
+                "username must be 3-32 characters starting with a letter/digit (allowed: A-Z, a-z, 0-9, _, ., -)"
+            )
+        if not (8 <= len(password) <= 128):
+            raise ValueError("password must be between 8 and 128 characters")
+        user_id = f"usr-{secrets.token_hex(6)}"
+        pw_hash = hash_password(password)
+        now = _now_ms()
+        with self._lock, self._conn:
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO users (
+                        user_id, username, username_lower, password_hash, created_at_ms, last_login_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (user_id, clean_user, clean_user.lower(), pw_hash, now, now),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(f"username {clean_user!r} is already registered") from exc
+            session_token = self._issue_session_locked(user_id, now)
+            row = self._conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        return self._row_to_user(row), session_token
+
+    def login_user(self, username: str, password: str) -> tuple[UserAccount, str] | None:
+        """Authenticate username + password and return ``(user, plaintext_session_token)`` or ``None``."""
+        clean_user = username.strip().lower()
+        if not clean_user or not password:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM users WHERE username_lower = ?",
+                (clean_user,),
+            ).fetchone()
+        if row is None or not verify_password(password, str(row["password_hash"])):
+            return None
+        now = _now_ms()
+        with self._lock, self._conn:
+            self._conn.execute("UPDATE users SET last_login_ms = ? WHERE user_id = ?", (now, row["user_id"]))
+            session_token = self._issue_session_locked(str(row["user_id"]), now)
+            updated = self._conn.execute("SELECT * FROM users WHERE user_id = ?", (row["user_id"],)).fetchone()
+        return self._row_to_user(updated), session_token
+
+    def authenticate_session(self, session_token: str) -> UserAccount | None:
+        if not session_token:
+            return None
+        sh = hash_session_token(session_token)
+        now = _now_ms()
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT u.* FROM user_sessions s
+                JOIN users u ON u.user_id = s.user_id
+                WHERE s.session_hash = ? AND s.expires_at_ms > ?
+                """,
+                (sh, now),
+            ).fetchone()
+        return None if row is None else self._row_to_user(row)
+
+    def revoke_session(self, session_token: str) -> None:
+        if not session_token:
+            return
+        sh = hash_session_token(session_token)
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM user_sessions WHERE session_hash = ?", (sh,))
+
+    def create_oauth_state(
+        self,
+        provider: str,
+        code_verifier: str,
+        *,
+        link_user_id: str | None = None,
+        return_to: str = "",
+        ttl_ms: int = OAUTH_STATE_TTL_MS,
+    ) -> str:
+        """Create and persist a single-use OAuth CSRF state + PKCE verifier; return plaintext state."""
+        state = secrets.token_urlsafe(32)
+        st_hash = hash_oauth_state(state)
+        now = _now_ms()
+        clean_ret = return_to if return_to in ("bots", "console") else ""
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM oauth_states WHERE expires_at_ms <= ?", (now,))
+            self._conn.execute(
+                """
+                INSERT INTO oauth_states (
+                    state_hash, provider, code_verifier, link_user_id, return_to, created_at_ms, expires_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (st_hash, provider, code_verifier, link_user_id, clean_ret, now, now + int(ttl_ms)),
+            )
+        return state
+
+    def consume_oauth_state(self, state: str, provider: str) -> dict[str, Any] | None:
+        """Atomically consume a single-use OAuth state row if valid and unexpired."""
+        if not state:
+            return None
+        st_hash = hash_oauth_state(state)
+        now = _now_ms()
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM oauth_states WHERE expires_at_ms <= ?", (now,))
+            row = self._conn.execute(
+                """
+                SELECT provider, code_verifier, link_user_id, return_to, expires_at_ms
+                FROM oauth_states
+                WHERE state_hash = ?
+                """,
+                (st_hash,),
+            ).fetchone()
+            if row is None:
+                return None
+            self._conn.execute("DELETE FROM oauth_states WHERE state_hash = ?", (st_hash,))
+            if str(row["provider"]) != provider or int(row["expires_at_ms"]) <= now:
+                return None
+            return {
+                "provider": str(row["provider"]),
+                "code_verifier": str(row["code_verifier"]),
+                "link_user_id": str(row["link_user_id"]) if row["link_user_id"] else None,
+                "return_to": str(row["return_to"] or ""),
+            }
+
+    def list_user_identities(self, user_id: str) -> list[dict[str, Any]]:
+        """List OAuth identities linked to a user account."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT provider, provider_username, display_name, avatar_url, created_at_ms, updated_at_ms
+                FROM user_identities
+                WHERE user_id = ?
+                ORDER BY created_at_ms ASC
+                """,
+                (user_id,),
+            ).fetchall()
+        return [
+            {
+                "provider": str(r["provider"]),
+                "username": str(r["provider_username"]),
+                "displayName": str(r["display_name"]),
+                "avatarUrl": str(r["avatar_url"]),
+                "linkedAtMs": int(r["created_at_ms"]),
+            }
+            for r in rows
+        ]
+
+    def upsert_oauth_user(
+        self,
+        profile: OAuthProfile,
+        *,
+        link_user_id: str | None = None,
+    ) -> tuple[UserAccount, str, bool]:
+        """Sign in, link, or auto-register a user from a verified ``OAuthProfile``.
+
+        Returns ``(user, plaintext_session_token, created_new_user)``.
+        Raises ``PermissionError`` if the identity is already linked to a different user
+        or the user already has a different account linked for the same provider.
+        """
+        now = _now_ms()
+        with self._lock, self._conn:
+            ident = self._conn.execute(
+                "SELECT * FROM user_identities WHERE provider = ? AND provider_user_id = ?",
+                (profile.provider, profile.provider_user_id),
+            ).fetchone()
+            if ident is not None:
+                existing_uid = str(ident["user_id"])
+                if link_user_id is not None and link_user_id != existing_uid:
+                    raise PermissionError("identity_in_use")
+                self._conn.execute(
+                    """
+                    UPDATE user_identities
+                    SET provider_username = ?, display_name = ?, email = ?, avatar_url = ?, updated_at_ms = ?
+                    WHERE provider = ? AND provider_user_id = ?
+                    """,
+                    (
+                        profile.username,
+                        profile.display_name,
+                        profile.email,
+                        profile.avatar_url,
+                        now,
+                        profile.provider,
+                        profile.provider_user_id,
+                    ),
+                )
+                self._conn.execute("UPDATE users SET last_login_ms = ? WHERE user_id = ?", (now, existing_uid))
+                session_token = self._issue_session_locked(existing_uid, now)
+                u_row = self._conn.execute("SELECT * FROM users WHERE user_id = ?", (existing_uid,)).fetchone()
+                assert u_row is not None
+                return self._row_to_user(u_row), session_token, False
+
+            if link_user_id is not None:
+                u_row = self._conn.execute("SELECT * FROM users WHERE user_id = ?", (link_user_id,)).fetchone()
+                if u_row is None:
+                    raise LookupError("user_not_found")
+                same_prov = self._conn.execute(
+                    "SELECT provider_user_id FROM user_identities WHERE user_id = ? AND provider = ?",
+                    (link_user_id, profile.provider),
+                ).fetchone()
+                if same_prov is not None:
+                    raise PermissionError("provider_already_linked")
+                self._conn.execute(
+                    """
+                    INSERT INTO user_identities (
+                        provider, provider_user_id, user_id, provider_username, display_name,
+                        email, avatar_url, created_at_ms, updated_at_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        profile.provider,
+                        profile.provider_user_id,
+                        link_user_id,
+                        profile.username,
+                        profile.display_name,
+                        profile.email,
+                        profile.avatar_url,
+                        now,
+                        now,
+                    ),
+                )
+                self._conn.execute("UPDATE users SET last_login_ms = ? WHERE user_id = ?", (now, link_user_id))
+                session_token = self._issue_session_locked(link_user_id, now)
+                updated = self._conn.execute("SELECT * FROM users WHERE user_id = ?", (link_user_id,)).fetchone()
+                assert updated is not None
+                return self._row_to_user(updated), session_token, False
+
+            # Auto-register a new passwordless account with a clean unique username
+            base_name = _sanitize_oauth_username(profile.username or profile.display_name, profile.provider)
+            chosen_name = base_name
+            for attempt in range(20):
+                exists = self._conn.execute(
+                    "SELECT 1 FROM users WHERE username_lower = ?",
+                    (chosen_name.lower(),),
+                ).fetchone()
+                if exists is None:
+                    break
+                suffix = secrets.token_hex(2 if attempt < 10 else 3)
+                chosen_name = f"{base_name[: 31 - len(suffix)]}_{suffix}"
+            else:
+                chosen_name = f"{profile.provider}_{secrets.token_hex(6)}"
+
+            user_id = f"usr-{secrets.token_hex(6)}"
+            self._conn.execute(
+                """
+                INSERT INTO users (
+                    user_id, username, username_lower, password_hash, created_at_ms, last_login_ms
+                ) VALUES (?, ?, ?, '!oauth-only', ?, ?)
+                """,
+                (user_id, chosen_name, chosen_name.lower(), now, now),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO user_identities (
+                    provider, provider_user_id, user_id, provider_username, display_name,
+                    email, avatar_url, created_at_ms, updated_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    profile.provider,
+                    profile.provider_user_id,
+                    user_id,
+                    profile.username,
+                    profile.display_name,
+                    profile.email,
+                    profile.avatar_url,
+                    now,
+                    now,
+                ),
+            )
+            session_token = self._issue_session_locked(user_id, now)
+            u_row = self._conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            assert u_row is not None
+            return self._row_to_user(u_row), session_token, True
+
+    def list_user_bots(self, user_id: str) -> list[dict[str, Any]]:
+        """List owned bots along with independent Yonma and Sanma rating summaries."""
+        with self._lock:
+            bot_rows = self._conn.execute(
+                "SELECT * FROM bots WHERE owner_user_id = ? AND is_anchor = 0 ORDER BY created_at_ms DESC",
+                (user_id,),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for br in bot_rows:
+                bid = str(br["bot_id"])
+                mh = str(br["mode_hint"] or "yonma")
+                primary_mode = "sanma" if mh == "sanma" else "yonma"
+                primary = self._get_bot_locked(bid, primary_mode)
+                assert primary is not None
+                d = primary.to_dict()
+                ratings_map: dict[str, dict[str, Any]] = {}
+                for m in VALID_ARENA_MODES:
+                    r_row = self._conn.execute(
+                        "SELECT * FROM bot_ratings WHERE bot_id = ? AND mode = ?",
+                        (bid, m),
+                    ).fetchone()
+                    if r_row is not None:
+                        mu = float(r_row["mu"])
+                        sg = float(r_row["sigma"])
+                        ratings_map[m] = {
+                            "mode": m,
+                            "mu": round(mu, 2),
+                            "sigma": round(sg, 2),
+                            "ordinal": round(openskill_ordinal(mu, sg), 2),
+                            "games": int(r_row["games_played"]),
+                        }
+                d["ratings"] = ratings_map
+                out.append(d)
+        return out
+
+    def register_bot(
+        self,
+        name: str,
+        *,
+        protocol_hint: str = "bap1",
+        mode_hint: str = "yonma",
+        custom_api_key: str | None = None,
+        owner_user_id: str | None = None,
+        max_bots_per_user: int | None = None,
+    ) -> tuple[BotProfile, str]:
+        """Register a new Challenger AI Bot and return ``(profile, plaintext_api_key)``."""
+        clean_name = name.strip()
+        if not (2 <= len(clean_name) <= 48):
+            raise ValueError("bot name must be between 2 and 48 characters")
+        clean_mode = (mode_hint or "yonma").strip().lower()
+        if clean_mode not in ("yonma", "sanma", "both"):
+            raise ValueError("mode_hint must be 'yonma', 'sanma', or 'both'")
+        api_key = custom_api_key or f"bka_{secrets.token_urlsafe(24)}"
+        key_hash = hash_api_key(api_key)
+        bot_id = f"bot-{secrets.token_hex(6)}"
+        now = _now_ms()
+        seed_modes = VALID_ARENA_MODES if clean_mode == "both" else (clean_mode,)
+        primary_mode = "sanma" if clean_mode == "sanma" else "yonma"
+        with self._lock, self._conn:
+            if owner_user_id is not None and max_bots_per_user is not None and max_bots_per_user > 0:
+                cnt_row = self._conn.execute(
+                    "SELECT COUNT(*) AS c FROM bots WHERE owner_user_id = ? AND is_anchor = 0",
+                    (owner_user_id,),
+                ).fetchone()
+                if int(cnt_row["c"]) >= max_bots_per_user:
+                    raise ValueError(f"account bot quota reached (max {max_bots_per_user} bots per account)")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO bots (
+                        bot_id, name, api_key_hash, owner_user_id, is_anchor, pinned_rating,
+                        protocol_hint, mode_hint, created_at_ms, last_seen_ms
+                    ) VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?, ?)
+                    """,
+                    (bot_id, clean_name, key_hash, owner_user_id, protocol_hint, clean_mode, now, now),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(f"bot name {clean_name!r} or key already registered") from exc
+            for m in seed_modes:
+                self._ensure_rating_row_locked(bot_id, m, now)
+            prof = self._get_bot_locked(bot_id, primary_mode)
+            assert prof is not None
+        return prof, api_key
+
+    def rotate_bot_api_key(self, bot_id: str, *, owner_user_id: str) -> tuple[BotProfile, str]:
+        """Rotate a Bot's API key (verifying ownership) and return ``(profile, new_plaintext_api_key)``."""
+        new_key = f"bka_{secrets.token_urlsafe(24)}"
+        new_hash = hash_api_key(new_key)
+        now = _now_ms()
+        with self._lock, self._conn:
+            row = self._conn.execute("SELECT * FROM bots WHERE bot_id = ? AND is_anchor = 0", (bot_id,)).fetchone()
+            if row is None:
+                raise LookupError(f"bot {bot_id!r} not found")
+            if str(row["owner_user_id"] or "") != owner_user_id:
+                raise PermissionError("you do not own this bot")
+            self._conn.execute(
+                "UPDATE bots SET api_key_hash = ?, last_seen_ms = ? WHERE bot_id = ?",
+                (new_hash, now, bot_id),
+            )
+            primary_mode = "sanma" if str(row["mode_hint"] or "yonma") == "sanma" else "yonma"
+            prof = self._get_bot_locked(bot_id, primary_mode)
+            assert prof is not None
+        return prof, new_key
+
+    def authenticate_bot(self, api_key: str, *, mode: str | None = None) -> BotProfile | None:
+        if not api_key:
+            return None
+        kh = hash_api_key(api_key)
+        now = _now_ms()
+        with self._lock, self._conn:
+            row = self._conn.execute("SELECT * FROM bots WHERE api_key_hash = ?", (kh,)).fetchone()
+            if row is None:
+                return None
+            bid = str(row["bot_id"])
+            mh = str(row["mode_hint"] or "yonma")
+            resolved_mode = normalize_mode(mode, default="sanma" if mh == "sanma" else "yonma")
+            self._ensure_rating_row_locked(bid, resolved_mode, now)
+            self._conn.execute("UPDATE bots SET last_seen_ms = ? WHERE bot_id = ?", (now, bid))
+            return self._get_bot_locked(bid, resolved_mode)
+
+    def _get_bot_locked(self, bot_id: str, mode: str = "yonma") -> BotProfile | None:
+        m = normalize_mode(mode)
+        row = self._conn.execute(
+            """
+            SELECT b.*,
+                   r.mode AS mode,
+                   r.mu AS mu,
+                   r.sigma AS sigma,
+                   r.games_played AS games_played,
+                   r.total_pt AS total_pt,
+                   r.sum_sq_pt AS sum_sq_pt,
+                   r.rank1 AS rank1,
+                   r.rank2 AS rank2,
+                   r.rank3 AS rank3,
+                   r.rank4 AS rank4,
+                   r.timeouts AS timeouts,
+                   r.last_seen_ms AS rating_last_seen_ms
+            FROM bots b
+            LEFT JOIN bot_ratings r ON r.bot_id = b.bot_id AND r.mode = ?
+            WHERE b.bot_id = ?
+            """,
+            (m, bot_id),
+        ).fetchone()
+        return None if row is None else self._row_to_profile(row, mode=m)
+
+    def get_bot(self, bot_id: str, *, mode: str = "yonma") -> BotProfile | None:
+        with self._lock:
+            return self._get_bot_locked(bot_id, mode)
+
+    def list_leaderboard(
+        self,
+        *,
+        mode: str = "yonma",
+        limit: int = 100,
+        include_unranked: bool = True,
+    ) -> list[BotProfile]:
+        m = normalize_mode(mode)
+        with self._lock:
+            where_clause = "WHERE r.mode = ?" if include_unranked else "WHERE r.mode = ? AND r.games_played > 0"
+            rows = self._conn.execute(
+                f"""
+                SELECT b.*,
+                       r.mode AS mode,
+                       r.mu AS mu,
+                       r.sigma AS sigma,
+                       r.games_played AS games_played,
+                       r.total_pt AS total_pt,
+                       r.sum_sq_pt AS sum_sq_pt,
+                       r.rank1 AS rank1,
+                       r.rank2 AS rank2,
+                       r.rank3 AS rank3,
+                       r.rank4 AS rank4,
+                       r.timeouts AS timeouts,
+                       r.last_seen_ms AS rating_last_seen_ms
+                FROM bots b
+                JOIN bot_ratings r ON r.bot_id = b.bot_id
+                {where_clause}
+                ORDER BY (CASE WHEN r.games_played > 0 THEN 0 ELSE 1 END) ASC,
+                         (r.mu - 3.0 * r.sigma) DESC,
+                         r.mu DESC,
+                         r.total_pt DESC,
+                         r.games_played DESC,
+                         b.is_anchor DESC,
+                         b.created_at_ms ASC
+                LIMIT ?
+                """,
+                (m, int(limit)),
+            ).fetchall()
+        return [self._row_to_profile(r, mode=m) for r in rows]
+
+    @staticmethod
+    def _normalize_seat_record(rec: dict[str, Any]) -> dict[str, Any]:
+        out = dict(rec)
+        raw_pts = int(out.get("payoffRawPoints", out.get("payoffPt", 0)))
+        out["payoffPt"] = raw_pts
+        out["payoffRawPoints"] = raw_pts
+        out["payoffPtUnit"] = "raw_points"
+        out["pt"] = round(raw_pts / PT_SCALE, 1)
+        out["ptUnit"] = "pt"
+        out["ptScale"] = int(PT_SCALE)
+        return out
+
+    @classmethod
+    def _match_row_to_summary(cls, r: sqlite3.Row) -> dict[str, Any]:
+        raw_seats = json.loads(r["seats_json"])
+        seats = [cls._normalize_seat_record(s) for s in raw_seats]
+        return {
+            "matchId": str(r["match_id"]),
+            "mode": str(r["mode"]),
+            "roundMode": str(r["round_mode"]),
+            "rulePreset": str(r["rule_preset"]),
+            "startedAtMs": int(r["started_at_ms"]),
+            "endedAtMs": int(r["ended_at_ms"]),
+            "totalSteps": int(r["total_steps"]),
+            "bkrSizeBytes": int(r["bkr_size_bytes"]),
+            "bkrSha256": str(r["bkr_sha256"]),
+            "ratingSystem": RATING_SYSTEM_NAME,
+            "ptUnit": "pt",
+            "ptScale": int(PT_SCALE),
+            "seats": seats,
+        }
+
+    @staticmethod
+    def _publish_bkr_for_uncommitted_match(
+        target: Path,
+        bkr_bytes: bytes,
+        expected_sha256: str,
+    ) -> bool:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_file():
+            existing_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+            if existing_sha == expected_sha256:
+                return False
+
+        tmp_path = target.parent / f".{target.name}.{secrets.token_hex(6)}.tmp"
+        try:
+            with open(tmp_path, "wb") as fh:
+                fh.write(bkr_bytes)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if not target.exists():
+                try:
+                    os.link(tmp_path, target)
+                    tmp_path.unlink(missing_ok=True)
+                except FileExistsError:
+                    existing_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+                    if existing_sha == expected_sha256:
+                        return False
+                    os.replace(tmp_path, target)
+                except OSError:
+                    os.replace(tmp_path, target)
+            else:
+                os.replace(tmp_path, target)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+        actual_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+        if actual_sha != expected_sha256:
+            raise OSError(f"replay digest verification failed after write for {target.name}")
+        return True
+
+    def record_finished_match(
+        self,
+        *,
+        match_id: str,
+        mode: str,
+        round_mode: str,
+        rule_preset: str,
+        seed_hex: str,
+        started_at_ms: int,
+        ended_at_ms: int,
+        total_steps: int,
+        seat_bot_ids: list[str],
+        scores: list[int],
+        ranks_1based: list[int],
+        payoffs_pt: list[int],
+        seat_timeouts: list[int],
+        bkr_bytes: bytes,
+    ) -> dict[str, Any]:
+        """Idempotently persist `.bkr` replay to disk and atomically update OpenSkill ratings & `pt` stats."""
+        arena_mode = normalize_mode(mode)
+        day_str = time.strftime("%Y-%m-%d", time.gmtime(ended_at_ms / 1000.0))
+        rel_path = f"replays/{day_str}/{match_id}.bkr"
+        full_bkr_path = self.data_dir / rel_path
+        bkr_sha256 = hashlib.sha256(bkr_bytes).hexdigest()
+        np_cnt = len(seat_bot_ids)
+
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT * FROM matches WHERE match_id = ?",
+                (match_id,),
+            ).fetchone()
+            if existing is not None:
+                return self._match_row_to_summary(existing)
+
+            created_bkr_path: Path | None = None
+            in_tx = False
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                in_tx = True
+
+                existing = self._conn.execute(
+                    "SELECT * FROM matches WHERE match_id = ?",
+                    (match_id,),
+                ).fetchone()
+                if existing is not None:
+                    self._conn.rollback()
+                    in_tx = False
+                    return self._match_row_to_summary(existing)
+
+                profiles: list[BotProfile] = []
+                for bid in seat_bot_ids:
+                    exists_row = self._conn.execute("SELECT bot_id FROM bots WHERE bot_id = ?", (bid,)).fetchone()
+                    if exists_row is None:
+                        raise ValueError(f"unknown bot_id {bid!r} in match result")
+                    self._ensure_rating_row_locked(bid, arena_mode, ended_at_ms)
+                    prof = self._get_bot_locked(bid, arena_mode)
+                    assert prof is not None
+                    profiles.append(prof)
+
+                # OpenSkill Plackett-Luce FFA multiplayer update (4P Yonma or 3P Sanma)
+                pre_ratings = [OpenSkillRating(mu=p.mu, sigma=p.sigma) for p in profiles]
+                pin_flags = [p.pinned_rating for p in profiles]
+                post_ratings = rate_ffa(pre_ratings, ranks_1based, pinned=pin_flags)
+
+                seat_records = []
+                for s in range(np_cnt):
+                    p = profiles[s]
+                    rk = int(ranks_1based[s])
+                    raw_payoff = int(payoffs_pt[s])
+                    ord_before = pre_ratings[s].ordinal
+                    ord_after = post_ratings[s].ordinal
+                    seat_records.append(
+                        {
+                            "seat": s,
+                            "botId": p.bot_id,
+                            "name": p.name,
+                            "isAnchor": p.is_anchor,
+                            "score": int(scores[s]),
+                            "rank": rk,
+                            "payoffPt": raw_payoff,
+                            "payoffRawPoints": raw_payoff,
+                            "payoffPtUnit": "raw_points",
+                            "pt": round(raw_payoff / PT_SCALE, 1),
+                            "ptUnit": "pt",
+                            "ptScale": int(PT_SCALE),
+                            "muBefore": round(pre_ratings[s].mu, 2),
+                            "sigmaBefore": round(pre_ratings[s].sigma, 2),
+                            "ordinalBefore": round(ord_before, 2),
+                            "muAfter": round(post_ratings[s].mu, 2),
+                            "sigmaAfter": round(post_ratings[s].sigma, 2),
+                            "ordinalAfter": round(ord_after, 2),
+                            "ordinalDelta": round(ord_after - ord_before, 2),
+                            "ratingBefore": round(ord_before, 2),
+                            "ratingAfter": round(ord_after, 2),
+                            "ratingDelta": round(ord_after - ord_before, 2),
+                            "timeouts": int(seat_timeouts[s]),
+                        }
+                    )
+
+                self._conn.execute(
+                    """
+                    INSERT INTO matches (
+                        match_id, mode, round_mode, rule_preset, seed_hex,
+                        started_at_ms, ended_at_ms, total_steps, bkr_relpath,
+                        bkr_size_bytes, bkr_sha256, seats_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        match_id,
+                        arena_mode,
+                        round_mode,
+                        rule_preset,
+                        seed_hex,
+                        started_at_ms,
+                        ended_at_ms,
+                        int(total_steps),
+                        rel_path,
+                        len(bkr_bytes),
+                        bkr_sha256,
+                        json.dumps(seat_records, ensure_ascii=False),
+                    ),
+                )
+
+                for s in range(np_cnt):
+                    p = profiles[s]
+                    rk = int(ranks_1based[s])
+                    pt = float(payoffs_pt[s])
+                    rk_inc = [1 if rk == idx else 0 for idx in (1, 2, 3, 4)]
+                    self._conn.execute(
+                        """
+                        UPDATE bot_ratings SET
+                            mu = ?,
+                            sigma = ?,
+                            games_played = games_played + 1,
+                            total_pt = total_pt + ?,
+                            sum_sq_pt = sum_sq_pt + ?,
+                            rank1 = rank1 + ?,
+                            rank2 = rank2 + ?,
+                            rank3 = rank3 + ?,
+                            rank4 = rank4 + ?,
+                            timeouts = timeouts + ?,
+                            last_seen_ms = ?
+                        WHERE bot_id = ? AND mode = ?
+                        """,
+                        (
+                            post_ratings[s].mu,
+                            post_ratings[s].sigma,
+                            pt,
+                            pt * pt,
+                            rk_inc[0],
+                            rk_inc[1],
+                            rk_inc[2],
+                            rk_inc[3],
+                            int(seat_timeouts[s]),
+                            ended_at_ms,
+                            p.bot_id,
+                            arena_mode,
+                        ),
+                    )
+                    self._conn.execute(
+                        "UPDATE bots SET last_seen_ms = ? WHERE bot_id = ?",
+                        (ended_at_ms, p.bot_id),
+                    )
+
+                if self._publish_bkr_for_uncommitted_match(full_bkr_path, bkr_bytes, bkr_sha256):
+                    created_bkr_path = full_bkr_path
+
+                self._conn.commit()
+                in_tx = False
+            except sqlite3.IntegrityError:
+                if in_tx and self._conn.in_transaction:
+                    self._conn.rollback()
+                if created_bkr_path is not None:
+                    created_bkr_path.unlink(missing_ok=True)
+                existing = self._conn.execute(
+                    "SELECT * FROM matches WHERE match_id = ?",
+                    (match_id,),
+                ).fetchone()
+                if existing is not None:
+                    return self._match_row_to_summary(existing)
+                raise
+            except BaseException:
+                if in_tx and self._conn.in_transaction:
+                    self._conn.rollback()
+                if created_bkr_path is not None:
+                    created_bkr_path.unlink(missing_ok=True)
+                raise
+
+        return {
+            "matchId": match_id,
+            "mode": arena_mode,
+            "roundMode": round_mode,
+            "rulePreset": rule_preset,
+            "startedAtMs": started_at_ms,
+            "endedAtMs": ended_at_ms,
+            "totalSteps": int(total_steps),
+            "bkrSizeBytes": len(bkr_bytes),
+            "bkrSha256": bkr_sha256,
+            "ratingSystem": RATING_SYSTEM_NAME,
+            "ptUnit": "pt",
+            "ptScale": int(PT_SCALE),
+            "seats": seat_records,
+        }
+
+    def list_recent_matches(
+        self,
+        *,
+        limit: int = 30,
+        mode: str | None = None,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            if mode is not None:
+                m = normalize_mode(mode)
+                rows = self._conn.execute(
+                    "SELECT * FROM matches WHERE mode = ? ORDER BY ended_at_ms DESC LIMIT ?",
+                    (m, int(limit)),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM matches ORDER BY ended_at_ms DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+        return [self._match_row_to_summary(r) for r in rows]
+
+    def get_match_bkr_bytes(self, match_id: str) -> bytes | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT bkr_relpath, bkr_sha256 FROM matches WHERE match_id = ?",
+                (match_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        path = self.data_dir / str(row["bkr_relpath"])
+        if not path.is_file():
+            return None
+        raw = path.read_bytes()
+        expected_sha = str(row["bkr_sha256"] or "")
+        if expected_sha and hashlib.sha256(raw).hexdigest() != expected_sha:
+            raise ValueError(f"replay SHA-256 mismatch for match {match_id!r}")
+        return raw

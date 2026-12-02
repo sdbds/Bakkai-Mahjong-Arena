@@ -1,0 +1,17 @@
+[package]
+name = "arena-p2p"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Server-less Steam P2P anti-cheat mental-mahjong shuffle, per-slot Shamir threshold key-escrow, and symmetric quorum referee"
+
+[dependencies]
+arena-lut.workspace = true
+arena-rules.workspace = true
+arena-replay.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+rand.workspace = true
+hex.workspace = true
