@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="260" viewBox="0 0 608 208" role="img" aria-labelledby="title desc">
+  <title id="title">One binary decision exchange</title>
+  <desc id="desc">ArenaGame sends a seat-masked BAP1 request to a bot: 256 header bytes, 16 bytes per candidate and 4 bytes per event word. The bot submits a 24-byte BAPA action; the engine returns a 32-byte BAPR receipt.</desc>
+  <rect x=".5" y=".5" width="607" height="207" rx="8" fill="#f7faf8" stroke="#b9ccc4"/>
+  <g font-family="ui-monospace, Consolas, monospace" text-anchor="middle">
+    <g fill="#193e32" font-weight="bold" font-size="20">
+      <text x="75" y="33">ArenaGame</text><text x="536" y="33">Bot</text>
+    </g>
+    <g stroke="#7c9185" fill="none" stroke-width="2" stroke-dasharray="4 4"><path d="M75 44v150M536 44v150"/></g>
+    <g fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M75 82h458m-11-8 12 8-12 8" stroke="#1a7056"/>
+      <path d="M536 132H78m11-8-12 8 12 8" stroke="#a74437"/>
+      <path d="M75 182h458m-11-8 12 8-12 8" stroke="#2c5b82"/>
+    </g>
+    <g font-size="20" font-weight="bold">
+      <text x="151" y="72" fill="#126047">BAP1</text>
+      <text x="151" y="122" fill="#963f33">BAPA</text>
+      <text x="151" y="172" fill="#285580">BAPR</text>
+    </g>
+    <g fill="#253e34" font-size="19">
+      <text x="353" y="72">(256 + 16K + 4W) B</text>
+      <text x="353" y="122">24 B</text><text x="353" y="172">32 B</text>
+    </g>
+    <g fill="#f7faf8" stroke-width="2.5">
+      <circle cx="75" cy="82" r="4" stroke="#1a7056"/><circle cx="536" cy="132" r="4" stroke="#a74437"/><circle cx="75" cy="182" r="4" stroke="#2c5b82"/>
+    </g>
+  </g>
+</svg>

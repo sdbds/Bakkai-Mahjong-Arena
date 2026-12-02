@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="250" viewBox="0 0 608 200" role="img" aria-labelledby="title desc">
+  <title id="title">One deal, four seat rotations</title>
+  <desc id="desc">For one seed, the four agents occupy East, South, West, North in the order ABCD, BCDA, CDAB, DABC. Each agent plays each seat once.</desc>
+  <defs>
+    <g id="agent-a"><rect width="38" height="25" rx="5" fill="#12614c"/><text x="19" y="19">A</text></g>
+    <g id="agent-b"><rect width="38" height="25" rx="5" fill="#a44135"/><text x="19" y="19">B</text></g>
+    <g id="agent-c"><rect width="38" height="25" rx="5" fill="#285886"/><text x="19" y="19">C</text></g>
+    <g id="agent-d"><rect width="38" height="25" rx="5" fill="#715074"/><text x="19" y="19">D</text></g>
+    <g id="wall">
+      <rect width="55" height="9" rx="2" fill="#f2e5c1"/>
+      <path d="M7 1v7m8-7v7m8-7v7m8-7v7m8-7v7m8-7v7" fill="none" stroke="#8c8868"/>
+    </g>
+  </defs>
+  <rect x=".5" y=".5" width="607" height="199" rx="8" fill="#f7faf8" stroke="#b9ccc4"/>
+  <path d="M8 0h198v200H8a8 8 0 0 1-8-8V8a8 8 0 0 1 8-8Z" fill="#163f38"/>
+  <g font-family="ui-monospace, Consolas, monospace" text-anchor="middle">
+    <text x="103" y="25" font-size="18" fill="#fcf4dc">seed = 42</text>
+    <rect x="51" y="51" width="104" height="104" rx="9" fill="#2e6e58" stroke="#86ab88" stroke-width="2"/>
+    <use href="#wall" transform="translate(76 59)"/><use href="#wall" transform="translate(76 138)"/>
+    <use href="#wall" transform="translate(67 75) rotate(90)"/><use href="#wall" transform="translate(147 75) rotate(90)"/>
+    <g fill="#f7efda" font-size="28" font-weight="bold"><text x="103" y="113">4P</text></g>
+    <g font-size="18" font-weight="bold" fill="#fff">
+      <use href="#agent-a" x="84" y="157"/><use href="#agent-b" x="158" y="91"/>
+      <use href="#agent-c" x="84" y="31"/><use href="#agent-d" x="10" y="91"/>
+    </g>
+    <path d="M220 101h23m-7-7 7 7-7 7" fill="none" stroke="#3d6354" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <g fill="#28483c" font-size="21" font-weight="bold">
+      <text x="326" y="32">E</text><text x="399" y="32">S</text><text x="472" y="32">W</text><text x="545" y="32">N</text>
+    </g>
+    <path d="M261 40h320M261 81h320M261 117h320M261 153h320" stroke="#d2ded6"/>
+    <g fill="#50675b" font-size="16">
+      <text x="277" y="68">01</text><text x="277" y="104">02</text><text x="277" y="140">03</text><text x="277" y="176">04</text>
+    </g>
+    <g fill="#fff" font-size="18" font-weight="bold">
+      <g transform="translate(0 49)"><use href="#agent-a" x="307"/><use href="#agent-b" x="380"/><use href="#agent-c" x="453"/><use href="#agent-d" x="526"/></g>
+      <g transform="translate(0 85)"><use href="#agent-b" x="307"/><use href="#agent-c" x="380"/><use href="#agent-d" x="453"/><use href="#agent-a" x="526"/></g>
+      <g transform="translate(0 121)"><use href="#agent-c" x="307"/><use href="#agent-d" x="380"/><use href="#agent-a" x="453"/><use href="#agent-b" x="526"/></g>
+      <g transform="translate(0 157)"><use href="#agent-d" x="307"/><use href="#agent-a" x="380"/><use href="#agent-b" x="453"/><use href="#agent-c" x="526"/></g>
+    </g>
+  </g>
+</svg>

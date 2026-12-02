@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="205" viewBox="0 0 608 164" role="img" aria-labelledby="title desc">
+  <title id="title">From a replay to a decision dataset</title>
+  <desc id="desc">A four-player BKR1 replay exports DTB4 packets; a three-player replay exports DTB5. Each packet format can be written to its own Lance 2.2 dataset.</desc>
+  <defs>
+    <g id="db" stroke="#315d82" stroke-width="1.7">
+      <path d="M0 0v27c0 5 34 5 34 0V0" fill="#dce8f3"/>
+      <ellipse cx="17" cy="0" rx="17" ry="5" fill="#f4f8fb"/>
+      <path d="M0 9c0 6 34 6 34 0M0 18c0 6 34 6 34 0" fill="none"/>
+    </g>
+    <g id="packet">
+      <path d="M4 3h100v32H4z" fill="#c2d6c9"/><rect width="100" height="32" rx="3" fill="#e9f2eb" stroke="#6c9480"/>
+    </g>
+  </defs>
+  <rect x=".5" y=".5" width="607" height="163" rx="8" fill="#f7faf8" stroke="#b9ccc4"/>
+  <g fill="none" stroke="#547367" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M116 82h25q7 0 7-7V52q0-7 7-7h29m-7-6 8 6-8 6"/>
+    <path d="M141 82q7 0 7 7v23q0 7 7 7h29m-7-6 8 6-8 6"/>
+    <path d="M235 45h23m-7-6 8 6-8 6M235 119h23m-7-6 8 6-8 6"/>
+    <path d="M385 45h55m-7-6 8 6-8 6M385 119h55m-7-6 8 6-8 6"/>
+  </g>
+  <g font-family="ui-monospace, Consolas, monospace" text-anchor="middle">
+    <g transform="translate(30 32)">
+      <rect x="5" y="2" width="60" height="57" rx="6" fill="#174b41"/>
+      <g fill="#faf5de"><path d="M12 10h5v7h-5zm0 14h5v7h-5zm0 14h5v7h-5zm41-28h5v7h-5zm0 14h5v7h-5zm0 14h5v7h-5z"/><path d="m27 16 15 12-15 12z"/></g>
+      <text x="35" y="87" fill="#174b41" font-size="23" font-weight="bold">BKR1</text>
+    </g>
+    <g font-size="19" font-weight="bold" fill="#8d4639"><text x="209" y="51">4P</text><text x="209" y="125">3P</text></g>
+    <use href="#packet" x="270" y="29"/><use href="#packet" x="270" y="103"/>
+    <g font-size="21" fill="#184936" font-weight="bold"><text x="320" y="52">DTB4</text><text x="320" y="126">DTB5</text></g>
+    <use href="#db" x="452" y="33"/><use href="#db" x="452" y="107"/>
+    <g font-size="18" fill="#28496c"><text x="544" y="51">Lance 2.2</text><text x="544" y="125">Lance 2.2</text></g>
+  </g>
+</svg>

@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="260" viewBox="0 0 608 208" role="img" aria-labelledby="title desc">
+  <title id="title">7889p as a base-5 lookup index</title>
+  <desc id="desc">Seven, eight, eight and nine of circles. Read the counts from one to nine: 000000121. The last three digits contribute 25, 10 and 1, selecting row 36 of the shanten table.</desc>
+  <defs>
+    <g id="tile">
+      <rect width="43" height="61" rx="5" fill="#8fc3ab"/>
+      <rect width="43" height="56" rx="5" fill="#fffdf4"/>
+    </g>
+    <g id="pip">
+      <circle r="3.8" fill="currentColor"/>
+      <circle r="1.4" fill="#fffdf4"/>
+    </g>
+    <g id="seven">
+      <use href="#tile"/>
+      <g color="#b34847">
+        <use href="#pip" x="11" y="10"/><use href="#pip" x="21.5" y="17"/><use href="#pip" x="32" y="24"/>
+      </g>
+      <g color="#25725e">
+        <use href="#pip" x="13.5" y="35"/><use href="#pip" x="29.5" y="35"/>
+        <use href="#pip" x="13.5" y="46"/><use href="#pip" x="29.5" y="46"/>
+      </g>
+    </g>
+    <g id="eight" color="#345a85">
+      <use href="#tile"/>
+      <use href="#pip" x="14" y="10"/><use href="#pip" x="29" y="10"/>
+      <use href="#pip" x="14" y="22"/><use href="#pip" x="29" y="22"/>
+      <use href="#pip" x="14" y="34"/><use href="#pip" x="29" y="34"/>
+      <use href="#pip" x="14" y="46"/><use href="#pip" x="29" y="46"/>
+    </g>
+    <g id="nine">
+      <use href="#tile"/>
+      <g color="#345a85"><use href="#pip" x="10" y="13"/><use href="#pip" x="21.5" y="13"/><use href="#pip" x="33" y="13"/></g>
+      <g color="#b34847"><use href="#pip" x="10" y="28"/><use href="#pip" x="21.5" y="28"/><use href="#pip" x="33" y="28"/></g>
+      <g color="#25725e"><use href="#pip" x="10" y="43"/><use href="#pip" x="21.5" y="43"/><use href="#pip" x="33" y="43"/></g>
+    </g>
+  </defs>
+
+  <rect x=".5" y=".5" width="607" height="207" rx="8" fill="#f7faf8" stroke="#b9ccc4"/>
+  <path d="M8 0h160v142H0V8a8 8 0 0 1 8-8Z" fill="#174b41"/>
+  <g font-family="ui-monospace, Consolas, monospace">
+    <text x="12" y="32" fill="#fffdf4" font-size="24" font-weight="bold">7889p</text>
+    <g transform="translate(12 45) scale(.74)">
+      <use href="#seven"/><use href="#eight" x="50"/><use href="#eight" x="100"/><use href="#nine" x="150"/>
+    </g>
+    <g fill="#e3f1e9" font-size="18" text-anchor="middle">
+      <text x="28" y="121">7p</text><text x="65" y="121">8p</text>
+      <text x="102" y="121">8p</text><text x="139" y="121">9p</text>
+    </g>
+
+    <path d="M179 70h20m-7-7 7 7-7 7" fill="none" stroke="#306c59" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="209" y="45" width="258" height="50" rx="4" fill="#e6eeea"/>
+    <rect x="467" y="45" width="129" height="50" rx="4" fill="#ceeadb"/>
+    <path d="M252 50v40m43-40v40m43-40v40m43-40v40m43-40v40m43-40v40m43-40v40m43-40v40" stroke="#b9cec3" fill="none"/>
+    <g text-anchor="middle" fill="#37574b" font-size="20">
+      <text y="33"><tspan x="230.5">1p</tspan><tspan x="273.5">2p</tspan><tspan x="316.5">3p</tspan><tspan x="359.5">4p</tspan><tspan x="402.5">5p</tspan><tspan x="445.5">6p</tspan><tspan x="488.5">7p</tspan><tspan x="531.5">8p</tspan><tspan x="574.5">9p</tspan></text>
+      <text y="81" font-size="32" font-weight="bold" fill="#596c63"><tspan x="230.5">0</tspan><tspan x="273.5">0</tspan><tspan x="316.5">0</tspan><tspan x="359.5">0</tspan><tspan x="402.5">0</tspan><tspan x="445.5">0</tspan><tspan x="488.5" fill="#134a37">1</tspan><tspan x="531.5" fill="#134a37">2</tspan><tspan x="574.5" fill="#134a37">1</tspan></text>
+      <text y="123"><tspan x="230.5">5&#8312;</tspan><tspan x="273.5">5&#8311;</tspan><tspan x="316.5">5&#8310;</tspan><tspan x="359.5">5&#8309;</tspan><tspan x="402.5">5&#8308;</tspan><tspan x="445.5">5&#179;</tspan><tspan x="488.5">5&#178;</tspan><tspan x="531.5">5&#185;</tspan><tspan x="574.5">5&#8304;</tspan></text>
+    </g>
+
+    <path d="M1 142h606" stroke="#b9ccc4"/>
+    <text x="12" y="183" fill="#193e32" font-size="22">1&#215;25 + 2&#215;5 + 1&#215;1 = <tspan font-weight="bold">36</tspan></text>
+    <path d="M285 175h25m-7-7 7 7-7 7" fill="none" stroke="#306c59" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <g transform="translate(330 161)" fill="none" stroke="#265982" stroke-width="2">
+      <rect width="27" height="26" rx="2"/><path d="M1 9h25M1 17h25M9 1v24"/>
+      <path d="M10 13h15" stroke-width="5"/>
+    </g>
+    <text x="367" y="183" fill="#234969" font-size="23" font-weight="bold">SHANTEN_LUT[36]</text>
+  </g>
+</svg>

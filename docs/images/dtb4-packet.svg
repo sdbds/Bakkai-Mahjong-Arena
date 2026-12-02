@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="374" height="362" viewBox="0 0 374 362" role="img" aria-labelledby="title desc">
+  <title id="title">DTB4 packet layout for N four-player decisions</title>
+  <desc id="desc">The magic, JSON length and JSON header precede all row headers, all style priors, variable-data offsets, event offsets, and coverage counts. The variable-data and event buffers come last.</desc>
+  <rect x=".5" y=".5" width="373" height="361" rx="8" fill="#f6f8fb" stroke="#bdcad9"/>
+  <path d="M8 0h358a8 8 0 0 1 8 8v53H0V8a8 8 0 0 1 8-8Z" fill="#28496c"/>
+  <g fill="none" stroke="#fff" stroke-width="2.4" stroke-linejoin="round">
+    <rect x="17" y="17" width="29" height="26" rx="3"/>
+    <path d="M18 25h27m-27 9h27m-18-8v16"/>
+  </g>
+  <g font-family="ui-monospace, Consolas, monospace">
+    <text x="59" y="42" fill="#fff" font-size="31" font-weight="bold">DTB4</text>
+    <text x="356" y="39" fill="#f3f7f5" font-size="18" text-anchor="end">CompactV4 / 4P</text>
+    <g fill="#e1eaf4">
+      <rect x="12" y="72" width="350" height="34" rx="3"/>
+      <rect x="12" y="112" width="350" height="34" rx="3"/>
+      <rect x="12" y="152" width="350" height="34" rx="3"/>
+    </g>
+    <g fill="#e9edf1">
+      <rect x="12" y="192" width="350" height="34" rx="3"/>
+      <rect x="12" y="232" width="350" height="34" rx="3"/>
+    </g>
+    <g fill="#f4e6ce">
+      <rect x="12" y="272" width="350" height="34" rx="3"/>
+      <rect x="12" y="312" width="350" height="36" rx="3"/>
+    </g>
+    <path d="M95 76v26m143-26v26" stroke="#adbdd0" stroke-width="1.5"/>
+    <g fill="#223f5d" font-size="20">
+      <text x="23" y="96">DTB4</text><text x="107" y="96">len: u32 LE</text><text x="250" y="96">JSON</text>
+      <text x="23" y="136">HEADER_V4</text>
+      <text x="23" y="176">STYLE_PRIOR</text>
+      <text x="23" y="216">var_offs | ev_offs</text>
+      <text x="23" y="256">cov_counts</text>
+      <text x="23" y="296" fill="#67461e">var_data</text>
+      <text x="23" y="337" fill="#67461e">ev_data</text>
+    </g>
+    <g fill="#365578" font-size="18" text-anchor="end">
+      <text x="351" y="136">N &#215; 214 B</text>
+      <text x="351" y="176">N &#215; 126 B</text>
+      <text x="351" y="216">u32[]</text>
+      <text x="351" y="256">u16[]</text>
+      <text x="351" y="296" fill="#67461e">u8[]</text>
+      <text x="351" y="337" fill="#67461e">u8[]</text>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="374" height="362" viewBox="0 0 374 362" role="img" aria-labelledby="title desc">
+  <title id="title">BKR1 replay file layout</title>
+  <desc id="desc">Sections in write order from top to bottom, omitting padding. Sizes are per record. The dashed metadata and sidecar sections are optional.</desc>
+  <rect x=".5" y=".5" width="373" height="361" rx="8" fill="#f5f9f6" stroke="#b9ccc4"/>
+  <path d="M8 0h358a8 8 0 0 1 8 8v53H0V8a8 8 0 0 1 8-8Z" fill="#174b41"/>
+  <g fill="none" stroke="#fff" stroke-width="2.4" stroke-linejoin="round">
+    <rect x="17" y="17" width="29" height="26" rx="3"/>
+    <path d="M23 18v24m17-24v24m-16-12h15m-21-5h5m-5 11h5m17-11h5m-5 11h5"/>
+  </g>
+  <g font-family="ui-monospace, Consolas, monospace">
+    <text x="59" y="42" fill="#fff" font-size="31" font-weight="bold">BKR1</text>
+    <text x="356" y="39" fill="#f3f7f5" font-size="18" text-anchor="end">.bkr</text>
+    <g fill="#e0eee6">
+      <rect x="12" y="72" width="350" height="34" rx="3"/>
+      <rect x="12" y="152" width="350" height="34" rx="3"/>
+      <rect x="12" y="192" width="350" height="34" rx="3"/>
+      <rect x="12" y="232" width="350" height="34" rx="3"/>
+      <rect x="12" y="312" width="350" height="36" rx="3"/>
+    </g>
+    <g fill="none" stroke="#658774" stroke-width="1.4" stroke-dasharray="6 4">
+      <rect x="12" y="112" width="350" height="34" rx="3"/>
+      <rect x="12" y="272" width="350" height="34" rx="3"/>
+    </g>
+    <g fill="#193f32" font-size="20">
+      <text x="23" y="96">BkrHeader</text>
+      <text x="23" y="136">metadata</text>
+      <text x="23" y="176">KyokuKeyframe</text>
+      <text x="23" y="216">EventWord32</text>
+      <text x="23" y="256">Settlement</text>
+      <text x="23" y="296">SidecarFrame</text>
+      <text x="23" y="337">BKRE / SHA-256</text>
+    </g>
+    <g fill="#345b48" font-size="18" text-anchor="end">
+      <text x="351" y="96">128 B</text>
+      <text x="351" y="136">JSON</text>
+      <text x="351" y="176">256 B</text>
+      <text x="351" y="216">4 B</text>
+      <text x="351" y="256">32 / 64 B</text>
+      <text x="351" y="296">384 B</text>
+      <text x="351" y="337">64 B</text>
+    </g>
+  </g>
+</svg>

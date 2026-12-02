@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="205" viewBox="0 0 608 164" role="img" aria-labelledby="title desc">
+  <title id="title">The 136-tile and 108-tile walls</title>
+  <desc id="desc">All nine character ranks are in the four-player wall. Three-player rules remove the four copies of each rank from two through eight of characters: 136 minus 28 equals 108.</desc>
+  <defs>
+    <g id="face">
+      <rect x="-18" width="36" height="47" rx="4" fill="#9eb7a9"/>
+      <rect x="-18" width="36" height="43" rx="4" fill="#fff9e9" stroke="#cabb9b"/>
+      <text y="37" fill="#a93e38" font-size="17">&#x842C;</text>
+    </g>
+    <g id="one"><use href="#face"/><text y="19">&#x4E00;</text></g>
+    <g id="nine"><use href="#face"/><text y="19">&#x4E5D;</text></g>
+  </defs>
+  <rect x=".5" y=".5" width="607" height="163" rx="8" fill="#f7faf8" stroke="#b9ccc4"/>
+  <path d="M1 82h606" stroke="#c6d5cc"/>
+  <g font-family="ui-monospace, Consolas, monospace">
+    <g fill="#174b41" font-size="30" font-weight="bold"><text x="16" y="52">4P</text><text x="16" y="134">3P</text></g>
+    <g fill="#28496c" text-anchor="end" font-size="31" font-weight="bold"><text x="590" y="52">136</text><text x="590" y="134">108</text></g>
+  </g>
+  <g fill="#273a32" font-size="20" font-family="'Yu Mincho','Microsoft JhengHei','Noto Serif CJK JP',serif" text-anchor="middle" font-weight="bold">
+    <g transform="translate(0 16)">
+      <use href="#one" x="101"/>
+      <g transform="translate(150)"><use href="#face"/><text y="19">&#x4E8C;</text></g>
+      <g transform="translate(199)"><use href="#face"/><text y="19">&#x4E09;</text></g>
+      <g transform="translate(248)"><use href="#face"/><text y="19">&#x56DB;</text></g>
+      <g transform="translate(297)"><use href="#face"/><text y="19">&#x4E94;</text></g>
+      <g transform="translate(346)"><use href="#face"/><text y="19">&#x516D;</text></g>
+      <g transform="translate(395)"><use href="#face"/><text y="19">&#x4E03;</text></g>
+      <g transform="translate(444)"><use href="#face"/><text y="19">&#x516B;</text></g>
+      <use href="#nine" x="493"/>
+    </g>
+    <use href="#one" x="101" y="98"/><use href="#nine" x="493" y="98"/>
+  </g>
+  <rect x="132" y="101" width="330" height="39" rx="4" fill="#f4e8e2" stroke="#b97664" stroke-dasharray="5 4"/>
+  <text x="297" y="127" fill="#843e32" font-family="ui-monospace, Consolas, monospace" font-size="20" text-anchor="middle">2m&#8211;8m: &#8722;7 &#215; 4 = &#8722;28</text>
+</svg>
