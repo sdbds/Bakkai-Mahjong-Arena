@@ -9,15 +9,13 @@ permissions: {}
 
 jobs:
   build:
-    name: Build ${{ matrix.os }} / CPython 3.${{ matrix.python_minor }}
+    name: Build abi3 wheel / ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
-        python_minor: [11, 12, 13, 14, 15]
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -34,7 +32,7 @@ jobs:
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.${{ matrix.python_minor }}'
+          python-version: '3.11'
           architecture: x64
 
       - name: Build wheel
@@ -44,14 +42,12 @@ jobs:
           rust-toolchain: "1.92.0"
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
-          args: >-
-            --release --locked --out dist
-            --interpreter ${{ runner.os == 'Linux' && format('/opt/python/cp3{0}-cp3{0}/bin/python', matrix.python_minor) || 'python' }}
+          args: --release --locked --out dist
 
       - name: Smoke test installed wheel
         shell: bash
         run: |
-          python -m pip install dist/*.whl
+          python -m pip install dist/*-cp311-abi3-*.whl
           python -m pip check
           python -I - <<'PY'
           from bakkai_arena import ArenaGame
@@ -62,8 +58,8 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: wheel-${{ matrix.os }}-cp3${{ matrix.python_minor }}
-          path: dist/*.whl
+          name: wheel-${{ matrix.target }}
+          path: dist/*-cp311-abi3-*.whl
           if-no-files-found: error
           overwrite: true
 

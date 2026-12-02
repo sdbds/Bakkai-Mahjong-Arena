@@ -22,7 +22,7 @@ arena-obs.workspace = true
 arena-p2p.workspace = true
 arena-replay.workspace = true
 arena-rules.workspace = true
-pyo3.workspace = true
+pyo3 = { workspace = true, features = ["abi3-py311"] }
 rand.workspace = true
 rayon.workspace = true
 serde.workspace = true

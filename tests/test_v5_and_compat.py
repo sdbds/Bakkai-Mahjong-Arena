@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 import bakkai_arena as ba
 from bakkai_arena import compat
 
 
 def test_gpu_and_cpu_batch_ukeire_match_across_all_shanten() -> None:
+    pytest.importorskip("torch")
     from bakkai_arena.gpu.evaluator import GpuHandEvaluator
 
     rng = np.random.default_rng(20261201)
