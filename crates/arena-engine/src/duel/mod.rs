@@ -7,6 +7,7 @@ pub mod inventory;
 pub mod minefield;
 pub mod riichi;
 pub mod riichi_match;
+pub mod ten;
 pub mod view;
 
 #[cfg(test)]
