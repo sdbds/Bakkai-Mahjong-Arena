@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod duel;
 pub mod py_obs;
 pub mod py_replay;
 pub mod py_types;
@@ -49,8 +50,13 @@ fn calculate_score_py(
     num_players: u8,
     kiriage_mangan: bool,
     honba_unit: u32,
-) -> PyScore {
-    arena_lut::score::calculate_score_with_options(
+) -> PyResult<PyScore> {
+    if num_players != 3 && num_players != 4 {
+        return Err(PyValueError::new_err(format!(
+            "unsupported num_players {num_players}; calculate_score supports only 3 or 4 players"
+        )));
+    }
+    Ok(arena_lut::score::calculate_score_with_options(
         han,
         fu,
         is_oya,
@@ -60,7 +66,7 @@ fn calculate_score_py(
         kiriage_mangan,
         honba_unit,
     )
-    .into()
+    .into())
 }
 
 #[pyfunction]
@@ -1410,6 +1416,10 @@ fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<vec_env_py::NativeVecEnv>()?;
     m.add_class::<vec_env_py::NativeRolloutPool>()?;
     m.add_class::<NativeJournalWriter>()?;
+    m.add_class::<duel::NativeDuelMatch>()?;
+    m.add_function(wrap_pyfunction!(duel::duel_frozen_presets, m)?)?;
+    m.add_function(wrap_pyfunction!(duel::duel_all_presets, m)?)?;
+    m.add_function(wrap_pyfunction!(duel::duel_public_prefix_canonical_bytes, m)?)?;
 
     // Core functions
     m.add_function(wrap_pyfunction!(calculate_score_py, m)?)?;

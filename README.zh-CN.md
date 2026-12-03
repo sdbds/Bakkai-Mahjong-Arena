@@ -47,6 +47,22 @@ print(result.format_table())
 
 </details>
 
+<details>
+<summary>双人本地对战（已冻结玩法：<code>bakkai.riichi-duel.r1</code>）</summary>
+
+```python
+from bakkai_arena import duel
+
+res = duel.play_local(
+    "bakkai.riichi-duel.r1",
+    [duel.FirstLegalDuelBot(), duel.TsumogiriDuelBot()],
+    seed=42,
+)
+print(res.preset_id, res.final_scores, res.end_reason)
+```
+
+</details>
+
 [其他安装方式：CPU 服务端、CUDA、Docker](docs/reference.zh-CN.md#installation)
 
 <a id="features"></a>

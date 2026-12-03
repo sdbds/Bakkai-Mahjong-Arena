@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from . import battle, bkr, cache, compat, consts, convert, p2p, protocol, replay
+from . import battle, bkr, cache, compat, consts, convert, duel, p2p, protocol, replay
 from .bkr import BkrReplay, BkrSidecarBatch, batch_extract_bkr_sidecars, load_bkr, save_bkr
 from .p2p import P2pSession
 from .protocol import (
@@ -150,6 +150,7 @@ __all__ = [
     "convert",
     "custom_rule",
     "decode_binary_receipt",
+    "duel",
     "encode_binary_action",
     "export_luts_numpy",
     "get_all_yaku",

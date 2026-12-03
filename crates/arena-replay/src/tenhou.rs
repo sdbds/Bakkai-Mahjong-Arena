@@ -250,6 +250,13 @@ pub fn tenhou_xml_to_mjai(xml: &str) -> Result<Vec<Value>, String> {
                     tehais.push(tids.into_iter().map(tid_to_mjai).collect::<Vec<_>>());
                 }
             }
+            if (tehais.len() != 3 && tehais.len() != 4) || scores.len() != tehais.len() {
+                return Err(format!(
+                    "unsupported player count in Tenhou INIT: tehais={}, scores={} (expected 3 or 4)",
+                    tehais.len(),
+                    scores.len()
+                ));
+            }
             let bakaze = ["E", "S", "W", "N"][(round_idx as usize / 4) % 4];
             let kyoku = (round_idx % 4) + 1;
             events.push(json!({

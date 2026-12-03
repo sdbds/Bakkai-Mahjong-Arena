@@ -59,6 +59,11 @@ impl RiichiEnv {
         rule: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let gt = if let Some(val) = game_mode {
+            if val.is_instance_of::<pyo3::types::PyBool>() {
+                return Err(PyTypeError::new_err(
+                    "game_mode must be a str or int in 0..=5, not bool",
+                ));
+            }
             if let Ok(s) = val.extract::<String>() {
                 match s.as_str() {
                     "4p-red-single" | "4p-single" => 0,
@@ -67,10 +72,23 @@ impl RiichiEnv {
                     "3p-red-single" | "3p-single" => 3,
                     "3p-red-east" | "3p-east" => 4,
                     "3p-red-half" | "3p-south" | "3p-hanchan" => 5,
-                    _ => 0,
+                    other => {
+                        return Err(PyValueError::new_err(format!(
+                            "unsupported RiichiEnv game_mode {other:?}; two-player duels use bakkai_arena.duel.play_local"
+                        )));
+                    }
                 }
+            } else if let Ok(n) = val.extract::<i64>() {
+                if !(0..=5).contains(&n) {
+                    return Err(PyValueError::new_err(format!(
+                        "unsupported RiichiEnv game_mode {n}; expected integer 0..=5"
+                    )));
+                }
+                n as u8
             } else {
-                val.extract::<u8>().unwrap_or_default()
+                return Err(PyTypeError::new_err(
+                    "game_mode must be None, str, or int in 0..=5",
+                ));
             }
         } else {
             0
@@ -98,13 +116,14 @@ impl RiichiEnv {
         };
 
         Ok(Self {
-            variant: GameStateVariant::new(
+            variant: GameStateVariant::try_new(
                 gt,
                 skip_mjai_logging,
                 seed,
                 round_wind.unwrap_or(0),
                 resolved_rule,
-            ),
+            )
+            .map_err(PyValueError::new_err)?,
             external_mjai_log: Vec::new(),
             external_mjai_cursors: [0; 4],
             using_external_events: false,

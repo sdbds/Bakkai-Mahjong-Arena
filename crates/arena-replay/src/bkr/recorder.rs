@@ -51,6 +51,31 @@ pub struct BkrRecorder {
 }
 
 impl BkrRecorder {
+    pub fn try_new(
+        game_mode: u8,
+        rule: GameRule,
+        seed: u64,
+        seat_dice: [u8; 2],
+        started_at_ms: i64,
+        config: BkrRecorderConfig,
+        metadata: Option<Value>,
+    ) -> Result<Self, String> {
+        if game_mode > 5 {
+            return Err(format!(
+                "unsupported legacy BKR1 game_mode {game_mode}; expected 0..=5"
+            ));
+        }
+        Ok(Self::new(
+            game_mode,
+            rule,
+            seed,
+            seat_dice,
+            started_at_ms,
+            config,
+            metadata,
+        ))
+    }
+
     pub fn new(
         game_mode: u8,
         rule: GameRule,
@@ -60,6 +85,10 @@ impl BkrRecorder {
         config: BkrRecorderConfig,
         metadata: Option<Value>,
     ) -> Self {
+        assert!(
+            game_mode <= 5,
+            "unsupported legacy BKR1 game_mode {game_mode}; expected 0..=5"
+        );
         let num_players = if game_mode >= 3 { 3 } else { 4 };
         Self {
             game_mode,

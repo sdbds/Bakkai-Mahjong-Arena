@@ -19,6 +19,27 @@ pub enum GameStateVariant {
 }
 
 impl GameStateVariant {
+    pub fn try_new(
+        game_mode: u8,
+        skip_event_logging: bool,
+        seed: Option<u64>,
+        round_wind: u8,
+        rule: GameRule,
+    ) -> Result<Self, String> {
+        if game_mode > 5 {
+            return Err(format!(
+                "unsupported legacy game_mode {game_mode}; expected 0..=5 (two-player duels use arena_engine::duel)"
+            ));
+        }
+        Ok(Self::new(
+            game_mode,
+            skip_event_logging,
+            seed,
+            round_wind,
+            rule,
+        ))
+    }
+
     pub fn new(
         game_mode: u8,
         skip_event_logging: bool,

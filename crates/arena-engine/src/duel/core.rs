@@ -142,7 +142,7 @@ impl WallSource {
 /// Local referee facade owning all private game state, wall feeds, per-seat request versions,
 /// and the unified causal audit trail.
 pub struct DuelMatch {
-    mode: Box<dyn DuelMode + Send>,
+    mode: Box<dyn DuelMode + Send + Sync>,
     walls: WallSource,
     seat_req_seq: [u64; 2],
     active_req_ids: [Option<RequestId>; 2],
@@ -219,9 +219,8 @@ impl DuelMatch {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn from_mode(
-        mode: Box<dyn DuelMode + Send>,
+        mode: Box<dyn DuelMode + Send + Sync>,
         walls: WallSource,
         initial_public_events: Vec<PublicEvent>,
     ) -> Self {

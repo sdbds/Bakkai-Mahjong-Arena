@@ -830,16 +830,31 @@ impl PyGameRule {
         self.inner.is_aka_tile(tid)
     }
 
-    pub fn effective_starting_score(&self, num_players: u8) -> i32 {
-        self.inner.effective_starting_score(num_players)
+    pub fn effective_starting_score(&self, num_players: u8) -> PyResult<i32> {
+        if num_players != 3 && num_players != 4 {
+            return Err(PyValueError::new_err(format!(
+                "unsupported num_players {num_players}; legacy GameRule supports only 3 or 4 players"
+            )));
+        }
+        Ok(self.inner.effective_starting_score(num_players))
     }
 
-    pub fn effective_min_win_score(&self, num_players: u8) -> i32 {
-        self.inner.effective_min_win_score(num_players)
+    pub fn effective_min_win_score(&self, num_players: u8) -> PyResult<i32> {
+        if num_players != 3 && num_players != 4 {
+            return Err(PyValueError::new_err(format!(
+                "unsupported num_players {num_players}; legacy GameRule supports only 3 or 4 players"
+            )));
+        }
+        Ok(self.inner.effective_min_win_score(num_players))
     }
 
-    pub fn effective_tenpai_pool(&self, num_players: u8) -> i32 {
-        self.inner.effective_tenpai_pool(num_players)
+    pub fn effective_tenpai_pool(&self, num_players: u8) -> PyResult<i32> {
+        if num_players != 3 && num_players != 4 {
+            return Err(PyValueError::new_err(format!(
+                "unsupported num_players {num_players}; legacy GameRule supports only 3 or 4 players"
+            )));
+        }
+        Ok(self.inner.effective_tenpai_pool(num_players))
     }
 
     pub fn compute_ranks_and_payoffs(&self, scores: Vec<i32>) -> (Vec<usize>, Vec<i32>) {

@@ -1721,6 +1721,13 @@ impl MjaiReplay {
                     if let Some(b) = builder.take() {
                         rounds.push(b.build());
                     }
+                    if (scores.len() != 3 && scores.len() != 4) || tehais.len() != scores.len() {
+                        return Err(format!(
+                            "unsupported player count in MJAI start_kyoku: scores={}, tehais={} (expected 3 or 4)",
+                            scores.len(),
+                            tehais.len()
+                        ));
+                    }
                     builder = Some(KyokuBuilder::new(
                         bakaze,
                         kyoku,
@@ -2170,6 +2177,14 @@ impl MjSoulReplay {
             rounds[i].end_scores = rounds[i + 1].scores.clone();
         }
 
+        for r in &rounds {
+            if r.scores.len() != 3 && r.scores.len() != 4 {
+                return Err(format!(
+                    "unsupported player count in MjSoul replay: {} (expected 3 or 4)",
+                    r.scores.len()
+                ));
+            }
+        }
         let is_3p = rounds.first().is_some_and(|r| r.scores.len() == 3);
         let game_end_scores = if let Some(last) = rounds.last_mut() {
             let bakaze = match last.chang {

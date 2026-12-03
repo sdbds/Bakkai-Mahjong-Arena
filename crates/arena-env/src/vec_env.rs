@@ -80,6 +80,16 @@ impl Default for ArenaEnvConfig {
 }
 
 impl ArenaEnvConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.game_mode > 5 {
+            return Err(format!(
+                "unsupported legacy game_mode {}; expected 0..=5",
+                self.game_mode
+            ));
+        }
+        Ok(())
+    }
+
     pub const fn num_players(&self) -> usize {
         if self.game_mode >= 3 { 3 } else { 4 }
     }
@@ -1283,6 +1293,11 @@ impl ArenaVecEnv {
         seed_stride: u64,
         config: ArenaEnvConfig,
     ) -> Self {
+        assert!(
+            config.game_mode <= 5,
+            "unsupported legacy game_mode {}; expected 0..=5",
+            config.game_mode
+        );
         let _ = luts();
         let stride = seed_stride.max(1);
         let slots: Vec<EnvSlot> = (0..num_envs)

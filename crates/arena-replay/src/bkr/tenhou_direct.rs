@@ -355,7 +355,13 @@ fn tenhou_xml_to_bkr_inner(
             if let Some(prev) = active.take() {
                 kyokus.push(prev.finalize()?);
             }
+            let has_hai0 = parse_attr(inner, "hai0").is_some_and(|s| !s.is_empty());
+            let has_hai1 = parse_attr(inner, "hai1").is_some_and(|s| !s.is_empty());
+            let has_hai2 = parse_attr(inner, "hai2").is_some_and(|s| !s.is_empty());
             let has_hai3 = parse_attr(inner, "hai3").is_some_and(|s| !s.is_empty());
+            if !has_hai0 || !has_hai1 || !has_hai2 {
+                return Err("unsupported player count in Tenhou INIT: expected 3 or 4 players".into());
+            }
             let np = inferred_np.unwrap_or(if has_hai3 { 4 } else { 3 });
             if inferred_np.is_none() {
                 inferred_np = Some(np);

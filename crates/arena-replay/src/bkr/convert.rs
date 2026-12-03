@@ -249,7 +249,8 @@ pub fn mjai_to_bkr(
         .ok_or("MJAI stream contains no start_kyoku event")?;
     let np = first_sk["tehais"]
         .as_array()
-        .map_or(4, |a| a.len()) as u8;
+        .ok_or("MJAI start_kyoku missing tehais array")?
+        .len() as u8;
     if np != 3 && np != 4 {
         return Err(format!("unsupported player count in MJAI tehais: {np}"));
     }
