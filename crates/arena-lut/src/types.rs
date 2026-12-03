@@ -1,6 +1,159 @@
 //! Core Mahjong primitives (`Hand`, `Wind`, `Meld`, `Conditions`, `WinResult`).
 
-use serde::{Deserialize, Serialize};
+use core::fmt;
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// Bounded Mahjong tile kind (`0..=33`: `0..=8` man, `9..=17` pin, `18..=26` sou, `27..=33` honors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[repr(transparent)]
+pub struct TileKind(u8);
+
+impl TileKind {
+    pub const COUNT: usize = TILE_MAX;
+    pub const MAX: u8 = (TILE_MAX - 1) as u8;
+
+    #[inline]
+    pub const fn new(raw: u8) -> Option<Self> {
+        if raw <= Self::MAX {
+            Some(Self(raw))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+
+    #[inline]
+    pub const fn suit(self) -> u8 {
+        self.0 / 9
+    }
+
+    #[inline]
+    pub const fn rank(self) -> u8 {
+        self.0 % 9
+    }
+
+    #[inline]
+    pub const fn is_terminal_or_honor(self) -> bool {
+        self.0 >= 27 || self.0 % 9 == 0 || self.0 % 9 == 8
+    }
+
+    #[inline]
+    pub const fn next_dora(self) -> Self {
+        Self(standard_next_dora_tile(self.0))
+    }
+}
+
+impl TryFrom<u8> for TileKind {
+    type Error = u8;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::new(value).ok_or(value)
+    }
+}
+
+impl From<TileKind> for u8 {
+    #[inline]
+    fn from(value: TileKind) -> Self {
+        value.0
+    }
+}
+
+impl fmt::Display for TileKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TileKind({})", self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for TileKind {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = u8::deserialize(deserializer)?;
+        Self::new(raw).ok_or_else(|| serde::de::Error::custom(format!("TileKind out of range: {raw}")))
+    }
+}
+
+/// Bounded physical Mahjong tile entity (`0..=135`, four copies per `TileKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[repr(transparent)]
+pub struct Tile136(u8);
+
+impl Tile136 {
+    pub const COUNT: usize = TILES_4P;
+    pub const MAX: u8 = (TILES_4P - 1) as u8;
+
+    #[inline]
+    pub const fn new(raw: u8) -> Option<Self> {
+        if raw <= Self::MAX {
+            Some(Self(raw))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+
+    #[inline]
+    pub const fn kind(self) -> TileKind {
+        TileKind(self.0 / 4)
+    }
+
+    #[inline]
+    pub const fn copy_index(self) -> u8 {
+        self.0 % 4
+    }
+
+    /// Default 4P red-five entity IDs (`16` = 0m, `52` = 0p, `88` = 0s).
+    #[inline]
+    pub const fn is_default_red_five(self) -> bool {
+        matches!(self.0, 16 | 52 | 88)
+    }
+}
+
+impl TryFrom<u8> for Tile136 {
+    type Error = u8;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::new(value).ok_or(value)
+    }
+}
+
+impl From<Tile136> for u8 {
+    #[inline]
+    fn from(value: Tile136) -> Self {
+        value.0
+    }
+}
+
+impl fmt::Display for Tile136 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Tile136({})", self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Tile136 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = u8::deserialize(deserializer)?;
+        Self::new(raw).ok_or_else(|| serde::de::Error::custom(format!("Tile136 out of range: {raw}")))
+    }
+}
 
 pub const TILE_MAX: usize = 34;
 pub const TILE_COPIES: usize = 4;

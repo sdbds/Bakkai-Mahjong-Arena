@@ -28,5 +28,5 @@ pub use lut::{
 };
 pub use rule::GameRule;
 pub use score::{Score, calculate_score, calculate_score_with_options};
-pub use types::{Conditions, Hand, Meld, MeldType, WinResult, Wind};
+pub use types::{Conditions, Hand, Meld, MeldType, Tile136, TileKind, WinResult, Wind};
 pub use yaku::{Yaku, YakuContext, YakuResult, get_all_yaku, get_yaku_by_id};

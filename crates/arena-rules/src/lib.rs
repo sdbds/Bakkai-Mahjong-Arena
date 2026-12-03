@@ -8,6 +8,7 @@ pub mod analysis;
 pub mod binary_protocol;
 pub mod call_followup;
 pub mod dto;
+pub mod duel_identity;
 mod events;
 pub mod fu;
 pub mod game;

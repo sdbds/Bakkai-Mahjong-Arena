@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! `arena-engine`: Zero-JSON, zero-PyO3, MahJax-LUT-driven 4P & 3P Riichi Mahjong game engine.
 
+pub mod duel;
 pub mod event;
 pub mod replay_types;
 pub mod state_3p;
