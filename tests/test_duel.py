@@ -203,6 +203,33 @@ def test_legacy_protocols_replays_and_scoring_reject_two_player_inputs(tmp_path:
     with pytest.raises(ValueError):
         ba.BkrReplay.from_mjai(mjai_missing_tehais)
 
+    # Tenhou 3-player XML with trailing 0 placeholder in `ten` ("350,350,350,0") converts cleanly!
+    tenhou_3p_xml = (
+        '<mjloggm ver="2.3">'
+        '<GO type="184" lobby="0"/>'
+        '<INIT seed="0,0,0,1,2,2" ten="350,350,350,0" oya="0" '
+        'hai0="0,1,32,33,36,37,40,44,52,56,60,72,120" '
+        'hai1="41,45,48,53,57,61,76,80,84,88,92,96,108" '
+        'hai2="38,39,68,69,73,74,104,105,112,113,116,117,124"/>'
+        "<T109/><D109/>"
+        '<U110/><REACH who="1" step="1"/><E110/><REACH who="1" step="2"/>'
+        '<V121/><N who="2" m="31008"/><V125/><F125/>'
+        "<T3/><D0/>"
+        "<U111/>"
+        '<AGARI ba="0,1" hai="41,45,48,53,57,61,76,80,84,88,92,96,108,111" machi="111" '
+        'ten="30,8000,1" yaku="1,1,0,1,52,1,54,1" doraHai="2" doraHaiUra="118" '
+        'who="1" fromWho="1" sc="350,-40,340,70,350,-20,0,0" '
+        'owari="310,-19.0,410,31.0,330,-12.0"/>'
+        "</mjloggm>"
+    )
+    sanma_events = ba.replay.convert_tenhou_xml(tenhou_3p_xml)
+    assert len(sanma_events) == 18
+    assert sanma_events[1]["type"] == "start_kyoku"
+    assert sanma_events[1]["scores"] == [35000, 35000, 35000]
+    # Corrupt non-zero 4th score with 3 hands must still be rejected
+    with pytest.raises(ValueError):
+        ba.replay.convert_tenhou_xml(tenhou_3p_xml.replace('ten="350,350,350,0"', 'ten="350,350,350,100"'))
+
     # Tenhou 2-player XML rejected in tenhou_xml_to_mjai, BKR1, DTB4, and DTB5 exports
     tenhou_2p_xml = (
         '<mjloggm ver="2.3">'

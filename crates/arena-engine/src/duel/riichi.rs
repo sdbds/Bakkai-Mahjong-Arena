@@ -179,12 +179,30 @@ pub struct RiichiHand {
     is_rinshan_turn: bool,
     kans_by_seat: [u8; 2],
     pending_suukaikan: bool,
+    /// Post-discard normal draw not yet revealed by any public action of the drawer.
+    unannounced_post_discard_draw: Option<DuelSeat>,
+    /// Pending riichi accepted immediately after discard/pass (before opponent acts publicly).
+    unannounced_riichi_accepted: Option<DuelSeat>,
 
     phase: RiichiPhase,
     outcome: Option<HandOutcome>,
 }
 
 impl RiichiHand {
+    pub fn validate_rules(rules: &RiichiDuelRules) -> Result<(), DuelError> {
+        if rules.live_wall_budget != 40
+            || rules.dead_wall_size != 14
+            || rules.sealed_wall_size != 56
+            || rules.aka_man > 4
+            || rules.aka_pin > 4
+            || rules.aka_sou > 4
+            || rules.riichi_deposit < 0
+        {
+            return Err(DuelError::InvalidRuleset);
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         rules: RiichiDuelRules,
@@ -198,6 +216,7 @@ impl RiichiHand {
         kyotaku: u32,
         public_events: &mut Vec<PublicEvent>,
     ) -> Result<Self, DuelError> {
+        Self::validate_rules(&rules)?;
         let non_dealer = dealer.other();
         let dealer_init = wall.0[0..13].to_vec();
         let non_dealer_init = wall.0[13..26].to_vec();
@@ -270,6 +289,8 @@ impl RiichiHand {
             is_rinshan_turn: false,
             kans_by_seat: [0, 0],
             pending_suukaikan: false,
+            unannounced_post_discard_draw: None,
+            unannounced_riichi_accepted: None,
             phase: RiichiPhase::WaitAct { seat: dealer },
             outcome: None,
         };
@@ -540,7 +561,21 @@ impl RiichiHand {
             counts[k] += 1;
             codes[(k / 9).min(3)] += POW34[k];
         }
-        if !luts().can_post_riichi_ankan(&counts, &codes, kind.get(), st.melds.len(), false) {
+        let mut full_counts = counts;
+        for m in &st.melds {
+            for &t in &m.tiles {
+                let k = t.kind().as_usize();
+                full_counts[k] = full_counts[k].saturating_add(1);
+            }
+        }
+        if !luts().can_post_riichi_ankan_with_full_counts(
+            &counts,
+            &codes,
+            &full_counts,
+            kind.get(),
+            st.melds.len(),
+            false,
+        ) {
             return false;
         }
         // Also ensure full-count structural waits match before & after (guards 5th-copy pseudo-waits).
@@ -624,7 +659,8 @@ impl RiichiHand {
             let can_ever_riichi = st.just_drawn.is_some()
                 && st.is_menzen()
                 && self.scores[seat.index()] >= self.rules.riichi_deposit
-                && self.live_wall.len() >= 2;
+                && self.live_wall.len() >= 2
+                && !self.pending_suukaikan;
             let melds_lut = if can_ever_riichi {
                 st.lut_melds()
             } else {
@@ -914,6 +950,10 @@ impl RiichiHand {
         action: DuelAction,
         public_events: &mut Vec<PublicEvent>,
     ) -> Result<(), DuelError> {
+        // The active seat is now emitting a public action, so any previously unannounced
+        // post-discard draw / riichi acceptance becomes public.
+        self.unannounced_post_discard_draw = None;
+        self.unannounced_riichi_accepted = None;
         match action {
             DuelAction::Tsumo => {
                 let drawn = self.seats[seat.index()]
@@ -1056,7 +1096,12 @@ impl RiichiHand {
                 if was_last_discard {
                     return self.finish_exhaustive_draw();
                 }
-                self.draw_normal(opp)
+                self.draw_normal(opp)?;
+                self.unannounced_post_discard_draw = Some(opp);
+                if riichi {
+                    self.unannounced_riichi_accepted = Some(seat);
+                }
+                Ok(())
             }
             _ => Err(DuelError::IllegalAction),
         }
@@ -1107,7 +1152,12 @@ impl RiichiHand {
                 if was_last_discard {
                     return self.finish_exhaustive_draw();
                 }
-                self.draw_normal(responder)
+                self.draw_normal(responder)?;
+                self.unannounced_post_discard_draw = Some(responder);
+                if pending_riichi {
+                    self.unannounced_riichi_accepted = Some(discarder);
+                }
+                Ok(())
             }
             DuelAction::Chi { consumed } => {
                 if responder_waited_on_tile {
@@ -1429,35 +1479,61 @@ impl RiichiHand {
         ])
     }
 
-    pub fn public_view(&self, finished_match: bool) -> PublicView {
+    fn projected_public_view(&self, finished_match: bool, viewer: Option<DuelSeat>) -> PublicView {
+        let mask_unannounced = !finished_match
+            && !self.is_finished()
+            && self.unannounced_post_discard_draw.is_some()
+            && viewer != self.unannounced_post_discard_draw;
         let make_seat = |seat: DuelSeat| {
             let st = &self.seats[seat.index()];
+            let mut hand_count = st.hand.len() as u8;
+            let mut score = self.scores[seat.index()];
+            let mut riichi = st.riichi;
+            if mask_unannounced {
+                if self.unannounced_post_discard_draw == Some(seat) {
+                    hand_count = hand_count.saturating_sub(1);
+                }
+                if self.unannounced_riichi_accepted == Some(seat) {
+                    riichi = false;
+                    score += self.rules.riichi_deposit;
+                }
+            }
             PublicSeatState {
                 seat,
-                score: self.scores[seat.index()],
+                score,
                 seat_wind: Some(self.seat_wind(seat)),
-                hand_count: st.hand.len() as u8,
-                riichi: st.riichi,
+                hand_count,
+                riichi,
                 river: st.river.clone(),
                 melds: st.melds.clone(),
                 hand_locked: false,
                 spare_pool_count: 0,
             }
         };
-        let dead_len =
-            self.rinshan_wall.len() + self.omote_dora_pool.len() + self.ura_dora_pool.len() + self.dead_replacements.len();
+        let dead_len = self.rinshan_wall.len()
+            + self.omote_dora_pool.len()
+            + self.ura_dora_pool.len()
+            + self.dead_replacements.len();
+        let mut live_wall_remaining = self.live_wall.len() as u8;
+        let mut kyotaku = self.kyotaku;
+        if mask_unannounced {
+            live_wall_remaining = live_wall_remaining.saturating_add(1);
+            if self.unannounced_riichi_accepted.is_some() {
+                kyotaku = kyotaku.saturating_sub(1);
+            }
+        }
         PublicView {
             preset_id: self.rules.preset_id.clone(),
             hand_index: self.hand_index,
             dealer: self.dealer,
             honba: self.honba,
-            kyotaku: self.kyotaku,
+            kyotaku,
             seats: [make_seat(DuelSeat::Seat0), make_seat(DuelSeat::Seat1)],
             finished: finished_match,
             mode: ModePublicView::Riichi {
                 round_wind: self.round_wind,
                 hand_number: self.hand_number,
-                live_wall_remaining: self.live_wall.len() as u8,
+                live_wall_remaining,
                 dead_wall_remaining: dead_len as u8,
                 sealed_wall_count: self.sealed_wall.len() as u8,
                 dora_indicators: self.dora_indicators(),
@@ -1466,13 +1542,17 @@ impl RiichiHand {
         }
     }
 
+    pub fn public_view(&self, finished_match: bool) -> PublicView {
+        self.projected_public_view(finished_match, None)
+    }
+
     pub fn seat_view(&self, seat: DuelSeat, finished_match: bool) -> SeatView {
         let st = &self.seats[seat.index()];
         let mut own_hand = st.hand.clone();
         own_hand.sort();
         SeatView {
             seat,
-            public: self.public_view(finished_match),
+            public: self.projected_public_view(finished_match, Some(seat)),
             private: ModeSeatPrivateView::Riichi {
                 own_hand,
                 just_drawn: st.just_drawn,

@@ -51,8 +51,31 @@ pub(crate) trait DuelMode {
         0
     }
 
+    /// True while paused on an inter-hand settlement screen (Mode T).
+    fn is_in_settlement(&self) -> bool {
+        false
+    }
+
+    /// Transition out of an inter-hand settlement screen to open the next hand (Mode T).
+    /// Must NOT mutate state on `Err`.
+    fn advance_settlement(
+        &mut self,
+        wall_source: &mut WallSource,
+        public_events: &mut Vec<PublicEvent>,
+    ) -> Result<(), DuelError> {
+        let _ = (wall_source, public_events);
+        Err(DuelError::IllegalAction)
+    }
+
     fn public_view(&self) -> PublicView;
     fn seat_view(&self, seat: DuelSeat) -> SeatView;
+}
+
+/// Lightweight copyable checkpoint for transactional `WallSource` rollback on failed moves.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WallSourceCheckpoint {
+    consumed_len: usize,
+    cursor: u64,
 }
 
 /// Deterministic wall source owned exclusively by `DuelCore`.
@@ -136,6 +159,25 @@ impl WallSource {
 
     pub(crate) fn consumed_walls(&self) -> &[Wall136] {
         &self.consumed
+    }
+
+    pub(crate) fn checkpoint(&self) -> WallSourceCheckpoint {
+        let cursor = match &self.feed {
+            WallFeedState::Fixed { next_idx, .. } => *next_idx as u64,
+            WallFeedState::Seeded { state } => *state,
+        };
+        WallSourceCheckpoint {
+            consumed_len: self.consumed.len(),
+            cursor,
+        }
+    }
+
+    pub(crate) fn restore(&mut self, cp: WallSourceCheckpoint) {
+        self.consumed.truncate(cp.consumed_len);
+        match &mut self.feed {
+            WallFeedState::Fixed { next_idx, .. } => *next_idx = cp.cursor as usize,
+            WallFeedState::Seeded { state } => *state = cp.cursor,
+        }
     }
 }
 
@@ -279,6 +321,11 @@ impl DuelMatch {
         self.mode.active_elapsed_ms()
     }
 
+    /// True while paused on an inter-hand settlement screen (Mode T clock paused, next hand not yet opened).
+    pub fn is_in_settlement(&self) -> bool {
+        self.mode.is_in_settlement()
+    }
+
     pub fn public_view(&self) -> PublicView {
         self.mode.public_view()
     }
@@ -307,12 +354,18 @@ impl DuelMatch {
             return Err(DuelError::StaleRequest);
         }
         let prev_hand = self.mode.hand_index();
-        self.mode.apply_action(
+        let wall_cp = self.walls.checkpoint();
+        let pub_len = self.public_events.len();
+        if let Err(err) = self.mode.apply_action(
             seat,
             action.clone(),
             &mut self.walls,
             &mut self.public_events,
-        )?;
+        ) {
+            self.walls.restore(wall_cp);
+            self.public_events.truncate(pub_len);
+            return Err(err);
+        }
         self.audit_events.push(AuditEvent::Submit {
             seat,
             request_id,
@@ -333,8 +386,16 @@ impl DuelMatch {
             return Err(DuelError::StaleRequest);
         }
         let prev_hand = self.mode.hand_index();
-        self.mode
-            .apply_timeout(seat, &mut self.walls, &mut self.public_events)?;
+        let wall_cp = self.walls.checkpoint();
+        let pub_len = self.public_events.len();
+        if let Err(err) = self
+            .mode
+            .apply_timeout(seat, &mut self.walls, &mut self.public_events)
+        {
+            self.walls.restore(wall_cp);
+            self.public_events.truncate(pub_len);
+            return Err(err);
+        }
         self.audit_events
             .push(AuditEvent::Timeout { seat, request_id });
         let hand_changed = self.mode.hand_index() != prev_hand;
@@ -350,6 +411,27 @@ impl DuelMatch {
         self.mode.advance_active_ms(delta_ms)?;
         self.audit_events
             .push(AuditEvent::AdvanceActiveMs { delta_ms });
+        Ok(())
+    }
+
+    /// Referee-driven exit from an inter-hand settlement screen to open the next hand (Mode T).
+    /// Transactionally restores state on error (e.g. `WallFeedExhausted`).
+    pub fn advance_settlement(&mut self) -> Result<(), DuelError> {
+        if self.mode.is_finished() {
+            return Err(DuelError::MatchFinished);
+        }
+        let wall_cp = self.walls.checkpoint();
+        let pub_len = self.public_events.len();
+        if let Err(err) = self
+            .mode
+            .advance_settlement(&mut self.walls, &mut self.public_events)
+        {
+            self.walls.restore(wall_cp);
+            self.public_events.truncate(pub_len);
+            return Err(err);
+        }
+        self.audit_events.push(AuditEvent::AdvanceSettlement);
+        self.refresh_requests(None, true);
         Ok(())
     }
 

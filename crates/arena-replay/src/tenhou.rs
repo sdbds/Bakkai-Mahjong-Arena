@@ -223,7 +223,7 @@ pub fn tenhou_xml_to_mjai(xml: &str) -> Result<Vec<Value>, String> {
                     .map_err(|e| e.to_string())?,
                 "oya",
             )?;
-            let scores: Vec<i32> = parse_attr(inner, "ten")
+            let mut scores: Vec<i32> = parse_attr(inner, "ten")
                 .ok_or("INIT missing ten")?
                 .split(',')
                 .map(|s| {
@@ -249,6 +249,10 @@ pub fn tenhou_xml_to_mjai(xml: &str) -> Result<Vec<Value>, String> {
                     tids.sort_unstable();
                     tehais.push(tids.into_iter().map(tid_to_mjai).collect::<Vec<_>>());
                 }
+            }
+            // Tenhou 3-player `.mjlog` INIT encodes a 4th trailing `0` placeholder in `ten` (e.g. "350,350,350,0").
+            if tehais.len() == 3 && scores.len() == 4 && scores[3] == 0 {
+                scores.truncate(3);
             }
             if (tehais.len() != 3 && tehais.len() != 4) || scores.len() != tehais.len() {
                 return Err(format!(
@@ -444,4 +448,49 @@ pub fn tenhou_xml_to_mjai(xml: &str) -> Result<Vec<Value>, String> {
         events.push(json!({"type": "end_game"}));
     }
     Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tenhou_sanma_xml_with_trailing_zero_placeholder_converts_cleanly_while_invalid_counts_fail() {
+        let sanma_xml = concat!(
+            r#"<mjloggm ver="2.3">"#,
+            r#"<GO type="184" lobby="0"/>"#,
+            r#"<INIT seed="0,0,0,1,2,2" ten="350,350,350,0" oya="0" "#,
+            r#"hai0="0,1,32,33,36,37,40,44,52,56,60,72,120" "#,
+            r#"hai1="41,45,48,53,57,61,76,80,84,88,92,96,108" "#,
+            r#"hai2="38,39,68,69,73,74,104,105,112,113,116,117,124"/>"#,
+            r#"<T109/><D109/>"#,
+            r#"<U110/><REACH who="1" step="1"/><E110/><REACH who="1" step="2"/>"#,
+            r#"<V121/><N who="2" m="31008"/><V125/><F125/>"#,
+            r#"<T3/><D0/>"#,
+            r#"<U111/>"#,
+            r#"<AGARI ba="0,1" hai="41,45,48,53,57,61,76,80,84,88,92,96,108,111" machi="111" "#,
+            r#"ten="30,8000,1" yaku="1,1,0,1,52,1,54,1" doraHai="2" doraHaiUra="118" "#,
+            r#"who="1" fromWho="1" sc="350,-40,340,70,350,-20,0,0" "#,
+            r#"owari="310,-19.0,410,31.0,330,-12.0"/>"#,
+            r#"</mjloggm>"#,
+        );
+        let events = tenhou_xml_to_mjai(sanma_xml).expect("valid 3P Tenhou XML must convert");
+        assert_eq!(events.len(), 18);
+        assert_eq!(events[1]["type"], "start_kyoku");
+        assert_eq!(events[1]["scores"], json!([35000, 35000, 35000]));
+
+        // Non-zero 4th score with only 3 hands is malformed and must still be rejected.
+        let bad_3p = sanma_xml.replace(r#"ten="350,350,350,0""#, r#"ten="350,350,350,100""#);
+        assert!(tenhou_xml_to_mjai(&bad_3p).is_err());
+
+        // 2-player INIT (even with trailing zero placeholders) must remain rejected.
+        let two_p = concat!(
+            r#"<mjloggm ver="2.3">"#,
+            r#"<INIT seed="0,0,0,1,1,0" ten="250,250,0,0" oya="0" "#,
+            r#"hai0="0,4,8,12,16,20,24,28,32,36,40,44,48" "#,
+            r#"hai1="1,5,9,13,17,21,25,29,33,37,41,45,49"/>"#,
+            r#"</mjloggm>"#,
+        );
+        assert!(tenhou_xml_to_mjai(two_p).is_err());
+    }
 }

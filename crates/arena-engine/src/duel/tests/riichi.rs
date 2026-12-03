@@ -1011,8 +1011,204 @@ fn r1_all_last_strict_lead_vs_tie_renchan_zero_non_bust_and_tie_kyotaku_split() 
     )
     .expect("1000-point seat can declare riichi down to 0");
     assert!(!m_1k.is_finished(), "reaching exactly 0 points must NOT bust");
+    // Before Seat1 makes a public action, Seat0's riichi acceptance is masked from public_view
+    // so Seat0 cannot infer whether Seat1 has a call/ron window open.
+    assert_eq!(m_1k.public_view().seats[0].score, 1_000);
+    assert_eq!(m_1k.public_view().kyotaku, 0);
+    // Seat1 (now in WaitAct) sees Seat0's established riichi; once Seat1 discards, public_view reflects it.
+    assert_eq!(m_1k.view(DuelSeat::Seat1).public.seats[0].score, 0);
+    assert_eq!(m_1k.view(DuelSeat::Seat1).public.kyotaku, 1);
+    let req1 = m_1k.request(DuelSeat::Seat1).unwrap();
+    m_1k.submit(
+        DuelSeat::Seat1,
+        req1.id,
+        DuelAction::Discard { tile: t(30, 0), riichi: false },
+    )
+    .unwrap();
+    assert!(!m_1k.is_finished(), "reaching exactly 0 points must NOT bust");
     assert_eq!(m_1k.public_view().seats[0].score, 0);
     assert_eq!(m_1k.public_view().kyotaku, 1);
+}
+
+#[test]
+fn r1_regressions_callability_masking_wall_exhaustion_suukaikan_riichi_and_melded_post_riichi_ankan() {
+    use crate::duel::tests::contract::assert_hidden_swap_invariance;
+    use crate::duel::{DuelError, DuelMatch, DuelPreset, ModePublicView, WallFeed};
+
+    let match_discrete = |m: &DuelMatch, seat: DuelSeat| -> Vec<DuelAction> {
+        match m.request(seat).expect("expected request").prompt {
+            RequestPrompt::Discrete { actions } => actions,
+            other => panic!("expected discrete prompt, got {other:?}"),
+        }
+    };
+
+    // 1. Public/discarder view MUST NOT leak whether opponent can call/ron on discard (auto-draw & riichi masking).
+    // Wall A: Seat1 holds 2x Hatsu (32,0 & 32,1) -> CAN Pon Seat0's Hatsu (32,2).
+    // Wall B: Swap Seat1's Hatsu (32,1) with unseen wall tile (33,3) -> CANNOT Pon/call/ron -> auto-draws!
+    let placed_a = [
+        // Seat0 (dealer): 123m 456m 789m 23p 77s + draws Hatsu(32,2) at idx 26 (also tenpai for riichi test!)
+        (0, t(0, 0)), (1, t(1, 0)), (2, t(2, 0)),
+        (3, t(3, 0)), (4, t(4, 1)), (5, t(5, 0)),
+        (6, t(6, 0)), (7, t(7, 0)), (8, t(8, 0)),
+        (9, t(10, 0)), (10, t(11, 0)), (11, t(24, 0)), (12, t(24, 1)),
+        // Seat1: includes two Hatsu (32,0 & 32,1) at indices 13, 14
+        (13, t(32, 0)), (14, t(32, 1)), (15, t(5, 2)), (16, t(7, 2)),
+        (17, t(11, 2)), (18, t(13, 2)), (19, t(15, 2)), (20, t(17, 2)),
+        (21, t(19, 2)), (22, t(21, 2)), (23, t(23, 2)), (24, t(25, 2)), (25, t(28, 2)),
+        (26, t(32, 2)), // Seat0 draws Hatsu and discards it
+        (27, t(30, 0)), // Seat1 next draw
+        (40, t(33, 3)), // unseen tile in live wall to swap with idx 14
+    ];
+    let w_a = build_wall(&placed_a).0;
+    let mut w_b = w_a;
+    w_b.swap(14, 40);
+
+    for declare_riichi in [false, true] {
+        let mut ma = DuelMatch::open(DuelPreset::BakkaiRiichiDuelR1, WallFeed::Fixed(vec![w_a])).unwrap();
+        let mut mb = DuelMatch::open(DuelPreset::BakkaiRiichiDuelR1, WallFeed::Fixed(vec![w_b])).unwrap();
+        let ra = ma.request(DuelSeat::Seat0).unwrap();
+        let rb = mb.request(DuelSeat::Seat0).unwrap();
+        ma.submit(DuelSeat::Seat0, ra.id, DuelAction::Discard { tile: t(32, 2), riichi: declare_riichi }).unwrap();
+        mb.submit(DuelSeat::Seat0, rb.id, DuelAction::Discard { tile: t(32, 2), riichi: declare_riichi }).unwrap();
+
+        // Before Seat1 responds, Seat0 & public_view MUST see identical hand_count=13, live_wall=39, riichi=false!
+        assert_hidden_swap_invariance(&mut ma, &mut mb, DuelSeat::Seat0, &[]);
+        assert_eq!(ma.public_view().seats[1].hand_count, 13);
+        assert_eq!(mb.public_view().seats[1].hand_count, 13);
+        if let ModePublicView::Riichi { live_wall_remaining, .. } = mb.public_view().mode {
+            assert_eq!(live_wall_remaining, 39);
+        } else {
+            unreachable!();
+        }
+        // Meanwhile Seat1 in mb (who actually auto-drew) sees its own truthful 14-tile hand and live_wall=38!
+        assert_eq!(mb.view(DuelSeat::Seat1).public.seats[1].hand_count, 14);
+        if let ModePublicView::Riichi { live_wall_remaining, .. } = mb.view(DuelSeat::Seat1).public.mode {
+            assert_eq!(live_wall_remaining, 38);
+        } else {
+            unreachable!();
+        }
+    }
+
+    // 2. Fixed wall exhaustion on KyuushuKyuuhai MUST roll back completely (zero state/event mutation).
+    let placed_kyuushu = [
+        (0, t(0, 0)), (1, t(8, 0)), (2, t(9, 0)), (3, t(17, 0)),
+        (4, t(18, 0)), (5, t(26, 0)), (6, t(27, 0)), (7, t(28, 0)),
+        (8, t(29, 0)), (9, t(3, 0)), (10, t(4, 1)), (11, t(5, 0)), (12, t(12, 0)),
+        (26, t(30, 0)),
+    ];
+    let w_kyuu = build_wall(&placed_kyuushu).0;
+    let mut m_exh = DuelMatch::open(DuelPreset::BakkaiRiichiDuelR1, WallFeed::Fixed(vec![w_kyuu])).unwrap();
+    let pv_before = m_exh.public_view();
+    let ev_before = m_exh.public_events().to_vec();
+    let req_before = m_exh.request(DuelSeat::Seat0).unwrap();
+    assert_eq!(
+        m_exh.submit(DuelSeat::Seat0, req_before.id, DuelAction::KyuushuKyuuhai),
+        Err(DuelError::WallFeedExhausted)
+    );
+    assert!(!m_exh.is_finished());
+    assert_eq!(m_exh.public_view(), pv_before, "failed submit must not mutate public_view");
+    assert_eq!(m_exh.public_events(), ev_before.as_slice(), "failed submit must not emit HandSettled");
+    assert_eq!(m_exh.request(DuelSeat::Seat0), Some(req_before.clone()), "request must stay valid");
+    // Seat0 can still submit a different legal action!
+    m_exh
+        .submit(DuelSeat::Seat0, req_before.id, DuelAction::Discard { tile: t(30, 0), riichi: false })
+        .expect("match must remain playable after rolled-back WallFeedExhausted");
+
+    // 3. Pending Suukaikan (split 4th kan) MUST forbid declaring Riichi on the rinshan discard!
+    // Seat0 opens 1 Ankan (East 27); menzen Seat1 opens 3 Ankans (South 28, West 29, North 30) and holds a tenpai shape
+    // `345m 7s` + rinshan draw `8s` -> menzen, tenpai, score 25k, live_wall >= 2, yet pending_suukaikan == true!
+    let placed_suuk_riichi = [
+        // Seat0: 4x East(27) + filler
+        (0, t(27, 0)), (1, t(27, 1)), (2, t(27, 2)), (3, t(27, 3)),
+        (4, t(1, 0)), (5, t(3, 0)), (6, t(5, 0)), (7, t(11, 0)),
+        (8, t(13, 0)), (9, t(15, 0)), (10, t(19, 0)), (11, t(21, 0)), (12, t(23, 0)),
+        // Seat1: 4x South(28), 4x West(29), 3x North(30), 2x Haku(31) -> after 3 Ankans + drawing 4th North, holds 31,31 + rinshan!
+        (13, t(28, 0)), (14, t(28, 1)), (15, t(28, 2)), (16, t(28, 3)),
+        (17, t(29, 0)), (18, t(29, 1)), (19, t(29, 2)), (20, t(29, 3)),
+        (21, t(30, 0)), (22, t(30, 1)), (23, t(30, 2)), (24, t(31, 0)), (25, t(31, 1)),
+        // Live wall:
+        (26, t(0, 0)),  // Seat0 draw 1 -> Ankans East(27) -> rinshan #0 (idx 66) -> discards
+        (27, t(30, 3)), // Seat1 draw 1 -> 4th North! Ankans South(28), West(29), North(30) -> pending_suukaikan!
+        // Rinshan wall (66..70):
+        (66, t(8, 0)),  // Seat0 rinshan #0
+        (67, t(32, 0)), // Seat1 rinshan #1 (after South Ankan) -> holds 31,31,32 + West(4), North(4)
+        (68, t(33, 0)), // Seat1 rinshan #2 (after West Ankan) -> wait: after South Ankan Seat1 had 14 tiles and does NOT discard before chained West Ankan?
+        (69, t(33, 1)),
+    ];
+    let mut m_sr = DuelMatch::open(
+        DuelPreset::BakkaiRiichiDuelR1,
+        WallFeed::Fixed(vec![build_wall(&placed_suuk_riichi).0]),
+    )
+    .unwrap();
+    // Seat0: Ankan East -> discard rinshan 8m(8,0)
+    let r0 = m_sr.request(DuelSeat::Seat0).unwrap();
+    m_sr.submit(DuelSeat::Seat0, r0.id, DuelAction::Ankan { kind: tk(27) }).unwrap();
+    let r0 = m_sr.request(DuelSeat::Seat0).unwrap();
+    m_sr.submit(DuelSeat::Seat0, r0.id, DuelAction::Discard { tile: t(8, 0), riichi: false }).unwrap();
+    // Seat1: chained Ankans South(28) -> West(29) -> North(30) (4th kan total, split 1+3 -> pending_suukaikan!)
+    for k in [28u8, 29, 30] {
+        let r1 = m_sr.request(DuelSeat::Seat1).unwrap();
+        m_sr.submit(DuelSeat::Seat1, r1.id, DuelAction::Ankan { kind: tk(k) }).unwrap();
+    }
+    // Now Seat1 holds 4 tiles in hand (`31,31,32,33`? No: 13 - 12 + 1(draw) + 3(rinshan) = 5 tiles -> wait: 13 start + 1 draw = 14;
+    // after 3 ankans (-12 + 3 rinshan) = 5 tiles (`31,31,32,33,33`) -> discarding `32` leaves `31,31,33,33` (not 1-tile wait: wait `31,31` + `33,33` is 4 tiles = 1 meld + 1 tile?
+    // Wait: 3 ankans = 3 melds, so concealed hand after 3 ankans + rinshan is 5 tiles (needs 1 meld + 1 pair = 5 tiles; wait: 3 melds + 1 meld + 1 pair = 14!).
+    // Wait: 31,31,32,33,33 has 2 pairs (31,31 & 33,33) -> discarding 32 leaves shanpon tenpai waiting on 31 & 33!!
+    let legal_after_4th = match_discrete(&m_sr, DuelSeat::Seat1);
+    assert!(
+        !legal_after_4th.iter().any(|a| matches!(a, DuelAction::Discard { riichi: true, .. })),
+        "Riichi MUST be forbidden when pending_suukaikan is active"
+    );
+    let r1 = m_sr.request(DuelSeat::Seat1).unwrap();
+    assert_eq!(
+        m_sr.submit(DuelSeat::Seat1, r1.id, DuelAction::Discard { tile: t(32, 0), riichi: true }),
+        Err(DuelError::IllegalAction)
+    );
+    assert_eq!(m_sr.view(DuelSeat::Seat1).public.seats[1].score, 25_000);
+
+    // 4. Legal post-riichi Ankan with prior Ankan of adjacent tile (`2m` already Ankan'd; hand `1m1m1m 3m 456p 789s`,
+    //    wait is ONLY `3m` because all four `2m` are in own Ankan; drawing 4th `1m` MUST allow `Ankan { kind: 1m }`!).
+    let placed_melded_ankan = [
+        // Seat0 (dealer): 4x 2m(1), 3x 1m(0), 1x 3m(2), 456p(12,13,14), 78s(24,25) -> draws 9s(26) at idx 26?
+        // Easier: start with 4x 2m(1), 3x 1m(0), 3m(2), 456p(12,13,14), 78s(24,25), draw 9s(26) at idx 26 ->
+        // Ankan 2m(1) -> rinshan #0 = West(29,0) -> Discard West(29,0) with RIICHI!
+        // Now concealed 10 tiles: `1m,1m,1m, 3m, 456p, 789s` + meld Ankan(2m)! Only real wait is `3m`!
+        (0, t(1, 0)), (1, t(1, 1)), (2, t(1, 2)), (3, t(1, 3)),
+        (4, t(0, 0)), (5, t(0, 1)), (6, t(0, 2)), (7, t(2, 0)),
+        (8, t(12, 0)), (9, t(13, 1)), (10, t(14, 0)), (11, t(24, 0)), (12, t(25, 0)),
+        // Seat1 filler
+        (13, t(5, 2)), (14, t(7, 2)), (15, t(11, 2)), (16, t(15, 2)),
+        (17, t(17, 2)), (18, t(19, 2)), (19, t(21, 2)), (20, t(23, 2)),
+        (21, t(27, 2)), (22, t(28, 2)), (23, t(30, 2)), (24, t(31, 2)), (25, t(32, 2)),
+        (26, t(26, 0)), // Seat0 draw 1 = 9s -> Ankan 2m -> rinshan #0 = West(29,0) -> Riichi discard West(29,0)!
+        (27, t(33, 0)), // Seat1 draw 1 -> discards 33,0
+        (28, t(0, 3)),  // Seat0 draw 2 = 4th 1m!! MUST allow post-riichi Ankan(1m)!
+        (66, t(29, 0)), // rinshan #0
+        (67, t(33, 1)), // rinshan #1 (after post-riichi Ankan 1m)
+    ];
+    let mut m_pa = DuelMatch::open(
+        DuelPreset::BakkaiRiichiDuelR1,
+        WallFeed::Fixed(vec![build_wall(&placed_melded_ankan).0]),
+    )
+    .unwrap();
+    // Seat0 Ankans 2m
+    let r0 = m_pa.request(DuelSeat::Seat0).unwrap();
+    m_pa.submit(DuelSeat::Seat0, r0.id, DuelAction::Ankan { kind: tk(1) }).unwrap();
+    // Seat0 declares Riichi discarding rinshan West(29,0)
+    let r0 = m_pa.request(DuelSeat::Seat0).unwrap();
+    m_pa.submit(DuelSeat::Seat0, r0.id, DuelAction::Discard { tile: t(29, 0), riichi: true }).unwrap();
+    // Seat1 discards 33,0
+    let r1 = m_pa.request(DuelSeat::Seat1).unwrap();
+    m_pa.submit(DuelSeat::Seat1, r1.id, DuelAction::Discard { tile: t(33, 0), riichi: false }).unwrap();
+    // Seat0 drew 4th 1m -> Ankan(1m) MUST be legal and accepted!
+    let legal_pa = match_discrete(&m_pa, DuelSeat::Seat0);
+    assert!(
+        legal_pa.contains(&DuelAction::Ankan { kind: tk(0) }),
+        "post-riichi Ankan of 1m MUST be allowed when all four 2m are already in own Ankan meld"
+    );
+    let r0 = m_pa.request(DuelSeat::Seat0).unwrap();
+    m_pa.submit(DuelSeat::Seat0, r0.id, DuelAction::Ankan { kind: tk(0) })
+        .expect("legal post-riichi Ankan of 1m must succeed");
 }
 
 

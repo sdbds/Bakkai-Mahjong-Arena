@@ -100,6 +100,28 @@ struct MinefieldHand {
 }
 
 impl MinefieldHand {
+    fn validate_rules(rules: &MinefieldDuelRules) -> Result<(), DuelError> {
+        let dora_idx = rules.dora_indicator_wall_index as usize;
+        let ura_idx = rules.ura_indicator_wall_index as usize;
+        let max_spare = rules.pool_size.saturating_sub(rules.locked_hand_size);
+        if rules.pool_size != 34
+            || rules.locked_hand_size != 13
+            || rules.max_hands == 0
+            || rules.max_discards_per_seat == 0
+            || rules.max_discards_per_seat > max_spare
+            || !(68..136).contains(&dora_idx)
+            || !(68..136).contains(&ura_idx)
+            || dora_idx == ura_idx
+            || rules.aka_man > 4
+            || rules.aka_pin > 4
+            || rules.aka_sou > 4
+            || rules.auto_riichi_deposit < 0
+        {
+            return Err(DuelError::InvalidRuleset);
+        }
+        Ok(())
+    }
+
     fn open(
         rules: &MinefieldDuelRules,
         wall: Wall136,
@@ -108,6 +130,7 @@ impl MinefieldHand {
         dealer: DuelSeat,
         public_events: &mut Vec<PublicEvent>,
     ) -> Result<Self, DuelError> {
+        Self::validate_rules(rules)?;
         let pool0 = wall.0[MINEFIELD_SEAT0_POOL_SLICE].to_vec();
         let pool1 = wall.0[MINEFIELD_SEAT1_POOL_SLICE].to_vec();
         let mut unused_68 = [wall.0[0]; 68];
@@ -115,9 +138,6 @@ impl MinefieldHand {
 
         let dora_idx = rules.dora_indicator_wall_index as usize;
         let ura_idx = rules.ura_indicator_wall_index as usize;
-        if !(68..136).contains(&dora_idx) || !(68..136).contains(&ura_idx) {
-            return Err(DuelError::InvalidWall);
-        }
         let dora_indicator = wall.0[dora_idx];
         let ura_indicator = wall.0[ura_idx];
 
@@ -303,7 +323,12 @@ impl MinefieldHand {
 
         let mut locked_hand = tiles.to_vec();
         locked_hand.sort();
-        let mut spare_pool = Vec::with_capacity(self.seats[idx].build_pool.len() - locked_hand.len());
+        let spare_cap = self.seats[idx]
+            .build_pool
+            .len()
+            .checked_sub(locked_hand.len())
+            .ok_or(DuelError::InvalidRuleset)?;
+        let mut spare_pool = Vec::with_capacity(spare_cap);
         for &t in &self.seats[idx].build_pool {
             if !seen[t.as_usize()] {
                 spare_pool.push(t);
@@ -337,6 +362,7 @@ impl MinefieldHand {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct MinefieldMatch {
     rules: MinefieldDuelRules,
     initial_dealer: DuelSeat,
@@ -355,6 +381,7 @@ impl MinefieldMatch {
         wall_source: &mut WallSource,
         public_events: &mut Vec<PublicEvent>,
     ) -> Result<Self, DuelError> {
+        MinefieldHand::validate_rules(&rules)?;
         let scores = [rules.starting_score, rules.starting_score];
         let wall = wall_source.next_wall()?;
         let current_hand = MinefieldHand::open(&rules, wall, 0, 0, initial_dealer, public_events)?;
@@ -448,82 +475,14 @@ impl MinefieldMatch {
         };
         Ok(())
     }
-}
 
-impl DuelMode for MinefieldMatch {
-    fn preset_id(&self) -> &'static str {
-        DuelPreset::RiichiCityMinefieldCasualDuoV1.id()
-    }
-
-    fn ruleset(&self) -> DuelRuleset {
-        DuelRuleset::Minefield(self.rules.clone())
-    }
-
-    fn initial_dealer(&self) -> DuelSeat {
-        self.initial_dealer
-    }
-
-    fn hand_index(&self) -> u32 {
-        self.hand_index
-    }
-
-    fn is_finished(&self) -> bool {
-        self.finished_result.is_some()
-    }
-
-    fn result(&self) -> Option<DuelResult> {
-        self.finished_result.clone()
-    }
-
-    fn active_prompt(&self, seat: DuelSeat) -> Option<RequestPrompt> {
-        if self.is_finished() {
-            return None;
-        }
-        match &self.current_hand.phase {
-            MinefieldPhase::Building => {
-                let st = &self.current_hand.seats[seat.index()];
-                if st.locked {
-                    None
-                } else {
-                    Some(RequestPrompt::BuildHand13 {
-                        pool: st.build_pool.clone(),
-                    })
-                }
-            }
-            MinefieldPhase::DiscardTurn { seat: active } if *active == seat => {
-                let st = &self.current_hand.seats[seat.index()];
-                let actions = st
-                    .spare_pool
-                    .iter()
-                    .map(|&tile| DuelAction::Discard {
-                        tile,
-                        riichi: false,
-                    })
-                    .collect();
-                Some(RequestPrompt::Discrete { actions })
-            }
-            MinefieldPhase::WaitRonResponse { responder, .. } if *responder == seat => {
-                let mut actions = vec![DuelAction::Ron];
-                if self.rules.allow_skip_ron {
-                    actions.push(DuelAction::Pass);
-                }
-                actions.sort();
-                Some(RequestPrompt::Discrete { actions })
-            }
-            _ => None,
-        }
-    }
-
-    fn apply_action(
+    fn apply_action_inner(
         &mut self,
         seat: DuelSeat,
         action: DuelAction,
         wall_source: &mut WallSource,
         public_events: &mut Vec<PublicEvent>,
     ) -> Result<(), DuelError> {
-        if self.is_finished() {
-            return Err(DuelError::MatchFinished);
-        }
         match self.current_hand.phase.clone() {
             MinefieldPhase::Building => {
                 let DuelAction::LockHand13 { tiles } = action else {
@@ -629,6 +588,87 @@ impl DuelMode for MinefieldMatch {
             _ => Err(DuelError::StaleRequest),
         }
     }
+}
+
+impl DuelMode for MinefieldMatch {
+    fn preset_id(&self) -> &'static str {
+        DuelPreset::RiichiCityMinefieldCasualDuoV1.id()
+    }
+
+    fn ruleset(&self) -> DuelRuleset {
+        DuelRuleset::Minefield(self.rules.clone())
+    }
+
+    fn initial_dealer(&self) -> DuelSeat {
+        self.initial_dealer
+    }
+
+    fn hand_index(&self) -> u32 {
+        self.hand_index
+    }
+
+    fn is_finished(&self) -> bool {
+        self.finished_result.is_some()
+    }
+
+    fn result(&self) -> Option<DuelResult> {
+        self.finished_result.clone()
+    }
+
+    fn active_prompt(&self, seat: DuelSeat) -> Option<RequestPrompt> {
+        if self.is_finished() {
+            return None;
+        }
+        match &self.current_hand.phase {
+            MinefieldPhase::Building => {
+                let st = &self.current_hand.seats[seat.index()];
+                if st.locked {
+                    None
+                } else {
+                    Some(RequestPrompt::BuildHand13 {
+                        pool: st.build_pool.clone(),
+                    })
+                }
+            }
+            MinefieldPhase::DiscardTurn { seat: active } if *active == seat => {
+                let st = &self.current_hand.seats[seat.index()];
+                let actions = st
+                    .spare_pool
+                    .iter()
+                    .map(|&tile| DuelAction::Discard {
+                        tile,
+                        riichi: false,
+                    })
+                    .collect();
+                Some(RequestPrompt::Discrete { actions })
+            }
+            MinefieldPhase::WaitRonResponse { responder, .. } if *responder == seat => {
+                let mut actions = vec![DuelAction::Ron];
+                if self.rules.allow_skip_ron {
+                    actions.push(DuelAction::Pass);
+                }
+                actions.sort();
+                Some(RequestPrompt::Discrete { actions })
+            }
+            _ => None,
+        }
+    }
+
+    fn apply_action(
+        &mut self,
+        seat: DuelSeat,
+        action: DuelAction,
+        wall_source: &mut WallSource,
+        public_events: &mut Vec<PublicEvent>,
+    ) -> Result<(), DuelError> {
+        if self.is_finished() {
+            return Err(DuelError::MatchFinished);
+        }
+        let mut draft = self.clone();
+        draft.apply_action_inner(seat, action, wall_source, public_events)?;
+        *self = draft;
+        Ok(())
+    }
 
     fn apply_timeout(
         &mut self,
@@ -639,18 +679,26 @@ impl DuelMode for MinefieldMatch {
         if self.is_finished() {
             return Err(DuelError::MatchFinished);
         }
-        let MinefieldPhase::Building = self.current_hand.phase else {
+        let mut draft = self.clone();
+        let MinefieldPhase::Building = draft.current_hand.phase else {
             return Err(DuelError::TimeoutNotApplicable);
         };
-        let st = &self.current_hand.seats[seat.index()];
+        let st = &draft.current_hand.seats[seat.index()];
         if st.locked {
             return Err(DuelError::StaleRequest);
         }
         // Deterministic referee fallback: lock first 13 canonically sorted tiles from this seat's pool.
-        let lock_len = self.rules.locked_hand_size as usize;
-        let default_tiles = st.build_pool[..lock_len].to_vec();
-        self.current_hand
-            .lock_hand(&self.rules, seat, &default_tiles, true, public_events)
+        let lock_len = draft.rules.locked_hand_size as usize;
+        let default_tiles = st
+            .build_pool
+            .get(..lock_len)
+            .ok_or(DuelError::InvalidRuleset)?
+            .to_vec();
+        draft
+            .current_hand
+            .lock_hand(&draft.rules, seat, &default_tiles, true, public_events)?;
+        *self = draft;
+        Ok(())
     }
 
     fn public_view(&self) -> PublicView {

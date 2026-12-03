@@ -545,3 +545,79 @@ fn m2_m4_mangan_threshold_low_wait_furiten_dual_check_and_east4_12000_settlement
     assert_eq!(m34.public_view().seats[0].score, 62_000);
     assert_eq!(m34.public_view().seats[1].score, 38_000);
 }
+
+#[test]
+fn minefield_regressions_wall_exhaustion_rollback_and_ruleset_validation() {
+    let w_pad = Wall136::ordered().0;
+
+    // 1. Ruleset geometry validation MUST reject invalid build/lock/discard/hand sizes before any slice panic!
+    for mutate in [
+        (|r: &mut MinefieldDuelRules| r.locked_hand_size = 40) as fn(&mut MinefieldDuelRules),
+        |r| r.locked_hand_size = 12,
+        |r| r.pool_size = 20,
+        |r| r.max_hands = 0,
+        |r| r.max_discards_per_seat = 22,
+        |r| r.max_discards_per_seat = 0,
+        |r| r.dora_indicator_wall_index = 10,
+        |r| r.ura_indicator_wall_index = r.dora_indicator_wall_index,
+    ] {
+        let mut bad = MinefieldDuelRules::casual_duo_v1_draft();
+        mutate(&mut bad);
+        assert_eq!(
+            DuelMatch::open_unfrozen_for_test(DuelRuleset::Minefield(bad), WallFeed::Fixed(vec![w_pad]))
+                .err(),
+            Some(DuelError::InvalidRuleset)
+        );
+    }
+
+    // 2. Fixed wall exhaustion on Ron settling hand 0 of 4 MUST roll back completely (zero mutation).
+    let s0_hand = [
+        t(0, 0), t(1, 0), t(2, 0),
+        t(3, 0), t(4, 1), t(5, 0),
+        t(6, 0), t(7, 0), t(8, 0),
+        t(10, 0), t(11, 0), t(24, 0), t(24, 1),
+    ];
+    let s1_hand = [
+        t(0, 1), t(2, 1), t(4, 2), t(6, 1), t(8, 1),
+        t(12, 1), t(13, 1), t(15, 1), t(17, 1),
+        t(18, 1), t(20, 1), t(22, 1), t(25, 1),
+    ];
+    let mut placed = Vec::new();
+    for (i, &tile) in s0_hand.iter().enumerate() {
+        placed.push((i, tile));
+    }
+    for (i, &tile) in s1_hand.iter().enumerate() {
+        placed.push((34 + i, tile));
+    }
+    placed.push((47, t(9, 0)));  // Seat1 spare tile 1p -> feeds Seat0's mangan/haneman Ron!
+    placed.push((126, t(8, 2))); // dora indicator 9m -> 1m dora (+3 han with riichi + pinfu + ittsu + dora => >= mangan!)
+    let w_ron = build_wall(&placed);
+
+    let mut m = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Minefield(MinefieldDuelRules::casual_duo_v1_draft()),
+        WallFeed::Fixed(vec![w_ron]), // ONLY 1 wall for a 4-hand match!
+    )
+    .unwrap();
+    let r0 = m.request(DuelSeat::Seat0).unwrap();
+    m.submit(DuelSeat::Seat0, r0.id, DuelAction::LockHand13 { tiles: s0_hand.to_vec() }).unwrap();
+    let r1 = m.request(DuelSeat::Seat1).unwrap();
+    m.submit(DuelSeat::Seat1, r1.id, DuelAction::LockHand13 { tiles: s1_hand.to_vec() }).unwrap();
+    // Seat0 discards first non-wait spare tile
+    let r0 = m.request(DuelSeat::Seat0).unwrap();
+    let RequestPrompt::Discrete { actions } = &r0.prompt else { unreachable!() };
+    m.submit(DuelSeat::Seat0, r0.id, actions[0].clone()).unwrap();
+    // Seat1 discards 1p -> opens Ron prompt for Seat0
+    let r1 = m.request(DuelSeat::Seat1).unwrap();
+    m.submit(DuelSeat::Seat1, r1.id, DuelAction::Discard { tile: t(9, 0), riichi: false }).unwrap();
+    let ron_req = m.request(DuelSeat::Seat0).expect("Seat0 must have Ron prompt");
+    let pv_before = m.public_view();
+    let ev_before = m.public_events().to_vec();
+    assert_eq!(
+        m.submit(DuelSeat::Seat0, ron_req.id, DuelAction::Ron),
+        Err(DuelError::WallFeedExhausted)
+    );
+    assert!(!m.is_finished());
+    assert_eq!(m.public_view(), pv_before, "Minefield WallFeedExhausted must not mutate public_view");
+    assert_eq!(m.public_events(), ev_before.as_slice(), "Minefield WallFeedExhausted must not emit HandSettled");
+    assert_eq!(m.request(DuelSeat::Seat0), Some(ron_req), "Ron request must remain intact after rollback");
+}

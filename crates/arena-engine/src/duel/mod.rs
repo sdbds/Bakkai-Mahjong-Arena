@@ -371,6 +371,8 @@ pub enum DuelError {
     RulesNotFrozen(&'static str),
     #[error("duel preset is not implemented yet: {0}")]
     UnimplementedPreset(&'static str),
+    #[error("invalid duel ruleset parameters")]
+    InvalidRuleset,
     #[error("wall feed must contain at least one 136-tile wall")]
     EmptyWallFeed,
     #[error("invalid 136-tile wall permutation")]
@@ -406,6 +408,7 @@ pub enum AuditEvent {
     AdvanceActiveMs {
         delta_ms: u64,
     },
+    AdvanceSettlement,
 }
 
 /// Reason a two-player match terminated.

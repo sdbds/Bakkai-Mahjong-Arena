@@ -1740,36 +1740,56 @@ impl MahjaxLuts {
         n_meld: usize,
         is_3p: bool,
     ) -> bool {
+        self.can_post_riichi_ankan_with_full_counts(counts, codes, counts, drawn_t34, n_meld, is_3p)
+    }
+
+    /// Exact post-riichi Ankan legality check using full owned tile counts (`concealed + existing melds`)
+    /// so that 4-copy tiles already locked inside prior Ankans/melds are excluded from phantom 5th-copy waits.
+    ///
+    /// `counts` and `codes` represent the concealed hand AFTER drawing `drawn_t34`; `full_counts`
+    /// includes both `counts` and all tiles in existing melds (so `full_counts[drawn_t34] == 4`).
+    pub fn can_post_riichi_ankan_with_full_counts(
+        &self,
+        counts: &[u8; 34],
+        codes: &[u32; 4],
+        full_counts: &[u8; 34],
+        drawn_t34: u8,
+        n_meld: usize,
+        is_3p: bool,
+    ) -> bool {
         let d = usize::from(drawn_t34);
         if d >= 34 || counts[d] != 4 || n_meld >= 4 {
             return false;
         }
 
-        // Pre-ankan 13-tile hand (removing the newly drawn 4th copy)
+        // Pre-ankan concealed hand (removing the newly drawn 4th copy); decrement full_counts[d]
+        // so that waiting on `d` itself (with 3 copies in hand) is still detected and forbidden!
         let mut c_pre = *counts;
         c_pre[d] = 3;
         let mut codes_pre = *codes;
         codes_pre[(d / 9).min(3)] -= POW34[d];
+        let mut full_pre = *full_counts;
+        full_pre[d] = full_pre[d].saturating_sub(1);
 
         let w_pre = if is_3p {
-            self.wait_mask_34_3p(&c_pre, &codes_pre, n_meld, &c_pre)
+            self.wait_mask_34_3p(&c_pre, &codes_pre, n_meld, &full_pre)
         } else {
-            self.wait_mask_34(&c_pre, &codes_pre, n_meld, &c_pre)
+            self.wait_mask_34(&c_pre, &codes_pre, n_meld, &full_pre)
         };
         if w_pre == 0 || (w_pre & (1u64 << d)) != 0 {
             return false;
         }
 
-        // Post-ankan 10-tile hand (removing all 4 copies into a closed kan)
+        // Post-ankan concealed hand (removing all 4 copies into a closed kan; full_counts keeps all 4 copies).
         let mut c_post = *counts;
         c_post[d] = 0;
         let mut codes_post = *codes;
         codes_post[(d / 9).min(3)] -= 4 * POW34[d];
 
         let w_post = if is_3p {
-            self.wait_mask_34_3p(&c_post, &codes_post, n_meld + 1, &c_post)
+            self.wait_mask_34_3p(&c_post, &codes_post, n_meld + 1, full_counts)
         } else {
-            self.wait_mask_34(&c_post, &codes_post, n_meld + 1, &c_post)
+            self.wait_mask_34(&c_post, &codes_post, n_meld + 1, full_counts)
         };
         if w_pre != w_post {
             return false;
@@ -1883,4 +1903,53 @@ pub fn check_riichi_candidates(tiles_136: &[u8]) -> Vec<u32> {
         })
         .map(|&t| u32::from(t))
         .collect()
+}
+
+#[cfg(test)]
+mod ankan_full_counts_tests {
+    use super::*;
+
+    #[test]
+    fn post_riichi_ankan_with_full_counts_excludes_melded_fifth_copy_wait() {
+        // Prior Ankan of 2m (kind 1), concealed 11 tiles after drawing 4th 1m (kind 0):
+        // 1m x4, 3m x1, 456p (12,13,14), 789s (24,25,26).
+        // True waits before & after kanning 1m are strictly {3m}; 2m is impossible (4 copies in Ankan).
+        let mut counts = [0u8; 34];
+        counts[0] = 4; // 1m
+        counts[2] = 1; // 3m
+        counts[12] = 1; // 4p
+        counts[13] = 1; // 5p
+        counts[14] = 1; // 6p
+        counts[24] = 1; // 7s
+        counts[25] = 1; // 8s
+        counts[26] = 1; // 9s
+        let codes = encode34(&counts);
+
+        let mut full_counts = counts;
+        full_counts[1] = 4; // all four 2m already in prior Ankan meld
+
+        let lut = luts();
+        assert!(
+            !lut.can_post_riichi_ankan(&counts, &codes, 0, 1, false),
+            "legacy concealed-only check treats missing 2m as a phantom wait"
+        );
+        assert!(
+            lut.can_post_riichi_ankan_with_full_counts(&counts, &codes, &full_counts, 0, 1, false),
+            "full-counts check must allow post-riichi Ankan of 1m when all four 2m are in existing meld"
+        );
+        // Without the 2m meld (e.g., existing meld was East wind 27 instead), 2m IS a real wait -> MUST reject!
+        let mut full_counts_east_meld = counts;
+        full_counts_east_meld[27] = 4;
+        assert!(
+            !lut.can_post_riichi_ankan_with_full_counts(
+                &counts,
+                &codes,
+                &full_counts_east_meld,
+                0,
+                1,
+                false
+            ),
+            "when 2m is a genuine wait, kanning 1m changes waits [2m,3m]->[3m] and MUST be rejected"
+        );
+    }
 }

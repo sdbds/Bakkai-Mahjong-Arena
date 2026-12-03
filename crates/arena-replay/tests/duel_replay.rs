@@ -308,4 +308,158 @@ fn minefield_and_ten_cross_crate_replay_and_hidden_prefix_invariance() {
 
     // Confirm public ruleset default check for R1 vs unfrozen M/T
     assert!(DuelRuleset::Riichi(RiichiDuelRules::r1_default()).preset_id() == DuelPreset::BakkaiRiichiDuelR1.id());
+
+    // 3. Mode T multi-hand inter-hand settlement replay + AdvanceSettlement causal tampering!
+    let mut m_t2 = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Ten(TenDuelRules::east_west_2025_03_v1_draft()),
+        WallFeed::Fixed(vec![wt_a, wt_a]),
+    )
+    .unwrap();
+    m_t2.advance_active_ms(479_000).unwrap();
+    let r0 = m_t2.request(DuelSeat::Seat0).unwrap();
+    m_t2.submit(DuelSeat::Seat0, r0.id, DuelAction::Declare { discard: t(29, 0), riichi: false }).unwrap();
+    let r1 = m_t2.request(DuelSeat::Seat1).unwrap();
+    m_t2.submit(DuelSeat::Seat1, r1.id, DuelAction::Guess { kinds: [tk(9), tk(1)] }).unwrap();
+    assert!(m_t2.is_in_settlement());
+    // 1s during inter-hand settlement is ignored; does NOT push active clock to 480,000!
+    m_t2.advance_active_ms(1_000).unwrap();
+    assert_eq!(m_t2.active_elapsed_ms(), 479_000);
+    m_t2.advance_settlement().unwrap();
+    // Hand 1 (dealer Seat1): 1s active play reaches 480,000 -> finishes hand 1 and ends match!
+    m_t2.advance_active_ms(1_000).unwrap();
+    let r1 = m_t2.request(DuelSeat::Seat1).unwrap();
+    m_t2.submit(DuelSeat::Seat1, r1.id, DuelAction::Declare { discard: t(29, 0), riichi: false }).unwrap();
+    let r0 = m_t2.request(DuelSeat::Seat0).unwrap();
+    m_t2.submit(DuelSeat::Seat0, r0.id, DuelAction::Guess { kinds: [tk(9), tk(1)] }).unwrap();
+    let (res_t2, trail_t2) = m_t2.try_finish().unwrap();
+    assert_eq!(res_t2.hands_played, 2);
+    let audit_t2 = seal(trail_t2).unwrap();
+    assert_eq!(replay_audit(&audit_t2).unwrap(), res_t2);
+
+    // 4. Crafted Minefield AuditRecord with oversized locked_hand_size (40 > 34) + Timeout
+    //    MUST return Err(ReplayError::Engine(DuelError::InvalidRuleset)) without panicking!
+    let mut bad_m_rules = MinefieldDuelRules::casual_duo_v1_draft();
+    bad_m_rules.locked_hand_size = 40;
+    let bad_ruleset = DuelRuleset::Minefield(bad_m_rules);
+    let bad_hash = arena_rules::duel_identity::duel_rule_hash(&bad_ruleset).unwrap();
+    let crafted_audit = arena_replay::duel::AuditRecord {
+        format: arena_replay::duel::DUEL_AUDIT_FORMAT.to_string(),
+        preset_id: bad_ruleset.preset_id().to_string(),
+        rule_hash: bad_hash,
+        ruleset: bad_ruleset,
+        initial_dealer: DuelSeat::Seat0,
+        walls: vec![Wall136::ordered()],
+        events: vec![AuditEvent::Timeout {
+            seat: DuelSeat::Seat0,
+            request_id: arena_engine::duel::RequestId {
+                seat: DuelSeat::Seat0,
+                seq: 1,
+            },
+        }],
+        settlement: res_t2,
+    };
+    assert_eq!(
+        replay_audit(&crafted_audit),
+        Err(ReplayError::Engine(arena_engine::duel::DuelError::InvalidRuleset))
+    );
+}
+
+#[test]
+fn ten_inter_hand_settlement_replay_and_minefield_crafted_ruleset_rejected_without_panic() {
+    // 1. Multi-hand Ten audit replay with inter-hand AdvanceSettlement + settlement clock pause!
+    let h_1p4p = [
+        t(0, 0), t(1, 0), t(2, 0),
+        t(3, 0), t(4, 1), t(5, 0),
+        t(6, 0), t(7, 0), t(8, 0),
+        t(10, 0), t(11, 0), t(24, 0), t(24, 1),
+    ];
+    let h_fill = [
+        t(1, 2), t(3, 2), t(5, 2), t(7, 2),
+        t(11, 2), t(13, 2), t(15, 2), t(17, 2),
+        t(19, 2), t(21, 2), t(23, 2), t(25, 2), t(28, 2),
+    ];
+    let mut pt = Vec::new();
+    for (i, &tile) in h_1p4p.iter().enumerate() {
+        pt.push((i, tile));
+    }
+    for (i, &tile) in h_fill.iter().enumerate() {
+        pt.push((13 + i, tile));
+    }
+    pt.push((26, t(29, 0)));
+    let wt = build_wall(&pt);
+
+    let mut m = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Ten(TenDuelRules::east_west_2025_03_v1_draft()),
+        WallFeed::Fixed(vec![wt, wt]),
+    )
+    .unwrap();
+    // Hand 0 at 7:59 -> ends -> inter-hand settlement pauses 1s -> Hand 1 hits 8:00 -> ends match!
+    m.advance_active_ms(479_000).unwrap();
+    let r0 = m.request(DuelSeat::Seat0).unwrap();
+    m.submit(DuelSeat::Seat0, r0.id, DuelAction::Declare { discard: t(29, 0), riichi: false }).unwrap();
+    let r1 = m.request(DuelSeat::Seat1).unwrap();
+    m.submit(DuelSeat::Seat1, r1.id, DuelAction::Guess { kinds: [tk(9), tk(1)] }).unwrap();
+    assert!(m.is_in_settlement());
+    m.advance_active_ms(1_000).unwrap(); // settlement screen: MUST NOT advance active clock!
+    assert_eq!(m.active_elapsed_ms(), 479_000);
+    m.advance_settlement().unwrap();
+    assert!(!m.is_in_settlement());
+
+    // Hand 1 (dealer Seat1): advance 1_000 ms during active play -> hits 480_000 -> finishes match!
+    m.advance_active_ms(1_000).unwrap();
+    let r1 = m.request(DuelSeat::Seat1).unwrap();
+    m.submit(DuelSeat::Seat1, r1.id, DuelAction::Declare { discard: t(29, 0), riichi: false }).unwrap();
+    let r0 = m.request(DuelSeat::Seat0).unwrap();
+    m.submit(DuelSeat::Seat0, r0.id, DuelAction::Guess { kinds: [tk(9), tk(1)] }).unwrap();
+    let (res, trail) = m.try_finish().unwrap();
+    assert_eq!(res.hands_played, 2);
+    let audit = seal(trail).unwrap();
+    assert_eq!(replay_audit(&audit).unwrap(), res);
+
+    // Causal tamper test: moving the 1s settlement clock advance AFTER AdvanceSettlement
+    // would make Hand 1 finish at 481_000 (same winner), OR moving it BEFORE Hand 0's Guess
+    // causes Hand 0 to end the match immediately at 8:00 -> TrailingEvents error!
+    let settle_pos = audit
+        .events
+        .iter()
+        .position(|e| matches!(e, AuditEvent::AdvanceSettlement))
+        .expect("AdvanceSettlement recorded");
+    let mut swapped = audit.clone();
+    swapped.events.swap(settle_pos - 2, settle_pos - 1); // move settlement 1s BEFORE Hand 0's Guess!
+    assert_eq!(replay_audit(&swapped), Err(ReplayError::TrailingEvents));
+
+    // 2. Crafted Minefield AuditRecord with valid rule_hash but invalid locked_hand_size / pool_size
+    // MUST return Err(ReplayError::Engine(InvalidRuleset)) and NEVER panic on Timeout slice!
+    for mutate in [
+        Box::new(|r: &mut MinefieldDuelRules| r.locked_hand_size = 40) as Box<dyn Fn(&mut MinefieldDuelRules)>,
+        Box::new(|r: &mut MinefieldDuelRules| r.pool_size = 20),
+        Box::new(|r: &mut MinefieldDuelRules| r.max_discards_per_seat = 25),
+        Box::new(|r: &mut MinefieldDuelRules| r.max_hands = 0),
+    ] {
+        let mut bad_rules = MinefieldDuelRules::casual_duo_v1_draft();
+        mutate(&mut bad_rules);
+        let ruleset = DuelRuleset::Minefield(bad_rules);
+        let valid_hash = arena_rules::duel_identity::duel_rule_hash(&ruleset).unwrap();
+        let crafted = arena_replay::duel::AuditRecord {
+            format: DUEL_AUDIT_FORMAT.to_string(),
+            preset_id: ruleset.preset_id().to_string(),
+            rule_hash: valid_hash,
+            ruleset,
+            initial_dealer: DuelSeat::Seat0,
+            walls: vec![Wall136::ordered()],
+            events: vec![AuditEvent::Timeout {
+                seat: DuelSeat::Seat0,
+                request_id: arena_engine::duel::RequestId {
+                    seat: DuelSeat::Seat0,
+                    seq: 1,
+                },
+            }],
+            settlement: res.clone(),
+        };
+        assert_eq!(
+            replay_audit(&crafted),
+            Err(ReplayError::Engine(arena_engine::duel::DuelError::InvalidRuleset)),
+            "crafted Minefield ruleset must fail cleanly without panicking"
+        );
+    }
 }

@@ -322,3 +322,41 @@ fn p0_yakuman_precedence_double_yakuman_and_invalid_inputs_never_panic() {
     assert!(arena_lut::parser::parse_tile("9z").is_err());
     assert_eq!(arena_lut::bitpack::MeldPack32(0xFFFF_FFFF).unpack_tids().1, 0);
 }
+
+#[test]
+fn post_riichi_ankan_with_full_counts_excludes_prior_ankan_fifth_copy_wait() {
+    // Prior Ankan of 2m (kind 1 -> 4 copies in melds). Concealed after drawing 4th 1m (kind 0):
+    // 1m*4, 3m*1, 4p5p6p, 7s8s9s (11 concealed tiles, n_meld = 1).
+    // True pre- and post-ankan wait is ONLY 3m (kind 2); 2m has 0 copies left!
+    let mut counts = [0u8; 34];
+    counts[0] = 4; // 1m x4
+    counts[2] = 1; // 3m x1
+    counts[12] = 1; // 4p
+    counts[13] = 1; // 5p
+    counts[14] = 1; // 6p
+    counts[24] = 1; // 7s
+    counts[25] = 1; // 8s
+    counts[26] = 1; // 9s
+    let codes = arena_lut::lut::encode34(&counts);
+
+    let mut full_counts = counts;
+    full_counts[1] = 4; // existing Ankan of 2m
+
+    let l = arena_lut::lut::luts();
+    assert!(
+        !l.can_post_riichi_ankan(&counts, &codes, 0, 1, false),
+        "legacy concealed-only helper sees phantom 5th 2m wait"
+    );
+    assert!(
+        l.can_post_riichi_ankan_with_full_counts(&counts, &codes, &full_counts, 0, 1, false),
+        "full-counts helper must allow Ankan of 1m when all 4 copies of 2m are in an existing meld"
+    );
+
+    // If 2m is NOT exhausted (e.g. existing meld is 9p Ankan instead), 2m IS a live wait -> MUST reject!
+    let mut full_other = counts;
+    full_other[17] = 4; // existing Ankan of 9p
+    assert!(
+        !l.can_post_riichi_ankan_with_full_counts(&counts, &codes, &full_other, 0, 1, false),
+        "when 2m is still live, Ankan of 1m changes waits [2m,3m]->[3m] and must be rejected"
+    );
+}

@@ -129,6 +129,7 @@ fn replay_audit_inner(record: &AuditRecord) -> Result<(DuelResult, Vec<PublicEve
             } => m.submit(*seat, *request_id, action.clone())?,
             AuditEvent::Timeout { seat, request_id } => m.timeout(*seat, *request_id)?,
             AuditEvent::AdvanceActiveMs { delta_ms } => m.advance_active_ms(*delta_ms)?,
+            AuditEvent::AdvanceSettlement => m.advance_settlement()?,
         }
     }
 

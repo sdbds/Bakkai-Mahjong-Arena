@@ -126,12 +126,32 @@ struct TenHand {
     attacker_waits: Vec<TileKind>,
     defender_guesses_history: Vec<(TileKind, bool)>,
     prior_wrong_guess_mask: u64,
+    /// Post-discard Phase A draw not yet revealed by any public action of the drawer.
+    unannounced_phase_a_draw: Option<DuelSeat>,
 
     phase: TenPhase,
     outcome: Option<TenHandOutcome>,
 }
 
 impl TenHand {
+    fn validate_rules(rules: &TenDuelRules) -> Result<(), DuelError> {
+        let live_len = rules.live_wall_size as usize;
+        if live_len == 0
+            || 26 + live_len > 122
+            || rules.dead_wall_size != 14
+            || rules.phase_a_max_turns == 0
+            || rules.defender_guesses_per_round != 2
+            || rules.attacker_draws_per_round == 0
+            || rules.aka_man > 4
+            || rules.aka_pin > 4
+            || rules.aka_sou > 4
+            || rules.riichi_deposit < 0
+        {
+            return Err(DuelError::InvalidRuleset);
+        }
+        Ok(())
+    }
+
     fn open(
         rules: &TenDuelRules,
         wall: Wall136,
@@ -141,10 +161,8 @@ impl TenHand {
         kyotaku: u32,
         public_events: &mut Vec<PublicEvent>,
     ) -> Result<Self, DuelError> {
+        Self::validate_rules(rules)?;
         let live_len = rules.live_wall_size as usize;
-        if live_len == 0 || 26 + live_len > 122 {
-            return Err(DuelError::InvalidWall);
-        }
         let non_dealer = dealer.other();
         let dealer_init = wall.0[0..13].to_vec();
         let non_dealer_init = wall.0[13..26].to_vec();
@@ -201,6 +219,7 @@ impl TenHand {
             attacker_waits: Vec::new(),
             defender_guesses_history: Vec::new(),
             prior_wrong_guess_mask: 0,
+            unannounced_phase_a_draw: None,
             phase: TenPhase::PhaseAWaitAct { seat: dealer },
             outcome: None,
         };
@@ -470,8 +489,22 @@ impl TenHand {
         if counts[kind.as_usize()] != 4 {
             return false;
         }
+        let mut full_counts = counts;
+        for m in &st.melds {
+            for &t in &m.tiles {
+                let k = t.kind().as_usize();
+                full_counts[k] = full_counts[k].saturating_add(1);
+            }
+        }
         if drawn.kind() == kind
-            && !luts().can_post_riichi_ankan(&counts, &codes, kind.get(), st.melds.len(), false)
+            && !luts().can_post_riichi_ankan_with_full_counts(
+                &counts,
+                &codes,
+                &full_counts,
+                kind.get(),
+                st.melds.len(),
+                false,
+            )
         {
             return false;
         }
@@ -479,7 +512,7 @@ impl TenHand {
             .hand
             .iter()
             .copied()
-            .filter(|t| t.kind() != kind)
+            .filter(|t| t.kind() != kind && *t != drawn)
             .collect();
         let mut post_melds = st.lut_melds();
         let quad: Vec<u8> = st
@@ -679,6 +712,7 @@ impl TenHand {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct TenMatch {
     rules: TenDuelRules,
     initial_dealer: DuelSeat,
@@ -689,6 +723,7 @@ pub(crate) struct TenMatch {
     hand_index: u32,
     active_elapsed_ms: u64,
     in_settlement: bool,
+    pending_next_honba: Option<u32>,
     current_hand: TenHand,
     finished_result: Option<DuelResult>,
 }
@@ -700,6 +735,7 @@ impl TenMatch {
         wall_source: &mut WallSource,
         public_events: &mut Vec<PublicEvent>,
     ) -> Result<Self, DuelError> {
+        TenHand::validate_rules(&rules)?;
         let scores = [rules.starting_score, rules.starting_score];
         let wall = wall_source.next_wall()?;
         let current_hand = TenHand::open(&rules, wall, 0, initial_dealer, 0, 0, public_events)?;
@@ -713,6 +749,7 @@ impl TenMatch {
             hand_index: 0,
             active_elapsed_ms: 0,
             in_settlement: false,
+            pending_next_honba: None,
             current_hand,
             finished_result: None,
         })
@@ -720,6 +757,7 @@ impl TenMatch {
 
     fn finish_match(&mut self, reason: MatchEndReason, public_events: &mut Vec<PublicEvent>) {
         self.in_settlement = true;
+        self.pending_next_honba = None;
         let winner = if self.scores[0] > self.scores[1] {
             Some(DuelSeat::Seat0)
         } else if self.scores[1] > self.scores[0] {
@@ -741,11 +779,7 @@ impl TenMatch {
         });
     }
 
-    fn settle_and_advance(
-        &mut self,
-        wall_source: &mut WallSource,
-        public_events: &mut Vec<PublicEvent>,
-    ) -> Result<(), DuelError> {
+    fn settle_hand(&mut self, public_events: &mut Vec<PublicEvent>) -> Result<(), DuelError> {
         let Some(outcome) = self.current_hand.outcome.clone() else {
             return Ok(());
         };
@@ -812,20 +846,9 @@ impl TenMatch {
             return Ok(());
         }
 
-        // 3. Round wind remains East forever; rotate dealer and open next hand.
-        self.honba = next_honba;
-        self.dealer = self.dealer.other();
-        self.hand_index += 1;
-        let next_wall = wall_source.next_wall()?;
-        self.current_hand = TenHand::open(
-            &self.rules,
-            next_wall,
-            self.hand_index,
-            self.dealer,
-            self.honba,
-            self.kyotaku,
-            public_events,
-        )?;
+        // 3. Pause on the inter-hand settlement screen (active clock paused until `advance_settlement`).
+        self.in_settlement = true;
+        self.pending_next_honba = Some(next_honba);
         Ok(())
     }
 }
@@ -856,7 +879,7 @@ impl DuelMode for TenMatch {
     }
 
     fn active_prompt(&self, seat: DuelSeat) -> Option<RequestPrompt> {
-        if self.is_finished() {
+        if self.is_finished() || self.in_settlement {
             return None;
         }
         match self.current_hand.phase {
@@ -898,12 +921,17 @@ impl DuelMode for TenMatch {
         &mut self,
         seat: DuelSeat,
         action: DuelAction,
-        wall_source: &mut WallSource,
+        _wall_source: &mut WallSource,
         public_events: &mut Vec<PublicEvent>,
     ) -> Result<(), DuelError> {
         if self.is_finished() {
             return Err(DuelError::MatchFinished);
         }
+        if self.in_settlement {
+            return Err(DuelError::StaleRequest);
+        }
+        let snapshot = self.clone();
+        let res = (|| -> Result<(), DuelError> {
         match self.current_hand.phase.clone() {
             TenPhase::PhaseAWaitAct { seat: active } if active == seat => {
                 let legal = self
@@ -912,6 +940,7 @@ impl DuelMode for TenMatch {
                 if !legal.contains(&action) {
                     return Err(DuelError::IllegalAction);
                 }
+                self.current_hand.unannounced_phase_a_draw = None;
                 match action {
                     DuelAction::Discard { tile, riichi: false } => {
                         let idx = seat.index();
@@ -965,6 +994,12 @@ impl DuelMode for TenMatch {
                                 };
                             } else {
                                 self.current_hand.draw_phase_a(opp)?;
+                                if matches!(
+                                    self.current_hand.phase,
+                                    TenPhase::PhaseAWaitAct { seat: s } if s == opp
+                                ) {
+                                    self.current_hand.unannounced_phase_a_draw = Some(opp);
+                                }
                             }
                         }
                     }
@@ -1137,6 +1172,12 @@ impl DuelMode for TenMatch {
                 match action {
                     DuelAction::Pass => {
                         self.current_hand.draw_phase_a(seat)?;
+                        if matches!(
+                            self.current_hand.phase,
+                            TenPhase::PhaseAWaitAct { seat: s } if s == seat
+                        ) {
+                            self.current_hand.unannounced_phase_a_draw = Some(seat);
+                        }
                     }
                     DuelAction::Chi { consumed } => {
                         let k = tile.kind();
@@ -1419,13 +1460,18 @@ impl DuelMode for TenMatch {
 
         self.current_hand.verify_inventory()?;
         if self.current_hand.outcome.is_some() {
-            self.settle_and_advance(wall_source, public_events)?;
+            self.settle_hand(public_events)?;
         }
         Ok(())
+        })();
+        if res.is_err() {
+            *self = snapshot;
+        }
+        res
     }
 
     fn advance_active_ms(&mut self, delta_ms: u64) -> Result<(), DuelError> {
-        // Advancing clock during settlement is a no-op returning Ok(()) without adding active time.
+        // Advancing clock during settlement (inter-hand or post-match) is a no-op returning Ok(()).
         if self.is_finished() || self.in_settlement {
             return Ok(());
         }
@@ -1437,14 +1483,80 @@ impl DuelMode for TenMatch {
         self.active_elapsed_ms
     }
 
+    fn is_in_settlement(&self) -> bool {
+        self.in_settlement && !self.is_finished()
+    }
+
+    fn advance_settlement(
+        &mut self,
+        wall_source: &mut WallSource,
+        public_events: &mut Vec<PublicEvent>,
+    ) -> Result<(), DuelError> {
+        if self.is_finished() {
+            return Err(DuelError::MatchFinished);
+        }
+        let Some(next_honba) = self.pending_next_honba else {
+            return Err(DuelError::IllegalAction);
+        };
+        if !self.in_settlement {
+            return Err(DuelError::IllegalAction);
+        }
+        let mut draft = self.clone();
+        let next_wall = wall_source.next_wall()?;
+        draft.honba = next_honba;
+        draft.dealer = draft.dealer.other();
+        draft.hand_index += 1;
+        draft.in_settlement = false;
+        draft.pending_next_honba = None;
+        draft.current_hand = TenHand::open(
+            &draft.rules,
+            next_wall,
+            draft.hand_index,
+            draft.dealer,
+            draft.honba,
+            draft.kyotaku,
+            public_events,
+        )?;
+        *self = draft;
+        Ok(())
+    }
+
     fn public_view(&self) -> PublicView {
+        self.projected_public_view(None)
+    }
+
+    fn seat_view(&self, seat: DuelSeat) -> SeatView {
+        let st = &self.current_hand.seats[seat.index()];
+        let mut own_hand = st.hand.clone();
+        own_hand.sort();
+        SeatView {
+            seat,
+            public: self.projected_public_view(Some(seat)),
+            private: ModeSeatPrivateView::Ten {
+                own_hand,
+                just_drawn: st.just_drawn,
+            },
+        }
+    }
+}
+
+impl TenMatch {
+    fn projected_public_view(&self, viewer: Option<DuelSeat>) -> PublicView {
+        let mask_unannounced = !self.is_finished()
+            && !self.in_settlement
+            && self.current_hand.unannounced_phase_a_draw.is_some()
+            && viewer != self.current_hand.unannounced_phase_a_draw;
         let make_seat = |seat: DuelSeat| {
             let st = &self.current_hand.seats[seat.index()];
+            let mut hand_count = st.hand.len() as u8;
+            if mask_unannounced && self.current_hand.unannounced_phase_a_draw == Some(seat) {
+                hand_count = hand_count.saturating_sub(1);
+            }
             PublicSeatState {
                 seat,
                 score: self.scores[seat.index()],
                 seat_wind: Some(self.current_hand.seat_wind(seat)),
-                hand_count: st.hand.len() as u8,
+                hand_count,
                 riichi: st.riichi,
                 river: st.river.clone(),
                 melds: st.melds.clone(),
@@ -1464,6 +1576,10 @@ impl DuelMode for TenMatch {
                 _ => 0,
             },
         );
+        let mut live_wall_remaining = self.current_hand.live_wall.len() as u8;
+        if mask_unannounced {
+            live_wall_remaining = live_wall_remaining.saturating_add(1);
+        }
         PublicView {
             preset_id: self.rules.preset_id.clone(),
             hand_index: self.hand_index,
@@ -1476,7 +1592,7 @@ impl DuelMode for TenMatch {
                 round_wind: Wind::East,
                 hand_number: self.hand_index,
                 phase_a_turns,
-                live_wall_remaining: self.current_hand.live_wall.len() as u8,
+                live_wall_remaining,
                 dora_indicators: self.current_hand.dora_indicators(),
                 attacker: self.current_hand.attacker,
                 defender_guesses_history: self.current_hand.defender_guesses_history.clone(),
@@ -1487,23 +1603,6 @@ impl DuelMode for TenMatch {
             },
         }
     }
-
-    fn seat_view(&self, seat: DuelSeat) -> SeatView {
-        let st = &self.current_hand.seats[seat.index()];
-        let mut own_hand = st.hand.clone();
-        own_hand.sort();
-        SeatView {
-            seat,
-            public: self.public_view(),
-            private: ModeSeatPrivateView::Ten {
-                own_hand,
-                just_drawn: st.just_drawn,
-            },
-        }
-    }
-}
-
-impl TenMatch {
     #[allow(clippy::too_many_arguments)]
     fn claim_phase_a_meld(
         &mut self,

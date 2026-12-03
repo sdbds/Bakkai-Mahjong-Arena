@@ -126,6 +126,7 @@ pub fn settle_riichi_outcome(
 }
 
 /// Full-match R1 `DuelMode` driver.
+#[derive(Clone)]
 pub(crate) struct RiichiMatch {
     rules: RiichiDuelRules,
     initial_dealer: DuelSeat,
@@ -147,6 +148,7 @@ impl RiichiMatch {
         wall_source: &mut WallSource,
         public_events: &mut Vec<PublicEvent>,
     ) -> Result<Self, DuelError> {
+        RiichiHand::validate_rules(&rules)?;
         let scores = [rules.starting_score, rules.starting_score];
         let wall = wall_source.next_wall()?;
         let current_hand = RiichiHand::open(
@@ -356,10 +358,14 @@ impl DuelMode for RiichiMatch {
         if self.is_finished() {
             return Err(DuelError::MatchFinished);
         }
-        self.current_hand.apply_action(seat, action, public_events)?;
-        if self.current_hand.is_finished() {
-            self.settle_and_advance(wall_source, public_events)?;
+        // Transactional execution: if settling/opening the next hand fails (e.g. WallFeedExhausted),
+        // `self` remains untouched and `DuelMatch::submit` restores walls & public events.
+        let mut draft = self.clone();
+        draft.current_hand.apply_action(seat, action, public_events)?;
+        if draft.current_hand.is_finished() {
+            draft.settle_and_advance(wall_source, public_events)?;
         }
+        *self = draft;
         Ok(())
     }
 

@@ -183,14 +183,15 @@ fn t1_declare_constraints_self_furiten_low_score_no_direct_win_18_turns_and_non_
         "open yaku-less hand relying only on hypothetical Haitei must NOT be allowed to declare"
     );
 
-    // 5. 18 turns without declaration enters next hand (hand_index == 1)!
+    // 5. 18 turns without declaration enters inter-hand settlement, then advance_settlement opens hand 1!
     let mut m_18 = DuelMatch::open_unfrozen_for_test(
         DuelRuleset::Ten(TenDuelRules::east_west_2025_03_v1_draft()),
         WallFeed::Fixed(vec![w0, w0, w0]),
     )
     .unwrap();
     let mut phase_a_discards = 0u32;
-    while m_18.public_view().hand_index == 0 {
+    while !m_18.is_in_settlement() && !m_18.is_finished() {
+        let mut acted = false;
         for seat in DuelSeat::ALL {
             if let Some(req) = m_18.request(seat) {
                 let RequestPrompt::Discrete { actions } = &req.prompt else { unreachable!() };
@@ -205,11 +206,17 @@ fn t1_declare_constraints_self_furiten_low_score_no_direct_win_18_turns_and_non_
                         .clone()
                 };
                 m_18.submit(seat, req.id, act).unwrap();
+                acted = true;
                 break;
             }
         }
+        assert!(acted, "Ten Phase A must always have an active prompt before settlement");
     }
-    assert_eq!(phase_a_discards, 36, "18 turns * 2 seats = 36 discards before entering next hand");
+    assert_eq!(phase_a_discards, 36, "18 turns * 2 seats = 36 discards before entering settlement");
+    assert!(m_18.is_in_settlement(), "hand 0 must pause in inter-hand settlement");
+    assert_eq!(m_18.public_view().hand_index, 0);
+    m_18.advance_settlement().unwrap();
+    assert!(!m_18.is_in_settlement());
     assert_eq!(m_18.public_view().hand_index, 1);
 }
 
@@ -246,10 +253,12 @@ fn t2_guess_hit_third_draw_win_five_miss_cycle_two_left_zero_left_and_hidden_mas
     m_hit.submit(DuelSeat::Seat0, r0.id, DuelAction::Declare { discard: t(29, 0), riichi: false }).unwrap();
     let r1 = m_hit.request(DuelSeat::Seat1).unwrap();
     m_hit.submit(DuelSeat::Seat1, r1.id, DuelAction::Guess { kinds: [tk(12), tk(1)] }).unwrap();
-    // Hand 0 immediately ended (now hand 1), Seat1 gained +1,000, Seat0 unchanged (10,000), only 1 TenGuessRevealed!
-    assert_eq!(m_hit.public_view().hand_index, 1);
+    // Hand 0 immediately settled (paused in inter-hand settlement), Seat1 gained +1,000, Seat0 unchanged (10,000), only 1 TenGuessRevealed!
+    assert!(m_hit.is_in_settlement());
     assert_eq!(m_hit.public_view().seats[0].score, 10_000);
     assert_eq!(m_hit.public_view().seats[1].score, 11_000);
+    m_hit.advance_settlement().unwrap();
+    assert_eq!(m_hit.public_view().hand_index, 1);
     let revealed_cnt = m_hit
         .public_events()
         .iter()
@@ -281,9 +290,11 @@ fn t2_guess_hit_third_draw_win_five_miss_cycle_two_left_zero_left_and_hidden_mas
     let ra3 = m_3rd.request(DuelSeat::Seat0).unwrap();
     assert!(discrete(&m_3rd, DuelSeat::Seat0).contains(&DuelAction::Tsumo));
     m_3rd.submit(DuelSeat::Seat0, ra3.id, DuelAction::Tsumo).unwrap();
-    assert_eq!(m_3rd.public_view().hand_index, 1);
+    assert!(m_3rd.is_in_settlement());
     assert!(m_3rd.public_view().seats[0].score > 10_000);
     assert_eq!(m_3rd.public_view().seats[1].score, 10_000, "off-table reward must not deduct defender");
+    m_3rd.advance_settlement().unwrap();
+    assert_eq!(m_3rd.public_view().hand_index, 1);
 
     // Case C: 5 misses -> returns to Defender Guess (NO 6th draw!), river shows all 5 discards!
     let five_misses = [t(30, 0), t(30, 1), t(31, 0), t(31, 1), t(32, 0)];
@@ -331,6 +342,8 @@ fn t2_guess_hit_third_draw_win_five_miss_cycle_two_left_zero_left_and_hidden_mas
         let ra = m_2.request(DuelSeat::Seat0).unwrap();
         m_2.submit(DuelSeat::Seat0, ra.id, DuelAction::Discard { tile, riichi: false }).unwrap();
     }
+    assert!(m_2.is_in_settlement(), "2 remaining live tiles exhausted -> draw -> settlement");
+    m_2.advance_settlement().unwrap();
     assert_eq!(m_2.public_view().hand_index, 1, "2 remaining live tiles exhausted -> draw -> next hand");
 
     // Case E: 0 live tiles left when entering Phase B -> defender STILL guesses first; 2 misses => 0 draws => draw!
@@ -345,6 +358,8 @@ fn t2_guess_hit_third_draw_win_five_miss_cycle_two_left_zero_left_and_hidden_mas
     m_0.submit(DuelSeat::Seat0, r0.id, DuelAction::Declare { discard: t(29, 0), riichi: false }).unwrap();
     let r1 = m_0.request(DuelSeat::Seat1).expect("defender still guesses when live_wall == 0");
     m_0.submit(DuelSeat::Seat1, r1.id, DuelAction::Guess { kinds: [tk(1), tk(26)] }).unwrap();
+    assert!(m_0.is_in_settlement(), "both guesses missed with 0 live tiles -> settlement");
+    m_0.advance_settlement().unwrap();
     assert_eq!(m_0.public_view().hand_index, 1, "both guesses missed with 0 live tiles -> immediate draw");
 
     // Case F: Hidden-tile swap invariance for defender during Phase B (swap future draws idx 27 & 28)!
@@ -402,6 +417,8 @@ fn t3_t4_off_table_rewards_honba_kyotaku_8min_clock_100k_cap_east_forever_and_re
     m_t3.submit(DuelSeat::Seat0, r0.id, DuelAction::Declare { discard: t(29, 0), riichi: false }).unwrap();
     let r1 = m_t3.request(DuelSeat::Seat1).unwrap();
     m_t3.submit(DuelSeat::Seat1, r1.id, DuelAction::Guess { kinds: [tk(1), tk(26)] }).unwrap();
+    assert!(m_t3.is_in_settlement());
+    m_t3.advance_settlement().unwrap();
     assert_eq!(m_t3.public_view().honba, 1);
     assert_eq!(m_t3.public_view().dealer, DuelSeat::Seat1);
 
@@ -411,8 +428,10 @@ fn t3_t4_off_table_rewards_honba_kyotaku_8min_clock_100k_cap_east_forever_and_re
     m_t3.submit(DuelSeat::Seat1, r1.id, DuelAction::Declare { discard: t(29, 0), riichi: false }).unwrap();
     let r0 = m_t3.request(DuelSeat::Seat0).unwrap();
     m_t3.submit(DuelSeat::Seat0, r0.id, DuelAction::Guess { kinds: [tk(9), tk(26)] }).unwrap();
+    assert!(m_t3.is_in_settlement());
     assert_eq!(m_t3.public_view().seats[0].score, 11_300);
     assert_eq!(m_t3.public_view().seats[1].score, 10_000);
+    m_t3.advance_settlement().unwrap();
 
     // Verify East wind persists across hand 2+ (never South/West)!
     assert_eq!(m_t3.public_view().hand_index, 2);
@@ -447,6 +466,8 @@ fn t3_t4_off_table_rewards_honba_kyotaku_8min_clock_100k_cap_east_forever_and_re
     m_d.submit(DuelSeat::Seat1, r1.id, DuelAction::Declare { discard: t(30, 0), riichi: false }).unwrap();
     let r0 = m_d.request(DuelSeat::Seat0).unwrap();
     m_d.submit(DuelSeat::Seat0, r0.id, DuelAction::Guess { kinds: [tk(1), tk(26)] }).unwrap();
+    assert!(m_d.is_in_settlement());
+    m_d.advance_settlement().unwrap();
     assert_eq!(m_d.public_view().honba, 1);
     assert_eq!(m_d.public_view().dealer, DuelSeat::Seat1);
     // Hand 1 (dealer Seat1, 1 honba): Seat1 discards 29, Seat0 (non-dealer) declares 30, Seat1 (DEALER defender!) hits 1p -> +1,800!
@@ -547,4 +568,158 @@ fn t3_t4_off_table_rewards_honba_kyotaku_8min_clock_100k_cap_east_forever_and_re
         assert_eq!(m.public_view().seats[0].score, 10_000 + expected_gain);
         assert_eq!(m.public_view().seats[1].score, 10_000);
     }
+}
+
+#[test]
+fn ten_regressions_phase_a_callability_masking_inter_hand_clock_pause_wall_rollback_and_phase_b_melded_ankan() {
+    let w_pad = Wall136::ordered().0;
+
+    // 1. Phase A callability masking: swap one hidden tile in Seat1's hand so Seat1 can Pon Hatsu vs cannot Pon.
+    let mut placed_a = Vec::new();
+    for (i, &tile) in spec_1p4p_hand().iter().enumerate() {
+        placed_a.push((i, tile));
+    }
+    let s1_a = [
+        t(32, 0), t(32, 1), t(5, 2), t(7, 2),
+        t(11, 2), t(13, 2), t(15, 2), t(17, 2),
+        t(19, 2), t(21, 2), t(23, 2), t(25, 2), t(28, 2),
+    ];
+    for (i, &tile) in s1_a.iter().enumerate() {
+        placed_a.push((13 + i, tile));
+    }
+    placed_a.push((26, t(32, 2))); // Seat0 draws Hatsu and discards it
+    placed_a.push((27, t(30, 0))); // Seat1 next draw
+    placed_a.push((40, t(33, 3))); // swap with idx 14 so Seat1 loses Pon
+    let w_a = build_wall(&placed_a);
+    let mut w_b = w_a;
+    w_b.swap(14, 40);
+
+    let mut ma = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Ten(TenDuelRules::east_west_2025_03_v1_draft()),
+        WallFeed::Fixed(vec![w_a]),
+    )
+    .unwrap();
+    let mut mb = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Ten(TenDuelRules::east_west_2025_03_v1_draft()),
+        WallFeed::Fixed(vec![w_b]),
+    )
+    .unwrap();
+    let ra = ma.request(DuelSeat::Seat0).unwrap();
+    let rb = mb.request(DuelSeat::Seat0).unwrap();
+    ma.submit(DuelSeat::Seat0, ra.id, DuelAction::Discard { tile: t(32, 2), riichi: false }).unwrap();
+    mb.submit(DuelSeat::Seat0, rb.id, DuelAction::Discard { tile: t(32, 2), riichi: false }).unwrap();
+    assert_hidden_swap_invariance(&mut ma, &mut mb, DuelSeat::Seat0, &[]);
+    assert_eq!(ma.public_view().seats[1].hand_count, 13);
+    assert_eq!(mb.public_view().seats[1].hand_count, 13);
+    // Active drawer Seat1 in mb still truthfully sees its own 14 tiles and decremented live wall.
+    assert_eq!(mb.view(DuelSeat::Seat1).public.seats[1].hand_count, 14);
+
+    // 2. True inter-hand settlement clock pause + transactional WallFeedExhausted rollback!
+    let mut placed_decl = Vec::new();
+    for (i, &tile) in spec_1p4p_hand().iter().enumerate() {
+        placed_decl.push((i, tile));
+    }
+    for (i, &tile) in filler_hand().iter().enumerate() {
+        placed_decl.push((13 + i, tile));
+    }
+    placed_decl.push((26, t(29, 0)));
+    let w_decl = build_wall(&placed_decl);
+
+    // Subcase 2a: 7:59 hand 0 ends -> 1s (and 60s) settlement clock is IGNORED -> hand 1 still opens at 7:59
+    // and finishes at 7:59.5 -> hand 2 still opens -> 8:00 reached during hand 2 -> match finishes after 3 hands!
+    let mut m_clk = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Ten(TenDuelRules::east_west_2025_03_v1_draft()),
+        WallFeed::Fixed(vec![w_decl, w_decl, w_decl]),
+    )
+    .unwrap();
+    m_clk.advance_active_ms(479_000).unwrap(); // 7:59
+    let r0 = m_clk.request(DuelSeat::Seat0).unwrap();
+    m_clk.submit(DuelSeat::Seat0, r0.id, DuelAction::Declare { discard: t(29, 0), riichi: false }).unwrap();
+    let r1 = m_clk.request(DuelSeat::Seat1).unwrap();
+    m_clk.submit(DuelSeat::Seat1, r1.id, DuelAction::Guess { kinds: [tk(9), tk(1)] }).unwrap();
+    assert!(m_clk.is_in_settlement(), "hand 0 must pause in inter-hand settlement");
+    assert_eq!(m_clk.public_view().hand_index, 0);
+    if let ModePublicView::Ten { in_settlement, .. } = m_clk.public_view().mode {
+        assert!(in_settlement);
+    } else {
+        unreachable!();
+    }
+    // Advancing clock by 1s (would push 7:59 -> 8:00 if active!) MUST be ignored during inter-hand settlement!
+    m_clk.advance_active_ms(1_000).unwrap();
+    m_clk.advance_active_ms(60_000).unwrap();
+    assert_eq!(m_clk.active_elapsed_ms(), 479_000, "inter-hand settlement must pause active clock");
+    m_clk.advance_settlement().unwrap();
+    assert!(!m_clk.is_in_settlement());
+    assert_eq!(m_clk.public_view().hand_index, 1);
+
+    // Hand 1 (dealer Seat1): advance 500ms -> 479,500 (< 480,000) -> completes without ending match!
+    m_clk.advance_active_ms(500).unwrap();
+    let r1 = m_clk.request(DuelSeat::Seat1).unwrap();
+    m_clk.submit(DuelSeat::Seat1, r1.id, DuelAction::Declare { discard: t(29, 0), riichi: false }).unwrap();
+    let r0 = m_clk.request(DuelSeat::Seat0).unwrap();
+    m_clk.submit(DuelSeat::Seat0, r0.id, DuelAction::Guess { kinds: [tk(9), tk(1)] }).unwrap();
+    assert!(!m_clk.is_finished(), "hand 1 ended at 479.5s so match must NOT end prematurely");
+    assert!(m_clk.is_in_settlement());
+    m_clk.advance_settlement().unwrap();
+    assert_eq!(m_clk.public_view().hand_index, 2);
+
+    // Hand 2 (dealer Seat0): advance 500ms -> hits 480,000 -> finishes hand 2 then terminates match!
+    m_clk.advance_active_ms(500).unwrap();
+    let r0 = m_clk.request(DuelSeat::Seat0).unwrap();
+    m_clk.submit(DuelSeat::Seat0, r0.id, DuelAction::Declare { discard: t(29, 0), riichi: false }).unwrap();
+    let r1 = m_clk.request(DuelSeat::Seat1).unwrap();
+    m_clk.submit(DuelSeat::Seat1, r1.id, DuelAction::Guess { kinds: [tk(9), tk(1)] }).unwrap();
+    let (res_clk, _) = m_clk.try_finish().unwrap();
+    assert_eq!(res_clk.hands_played, 3);
+    assert_eq!(res_clk.end_reason, MatchEndReason::TimeLimitReached);
+
+    // Subcase 2b: WallFeedExhausted during advance_settlement MUST roll back cleanly.
+    let mut m_exh = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Ten(TenDuelRules::east_west_2025_03_v1_draft()),
+        WallFeed::Fixed(vec![w_decl]),
+    )
+    .unwrap();
+    let r0 = m_exh.request(DuelSeat::Seat0).unwrap();
+    m_exh.submit(DuelSeat::Seat0, r0.id, DuelAction::Declare { discard: t(29, 0), riichi: false }).unwrap();
+    let r1 = m_exh.request(DuelSeat::Seat1).unwrap();
+    m_exh.submit(DuelSeat::Seat1, r1.id, DuelAction::Guess { kinds: [tk(9), tk(1)] }).unwrap();
+    assert!(m_exh.is_in_settlement());
+    let pv_before = m_exh.public_view();
+    let ev_before = m_exh.public_events().to_vec();
+    assert_eq!(m_exh.advance_settlement(), Err(DuelError::WallFeedExhausted));
+    assert!(m_exh.is_in_settlement());
+    assert_eq!(m_exh.public_view(), pv_before);
+    assert_eq!(m_exh.public_events(), ev_before.as_slice());
+
+    // 3. Phase B Ankan of `1m` after prior Phase A Ankan of `2m` (wait strictly `3m`, no phantom 5th `2m` wait!).
+    let placed_pb_ankan = [
+        (0, t(1, 0)), (1, t(1, 1)), (2, t(1, 2)), (3, t(1, 3)),
+        (4, t(0, 0)), (5, t(0, 1)), (6, t(0, 2)), (7, t(2, 0)),
+        (8, t(12, 0)), (9, t(13, 1)), (10, t(14, 0)), (11, t(24, 0)), (12, t(25, 0)),
+        (13, t(5, 2)), (14, t(7, 2)), (15, t(11, 2)), (16, t(15, 2)),
+        (17, t(17, 2)), (18, t(19, 2)), (19, t(21, 2)), (20, t(23, 2)),
+        (21, t(27, 2)), (22, t(28, 2)), (23, t(30, 2)), (24, t(31, 2)), (25, t(32, 2)),
+        (26, t(26, 0)), // Seat0 draw 1 = 9s -> Phase A Ankan 2m -> rinshan #0 (idx 122) = West(29,0) -> Declare!
+        (27, t(0, 3)),  // Phase B draw #1 = 4th 1m!
+        (122, t(29, 0)), // rinshan #0
+        (123, t(33, 0)), // rinshan #1 after Phase B Ankan 1m
+    ];
+    let mut m_pb = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Ten(TenDuelRules::east_west_2025_03_v1_draft()),
+        WallFeed::Fixed(vec![build_wall(&placed_pb_ankan), w_pad]),
+    )
+    .unwrap();
+    let r0 = m_pb.request(DuelSeat::Seat0).unwrap();
+    m_pb.submit(DuelSeat::Seat0, r0.id, DuelAction::Ankan { kind: tk(1) }).unwrap();
+    let r0 = m_pb.request(DuelSeat::Seat0).unwrap();
+    m_pb.submit(DuelSeat::Seat0, r0.id, DuelAction::Declare { discard: t(29, 0), riichi: false }).unwrap();
+    let r1 = m_pb.request(DuelSeat::Seat1).unwrap();
+    m_pb.submit(DuelSeat::Seat1, r1.id, DuelAction::Guess { kinds: [tk(31), tk(32)] }).unwrap();
+    let legal_pb = discrete(&m_pb, DuelSeat::Seat0);
+    assert!(
+        legal_pb.contains(&DuelAction::Ankan { kind: tk(0) }),
+        "Phase B Ankan of 1m MUST be allowed when all four 2m are in prior Ankan"
+    );
+    let r0 = m_pb.request(DuelSeat::Seat0).unwrap();
+    m_pb.submit(DuelSeat::Seat0, r0.id, DuelAction::Ankan { kind: tk(0) }).unwrap();
 }
