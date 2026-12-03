@@ -8,6 +8,7 @@
 pub mod action;
 pub mod agari;
 pub mod bitpack;
+pub mod duel_value;
 pub mod errors;
 pub mod evaluator;
 pub mod lut;

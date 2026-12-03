@@ -622,6 +622,30 @@ fn evaluate_hand_core(
     }
 }
 
+/// Extended evaluation options decoupling `Option<u8>` winds, explicit `is_dealer`, and local yaku
+/// inside the suit-decomposition loop without altering legacy `YakuContext` / `calculate_yaku_lut`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExtendedYakuOptions {
+    pub round_wind: Option<u8>,
+    pub seat_wind: Option<u8>,
+    pub is_dealer: bool,
+    pub sanshoku_tsuukan_han: u8,
+    pub sanshoku_tsuukan_kuisagari: bool,
+}
+
+impl ExtendedYakuOptions {
+    #[inline]
+    fn from_legacy_ctx(ctx: &YakuContext) -> Self {
+        Self {
+            round_wind: (27..=30).contains(&ctx.round_wind).then_some(ctx.round_wind),
+            seat_wind: (27..=30).contains(&ctx.seat_wind).then_some(ctx.seat_wind),
+            is_dealer: ctx.seat_wind == 27,
+            sanshoku_tsuukan_han: 0,
+            sanshoku_tsuukan_kuisagari: true,
+        }
+    }
+}
+
 /// Pure LUT-based full yaku & fu evaluator (exact parity with `riichienv-core::yaku` / `yaku_3p`).
 #[allow(clippy::too_many_arguments)]
 pub fn calculate_yaku_lut(
@@ -630,6 +654,33 @@ pub fn calculate_yaku_lut(
     codes14: &[u32; 4],
     melds_34: &[Meld],
     ctx: &YakuContext,
+    win_tile_34: u8,
+    is_standard: bool,
+    is_chiitoi: bool,
+    is_kokushi: bool,
+) -> YakuResult {
+    calculate_yaku_lut_extended(
+        c14,
+        full14,
+        codes14,
+        melds_34,
+        ctx,
+        ExtendedYakuOptions::from_legacy_ctx(ctx),
+        win_tile_34,
+        is_standard,
+        is_chiitoi,
+        is_kokushi,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn calculate_yaku_lut_extended(
+    c14: &[u8; 34],
+    full14: &[u8; 34],
+    codes14: &[u32; 4],
+    melds_34: &[Meld],
+    ctx: &YakuContext,
+    opts: ExtendedYakuOptions,
     win_tile_34: u8,
     is_standard: bool,
     is_chiitoi: bool,
@@ -666,7 +717,7 @@ pub fn calculate_yaku_lut(
         }
         if ctx.is_tsumo_first_turn && ctx.is_menzen && ctx.is_tsumo {
             ym += 1;
-            if ctx.seat_wind == 27 {
+            if opts.is_dealer {
                 res.yaku_ids.push(ID_TENHO);
             } else {
                 res.yaku_ids.push(ID_CHIHO);
@@ -843,8 +894,8 @@ pub fn calculate_yaku_lut(
     let ym_chinrouto = (present_mask & !TERMINAL_MASK_34) == 0;
     let ym_ryuisou = (present_mask & !GREEN_MASK_34) == 0;
     let ym_sukantsu = n_kan == 4;
-    let ym_tenho = ctx.is_tsumo_first_turn && ctx.is_menzen && ctx.is_tsumo && ctx.seat_wind == 27;
-    let ym_chiho = ctx.is_tsumo_first_turn && ctx.is_menzen && ctx.is_tsumo && ctx.seat_wind != 27;
+    let ym_tenho = ctx.is_tsumo_first_turn && ctx.is_menzen && ctx.is_tsumo && opts.is_dealer;
+    let ym_chiho = ctx.is_tsumo_first_turn && ctx.is_menzen && ctx.is_tsumo && !opts.is_dealer;
     let all_honor_pungs = meld_pung_34 | honor_pung_mask;
     let haku_k = (all_honor_pungs & (1u64 << 31)) != 0;
     let hatsu_k = (all_honor_pungs & (1u64 << 32)) != 0;
@@ -956,8 +1007,8 @@ pub fn calculate_yaku_lut(
                     }
                 }
 
-                let pair_fu = (u8::from(head_kind == ctx.round_wind)
-                    + u8::from(head_kind == ctx.seat_wind)
+                let pair_fu = (u8::from(opts.round_wind == Some(head_kind))
+                    + u8::from(opts.seat_wind == Some(head_kind))
                     + u8::from(head_kind >= 31))
                     * 2;
 
@@ -1092,11 +1143,17 @@ pub fn calculate_yaku_lut(
                         res.han += 1;
                         res.yaku_ids.push(ID_CHUN);
                     }
-                    if (all_honor_pungs & (1u64 << ctx.round_wind)) != 0 {
+                    if let Some(rw) = opts.round_wind
+                        && (27..=30).contains(&rw)
+                        && (all_honor_pungs & (1u64 << rw)) != 0
+                    {
                         res.han += 1;
                         res.yaku_ids.push(ID_BAKAZE);
                     }
-                    if (all_honor_pungs & (1u64 << ctx.seat_wind)) != 0 {
+                    if let Some(sw) = opts.seat_wind
+                        && (27..=30).contains(&sw)
+                        && (all_honor_pungs & (1u64 << sw)) != 0
+                    {
                         res.han += 1;
                         res.yaku_ids.push(ID_JIKAZE);
                     }
@@ -1160,6 +1217,43 @@ pub fn calculate_yaku_lut(
                     if sanshoku_chow {
                         res.han += if ctx.is_menzen { 2 } else { 1 };
                         res.yaku_ids.push(ID_SANSHOKU);
+                    }
+
+                    // Local yaku: Sanshoku Tsuukan (三色通贯: 123, 456, 789 across 3 distinct suits)
+                    // Evaluated inside decomposition comparison so it affects optimal decomposition choice.
+                    if opts.sanshoku_tsuukan_han > 0 {
+                        let c123 = [
+                            (all_chow & 1u32) != 0,
+                            ((all_chow >> 9) & 1u32) != 0,
+                            ((all_chow >> 18) & 1u32) != 0,
+                        ];
+                        let c456 = [
+                            ((all_chow >> 3) & 1u32) != 0,
+                            ((all_chow >> 12) & 1u32) != 0,
+                            ((all_chow >> 21) & 1u32) != 0,
+                        ];
+                        let c789 = [
+                            ((all_chow >> 6) & 1u32) != 0,
+                            ((all_chow >> 15) & 1u32) != 0,
+                            ((all_chow >> 24) & 1u32) != 0,
+                        ];
+                        let has_sanshoku_tsuukan = (c123[0] && c456[1] && c789[2])
+                            || (c123[0] && c456[2] && c789[1])
+                            || (c123[1] && c456[0] && c789[2])
+                            || (c123[1] && c456[2] && c789[0])
+                            || (c123[2] && c456[0] && c789[1])
+                            || (c123[2] && c456[1] && c789[0]);
+                        if has_sanshoku_tsuukan {
+                            let han_add = if ctx.is_menzen || !opts.sanshoku_tsuukan_kuisagari {
+                                opts.sanshoku_tsuukan_han
+                            } else {
+                                opts.sanshoku_tsuukan_han.saturating_sub(1)
+                            };
+                            if han_add > 0 {
+                                res.han += han_add;
+                                res.yaku_ids.push(crate::duel_value::ID_LOCAL_SANSHOKU_TSUUKAN);
+                            }
+                        }
                     }
 
                     // Sanshoku Doukou
