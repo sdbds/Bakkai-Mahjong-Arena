@@ -186,11 +186,17 @@ impl DuelMatch {
         initial_dealer: DuelSeat,
         walls: WallFeed,
     ) -> Result<Self, DuelError> {
-        let _source = WallSource::new(walls)?;
-        let _ = initial_dealer;
+        let mut source = WallSource::new(walls)?;
+        let mut initial_events = Vec::new();
         match ruleset {
-            DuelRuleset::Riichi(_) => {
-                Err(DuelError::UnimplementedPreset(DuelPreset::BakkaiRiichiDuelR1.id()))
+            DuelRuleset::Riichi(rules) => {
+                let mode = super::riichi_match::RiichiMatch::open(
+                    rules,
+                    initial_dealer,
+                    &mut source,
+                    &mut initial_events,
+                )?;
+                Ok(Self::from_mode(Box::new(mode), source, initial_events))
             }
             DuelRuleset::Minefield(_) => Err(DuelError::UnimplementedPreset(
                 DuelPreset::RiichiCityMinefieldCasualDuoV1.id(),

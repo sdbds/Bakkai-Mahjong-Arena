@@ -5,6 +5,7 @@
 pub mod core;
 pub mod inventory;
 pub mod riichi;
+pub mod riichi_match;
 pub mod view;
 
 #[cfg(test)]
@@ -101,7 +102,7 @@ impl DuelPreset {
     /// Whether this preset has satisfied its freeze gate (G-R / G-M / G-T) for public play.
     pub const fn is_frozen(self) -> bool {
         match self {
-            DuelPreset::BakkaiRiichiDuelR1 => false,
+            DuelPreset::BakkaiRiichiDuelR1 => true,
             DuelPreset::RiichiCityMinefieldCasualDuoV1 => false,
             DuelPreset::RiichiCityTenEastWest202503V1 => false,
         }

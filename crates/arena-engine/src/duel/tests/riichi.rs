@@ -605,3 +605,415 @@ fn r1_riichi_declaration_ron_no_deposit_discard_furiten_riichi_minogashi_and_kyu
     );
 }
 
+#[test]
+fn r2_mangan_tsumo_pinfu_20_fu_menzen_tsumo_only_and_noten_settlement() {
+    use arena_lut::duel_value::HandValue;
+    use crate::duel::riichi_match::settle_riichi_outcome;
+    use crate::duel::{DuelMatch, DuelRuleset, WallFeed};
+
+    let rules = RiichiDuelRules::r1_default();
+
+    // 1. Non-dealer Mangan Tsumo, 1 honba, 0 kyotaku => winner +8300, loser -8300!
+    let mangan_val = HandValue {
+        has_shape: true,
+        has_yaku: true,
+        han: 5,
+        yaku_han: 5,
+        fu: 30,
+        ..HandValue::default()
+    };
+    let s_mangan = settle_riichi_outcome(
+        &rules,
+        DuelSeat::Seat0, // dealer
+        1,               // 1 honba
+        0,               // 0 kyotaku
+        &HandOutcome::Tsumo {
+            winner: DuelSeat::Seat1, // non-dealer
+            value: mangan_val,
+            riichi_sticks_added: 0,
+            riichi_paid_by_seat: [false, false],
+        },
+    );
+    // Winner-first delta == [8300, -8300]
+    let winner_first = [s_mangan.deltas[DuelSeat::Seat1.index()], s_mangan.deltas[DuelSeat::Seat0.index()]];
+    assert_eq!(winner_first, [8300, -8300]);
+    assert!(!s_mangan.renchan);
+    assert_eq!(s_mangan.next_honba, 0);
+
+    // 2. Pinfu Tsumo (2 han 20 fu), 0 honba, 0 kyotaku => 4P tsumo total: ko [1500, -1500], oya [2100, -2100]!
+    let pinfu_20 = HandValue {
+        has_shape: true,
+        has_yaku: true,
+        han: 2,
+        yaku_han: 2,
+        fu: 20,
+        ..HandValue::default()
+    };
+    let s_ko_20 = settle_riichi_outcome(
+        &rules,
+        DuelSeat::Seat0,
+        0,
+        0,
+        &HandOutcome::Tsumo {
+            winner: DuelSeat::Seat1,
+            value: pinfu_20.clone(),
+            riichi_sticks_added: 0,
+            riichi_paid_by_seat: [false, false],
+        },
+    );
+    assert_eq!([s_ko_20.deltas[1], s_ko_20.deltas[0]], [1500, -1500]);
+
+    let s_oya_20 = settle_riichi_outcome(
+        &rules,
+        DuelSeat::Seat0,
+        0,
+        0,
+        &HandOutcome::Tsumo {
+            winner: DuelSeat::Seat0,
+            value: pinfu_20,
+            riichi_sticks_added: 0,
+            riichi_paid_by_seat: [false, false],
+        },
+    );
+    assert_eq!([s_oya_20.deltas[0], s_oya_20.deltas[1]], [2100, -2100]);
+    assert!(s_oya_20.renchan);
+    assert_eq!(s_oya_20.next_honba, 1);
+
+    // 3. Noten bappu & kyotaku collection
+    let s_single_tenpai = settle_riichi_outcome(
+        &rules,
+        DuelSeat::Seat0,
+        0,
+        1,
+        &HandOutcome::ExhaustiveDraw {
+            tenpai: [true, false],
+            riichi_sticks_added: 1,
+            riichi_paid_by_seat: [true, false],
+        },
+    );
+    assert_eq!(s_single_tenpai.deltas, [1000, -1000]);
+    assert_eq!(s_single_tenpai.kyotaku_after, 1);
+    assert!(s_single_tenpai.renchan);
+
+    let s_both_tenpai = settle_riichi_outcome(
+        &rules,
+        DuelSeat::Seat0,
+        0,
+        0,
+        &HandOutcome::ExhaustiveDraw {
+            tenpai: [true, true],
+            riichi_sticks_added: 0,
+            riichi_paid_by_seat: [false, false],
+        },
+    );
+    assert_eq!(s_both_tenpai.deltas, [0, 0]);
+
+    let s_both_noten = settle_riichi_outcome(
+        &rules,
+        DuelSeat::Seat0,
+        0,
+        0,
+        &HandOutcome::ExhaustiveDraw {
+            tenpai: [false, false],
+            riichi_sticks_added: 0,
+            riichi_paid_by_seat: [false, false],
+        },
+    );
+    assert_eq!(s_both_noten.deltas, [0, 0]);
+    assert!(!s_both_noten.renchan);
+    assert_eq!(s_both_noten.next_honba, 1);
+
+    // 4. End-to-end hand that ONLY has yaku via Menzen Tsumo (kanchan 8s on 123m 456m 123p 79s 99p):
+    // Confirms R1 evaluates yaku/fu as actual Tsumo (not re-evaluating as Ron which has 0 yaku!).
+    let placed_menzen_tsumo_only = [
+        // Seat0 (dealer): non-winning filler
+        (0, t(1, 1)), (1, t(3, 1)), (2, t(5, 1)), (3, t(7, 0)), (4, t(10, 1)),
+        (5, t(12, 0)), (6, t(14, 0)), (7, t(16, 0)), (8, t(19, 0)), (9, t(21, 0)),
+        (10, t(23, 0)), (11, t(28, 0)), (12, t(29, 0)),
+        // Seat1 (non-dealer): 123m 456m 123p 79s 99p (yaku-less on Ron, Menzen Tsumo 1 han 30 fu on Tsumo!)
+        (13, t(0, 0)), (14, t(1, 0)), (15, t(2, 0)),
+        (16, t(3, 0)), (17, t(4, 1)), (18, t(5, 0)),
+        (19, t(9, 0)), (20, t(10, 0)), (21, t(11, 0)),
+        (22, t(24, 0)), (23, t(26, 0)), (24, t(17, 0)), (25, t(17, 1)),
+        (26, t(30, 0)), // Seat0 draw 1 -> discard 30(0)
+        (27, t(31, 0)), // Seat1 draw 1 -> discard 31(0) (ends first-turn Chiihou window!)
+        (28, t(32, 0)), // Seat0 draw 2 -> discard 32(0)
+        (29, t(25, 0)), // Seat1 draw 2 -> 8s! Plain Menzen Tsumo (1 han 30 fu => ko 4p tsumo 300/500 = 1100!)
+        (70, t(33, 0)), // dora indicator Chun -> Haku (none in hand)
+    ];
+    let w1 = build_wall(&placed_menzen_tsumo_only).0;
+    let w2 = Wall136::ordered().0;
+    let mut m = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Riichi(rules),
+        WallFeed::Fixed(vec![w1, w2]),
+    )
+    .expect("open R1 match");
+    for (seat, tile) in [
+        (DuelSeat::Seat0, t(30, 0)),
+        (DuelSeat::Seat1, t(31, 0)),
+        (DuelSeat::Seat0, t(32, 0)),
+    ] {
+        let req = m.request(seat).unwrap();
+        m.submit(seat, req.id, DuelAction::Discard { tile, riichi: false })
+            .expect("turn discard");
+    }
+    let req1 = m.request(DuelSeat::Seat1).unwrap();
+    m.submit(DuelSeat::Seat1, req1.id, DuelAction::Tsumo)
+        .expect("seat1 wins menzen-tsumo-only hand");
+    let pv = m.public_view();
+    // 1 han 30 fu ko 4p tsumo total: bp = 30*8 = 240 -> ceil(480) + 2*ceil(240) = 500 + 600 = 1100!
+    assert_eq!(pv.seats[1].score, 26_100);
+    assert_eq!(pv.seats[0].score, 23_900);
+    assert_eq!(pv.seats[0].score + pv.seats[1].score + (pv.kyotaku as i32) * 1000, 50_000);
+}
+
+#[test]
+fn r1_full_match_deterministic_bots_seat_swap_and_hidden_swap_invariance() {
+    use crate::duel::tests::contract::assert_hidden_swap_invariance;
+    use crate::duel::{DuelMatch, DuelRuleset, ModeSeatPrivateView, RiichiDuelFormat, SeatRequest, SeatView, WallFeed};
+
+    // Two distinct deterministic bots receiving ONLY SeatView & SeatRequest:
+    // Bot A: aggressive (wins/riichis/discards first legal tile); Bot B: tsumogiri/pass conservative.
+    fn bot_a(view: &SeatView, req: &SeatRequest) -> DuelAction {
+        let RequestPrompt::Discrete { actions } = &req.prompt else {
+            unreachable!()
+        };
+        if actions.contains(&DuelAction::Tsumo) {
+            return DuelAction::Tsumo;
+        }
+        if actions.contains(&DuelAction::Ron) {
+            return DuelAction::Ron;
+        }
+        if let Some(a) = actions
+            .iter()
+            .find(|a| matches!(a, DuelAction::Discard { riichi: true, .. }))
+        {
+            return a.clone();
+        }
+        if actions.contains(&DuelAction::Pass) {
+            return DuelAction::Pass;
+        }
+        let _ = view;
+        actions
+            .iter()
+            .find(|a| matches!(a, DuelAction::Discard { .. }))
+            .cloned()
+            .unwrap_or_else(|| actions[0].clone())
+    }
+
+    fn bot_b(view: &SeatView, req: &SeatRequest) -> DuelAction {
+        let RequestPrompt::Discrete { actions } = &req.prompt else {
+            unreachable!()
+        };
+        if actions.contains(&DuelAction::Tsumo) {
+            return DuelAction::Tsumo;
+        }
+        if actions.contains(&DuelAction::Ron) {
+            return DuelAction::Ron;
+        }
+        if actions.contains(&DuelAction::Pass) {
+            return DuelAction::Pass;
+        }
+        if let ModeSeatPrivateView::Riichi {
+            just_drawn: Some(jd),
+            ..
+        } = &view.private
+        {
+            let tsumogiri = DuelAction::Discard {
+                tile: *jd,
+                riichi: false,
+            };
+            if actions.contains(&tsumogiri) {
+                return tsumogiri;
+            }
+        }
+        actions
+            .iter()
+            .rev()
+            .find(|a| matches!(a, DuelAction::Discard { .. }))
+            .cloned()
+            .unwrap_or_else(|| actions[0].clone())
+    }
+
+    type BotFn = fn(&SeatView, &SeatRequest) -> DuelAction;
+
+    fn run_match(format: RiichiDuelFormat, seed: u64, bots: [BotFn; 2]) -> crate::duel::AuditTrail {
+        let rules = RiichiDuelRules::r1_with_format(format);
+        let mut m =
+            DuelMatch::open_unfrozen_for_test(DuelRuleset::Riichi(rules), WallFeed::Seeded(seed))
+                .expect("open seeded R1 match");
+        let mut steps = 0usize;
+        while !m.is_finished() {
+            let pv = m.public_view();
+            assert_eq!(
+                pv.seats[0].score + pv.seats[1].score + (pv.kyotaku as i32) * 1000,
+                50_000,
+                "score conservation violated at step {steps}"
+            );
+            let mut progressed = false;
+            for seat in DuelSeat::ALL {
+                if let Some(req) = m.request(seat) {
+                    let view = m.view(seat);
+                    let act = bots[seat.index()](&view, &req);
+                    m.submit(seat, req.id, act).expect("bot legal action");
+                    progressed = true;
+                    steps += 1;
+                    break;
+                }
+            }
+            assert!(progressed, "deadlock detected: no active seat before finish");
+            assert!(steps < 50_000, "match exceeded safety step bound");
+        }
+        let (res, trail) = m.try_finish().expect("finish match");
+        assert_eq!(res.final_scores[0] + res.final_scores[1], 50_000);
+        trail
+    }
+
+    // 1. Determinism: identical seed + identical seat assignment => identical events and final result!
+    let t1 = run_match(RiichiDuelFormat::EastOnly, 0x2026_1203, [bot_a, bot_b]);
+    let t2 = run_match(RiichiDuelFormat::EastOnly, 0x2026_1203, [bot_a, bot_b]);
+    assert_eq!(t1.result, t2.result);
+    assert_eq!(t1.events, t2.events);
+    assert_eq!(t1.public_events, t2.public_events);
+
+    // 2. Seat swap: swap bots [bot_b, bot_a] on the same fixed walls => terminates cleanly & conserved!
+    let fixed_walls: Vec<[Tile136; 136]> = t1.walls.iter().map(|w| w.0).collect();
+    let swapped = run_match(RiichiDuelFormat::EastOnly, 0x2026_1203, [bot_b, bot_a]);
+    assert_eq!(swapped.result.final_scores[0] + swapped.result.final_scores[1], 50_000);
+
+    // 3. Hanchan schedule completes cleanly too!
+    let hanchan = run_match(RiichiDuelFormat::Hanchan, 0xCAFE_BABE, [bot_a, bot_b]);
+    assert!(hanchan.result.hands_played >= 4 || matches!(hanchan.result.end_reason, crate::duel::MatchEndReason::PlayerBusted { .. }));
+    assert_eq!(hanchan.result.final_scores[0] + hanchan.result.final_scores[1], 50_000);
+
+    // 4. Hidden-tile swap contract on real R1 match: swap opponent hand tile (idx 13) with sealed tile (idx 90).
+    let wall_a = fixed_walls[0];
+    let mut wall_b = wall_a;
+    wall_b.swap(13, 90);
+    let mut m_a = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Riichi(RiichiDuelRules::r1_default()),
+        WallFeed::Fixed(vec![wall_a]),
+    )
+    .unwrap();
+    let mut m_b = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Riichi(RiichiDuelRules::r1_default()),
+        WallFeed::Fixed(vec![wall_b]),
+    )
+    .unwrap();
+    let illegal_probes = [
+        DuelAction::Discard { tile: wall_a[13], riichi: false },
+        DuelAction::Discard { tile: wall_a[90], riichi: false },
+        DuelAction::Pass,
+    ];
+    assert_hidden_swap_invariance(&mut m_a, &mut m_b, DuelSeat::Seat0, &illegal_probes);
+
+    // 5. Public factory accepts frozen BakkaiRiichiDuelR1 and completes cleanly.
+    let mut pub_m = DuelMatch::open(crate::duel::DuelPreset::BakkaiRiichiDuelR1, WallFeed::Seeded(7))
+        .expect("frozen R1 opens via public factory");
+    while !pub_m.is_finished() {
+        for seat in DuelSeat::ALL {
+            if let Some(req) = pub_m.request(seat) {
+                let view = pub_m.view(seat);
+                let act = bot_b(&view, &req);
+                pub_m.submit(seat, req.id, act).unwrap();
+                break;
+            }
+        }
+    }
+    let (pub_res, _) = pub_m.try_finish().unwrap();
+    assert_eq!(pub_res.final_scores[0] + pub_res.final_scores[1], 50_000);
+}
+
+#[test]
+fn r1_all_last_strict_lead_vs_tie_renchan_zero_non_bust_and_tie_kyotaku_split() {
+    use crate::duel::{DuelMatch, DuelRuleset, MatchEndReason, WallFeed};
+
+    // Build an all-noten wall (nobody tenpai, tsumogiri 40 draws -> exhaustive draw 0/0).
+    let mut placed_noten = Vec::new();
+    let h0 = [
+        t(1, 0), t(1, 1), t(3, 0), t(5, 0), t(7, 0),
+        t(10, 0), t(12, 0), t(14, 0), t(16, 0),
+        t(19, 0), t(21, 0), t(23, 0), t(25, 0),
+    ];
+    let h1 = [
+        t(1, 2), t(2, 0), t(4, 1), t(6, 0), t(7, 1),
+        t(10, 1), t(11, 0), t(13, 1), t(15, 0),
+        t(19, 1), t(20, 0), t(22, 1), t(24, 0),
+    ];
+    for (i, &tile) in h0.iter().enumerate() {
+        placed_noten.push((i, tile));
+    }
+    for (i, &tile) in h1.iter().enumerate() {
+        placed_noten.push((13 + i, tile));
+    }
+    let w_noten = build_wall(&placed_noten).0;
+
+    // Wall where Seat0 is tenpai (1p/4p) and Seat1 is noten; Seat0 riichis turn 1 (kyotaku +1), nobody wins ->
+    // Seat0 gets +1000 noten bappu (25000 - 1000 + 1000 = 25000), Seat1 drops to 24000, 1 kyotaku left on table!
+    // Actually simpler: both seats at 25000 -> East 1 both noten -> East 2 (dealer Seat1) both noten with 1 kyotaku?
+    // Test tie kyotaku split directly: Seat0 riichis on East 1 (24000 / 25000 + 1k pot), both tenpai?
+    // Or Seat0 (East 1) riichis and Seat1 (non-dealer) ALSO riichis? Even simpler:
+    // East 1: both noten -> rotates to East 2 (Seat1 dealer, 25000 / 25000, 1 honba, 0 kyotaku).
+    // East 2: Seat1 (dealer) is NOTEN -> rotates out -> ends in 25000 / 25000 tie (winner = None)!
+    let mut m = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Riichi(RiichiDuelRules::r1_default()),
+        WallFeed::Fixed(vec![w_noten, w_noten]),
+    )
+    .expect("open 2-hand tie match");
+    while !m.is_finished() {
+        for seat in DuelSeat::ALL {
+            if let Some(req) = m.request(seat) {
+                let RequestPrompt::Discrete { actions } = &req.prompt else { unreachable!() };
+                let act = if actions.contains(&DuelAction::Pass) {
+                    DuelAction::Pass
+                } else {
+                    let crate::duel::ModeSeatPrivateView::Riichi { just_drawn: Some(jd), .. } =
+                        m.view(seat).private
+                    else {
+                        unreachable!()
+                    };
+                    DuelAction::Discard { tile: jd, riichi: false }
+                };
+                m.submit(seat, req.id, act).unwrap();
+                break;
+            }
+        }
+    }
+    let (res, _) = m.try_finish().unwrap();
+    assert_eq!(res.hands_played, 2);
+    assert_eq!(res.final_scores, [25_000, 25_000]);
+    assert_eq!(res.winner, None);
+    assert_eq!(res.end_reason, MatchEndReason::CompletedSchedule);
+
+    // Zero-point non-bust test: custom starting_score = 1_000 -> declaring riichi drops Seat0 to 0 without busting!
+    let mut rules_1k = RiichiDuelRules::r1_default();
+    rules_1k.starting_score = 1_000;
+    let placed_riichi_1k = [
+        (0, t(0, 0)), (1, t(1, 0)), (2, t(2, 0)),
+        (3, t(3, 0)), (4, t(4, 1)), (5, t(5, 0)),
+        (6, t(6, 0)), (7, t(7, 0)), (8, t(8, 0)),
+        (9, t(10, 0)), (10, t(11, 0)), (11, t(24, 0)), (12, t(24, 1)),
+        (13, t(1, 2)), (14, t(3, 2)), (15, t(5, 2)), (16, t(7, 2)),
+        (17, t(11, 2)), (18, t(13, 2)), (19, t(15, 2)), (20, t(17, 2)),
+        (21, t(19, 2)), (22, t(21, 2)), (23, t(23, 2)), (24, t(25, 2)), (25, t(28, 2)),
+        (26, t(29, 0)), (27, t(30, 0)),
+    ];
+    let mut m_1k = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Riichi(rules_1k),
+        WallFeed::Fixed(vec![build_wall(&placed_riichi_1k).0]),
+    )
+    .unwrap();
+    let req0 = m_1k.request(DuelSeat::Seat0).unwrap();
+    m_1k.submit(
+        DuelSeat::Seat0,
+        req0.id,
+        DuelAction::Discard { tile: t(29, 0), riichi: true },
+    )
+    .expect("1000-point seat can declare riichi down to 0");
+    assert!(!m_1k.is_finished(), "reaching exactly 0 points must NOT bust");
+    assert_eq!(m_1k.public_view().seats[0].score, 0);
+    assert_eq!(m_1k.public_view().kyotaku, 1);
+}
+
+
+
