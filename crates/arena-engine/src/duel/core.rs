@@ -198,9 +198,15 @@ impl DuelMatch {
                 )?;
                 Ok(Self::from_mode(Box::new(mode), source, initial_events))
             }
-            DuelRuleset::Minefield(_) => Err(DuelError::UnimplementedPreset(
-                DuelPreset::RiichiCityMinefieldCasualDuoV1.id(),
-            )),
+            DuelRuleset::Minefield(rules) => {
+                let mode = super::minefield::MinefieldMatch::open(
+                    rules,
+                    initial_dealer,
+                    &mut source,
+                    &mut initial_events,
+                )?;
+                Ok(Self::from_mode(Box::new(mode), source, initial_events))
+            }
             DuelRuleset::Ten(_) => Err(DuelError::UnimplementedPreset(
                 DuelPreset::RiichiCityTenEastWest202503V1.id(),
             )),
