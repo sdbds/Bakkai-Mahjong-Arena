@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bkr;
+pub mod duel;
 pub mod journal;
 pub mod legacy_replay;
 pub mod mjai;
