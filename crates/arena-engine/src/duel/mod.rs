@@ -4,6 +4,7 @@
 
 pub mod core;
 pub mod inventory;
+pub mod riichi;
 pub mod view;
 
 #[cfg(test)]
