@@ -33,6 +33,11 @@ arena-p2p = { path = "crates/arena-p2p" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 sha2 = "0.10"
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
+ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "zeroize"] }
+p384 = { version = "0.14.0", default-features = false, features = ["arithmetic", "group-digest", "precomputed-tables", "std"] }
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+zeroize = "1.8"
 flate2 = "1.1"
 rayon = "1.12"
 pyo3 = "0.29.2"
@@ -48,6 +53,51 @@ opt-level = 3
 
 [profile.dev.package.arena-engine]
 opt-level = 2
+
+[profile.dev.package.arena-p2p]
+opt-level = 2
+
+[profile.dev.package.p384]
+opt-level = 3
+
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+
+[profile.dev.package.elliptic-curve]
+opt-level = 3
+
+[profile.dev.package.primefield]
+opt-level = 3
+
+[profile.dev.package.primeorder]
+opt-level = 3
+
+[profile.dev.package.wnaf]
+opt-level = 3
+
+[profile.dev.package.fiat-crypto]
+opt-level = 3
+
+[profile.dev.package.ml-dsa]
+opt-level = 3
+
+[profile.dev.package.ml-kem]
+opt-level = 3
+
+[profile.dev.package.module-lattice]
+opt-level = 3
+
+[profile.dev.package.keccak]
+opt-level = 3
+
+[profile.dev.package.shake]
+opt-level = 3
+
+[profile.dev.package.aes-gcm]
+opt-level = 3
+
+[profile.dev.package.sha3]
+opt-level = 3
 
 [profile.release]
 panic = "unwind"

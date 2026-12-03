@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Server-less Steam P2P anti-cheat mental-mahjong shuffle, per-slot Shamir threshold key-escrow, and symmetric quorum referee"
+description = "Server-less Steam P2P anti-cheat mental-mahjong shuffle (P-384 interim), per-slot Shamir/Feldman threshold key-escrow, ML-KEM-1024 sealed envelopes, and ML-DSA-87 symmetric quorum referee"
 
 [dependencies]
 arena-lut.workspace = true
@@ -13,5 +13,13 @@ arena-replay.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+ml-dsa.workspace = true
+ml-kem.workspace = true
+p384.workspace = true
+aes-gcm.workspace = true
+zeroize.workspace = true
 rand.workspace = true
 hex.workspace = true
+
+[dev-dependencies]
+ciborium = "0.2.2"

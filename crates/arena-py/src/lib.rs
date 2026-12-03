@@ -10,7 +10,7 @@ use std::io::Cursor;
 
 use arena_engine::variant::GameStateVariant;
 use arena_lut::rule::GameRule;
-use arena_p2p::{P2pMatchSession, TileSlotProof};
+use arena_p2p::{P2P_CRYPTO_SUITE, P2pMatchSession, P384_SCALAR_BYTES, P384ScalarBytes, TileSlotProof};
 use arena_replay::{
     BkrDocument, BkrRecorder, BkrRecorderConfig, CommittedSeatInput, JournalWriter,
     SIDECAR_FRAME_BYTES, bkr_to_mjai, deal_fingerprint, mask_events_for_seat, mjai_to_bkr,
@@ -1260,6 +1260,7 @@ impl NativeP2pSession {
     fn quorum_threshold(&self) -> usize { self.session.quorum_threshold() }
     fn online_human_seats(&self) -> Vec<u32> { self.session.online_human_seats().into_iter().map(u32::from).collect() }
     fn integrity_mode(&self) -> &'static str { self.session.integrity_mode.as_str() }
+    fn crypto_suite(&self) -> &'static str { P2P_CRYPTO_SUITE }
     fn has_zero_plaintext_wall(&self) -> bool { self.session.has_zero_plaintext_wall_in_ram() }
     fn current_seat(&self) -> u8 { self.session.board.current_seat }
     fn scores(&self) -> Vec<i32> { self.session.board.scores.clone() }
@@ -1289,7 +1290,7 @@ impl NativeP2pSession {
                     serde_json::json!({
                         "slot": slot,
                         "tid": tid,
-                        "unlockScalar": proof.combined_unlock_scalar.to_vec(),
+                        "unlockScalar": proof.combined_unlock_scalar.as_bytes().to_vec(),
                     })
                 })
                 .collect();
@@ -1319,11 +1320,11 @@ impl NativeP2pSession {
         tsumogiri: bool,
         declare_riichi: bool,
     ) -> PyResult<String> {
-        if unlock_scalar_bytes.len() != 32 {
-            return Err(val_err("unlock_scalar_bytes must be 32 bytes"));
-        }
-        let mut sb = [0u8; 32];
-        sb.copy_from_slice(unlock_scalar_bytes);
+        let Some(sb) = P384ScalarBytes::from_slice(unlock_scalar_bytes) else {
+            return Err(val_err(format!(
+                "unlock_scalar_bytes must be {P384_SCALAR_BYTES} bytes"
+            )));
+        };
         py.detach(|| {
             let proof = TileSlotProof {
                 slot,

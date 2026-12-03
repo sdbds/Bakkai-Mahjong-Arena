@@ -9,10 +9,13 @@
 
 Implements **Option 1 (Pure Zero-Server Architecture)**:
 - **>= 2 Online Humans (`4 -> 3 -> 2`, including Host crash)**:
-  Prime-order Curve25519 subgroup Mental-Mahjong shuffle + Stage B Chaum-Pedersen DLEQ +
-  per-slot `(t, K)` Shamir secret sharing + Feldman verifiable commitments +
-  Desmedt-Jajodia `(3, 4) -> (2, 3)` zero-decryption proactive resharing + Post-Kyoku full-deck
-  bijection audit. Zero peer RAM holds plaintext wall tiles; exported `.bkr` carries
+  FIPS 204 ``ML-DSA-87`` post-quantum signatures over canonical domain-separated action/epoch/slash
+  payloads and quorum votes binding ``SHA-384`` public board state digests +
+  FIPS 203 ``ML-KEM-1024 + AES-256-GCM`` post-quantum sealed envelopes for private escrow shares
+  and proactive reshare bundles + interim ``NIST P-384`` (cofactor ``h = 1``) commutative
+  Mental-Mahjong shuffle, Stage B Chaum-Pedersen DLEQ, per-slot ``(t, K)`` Shamir + Feldman VSS,
+  Desmedt-Jajodia ``(3, 4) -> (2, 3)`` zero-decryption proactive resharing, and Post-Kyoku
+  full-deck bijection audit. Zero peer RAM holds plaintext wall tiles; exported ``.bkr`` carries
   ``p2pIntegrity = "cryptographic_quorum_verified"``.
 - **`2 -> 1` Single-Survivor Island Fallback**:
   When only 1 human remains online after disconnect grace timeout, preserves all public board state
@@ -76,6 +79,10 @@ class P2pSession:
     @property
     def integrity_mode(self) -> str:
         return str(self._native.integrity_mode())
+
+    @property
+    def crypto_suite(self) -> str:
+        return str(self._native.crypto_suite())
 
     @property
     def has_zero_plaintext_wall(self) -> bool:

@@ -39,4 +39,4 @@ Reports are especially welcome for:
 - Denial-of-service vectors (unbounded memory allocation, event-loop blocking, slow consumer stalls, or oversized frame handling).
 - Concealed-hand or wall-order information leaks in public snapshots, `seat_view`, `BAP1`, or spectator broadcasts.
 - Panics, out-of-bounds indexing, or undefined behavior across the Rust / PyO3 boundary (`crates/arena-py`).
-- Cryptographic or protocol flaws in `crates/arena-p2p` (noting that Stage A permutation integrity is currently post-kyoku audited, as documented in `docs/reference.md`).
+- Cryptographic or protocol flaws in `crates/arena-p2p` (`ML-DSA-87`, `ML-KEM-1024 + AES-256-GCM`, and interim `NIST P-384` mental-deck group; noting that Stage A permutation integrity is currently post-kyoku audited, as documented in `docs/reference.md`).

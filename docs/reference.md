@@ -91,8 +91,8 @@ Built-in presets for **4-Player (`yonma`)** and **3-Player (`sanma`)**:
 > [!NOTE]
 > **Experimental / Post-Kyoku Audited**: Stage A permutation proofs are not yet implemented; deck integrity against Stage A substitution is verified post-kyoku rather than via a live Bayer-Groth ZK shuffle proof.
 
-- **Mental Mahjong Shuffle + Stage B DLEQ + Post-Kyoku Bijection Audit**: Commutative prime-order Curve25519 subgroup shuffle (`136`/`108` tiles) with Chaum-Pedersen DLEQ proofs on Stage B per-slot re-encryption and full-deck bijection verification at round end.
-- **Host Crash Continuation (`4 -> 3 -> 2`) & Split-Brain Guard**: Per-slot `(t, K)` Shamir secret sharing with Feldman commitments + Desmedt-Jajodia zero-decryption proactive resharing (`(3, 4) -> (2, 3)`) unlocks strictly one needed slot per draw when the Host or a peer crashes; majority Ed25519 `QuorumCertificate`s block `2 vs 2` split-brain forks; `2 -> 1` single-survivor island falls back seamlessly to local AI practice (`p2pIntegrity = "single_survivor_unrated"`).
+- **Mental Mahjong Shuffle + Stage B DLEQ + Post-Kyoku Bijection Audit**: Commutative prime-order **NIST P-384** (`secp384r1`, cofactor `h = 1`, interim classical stopgap replacing 256-bit Curve25519) shuffle (`136`/`108` tiles) with RFC 9380 `P384_XMD:SHA-384_SSWU_RO_` tile generators, Chaum-Pedersen DLEQ proofs on Stage B per-slot re-encryption, and full-deck bijection verification at round end.
+- **Host Crash Continuation (`4 -> 3 -> 2`), Post-Quantum Transport Envelopes & Split-Brain Guard**: Per-slot `(t, K)` Shamir secret sharing with Feldman commitments + Desmedt-Jajodia zero-decryption proactive resharing (`(3, 4) -> (2, 3)`), with all private share and reshare packages sealed end-to-end via FIPS 203 **`ML-KEM-1024 + AES-256-GCM`**, unlocks strictly one needed slot per draw when the Host or a peer crashes; majority FIPS 204 **`ML-DSA-87`** `QuorumCertificate`s binding `SHA-384` board-state digests block `2 vs 2` split-brain forks; `2 -> 1` single-survivor island falls back seamlessly to local AI practice (`p2pIntegrity = "single_survivor_unrated"`).
 - **Cryptographic Anti-Cheat**: Verifies `TileSlotProof` on every discard/meld/win (blocking tile-swap cheats), masks unrevealed draw tiles in live `EventWord32` streams, and runs Post-Kyoku concealed-hand & full-deck audits with witness-signed `SlashEvidence`.
 
 ---
@@ -231,7 +231,7 @@ flowchart TB
 | [`crates/arena-replay`](../crates/arena-replay) | MJAI, Tenhou XML/archive, `BKR1` binary replay converters, and SHA-256 hash-chained `ReplayJournal`. |
 | [`crates/arena-cache`](../crates/arena-cache) | Model-agnostic `CompactV4` (`DTB4`) feature/label builder & `arena-cache-export` streaming CLI. |
 | [`crates/arena-env`](../crates/arena-env) | Model-agnostic Rayon `ArenaVecEnv` (with V5 batch observation & zero-JSON kyoku stats) & counterfactual `ArenaRolloutPool`. |
-| [`crates/arena-p2p`](../crates/arena-p2p) | Pure-Rust `#![forbid(unsafe_code)]` Mental-Mahjong shuffle, Shamir/Feldman threshold failover, and `Ed25519` quorum table engine. |
+| [`crates/arena-p2p`](../crates/arena-p2p) | Pure-Rust `#![forbid(unsafe_code)]` P-384 Mental-Mahjong shuffle, `ML-KEM-1024` sealed Shamir/Feldman threshold failover, and `ML-DSA-87` quorum table engine. |
 | [`crates/arena-py`](../crates/arena-py) | PyO3 native extension (`bakkai_arena._native`). |
 | [`python/bakkai_arena`](../python/bakkai_arena) | Python SDK (`VecEnv`, `compat`, `battle` pure-CPU harness, `cache` `CompactV4`/Lance/CUDA codec, `gpu` CUDA MahJax engine, `server` headless arena). |
 

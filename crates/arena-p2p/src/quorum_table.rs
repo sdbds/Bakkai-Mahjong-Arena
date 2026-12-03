@@ -1,5 +1,8 @@
 //! Transport-Agnostic Symmetric Quorum P2P Table Engine (`Option 1: Pure Zero-Server`):
-//! - Zero host rule authority: every peer runs identical deterministic Mahjong rules & `Ed25519` quorum checks
+//! - Zero host rule authority: every peer runs identical deterministic Mahjong rules &
+//!   FIPS 204 `ML-DSA-87` post-quantum quorum checks over `SHA-384` board digests
+//! - Confidential peer-to-peer share delivery sealed via FIPS 203 `ML-KEM-1024 + AES-256-GCM`
+//! - Interim `NIST P-384` commutative mental-mahjong deck + Stage B DLEQ + Feldman VSS
 //! - Host / multi-peer disconnect continuation (`4 -> 3 -> 2` cryptographic threshold + proactive reshare)
 //! - Network partition split-brain guard (`2 vs 2` pauses cleanly when `< quorum_threshold`)
 //! - `Option 1` (`2 -> 1` Single-Survivor Unrated Fallback): lone remaining human preserves public table & own hand,
@@ -16,18 +19,22 @@ use arena_rules::bitpack::{
     DrawReason, EventOpcode, EventWord32, MeldPack32, YakuMask64, pack_winning_decomp,
 };
 use arena_rules::mahjax_lut::{encode34, luts};
-use rand::prelude::*;
+use rand::CryptoRng;
 use arena_lut::evaluator::{HandEvaluator, HandEvaluator3P};
 use arena_lut::rule::GameRule;
 use arena_lut::score::calculate_score_with_options;
 use arena_lut::types::{Conditions, Meld, Wind};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 
-use crate::crypto::{Ed25519Keypair, ed25519_verify};
+use crate::crypto::{
+    MlDsa87Keypair, MlDsa87PublicKey, MlDsa87Sig, MlKem1024EncapsKey, MlKem1024Keypair,
+    P2P_CRYPTO_SUITE, P384PointBytes, P384ScalarBytes, PqSealedEnvelope, StateHash,
+    ml_dsa87_verify,
+};
 use crate::mental_deck::{
-    MentalDeckError, MentalDeckPeer, TileSlotProof, canonical_tile_ids, initial_basis_deck,
-    verify_tile_slot_proof_for_players,
+    EscrowSharePackage, MentalDeckError, MentalDeckPeer, ProactiveResharePackage, TileSlotProof,
+    canonical_tile_ids, initial_basis_deck, verify_tile_slot_proof_for_players,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,7 +67,8 @@ pub struct SeatIdentity {
     pub seat: u8,
     pub steam_id64: u64,
     pub is_initial_human: bool,
-    pub ed25519_pubkey: [u8; 32],
+    pub ml_dsa_pubkey: MlDsa87PublicKey,
+    pub ml_kem_encaps_key: MlKem1024EncapsKey,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,31 +86,6 @@ pub enum CheatKind {
     EscrowProtocolFault,
 }
 
-/// Serde-friendly 64-byte `Ed25519` signature wrapper (`[[u8; 32]; 2]`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Ed25519Sig(pub [[u8; 32]; 2]);
-
-impl Ed25519Sig {
-    pub const ZERO: Self = Self([[0u8; 32]; 2]);
-
-    #[inline]
-    pub fn from_bytes(sig: [u8; 64]) -> Self {
-        let mut a = [0u8; 32];
-        let mut b = [0u8; 32];
-        a.copy_from_slice(&sig[0..32]);
-        b.copy_from_slice(&sig[32..64]);
-        Self([a, b])
-    }
-
-    #[inline]
-    pub fn to_bytes(self) -> [u8; 64] {
-        let mut out = [0u8; 64];
-        out[0..32].copy_from_slice(&self.0[0]);
-        out[32..64].copy_from_slice(&self.0[1]);
-        out
-    }
-}
-
 /// Cryptographically verifiable evidence of a protocol or rule violation by `culprit_seat`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlashEvidence {
@@ -112,8 +95,8 @@ pub struct SlashEvidence {
     pub culprit_seat: u8,
     pub kind: CheatKind,
     pub detail: String,
-    /// `(witness_seat, ed25519_signature)` over canonical slash digest.
-    pub witness_signatures: Vec<(u8, Ed25519Sig)>,
+    /// `(witness_seat, ml_dsa_87_signature)` over canonical slash digest.
+    pub witness_signatures: Vec<(u8, MlDsa87Sig)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,21 +110,21 @@ pub enum P2pError {
     InvalidTransition(&'static str),
 }
 
-/// Quorum signature over `(match_id, epoch, revision, event_word, state_hash)`.
+/// Quorum signature over `(match_id, epoch, revision, state_hash)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuorumVote {
     pub voter_seat: u8,
     pub epoch: u32,
     pub revision: u32,
-    pub state_hash: [u8; 32],
-    pub signature: Ed25519Sig,
+    pub state_hash: StateHash,
+    pub signature: MlDsa87Sig,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuorumCertificate {
     pub epoch: u32,
     pub revision: u32,
-    pub state_hash: [u8; 32],
+    pub state_hash: StateHash,
     pub votes: Vec<QuorumVote>,
 }
 
@@ -152,7 +135,7 @@ pub struct EpochChangeCert {
     pub at_revision: u32,
     pub offline_seats_mask: u8,
     pub threshold_after: u8,
-    pub votes: Vec<(u8, Ed25519Sig)>,
+    pub votes: Vec<(u8, MlDsa87Sig)>,
 }
 
 /// Action payload broadcast by an acting/responding seat with cryptographic `TileSlotProof`s.
@@ -163,31 +146,31 @@ pub enum VerifiedSeatAction {
         proof: TileSlotProof,
         tsumogiri: bool,
         declare_riichi: bool,
-        signature: Ed25519Sig,
+        signature: MlDsa87Sig,
     },
     Pon {
         seat: u8,
         consume_proofs: [TileSlotProof; 2],
-        signature: Ed25519Sig,
+        signature: MlDsa87Sig,
     },
     Chi {
         seat: u8,
         consume_proofs: [TileSlotProof; 2],
-        signature: Ed25519Sig,
+        signature: MlDsa87Sig,
     },
     Tsumo {
         seat: u8,
         concealed_proofs: Vec<TileSlotProof>,
-        signature: Ed25519Sig,
+        signature: MlDsa87Sig,
     },
     Ron {
         seat: u8,
         concealed_proofs: Vec<TileSlotProof>,
-        signature: Ed25519Sig,
+        signature: MlDsa87Sig,
     },
     Pass {
         seat: u8,
-        signature: Ed25519Sig,
+        signature: MlDsa87Sig,
     },
 }
 
@@ -209,13 +192,13 @@ fn push_len_prefixed(buf: &mut Vec<u8>, data: &[u8]) {
     buf.extend_from_slice(data);
 }
 
-fn vote_signing_payload(match_id: &str, epoch: u32, revision: u32, state_hash: &[u8; 32]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(68 + match_id.len());
-    v.extend_from_slice(b"Bakkai-P2P-QC-v2:");
+fn vote_signing_payload(match_id: &str, epoch: u32, revision: u32, state_hash: &StateHash) -> Vec<u8> {
+    let mut v = Vec::with_capacity(96 + match_id.len());
+    v.extend_from_slice(b"Bakkai-P2P-QC-v3-mldsa87:");
     push_len_prefixed(&mut v, match_id.as_bytes());
     v.extend_from_slice(&epoch.to_le_bytes());
     v.extend_from_slice(&revision.to_le_bytes());
-    v.extend_from_slice(state_hash);
+    v.extend_from_slice(state_hash.as_bytes());
     v
 }
 
@@ -226,8 +209,8 @@ fn epoch_signing_payload(
     offline_mask: u8,
     threshold_after: u8,
 ) -> Vec<u8> {
-    let mut v = Vec::with_capacity(56 + match_id.len());
-    v.extend_from_slice(b"Bakkai-P2P-EPOCH-v2:");
+    let mut v = Vec::with_capacity(64 + match_id.len());
+    v.extend_from_slice(b"Bakkai-P2P-EPOCH-v3-mldsa87:");
     push_len_prefixed(&mut v, match_id.as_bytes());
     v.extend_from_slice(&new_epoch.to_le_bytes());
     v.extend_from_slice(&at_revision.to_le_bytes());
@@ -245,8 +228,8 @@ fn discard_signing_payload(
     tsumogiri: bool,
     declare_riichi: bool,
 ) -> Vec<u8> {
-    let mut v = Vec::with_capacity(80 + match_id.len());
-    v.extend_from_slice(b"Bakkai-P2P-DISCARD-v2:");
+    let mut v = Vec::with_capacity(112 + match_id.len());
+    v.extend_from_slice(b"Bakkai-P2P-DISCARD-v3-mldsa87:");
     push_len_prefixed(&mut v, match_id.as_bytes());
     v.extend_from_slice(&epoch.to_le_bytes());
     v.extend_from_slice(&revision.to_le_bytes());
@@ -257,7 +240,7 @@ fn discard_signing_payload(
         u8::from(tsumogiri),
         u8::from(declare_riichi),
     ]);
-    v.extend_from_slice(&proof.combined_unlock_scalar);
+    v.extend_from_slice(proof.combined_unlock_scalar.as_bytes());
     v
 }
 
@@ -271,25 +254,25 @@ fn tsumo_signing_payload(
 ) -> Vec<u8> {
     let mut sorted = concealed_proofs.to_vec();
     sorted.sort_by_key(|p| (p.slot, p.tid));
-    let mut v = Vec::with_capacity(80 + match_id.len() + sorted.len() * 34);
-    v.extend_from_slice(b"Bakkai-P2P-TSUMO-v2:");
+    let mut v = Vec::with_capacity(112 + match_id.len() + sorted.len() * 50);
+    v.extend_from_slice(b"Bakkai-P2P-TSUMO-v3-mldsa87:");
     push_len_prefixed(&mut v, match_id.as_bytes());
     v.extend_from_slice(&epoch.to_le_bytes());
     v.extend_from_slice(&revision.to_le_bytes());
     v.extend_from_slice(&[seat, win_proof.slot, win_proof.tid]);
-    v.extend_from_slice(&win_proof.combined_unlock_scalar);
+    v.extend_from_slice(win_proof.combined_unlock_scalar.as_bytes());
     v.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
     for p in &sorted {
         v.push(p.slot);
         v.push(p.tid);
-        v.extend_from_slice(&p.combined_unlock_scalar);
+        v.extend_from_slice(p.combined_unlock_scalar.as_bytes());
     }
     v
 }
 
 fn slash_signing_payload(match_id: &str, epoch: u32, revision: u32, culprit: u8, kind: CheatKind) -> Vec<u8> {
-    let mut v = Vec::with_capacity(56 + match_id.len());
-    v.extend_from_slice(b"Bakkai-P2P-SLASH-v2:");
+    let mut v = Vec::with_capacity(64 + match_id.len());
+    v.extend_from_slice(b"Bakkai-P2P-SLASH-v3-mldsa87:");
     push_len_prefixed(&mut v, match_id.as_bytes());
     v.extend_from_slice(&epoch.to_le_bytes());
     v.extend_from_slice(&revision.to_le_bytes());
@@ -390,8 +373,8 @@ impl PublicKyokuBoard {
             .saturating_sub(self.live_cursor + self.rinshan_used)
     }
 
-    pub fn canonical_hash(&self, epoch: u32, revision: u32) -> [u8; 32] {
-        let mut h = Sha256::new();
+    pub fn canonical_hash(&self, epoch: u32, revision: u32) -> StateHash {
+        let mut h = Sha384::new();
         h.update(epoch.to_le_bytes());
         h.update(revision.to_le_bytes());
         h.update([self.round_wind, self.oya, self.honba, self.current_seat]);
@@ -403,25 +386,28 @@ impl PublicKyokuBoard {
         for &w in &self.event_words {
             h.update(w.raw().to_le_bytes());
         }
-        h.finalize().into()
+        StateHash(h.finalize().into())
     }
 }
 
 /// Individual Peer Node in a Server-less Steam P2P Table.
-/// Holds ONLY its own `Ed25519Keypair`, its own `MentalDeckPeer` secrets, and its own unlocked hand slots!
+/// Holds ONLY its own `MlDsa87Keypair`, its own `MlKem1024Keypair`, its own `MentalDeckPeer`
+/// secrets, and its own unlocked hand slots!
 pub struct P2pPeerNode {
     pub seat: u8,
-    pub keypair: Ed25519Keypair,
+    pub signing_keypair: MlDsa87Keypair,
+    pub kem_keypair: MlKem1024Keypair,
     pub deck_peer: Option<MentalDeckPeer>,
     /// Private map `slot -> (tid, TileSlotProof)` ONLY for slots dealt/drawn by `self.seat`!
     pub own_hand_slots: HashMap<usize, (u8, TileSlotProof)>,
 }
 
 impl P2pPeerNode {
-    pub fn new(seat: u8, keypair: Ed25519Keypair) -> Self {
+    pub fn new(seat: u8, signing_keypair: MlDsa87Keypair, kem_keypair: MlKem1024Keypair) -> Self {
         Self {
             seat,
-            keypair,
+            signing_keypair,
+            kem_keypair,
             deck_peer: None,
             own_hand_slots: HashMap::new(),
         }
@@ -434,8 +420,9 @@ impl P2pPeerNode {
 }
 
 /// Complete Transport-Agnostic P2P Match Cluster Engine implementing **Option 1 (Pure Zero-Server)**:
-/// Orchestrates distinct `P2pPeerNode`s exchanging signed messages, mental-shuffle packets,
-/// per-slot Shamir shares, proactive `(3, 4) -> (2, 3)` reshare bundles, and `SingleSurvivorUnrated` fallback.
+/// Orchestrates distinct `P2pPeerNode`s exchanging `ML-DSA-87`-signed messages, P-384 mental-shuffle
+/// packets, `ML-KEM-1024 + AES-256-GCM`-sealed per-slot Shamir shares and proactive `(3, 4) -> (2, 3)`
+/// reshare bundles, and `SingleSurvivorUnrated` fallback.
 pub struct P2pMatchSession {
     pub match_id: String,
     pub num_players: u8,
@@ -447,7 +434,7 @@ pub struct P2pMatchSession {
     pub identities: Vec<SeatIdentity>,
     pub roles: Vec<SeatRole>,
     pub peers: HashMap<u8, P2pPeerNode>,
-    pub locked_wall: Vec<[u8; 32]>,
+    pub locked_wall: Vec<P384PointBytes>,
     /// Only populated AFTER `transition_to_single_survivor` (`online_humans == 1`, Option 1)!
     /// strictly empty (`len == 0`) whenever `integrity_mode == CryptographicQuorumVerified`!
     single_survivor_local_wall: Vec<u8>,
@@ -462,14 +449,14 @@ pub struct P2pMatchSession {
 
 impl P2pMatchSession {
     /// Create a new P2P table with `human_seats` (`1..=num_players`, remaining seats filled by deterministic AI)
-    /// and execute the initial cryptographic Mental-Mahjong shuffle + Feldman escrow verification!
+    /// and execute the initial cryptographic Mental-Mahjong shuffle + ML-KEM-sealed Feldman escrow verification!
     pub fn new_table(
         match_id: impl Into<String>,
         num_players: u8,
         round_mode: &str,
         rule: GameRule,
         human_seats: &[u8],
-        rng: &mut impl Rng,
+        rng: &mut impl CryptoRng,
     ) -> Result<Self, P2pError> {
         let mid = match_id.into();
         if num_players != 3 && num_players != 4 {
@@ -485,13 +472,15 @@ impl P2pMatchSession {
         let mut peers = HashMap::new();
 
         for s in 0..num_players {
-            let kp = Ed25519Keypair::generate(rng);
+            let signing_kp = MlDsa87Keypair::generate(rng);
+            let kem_kp = MlKem1024Keypair::generate(rng);
             let is_h = human_seats.contains(&s);
             identities.push(SeatIdentity {
                 seat: s,
                 steam_id64: 76561198000000000 + u64::from(s) + 1,
                 is_initial_human: is_h,
-                ed25519_pubkey: kp.public_key(),
+                ml_dsa_pubkey: signing_kp.public_key().clone(),
+                ml_kem_encaps_key: kem_kp.encaps_key().clone(),
             });
             roles.push(if is_h {
                 SeatRole::OnlineHuman
@@ -499,7 +488,7 @@ impl P2pMatchSession {
                 SeatRole::InitialBot
             });
             if is_h {
-                peers.insert(s, P2pPeerNode::new(s, kp));
+                peers.insert(s, P2pPeerNode::new(s, signing_kp, kem_kp));
             }
         }
 
@@ -584,7 +573,7 @@ impl P2pMatchSession {
     /// Execute the 2-Round Mental-Mahjong Shuffle across all online human peers, verify Feldman commitments
     /// and Stage B Chaum-Pedersen DLEQ transition proofs, unlock initial Dora + each seat's 13 haipai privately,
     /// and draw `oya`'s 14th tile!
-    fn setup_kyoku_shuffle_and_deal(&mut self, rng: &mut impl Rng) -> Result<(), P2pError> {
+    fn setup_kyoku_shuffle_and_deal(&mut self, rng: &mut impl CryptoRng) -> Result<(), P2pError> {
         let online_humans = self.online_human_seats();
         let num_slots = if self.num_players == 3 { 108 } else { 136 };
 
@@ -616,11 +605,13 @@ impl P2pMatchSession {
                     .map_err(P2pError::MentalDeck)?;
             }
 
-            // Stage B: Per-slot independent locks + Feldman commitment + Stage B DLEQ proofs + Shamir shares
+            // Stage B: Per-slot independent locks + Feldman commitment + Stage B DLEQ proofs
+            // + ML-KEM-1024 / AES-256-GCM sealed Shamir share packages
+            let kyoku_index = self.completed_kyokus.len() as u32;
             let mut commits_all = Vec::with_capacity(online_humans.len());
-            let mut stage_b_transitions: Vec<(Vec<[u8; 32]>, Vec<[u8; 32]>)> =
+            let mut stage_b_transitions: Vec<(Vec<P384PointBytes>, Vec<P384PointBytes>)> =
                 Vec::with_capacity(online_humans.len());
-            let mut pkgs_all = Vec::new();
+            let mut sealed_pkgs_all: Vec<(u8, u8, PqSealedEnvelope)> = Vec::new();
             for &hs in &online_humans {
                 let prev_deck = deck.clone();
                 let dp = self.peers.get_mut(&hs).unwrap().deck_peer.as_mut().unwrap();
@@ -630,19 +621,45 @@ impl P2pMatchSession {
                 stage_b_transitions.push((prev_deck, next_deck.clone()));
                 deck = next_deck;
                 commits_all.push(c_bundle);
-                pkgs_all.extend(pkgs);
+                for pkg in pkgs {
+                    let target_ek = &self.identities[pkg.target_seat as usize].ml_kem_encaps_key;
+                    let env = pkg
+                        .seal_for_peer(&self.match_id, kyoku_index, target_ek, rng)
+                        .map_err(P2pError::MentalDeck)?;
+                    sealed_pkgs_all.push((pkg.owner_seat, pkg.target_seat, env));
+                }
             }
 
             self.locked_wall = deck.clone();
             for &hs in &online_humans {
+                let mut opened_for_me = Vec::with_capacity(commits_all.len());
+                {
+                    let peer = &self.peers[&hs];
+                    for cb in &commits_all {
+                        let (_, _, env) = sealed_pkgs_all
+                            .iter()
+                            .find(|(owner, target, _)| *owner == cb.owner_seat && *target == hs)
+                            .unwrap();
+                        let pkg = EscrowSharePackage::open_from_envelope(
+                            &self.match_id,
+                            kyoku_index,
+                            cb.owner_seat,
+                            hs,
+                            &peer.kem_keypair,
+                            env,
+                        )
+                        .map_err(P2pError::MentalDeck)?;
+                        opened_for_me.push(pkg);
+                    }
+                }
                 let dp = self.peers.get_mut(&hs).unwrap().deck_peer.as_mut().unwrap();
                 dp.set_final_locked_wall(deck.clone())
                     .map_err(P2pError::MentalDeck)?;
-                for (cb, (in_deck, out_deck)) in commits_all.iter().zip(stage_b_transitions.iter()) {
-                    let my_pkg = pkgs_all
-                        .iter()
-                        .find(|p| p.owner_seat == cb.owner_seat && p.target_seat == hs)
-                        .unwrap();
+                for ((cb, (in_deck, out_deck)), my_pkg) in commits_all
+                    .iter()
+                    .zip(stage_b_transitions.iter())
+                    .zip(opened_for_me.iter())
+                {
                     dp.receive_and_verify_escrow(cb, my_pkg, threshold, in_deck, out_deck)
                         .map_err(P2pError::MentalDeck)?;
                 }
@@ -716,7 +733,7 @@ impl P2pMatchSession {
                 TileSlotProof {
                     slot: slot as u8,
                     tid,
-                    combined_unlock_scalar: [0u8; 32],
+                    combined_unlock_scalar: P384ScalarBytes::ZERO,
                 },
             ));
         }
@@ -728,7 +745,7 @@ impl P2pMatchSession {
                 TileSlotProof {
                     slot: slot as u8,
                     tid: known_pub_tid,
-                    combined_unlock_scalar: [0u8; 32],
+                    combined_unlock_scalar: P384ScalarBytes::ZERO,
                 },
             ));
         }
@@ -773,7 +790,7 @@ impl P2pMatchSession {
                 per_human_scalars.push((h_seat, d));
             } else {
                 // Disconnected human (including crashed Host!): reconstruct strictly this single `slot` via Shamir shares!
-                let shares: Vec<(u8, [u8; 32])> = online_humans
+                let shares: Vec<(u8, P384ScalarBytes)> = online_humans
                     .iter()
                     .filter_map(|&os| {
                         self.peers[&os]
@@ -841,8 +858,8 @@ impl P2pMatchSession {
         let payload = vote_signing_payload(&self.match_id, self.epoch, self.revision, &state_hash);
         let mut votes = Vec::with_capacity(online.len());
         for &hs in &online {
-            let sig = self.peers[&hs].keypair.sign(&payload);
-            if !ed25519_verify(&self.identities[hs as usize].ed25519_pubkey, &payload, &sig) {
+            let sig = self.peers[&hs].signing_keypair.sign(&payload);
+            if !ml_dsa87_verify(&self.identities[hs as usize].ml_dsa_pubkey, &payload, &sig) {
                 return Err(P2pError::InvalidTransition("internal signature check failed"));
             }
             votes.push(QuorumVote {
@@ -850,7 +867,7 @@ impl P2pMatchSession {
                 epoch: self.epoch,
                 revision: self.revision,
                 state_hash,
-                signature: Ed25519Sig::from_bytes(sig),
+                signature: sig,
             });
         }
         let qc = QuorumCertificate {
@@ -880,7 +897,7 @@ impl P2pMatchSession {
         let mut sigs = Vec::new();
         for &hs in &self.online_human_seats() {
             if hs != culprit_seat {
-                sigs.push((hs, Ed25519Sig::from_bytes(self.peers[&hs].keypair.sign(&payload))));
+                sigs.push((hs, self.peers[&hs].signing_keypair.sign(&payload)));
             }
         }
         let ev = SlashEvidence {
@@ -954,7 +971,7 @@ impl P2pMatchSession {
         &mut self,
         crashed_seat: u8,
         voter_seats: &[u8],
-        rng: &mut impl Rng,
+        rng: &mut impl CryptoRng,
     ) -> Result<EpochChangeCert, P2pError> {
         if crashed_seat >= self.num_players
             || self.roles[crashed_seat as usize] != SeatRole::OnlineHuman
@@ -1015,12 +1032,13 @@ impl P2pMatchSession {
         );
         let mut sigs = Vec::with_capacity(valid_voters.len());
         for &vs in &valid_voters {
-            sigs.push((vs, Ed25519Sig::from_bytes(self.peers[&vs].keypair.sign(&payload))));
+            sigs.push((vs, self.peers[&vs].signing_keypair.sign(&payload)));
         }
 
         // If transitioning `4 -> 3` (survivors == 3, old threshold was 3, new threshold is 2):
         // Run zero-decryption proactive reshare `(3, 4) -> (2, 3)` on ALL initial humans' unopened slots
-        // whose stored threshold > `new_threshold`, so a subsequent `3 -> 2` crash is ALSO survivable!
+        // whose stored threshold > `new_threshold`, sealing every bundle via ML-KEM-1024 + AES-256-GCM,
+        // so a subsequent `3 -> 2` crash is ALSO survivable!
         if survivors.len() >= 2 && self.single_survivor_local_wall.is_empty() {
             let slot_is_public: Vec<bool> = self
                 .board
@@ -1041,7 +1059,7 @@ impl P2pMatchSession {
                     .unwrap_or(0);
                 if cur_t > new_threshold && survivors.len() >= cur_t {
                     let quorum_slice = &survivors[..cur_t];
-                    let mut all_pkgs = Vec::new();
+                    let mut sealed_reshare_pkgs: Vec<(u8, u8, PqSealedEnvelope)> = Vec::new();
                     for &q_seat in quorum_slice {
                         let dp = self.peers[&q_seat].deck_peer.as_ref().unwrap();
                         let pkgs = dp
@@ -1054,14 +1072,35 @@ impl P2pMatchSession {
                                 rng,
                             )
                             .map_err(P2pError::MentalDeck)?;
-                        all_pkgs.extend(pkgs);
+                        for pkg in pkgs {
+                            let recv_ek =
+                                &self.identities[pkg.receiver_seat as usize].ml_kem_encaps_key;
+                            let env = pkg
+                                .seal_for_peer(&self.match_id, new_epoch, recv_ek, rng)
+                                .map_err(P2pError::MentalDeck)?;
+                            sealed_reshare_pkgs.push((pkg.sender_seat, pkg.receiver_seat, env));
+                        }
                     }
                     for &r_seat in &survivors {
-                        let for_me: Vec<_> = all_pkgs
-                            .iter()
-                            .filter(|p| p.receiver_seat == r_seat)
-                            .cloned()
-                            .collect();
+                        let mut for_me = Vec::with_capacity(quorum_slice.len());
+                        {
+                            let peer = &self.peers[&r_seat];
+                            for &(sender_seat, receiver_seat, ref env) in &sealed_reshare_pkgs {
+                                if receiver_seat == r_seat {
+                                    let pkg = ProactiveResharePackage::open_from_envelope(
+                                        &self.match_id,
+                                        new_epoch,
+                                        owner_h,
+                                        sender_seat,
+                                        r_seat,
+                                        &peer.kem_keypair,
+                                        env,
+                                    )
+                                    .map_err(P2pError::MentalDeck)?;
+                                    for_me.push(pkg);
+                                }
+                            }
+                        }
                         self.peers
                             .get_mut(&r_seat)
                             .unwrap()
@@ -1094,7 +1133,7 @@ impl P2pMatchSession {
     /// Preserves all public table state (scores, rivers, melds, dora indicators, honba, riichi sticks)
     /// AND `survivor_seat`'s exact concealed hand, while locally sampling a uniform permutation of the
     /// remaining unrevealed tiles for the 3 AI-takeover seats and remaining wall slots.
-    fn transition_to_single_survivor(&mut self, survivor_seat: u8, rng: &mut impl Rng) {
+    fn transition_to_single_survivor(&mut self, survivor_seat: u8, rng: &mut impl CryptoRng) {
         self.integrity_mode = P2pIntegrityMode::SingleSurvivorUnrated;
         let num_slots = if self.num_players == 3 { 108 } else { 136 };
         let mut known_slot_tid: Vec<Option<u8>> = self.board.slot_public_tid.clone();
@@ -1161,8 +1200,8 @@ impl P2pMatchSession {
         let sig = self
             .peers
             .get(&seat)
-            .map(|p| Ed25519Sig::from_bytes(p.keypair.sign(&payload)))
-            .unwrap_or(Ed25519Sig::ZERO);
+            .map(|p| p.signing_keypair.sign(&payload))
+            .unwrap_or_else(MlDsa87Sig::zero_placeholder);
         VerifiedSeatAction::Discard {
             seat,
             proof,
@@ -1195,7 +1234,7 @@ impl P2pMatchSession {
     pub fn submit_turn_action(
         &mut self,
         action: VerifiedSeatAction,
-        rng: &mut impl Rng,
+        rng: &mut impl CryptoRng,
     ) -> Result<QuorumCertificate, P2pError> {
         if self.is_done {
             return Err(P2pError::InvalidTransition("match already finished"));
@@ -1231,21 +1270,21 @@ impl P2pMatchSession {
                         tsumogiri,
                         declare_riichi,
                     );
-                    if !ed25519_verify(
-                        &self.identities[seat as usize].ed25519_pubkey,
+                    if !ml_dsa87_verify(
+                        &self.identities[seat as usize].ml_dsa_pubkey,
                         &payload,
-                        &signature.to_bytes(),
+                        &signature,
                     ) {
                         let ev = self.raise_slash(
                             seat,
                             CheatKind::InvalidSignature,
-                            "invalid Ed25519 signature on discard",
+                            "invalid ML-DSA-87 signature on discard",
                         );
                         return Err(P2pError::CheatDetected(ev));
                     }
                 }
 
-                // 1. Cryptographic slot ownership + non-double-spend + Ristretto/Edwards opening verification!
+                // 1. Cryptographic slot ownership + non-double-spend + P-384 opening verification!
                 self.verify_proof_and_ownership(seat, &proof)?;
 
                 // 2. Cryptographic tsumogiri verification: `last_drawn_slot[seat]` is public knowledge!
@@ -1357,15 +1396,15 @@ impl P2pMatchSession {
                         &win_proof,
                         &concealed_proofs,
                     );
-                    if !ed25519_verify(
-                        &self.identities[seat as usize].ed25519_pubkey,
+                    if !ml_dsa87_verify(
+                        &self.identities[seat as usize].ml_dsa_pubkey,
                         &payload,
-                        &signature.to_bytes(),
+                        &signature,
                     ) {
                         let ev = self.raise_slash(
                             seat,
                             CheatKind::InvalidSignature,
-                            "invalid Ed25519 signature on tsumo",
+                            "invalid ML-DSA-87 signature on tsumo",
                         );
                         return Err(P2pError::CheatDetected(ev));
                     }
@@ -1404,7 +1443,7 @@ impl P2pMatchSession {
 
     /// Execute one automatic deterministic step (Tsumo win if legal, otherwise tsumogiri discard)
     /// for whichever seat is currently acting (works seamlessly for both online humans and bot-takeover seats!).
-    pub fn step_default_turn(&mut self, rng: &mut impl Rng) -> Result<QuorumCertificate, P2pError> {
+    pub fn step_default_turn(&mut self, rng: &mut impl CryptoRng) -> Result<QuorumCertificate, P2pError> {
         if self.is_done {
             return Err(P2pError::InvalidTransition("match already finished"));
         }
@@ -1432,8 +1471,8 @@ impl P2pMatchSession {
             let sig = self
                 .peers
                 .get(&seat)
-                .map(|p| Ed25519Sig::from_bytes(p.keypair.sign(&payload)))
-                .unwrap_or(Ed25519Sig::ZERO);
+                .map(|p| p.signing_keypair.sign(&payload))
+                .unwrap_or_else(MlDsa87Sig::zero_placeholder);
             return self.submit_turn_action(
                 VerifiedSeatAction::Tsumo {
                     seat,
@@ -1498,7 +1537,7 @@ impl P2pMatchSession {
         seat: u8,
         proofs: &[TileSlotProof],
         win_tid: u8,
-        rng: &mut impl Rng,
+        rng: &mut impl CryptoRng,
     ) -> Result<(), P2pError> {
         for pr in proofs {
             self.board.slot_public_tid[pr.slot as usize] = Some(pr.tid);
@@ -1601,7 +1640,7 @@ impl P2pMatchSession {
         self.advance_next_kyoku_or_end(is_oya, rng)
     }
 
-    fn finish_exhaustive_draw(&mut self, rng: &mut impl Rng) -> Result<(), P2pError> {
+    fn finish_exhaustive_draw(&mut self, rng: &mut impl CryptoRng) -> Result<(), P2pError> {
         // Post-Kyoku Audit on all Riichi declarations first!
         self.audit_kyoku_concealed_riichi()?;
 
@@ -1750,7 +1789,7 @@ impl P2pMatchSession {
         Ok(())
     }
 
-    fn advance_next_kyoku_or_end(&mut self, renchan: bool, rng: &mut impl Rng) -> Result<(), P2pError> {
+    fn advance_next_kyoku_or_end(&mut self, renchan: bool, rng: &mut impl CryptoRng) -> Result<(), P2pError> {
         if self.rule.tobi_ends_game && self.board.scores.iter().any(|&s| s < 0) {
             self.finalize_match_end();
             return Ok(());
@@ -1836,6 +1875,7 @@ impl P2pMatchSession {
         let meta = serde_json::json!({
             "matchId": self.match_id,
             "p2pIntegrity": self.integrity_mode.as_str(),
+            "cryptoSuite": P2P_CRYPTO_SUITE,
             "finalEpoch": self.epoch,
             "quorumCheckpoints": self.quorum_log.len(),
             "slashCount": self.slash_log.len(),

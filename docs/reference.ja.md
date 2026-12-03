@@ -91,8 +91,8 @@ docker compose up -d --build
 > [!NOTE]
 > **実験的機能 / 局後監査方式**：Stage A の置換証明は未実装です。Stage A における牌差し替えに対する牌山完全性は、ライブの Bayer-Groth ZK シャッフル証明ではなく、局終了時の全牌山全単射監査によって検証されます。
 
-- **メンタル麻雀シャッフル + Stage B DLEQ + 局後全単射監査**：Curve25519 素数位数部分群による可換シャッフル（`136`/`108` 枚）に、Stage B でのスロット単位再暗号化の Chaum-Pedersen DLEQ 証明と、局終了時の全牌山全単射検証を組み合わせています。
-- **ホスト障害時の対局継続（`4 -> 3 -> 2`）& スプリットブレイン防止**：スロットごとの `(t, K)` Shamir 秘密分散 + Feldman コミットメント、さらに Desmedt-Jajodia ゼロ復号プロアクティブ再分散（`(3, 4) -> (2, 3)`）により、ホストやピアが切断されてもツモ時に必要な 1 スロットだけを厳密に復号。過半数 Ed25519 `QuorumCertificate` によって `2 vs 2` のスプリットブレイン分岐を遮断し、`2 -> 1` の単独残存状態ではローカル AI 練習モードへシームレスに移行します（`p2pIntegrity = "single_survivor_unrated"`）。
+- **メンタル麻雀シャッフル + Stage B DLEQ + 局後全単射監査**：素数位数 **NIST P-384**（`secp384r1`、余因子 `h = 1`、256 ビット Curve25519 を置換する暫定古典群）および RFC 9380 `P384_XMD:SHA-384_SSWU_RO_` 牌基底による可換シャッフル（`136`/`108` 枚）に、Stage B でのスロット単位再暗号化の Chaum-Pedersen DLEQ 証明と、局終了時の全牌山全単射検証を組み合わせています。
+- **ホスト障害時の対局継続（`4 -> 3 -> 2`）、耐量子エンベロープ & スプリットブレイン防止**：スロットごとの `(t, K)` Shamir 秘密分散 + Feldman コミットメント、さらに Desmedt-Jajodia ゼロ復号プロアクティブ再分散（`(3, 4) -> (2, 3)`）の秘密シェアを FIPS 203 **`ML-KEM-1024 + AES-256-GCM`** で暗号化封入し、ホストやピアが切断されてもツモ時に必要な 1 スロットだけを厳密に復号。過半数 FIPS 204 **`ML-DSA-87`**（`SHA-384` 盤面状態ダイジェスト）`QuorumCertificate` によって `2 vs 2` のスプリットブレイン分岐を遮断し、`2 -> 1` の単独残存状態ではローカル AI 練習モードへシームレスに移行します（`p2pIntegrity = "single_survivor_unrated"`）。
 - **暗号学的アンチチート**：すべての打牌・副露・和了で `TileSlotProof` を検証（すり替え不正を遮断）、ライブ `EventWord32` ストリーム内の未公開ツモ牌をマスク、局終了時に暗手および全牌山を監査して立会人署名付き `SlashEvidence` を生成します。
 
 ---
@@ -231,7 +231,7 @@ flowchart TB
 | [`crates/arena-replay`](../crates/arena-replay) | MJAI・天鳳 XML/アーカイブ・`BKR1` バイナリ牌譜コンバータ、SHA-256 ハッシュ連鎖 `ReplayJournal`。 |
 | [`crates/arena-cache`](../crates/arena-cache) | モデル非依存 `CompactV4`（`DTB4`）特徴量・ラベルビルダーおよび `arena-cache-export` ストリーミング CLI。 |
 | [`crates/arena-env`](../crates/arena-env) | モデル非依存の Rayon `ArenaVecEnv`（V5 バッチ観測・ゼロ JSON 局統計付き）および反事実 `ArenaRolloutPool`。 |
-| [`crates/arena-p2p`](../crates/arena-p2p) | 純 Rust `#![forbid(unsafe_code)]` メンタル麻雀シャッフル、Shamir/Feldman 閾値フェイルオーバー、`Ed25519` クォーラム卓エンジン。 |
+| [`crates/arena-p2p`](../crates/arena-p2p) | 純 Rust `#![forbid(unsafe_code)]` P-384 メンタル麻雀シャッフル、`ML-KEM-1024` 封入 Shamir/Feldman 閾値フェイルオーバー、`ML-DSA-87` クォーラム卓エンジン。 |
 | [`crates/arena-py`](../crates/arena-py) | PyO3 ネイティブ拡張モジュール（`bakkai_arena._native`）。 |
 | [`python/bakkai_arena`](../python/bakkai_arena) | Python SDK（`VecEnv`、`compat`、`battle` 純 CPU ハーネス、`cache` `CompactV4`/Lance/CUDA コーデック、`gpu` CUDA MahJax エンジン、`server` ヘッドレスアリーナ）。 |
 

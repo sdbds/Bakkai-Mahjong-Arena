@@ -91,8 +91,8 @@ docker compose up -d --build
 > [!NOTE]
 > **实验性功能 / 局后审计模式**：Stage A 置换证明尚未实现；针对 Stage A 换牌攻击的牌山完整性目前在局末通过全牌山双射审计验证，而非实时 Bayer-Groth 零知识洗牌证明。
 
-- **心理麻将洗牌 + Stage B DLEQ + 局后双射审计**：基于 Curve25519 素数阶子群的可交换洗牌（`136`/`108` 张牌），在 Stage B 逐槽重加密中附带 Chaum-Pedersen DLEQ 证明，并在局末执行全牌山双射完整性验证。
-- **房主崩溃续局（`4 -> 3 -> 2`）与脑裂防护**：基于逐槽 `(t, K)` Shamir 秘密共享 + Feldman 承诺，配合 Desmedt-Jajodia 零解密主动重分享（`(3, 4) -> (2, 3)`），在房主或对端掉线时每次摸牌严格仅解锁所需的单个牌槽；基于多数派 Ed25519 `QuorumCertificate` 阻止 `2 vs 2` 脑裂分叉；`2 -> 1` 单存活者孤岛无缝降级为本地 AI 练习模式（`p2pIntegrity = "single_survivor_unrated"`）。
+- **心理麻将洗牌 + Stage B DLEQ + 局后双射审计**：基于素数阶 **NIST P-384**（`secp384r1`，余因子 `h = 1`，替代 256 位 Curve25519 的临时古典过渡群）与 RFC 9380 `P384_XMD:SHA-384_SSWU_RO_` 牌面基点的可交换洗牌（`136`/`108` 张牌），在 Stage B 逐槽重加密中附带 Chaum-Pedersen DLEQ 证明，并在局末执行全牌山双射完整性验证。
+- **房主崩溃续局（`4 -> 3 -> 2`）、后量子私密信封与脑裂防护**：基于逐槽 `(t, K)` Shamir 秘密共享 + Feldman 承诺，配合 Desmedt-Jajodia 零解密主动重分享（`(3, 4) -> (2, 3)`），所有私密份额与重分享包均经 FIPS 203 **`ML-KEM-1024 + AES-256-GCM`** 端到端封装，在房主或对端掉线时每次摸牌严格仅解锁所需的单个牌槽；基于多数派 FIPS 204 **`ML-DSA-87`**（结合 `SHA-384` 状态摘要）`QuorumCertificate` 阻止 `2 vs 2` 脑裂分叉；`2 -> 1` 单存活者孤岛无缝降级为本地 AI 练习模式（`p2pIntegrity = "single_survivor_unrated"`）。
 - **密码学反作弊**：在每次切牌/副露/和牌时校验 `TileSlotProof`（杜绝偷换牌作弊），在实时 `EventWord32` 事件流中掩码未揭示摸牌，并在局末执行暗手与全牌山审计，生成带见证人签名的 `SlashEvidence`。
 
 ---
@@ -231,7 +231,7 @@ flowchart TB
 | [`crates/arena-replay`](../crates/arena-replay) | MJAI、天凤 XML/归档、`BKR1` 二进制牌谱转换器，以及 SHA-256 哈希链 `ReplayJournal`。 |
 | [`crates/arena-cache`](../crates/arena-cache) | 模型无关 `CompactV4`（`DTB4`）特征/标签构建器与 `arena-cache-export` 流式命令行工具。 |
 | [`crates/arena-env`](../crates/arena-env) | 模型无关 Rayon 并行 `ArenaVecEnv`（支持 V5 批量观测与零 JSON 局统计）及反事实分支 `ArenaRolloutPool`。 |
-| [`crates/arena-p2p`](../crates/arena-p2p) | 纯 Rust `#![forbid(unsafe_code)]` 心理麻将洗牌、Shamir/Feldman 门限容灾与 `Ed25519` 法定人数牌桌引擎。 |
+| [`crates/arena-p2p`](../crates/arena-p2p) | 纯 Rust `#![forbid(unsafe_code)]` P-384 心理麻将洗牌、`ML-KEM-1024` 密封 Shamir/Feldman 门限容灾与 `ML-DSA-87` 法定人数牌桌引擎。 |
 | [`crates/arena-py`](../crates/arena-py) | PyO3 原生 Python 扩展模块（`bakkai_arena._native`）。 |
 | [`python/bakkai_arena`](../python/bakkai_arena) | Python SDK（`VecEnv`、`compat`、`battle` 纯 CPU 评测框架、`cache` `CompactV4`/Lance/CUDA 编解码、`gpu` CUDA MahJax 引擎、`server` 无头竞技场）。 |
 

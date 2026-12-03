@@ -21,6 +21,9 @@ def test_p2p_4p_zero_plaintext_wall_split_brain_guard_and_4_to_3_to_2_failover()
     )
     assert sess.has_zero_plaintext_wall is True
     assert sess.integrity_mode == "cryptographic_quorum_verified"
+    assert "ML-DSA-87" in sess.crypto_suite
+    assert "ML-KEM-1024" in sess.crypto_suite
+    assert "NIST-P384" in sess.crypto_suite
     assert sess.quorum_threshold == 3
     assert sess.peer_private_slot_count(0) == 14
     for opp in (1, 2, 3):
@@ -105,7 +108,8 @@ def test_p2p_cryptographic_anticheat_catches_tile_swap_and_fake_riichi() -> None
     drawn = max(hand0, key=lambda r: r["slot"])
     forged_tid = 0 if drawn["tid"] == 52 else 52
 
-    # 1. Tile-swap forgery rejected immediately with 3 witness Ed25519 signatures!
+    # 1. Tile-swap forgery rejected immediately with 3 witness ML-DSA-87 signatures!
+    assert len(drawn["unlockScalar"]) == 48
     with pytest.raises(ValueError) as exc_info:
         sess.submit_discard(0, drawn["slot"], forged_tid, drawn["unlockScalar"], tsumogiri=True)
     err_obj = json.loads(str(exc_info.value))

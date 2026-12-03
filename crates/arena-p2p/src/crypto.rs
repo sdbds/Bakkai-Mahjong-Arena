@@ -1,600 +1,476 @@
-//! Pure-Rust `#![forbid(unsafe_code)]` Cryptographic Primitives for Server-less P2P Mahjong:
-//! - RFC 8032 `Ed25519` signatures for quorum consensus & Steam-bound seat authentication
-//! - Prime-order subgroup $\mathcal{G}_\ell$ over Twisted Edwards Curve25519 ($\ell = 2^{252} + 27742317777372353535851937790883648493$)
-//!   with automatic 8-torsion annihilation $Q \mapsto (k \cdot 8^{-1} \bmod \ell) \cdot (8 Q)$
-//! - Nothing-up-my-sleeve SHA-512 hash-to-curve tile generators $P_0, \dots, P_{135}$ with $O(1)$ reverse lookup
-//! - Per-slot $(t, K)$ Shamir Secret Sharing + Feldman Verifiable Commitments
-//! - Desmedt-Jajodia Zero-Decryption Proactive Threshold Reduction (e.g., `(3, 4) -> (2, 3)` on host disconnect)
+//! Pure-Rust `#![forbid(unsafe_code)]` Post-Quantum & Interim P-384 Cryptographic Primitives
+//! for Server-less P2P Mahjong:
+//! - **Post-Quantum Signatures (FIPS 204 `ML-DSA-87`, NIST Category 5 / CNSA 2.0)** for quorum
+//!   consensus, epoch transitions, action authentication, and witness slash evidence.
+//! - **Post-Quantum Key Encapsulation + AEAD (FIPS 203 `ML-KEM-1024` + `AES-256-GCM`)** for
+//!   confidential, Harvest-Now-Decrypt-Later-resistant peer-to-peer envelopes protecting private
+//!   Shamir escrow shares and proactive reshare bundles.
+//! - **Interim Classical Commutative Group (`NIST P-384` / `secp384r1`, cofactor `h = 1`)**:
+//!   replaces 256-bit Curve25519 for the ephemeral per-kyoku Mental-Mahjong shuffle, RFC 9380
+//!   `hash-to-curve` (`P384_XMD:SHA-384_SSWU_RO_`) tile generators $P_0, \dots, P_{135}$,
+//!   Stage B Chaum-Pedersen DLEQ proofs, per-slot $(t, K)$ Shamir + Feldman VSS, and
+//!   Desmedt-Jajodia zero-decryption proactive threshold reduction.
+//!   Note: P-384 is explicitly an interim classical stopgap for the commutative DDH mental deck
+//!   (whose ephemeral per-kyoku locks are revealed in full at round end for bijection auditing);
+//!   long-lived identity signatures and confidential share transport use pure post-quantum
+//!   `ML-DSA-87` and `ML-KEM-1024`.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::OnceLock;
 
-use rand::prelude::*;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha512};
+use aes_gcm::aead::{Aead, KeyInit as AeadKeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Key as AesKey, Nonce as AesNonce};
+use ml_dsa::{
+    EncodedSignature, EncodedVerifyingKey, Generate as MlDsaGenerate, MlDsa87, Seed as MlDsaSeed,
+    Signature as RawMlDsaSig, SigningKey, VerifyingKey,
+};
+use ml_kem::{
+    Ciphertext as RawMlKemCt, Decapsulate, DecapsulationKey1024, Encapsulate,
+    EncapsulationKey1024, KeyExport as KemKeyExport, MlKem1024, Seed as MlKemSeed,
+};
+use p384::elliptic_curve::Group;
+use p384::elliptic_curve::array::Array as EcArray;
+use p384::elliptic_curve::consts::U72;
+use p384::elliptic_curve::ff::PrimeField;
+use p384::elliptic_curve::ops::Reduce;
+use p384::elliptic_curve::point::{AffineCoordinates, DecompressPoint};
+use p384::elliptic_curve::subtle::Choice;
+use p384::hash2curve::GroupDigest;
+use p384::{AffinePoint, FieldBytes, NistP384, ProjectivePoint, Scalar};
+use rand::CryptoRng;
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use sha2::{Digest, Sha384, Sha512};
+use zeroize::Zeroize;
 
-const MASK51: u64 = (1u64 << 51) - 1;
+/// Human-readable identifier of the active P2P cryptographic suite.
+pub const P2P_CRYPTO_SUITE: &str =
+    "ML-DSA-87 + ML-KEM-1024 + AES-256-GCM + NIST-P384(interim) + SHA-384/512";
 
-/// Element of $GF(2^{255} - 19)$ in radix-$2^{51}$ (`[u64; 5]`).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Fe25519([u64; 5]);
+/// Compressed SEC1 point length for NIST P-384 (`0x02`/`0x03` || 48-byte big-endian `x`).
+pub const P384_POINT_BYTES: usize = 49;
 
-impl Fe25519 {
-    pub const ZERO: Self = Self([0, 0, 0, 0, 0]);
-    pub const ONE: Self = Self([1, 0, 0, 0, 0]);
+/// Canonical scalar byte length for NIST P-384 (48-byte big-endian integer `< n`).
+pub const P384_SCALAR_BYTES: usize = 48;
 
-    #[inline]
-    pub const fn from_u64(v: u64) -> Self {
-        Self([v & MASK51, v >> 51, 0, 0, 0])
+/// SHA-384 public board state digest byte length (CNSA 2.0 compliant).
+pub const STATE_HASH_BYTES: usize = 48;
+
+/// FIPS 204 `ML-DSA-87` deterministic key generation seed length (32 bytes).
+pub const ML_DSA_87_SEED_BYTES: usize = 32;
+
+/// FIPS 204 `ML-DSA-87` encoded verifying key length (2,592 bytes).
+pub const ML_DSA_87_PK_BYTES: usize = 2592;
+
+/// FIPS 204 `ML-DSA-87` encoded signature length (4,627 bytes).
+pub const ML_DSA_87_SIG_BYTES: usize = 4627;
+
+/// Domain separation context string passed to FIPS 204 `ML-DSA-87` signing/verification.
+pub const ML_DSA_87_CONTEXT: &[u8] = b"Bakkai-P2P-MLDSA87-v1";
+
+/// FIPS 203 `ML-KEM-1024` key generation seed length (`d || z`, 64 bytes).
+pub const ML_KEM_1024_SEED_BYTES: usize = 64;
+
+/// FIPS 203 `ML-KEM-1024` encoded encapsulation key length (1,568 bytes).
+pub const ML_KEM_1024_EK_BYTES: usize = 1568;
+
+/// FIPS 203 `ML-KEM-1024` ciphertext length (1,568 bytes).
+pub const ML_KEM_1024_CT_BYTES: usize = 1568;
+
+/// AES-256-GCM authentication tag size (16 bytes).
+pub const PQ_AEAD_TAG_BYTES: usize = 16;
+
+// --- Serde Helpers for Fixed-Size Cryptographic Byte Containers ---
+
+fn serialize_fixed_bytes<const N: usize, S: Serializer>(
+    bytes: &[u8; N],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if serializer.is_human_readable() {
+        serializer.collect_seq(bytes.iter())
+    } else {
+        serializer.serialize_bytes(bytes)
     }
+}
 
-    pub fn from_bytes_canonical(bytes: &[u8; 32]) -> Option<Self> {
-        if (bytes[31] >> 7) != 0 {
-            return None;
+fn deserialize_fixed_bytes<'de, const N: usize, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<[u8; N], D::Error> {
+    struct FixedVisitor<const N: usize>;
+
+    impl<'de, const N: usize> de::Visitor<'de> for FixedVisitor<N> {
+        type Value = [u8; N];
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(formatter, "exactly {N} bytes")
         }
-        let load64 = |o: usize| -> u64 {
-            u64::from_le_bytes([
-                bytes[o],
-                bytes[o + 1],
-                bytes[o + 2],
-                bytes[o + 3],
-                bytes[o + 4],
-                bytes[o + 5],
-                bytes[o + 6],
-                bytes[o + 7],
-            ])
-        };
-        let l0 = load64(0) & MASK51;
-        let l1 = (load64(6) >> 3) & MASK51;
-        let l2 = (load64(12) >> 6) & MASK51;
-        let l3 = (load64(19) >> 1) & MASK51;
-        let l4 = (load64(24) >> 12) & MASK51;
-        let fe = Self([l0, l1, l2, l3, l4]);
-        if &fe.to_bytes() != bytes {
-            return None;
+
+        fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+            v.try_into()
+                .map_err(|_| E::invalid_length(v.len(), &self))
         }
-        Some(fe)
-    }
 
-    pub fn to_bytes(self) -> [u8; 32] {
-        let c = self.canonical_limbs();
-        let mut s = [0u8; 32];
-        let w0 = c[0] | (c[1] << 51);
-        let w1 = (c[1] >> 13) | (c[2] << 38);
-        let w2 = (c[2] >> 26) | (c[3] << 25);
-        let w3 = (c[3] >> 39) | (c[4] << 12);
-        s[0..8].copy_from_slice(&w0.to_le_bytes());
-        s[8..16].copy_from_slice(&w1.to_le_bytes());
-        s[16..24].copy_from_slice(&w2.to_le_bytes());
-        s[24..32].copy_from_slice(&w3.to_le_bytes());
-        s
-    }
-
-    #[inline]
-    pub fn is_negative(self) -> bool {
-        (self.to_bytes()[0] & 1) != 0
-    }
-
-    fn canonical_limbs(self) -> [u64; 5] {
-        let mut l = self.0;
-        for _ in 0..2 {
-            let c0 = l[0] >> 51;
-            l[0] &= MASK51;
-            l[1] += c0;
-            let c1 = l[1] >> 51;
-            l[1] &= MASK51;
-            l[2] += c1;
-            let c2 = l[2] >> 51;
-            l[2] &= MASK51;
-            l[3] += c2;
-            let c3 = l[3] >> 51;
-            l[3] &= MASK51;
-            l[4] += c3;
-            let c4 = l[4] >> 51;
-            l[4] &= MASK51;
-            l[0] += c4 * 19;
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut out = [0u8; N];
+            for (idx, slot) in out.iter_mut().enumerate() {
+                *slot = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(idx, &self))?;
+            }
+            if seq.next_element::<u8>()?.is_some() {
+                return Err(de::Error::invalid_length(N + 1, &self));
+            }
+            Ok(out)
         }
-        // Branchless check `value >= 2^255 - 19`
-        let mut c = (l[0] + 19) >> 51;
-        c = (l[1] + c) >> 51;
-        c = (l[2] + c) >> 51;
-        c = (l[3] + c) >> 51;
-        let q = (l[4] + c) >> 51;
-
-        l[0] += 19 * q;
-        let c0 = l[0] >> 51;
-        l[0] &= MASK51;
-        l[1] += c0;
-        let c1 = l[1] >> 51;
-        l[1] &= MASK51;
-        l[2] += c1;
-        let c2 = l[2] >> 51;
-        l[2] &= MASK51;
-        l[3] += c2;
-        let c3 = l[3] >> 51;
-        l[3] &= MASK51;
-        l[4] = (l[4] + c3) & MASK51;
-        l
     }
 
-    #[inline]
-    pub fn add(self, rhs: Self) -> Self {
-        let mut l = [
-            self.0[0] + rhs.0[0],
-            self.0[1] + rhs.0[1],
-            self.0[2] + rhs.0[2],
-            self.0[3] + rhs.0[3],
-            self.0[4] + rhs.0[4],
-        ];
-        let c0 = l[0] >> 51;
-        l[0] &= MASK51;
-        l[1] += c0;
-        let c1 = l[1] >> 51;
-        l[1] &= MASK51;
-        l[2] += c1;
-        let c2 = l[2] >> 51;
-        l[2] &= MASK51;
-        l[3] += c2;
-        let c3 = l[3] >> 51;
-        l[3] &= MASK51;
-        l[4] += c3;
-        let c4 = l[4] >> 51;
-        l[4] &= MASK51;
-        l[0] += c4 * 19;
-        Self(l)
+    if deserializer.is_human_readable() {
+        deserializer.deserialize_seq(FixedVisitor::<N>)
+    } else {
+        deserializer.deserialize_byte_buf(FixedVisitor::<N>)
     }
+}
 
-    #[inline]
-    pub fn sub(self, rhs: Self) -> Self {
-        // Add `2 * p` per limb to prevent underflow: `2p = [2^52 - 38, 2^52 - 2, 2^52 - 2, 2^52 - 2, 2^52 - 2]`
-        const TWO_P0: u64 = (1u64 << 52) - 38;
-        const TWO_PN: u64 = (1u64 << 52) - 2;
-        let r = rhs.canonical_limbs();
-        Self([
-            self.0[0] + TWO_P0 - r[0],
-            self.0[1] + TWO_PN - r[1],
-            self.0[2] + TWO_PN - r[2],
-            self.0[3] + TWO_PN - r[3],
-            self.0[4] + TWO_PN - r[4],
-        ])
-        .add(Self::ZERO)
+fn serialize_hex_bytes<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    if serializer.is_human_readable() {
+        serializer.serialize_str(&hex::encode(bytes))
+    } else {
+        serializer.serialize_bytes(bytes)
     }
+}
 
-    #[inline]
-    pub fn neg(self) -> Self {
-        Self::ZERO.sub(self)
-    }
+fn deserialize_hex_bytes<'de, D: Deserializer<'de>>(
+    deserializer: D,
+    expected_len: usize,
+) -> Result<Vec<u8>, D::Error> {
+    if deserializer.is_human_readable() {
+        let s = String::deserialize(deserializer)?;
+        let raw = hex::decode(&s).map_err(de::Error::custom)?;
+        if raw.len() != expected_len {
+            return Err(de::Error::custom(format!(
+                "expected {expected_len} bytes, got {}",
+                raw.len()
+            )));
+        }
+        Ok(raw)
+    } else {
+        struct ExactBytesVisitor {
+            expected_len: usize,
+        }
 
-    #[inline]
-    pub fn mul(self, rhs: Self) -> Self {
-        let a0 = self.0[0] as u128;
-        let a1 = self.0[1] as u128;
-        let a2 = self.0[2] as u128;
-        let a3 = self.0[3] as u128;
-        let a4 = self.0[4] as u128;
+        impl<'de> de::Visitor<'de> for ExactBytesVisitor {
+            type Value = Vec<u8>;
 
-        let b0 = rhs.0[0] as u128;
-        let b1 = rhs.0[1] as u128;
-        let b2 = rhs.0[2] as u128;
-        let b3 = rhs.0[3] as u128;
-        let b4 = rhs.0[4] as u128;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(formatter, "a byte string of exactly {} bytes", self.expected_len)
+            }
 
-        let b1_19 = b1 * 19;
-        let b2_19 = b2 * 19;
-        let b3_19 = b3 * 19;
-        let b4_19 = b4 * 19;
-
-        let c0 = a0 * b0 + a1 * b4_19 + a2 * b3_19 + a3 * b2_19 + a4 * b1_19;
-        let mut c1 = a0 * b1 + a1 * b0 + a2 * b4_19 + a3 * b3_19 + a4 * b2_19;
-        let mut c2 = a0 * b2 + a1 * b1 + a2 * b0 + a3 * b4_19 + a4 * b3_19;
-        let mut c3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + a4 * b4_19;
-        let mut c4 = a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0;
-
-        let mut l0 = (c0 as u64) & MASK51;
-        c1 += c0 >> 51;
-        let mut l1 = (c1 as u64) & MASK51;
-        c2 += c1 >> 51;
-        let l2 = (c2 as u64) & MASK51;
-        c3 += c2 >> 51;
-        let l3 = (c3 as u64) & MASK51;
-        c4 += c3 >> 51;
-        let l4 = (c4 as u64) & MASK51;
-        let top = (c4 >> 51) as u64;
-
-        l0 += top * 19;
-        l1 += l0 >> 51;
-        l0 &= MASK51;
-
-        Self([l0, l1, l2, l3, l4])
-    }
-
-    #[inline]
-    pub fn square(self) -> Self {
-        self.mul(self)
-    }
-
-    pub fn pow_le_bits(self, exp: &[u64; 4]) -> Self {
-        let mut res = Self::ONE;
-        let mut base = self;
-        for &word in exp {
-            let mut w = word;
-            for _ in 0..64 {
-                if (w & 1) != 0 {
-                    res = res.mul(base);
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                if v.len() != self.expected_len {
+                    return Err(E::invalid_length(v.len(), &self));
                 }
-                base = base.square();
-                w >>= 1;
+                Ok(v.to_vec())
+            }
+
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                if v.len() != self.expected_len {
+                    return Err(E::invalid_length(v.len(), &self));
+                }
+                Ok(v)
             }
         }
-        res
-    }
 
-    /// Multiplicative inverse $a^{p - 2} \bmod p$ ($p - 2 = 2^{255} - 21$).
-    pub fn invert(self) -> Self {
-        let exp: [u64; 4] = [
-            0xFFFF_FFFF_FFFF_FFEB,
-            0xFFFF_FFFF_FFFF_FFFF,
-            0xFFFF_FFFF_FFFF_FFFF,
-            0x7FFF_FFFF_FFFF_FFFF,
-        ];
-        self.pow_le_bits(&exp)
-    }
-
-    /// Square root of $u / v \bmod p$ using $(p + 3) / 8 = 2^{252} - 2$.
-    pub fn sqrt_ratio(u: Self, v: Self) -> Option<Self> {
-        let w = u.mul(v.invert());
-        // (p + 3) / 8 = 2^252 - 2
-        let exp_p3_8: [u64; 4] = [
-            0xFFFF_FFFF_FFFF_FFFE,
-            0xFFFF_FFFF_FFFF_FFFF,
-            0xFFFF_FFFF_FFFF_FFFF,
-            0x0FFF_FFFF_FFFF_FFFF,
-        ];
-        let r = w.pow_le_bits(&exp_p3_8);
-        let r2 = r.square();
-        if r2 == w {
-            return Some(r);
-        }
-        if r2 == w.neg() {
-            return Some(r.mul(sqrt_m1()));
-        }
-        None
+        deserializer.deserialize_byte_buf(ExactBytesVisitor { expected_len })
     }
 }
 
-impl PartialEq for Fe25519 {
-    fn eq(&self, other: &Self) -> bool {
-        self.to_bytes() == other.to_bytes()
+/// 49-byte SEC1 compressed NIST P-384 curve point (`0x02`/`0x03` || 48-byte BE `x`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct P384PointBytes(pub [u8; P384_POINT_BYTES]);
+
+impl Default for P384PointBytes {
+    fn default() -> Self {
+        Self::ZERO
     }
 }
-impl Eq for Fe25519 {}
 
-fn sqrt_m1() -> Fe25519 {
-    static SQRT_M1: OnceLock<Fe25519> = OnceLock::new();
-    *SQRT_M1.get_or_init(|| {
-        // (p - 1) / 4 = 2^253 - 5
-        let exp: [u64; 4] = [
-            0xFFFF_FFFF_FFFF_FFFB,
-            0xFFFF_FFFF_FFFF_FFFF,
-            0xFFFF_FFFF_FFFF_FFFF,
-            0x1FFF_FFFF_FFFF_FFFF,
-        ];
-        let i = Fe25519::from_u64(2).pow_le_bits(&exp);
-        if i.is_negative() { i.neg() } else { i }
-    })
+impl P384PointBytes {
+    pub const ZERO: Self = Self([0u8; P384_POINT_BYTES]);
+
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; P384_POINT_BYTES] {
+        &self.0
+    }
+
+    pub fn from_slice(slice: &[u8]) -> Option<Self> {
+        let arr: [u8; P384_POINT_BYTES] = slice.try_into().ok()?;
+        Some(Self(arr))
+    }
 }
 
-fn edwards_d() -> Fe25519 {
-    static D: OnceLock<Fe25519> = OnceLock::new();
-    *D.get_or_init(|| {
-        Fe25519::from_u64(121665)
-            .neg()
-            .mul(Fe25519::from_u64(121666).invert())
-    })
+impl Serialize for P384PointBytes {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_fixed_bytes(&self.0, serializer)
+    }
 }
 
-/// Prime order $\ell = 2^{252} + 27742317777372353535851937790883648493$ in little-endian `u64` words.
-const L_WORDS: [u64; 4] = {
-    let low: u128 = 27742317777372353535851937790883648493_u128;
-    [low as u64, (low >> 64) as u64, 0, 1u64 << 60]
-};
+impl<'de> Deserialize<'de> for P384PointBytes {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self(deserialize_fixed_bytes(deserializer)?))
+    }
+}
 
+/// 48-byte big-endian NIST P-384 scalar byte representation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct P384ScalarBytes(pub [u8; P384_SCALAR_BYTES]);
+
+impl Default for P384ScalarBytes {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl P384ScalarBytes {
+    pub const ZERO: Self = Self([0u8; P384_SCALAR_BYTES]);
+
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; P384_SCALAR_BYTES] {
+        &self.0
+    }
+
+    pub fn from_slice(slice: &[u8]) -> Option<Self> {
+        let arr: [u8; P384_SCALAR_BYTES] = slice.try_into().ok()?;
+        Some(Self(arr))
+    }
+}
+
+impl Serialize for P384ScalarBytes {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_fixed_bytes(&self.0, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for P384ScalarBytes {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self(deserialize_fixed_bytes(deserializer)?))
+    }
+}
+
+/// 48-byte SHA-384 state hash of the public Mahjong board.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StateHash(pub [u8; STATE_HASH_BYTES]);
+
+impl Default for StateHash {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl StateHash {
+    pub const ZERO: Self = Self([0u8; STATE_HASH_BYTES]);
+
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; STATE_HASH_BYTES] {
+        &self.0
+    }
+}
+
+impl Serialize for StateHash {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_fixed_bytes(&self.0, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for StateHash {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self(deserialize_fixed_bytes(deserializer)?))
+    }
+}
+
+/// Compute a 48-byte SHA-384 digest.
 #[inline]
-fn cmp_u256(a: &[u64; 4], b: &[u64; 4]) -> std::cmp::Ordering {
-    for i in (0..4).rev() {
-        if a[i] != b[i] {
-            return a[i].cmp(&b[i]);
-        }
-    }
-    std::cmp::Ordering::Equal
+pub fn sha384_digest(data: &[u8]) -> StateHash {
+    StateHash(Sha384::digest(data).into())
 }
 
-#[inline]
-fn sub_u256(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
-    let mut out = [0u64; 4];
-    let mut borrow = 0u64;
-    for i in 0..4 {
-        let (d1, b1) = a[i].overflowing_sub(b[i]);
-        let (d2, b2) = d1.overflowing_sub(borrow);
-        out[i] = d2;
-        borrow = u64::from(b1 || b2);
-    }
-    (out, borrow != 0)
-}
+// --- NIST P-384 Scalar & Prime-Order Group (Interim Stopgap for Mental Deck) ---
 
-#[inline]
-fn add_u256(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
-    let mut out = [0u64; 4];
-    let mut carry = 0u64;
-    for i in 0..4 {
-        let (s1, c1) = a[i].overflowing_add(b[i]);
-        let (s2, c2) = s1.overflowing_add(carry);
-        out[i] = s2;
-        carry = u64::from(c1 || c2);
-    }
-    (out, carry != 0)
-}
+/// Scalar element of the NIST P-384 prime field $\mathbb{Z}_n$.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Scalar384(Scalar);
 
-/// Exact reduction of a 512-bit little-endian integer modulo $\ell$.
-fn mod_l_512(wide: &[u64; 8]) -> [u64; 4] {
-    let mut rem = [0u64; 4];
-    for bit_idx in (0..512).rev() {
-        let bit = (wide[bit_idx / 64] >> (bit_idx % 64)) & 1;
-        rem[3] = (rem[3] << 1) | (rem[2] >> 63);
-        rem[2] = (rem[2] << 1) | (rem[1] >> 63);
-        rem[1] = (rem[1] << 1) | (rem[0] >> 63);
-        rem[0] = (rem[0] << 1) | bit;
-        if cmp_u256(&rem, &L_WORDS) != std::cmp::Ordering::Less {
-            rem = sub_u256(&rem, &L_WORDS).0;
-        }
-    }
-    rem
-}
-
-/// Scalar element of the prime field $\mathbb{Z}_\ell$.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
-pub struct Scalar25519([u64; 4]);
-
-impl<'de> Deserialize<'de> for Scalar25519 {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let words = <[u64; 4]>::deserialize(deserializer)?;
-        if cmp_u256(&words, &L_WORDS) != std::cmp::Ordering::Less {
-            return Err(serde::de::Error::custom(
-                "Scalar25519 value must be strictly less than group order l",
-            ));
-        }
-        Ok(Self(words))
+impl Zeroize for Scalar384 {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
     }
 }
 
-impl Scalar25519 {
-    pub const ZERO: Self = Self([0, 0, 0, 0]);
-    pub const ONE: Self = Self([1, 0, 0, 0]);
+impl Serialize for Scalar384 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_fixed_bytes(&self.to_bytes().0, serializer)
+    }
+}
 
+impl<'de> Deserialize<'de> for Scalar384 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bytes = deserialize_fixed_bytes::<P384_SCALAR_BYTES, D>(deserializer)?;
+        Self::from_bytes_canonical(&P384ScalarBytes(bytes)).ok_or_else(|| {
+            de::Error::custom("Scalar384 value must be strictly less than P-384 group order n")
+        })
+    }
+}
+
+impl Scalar384 {
+    pub const ZERO: Self = Self(Scalar::ZERO);
+    pub const ONE: Self = Self(Scalar::ONE);
+
+    #[inline]
     pub fn from_u64(v: u64) -> Self {
-        Self([v, 0, 0, 0])
+        Self(Scalar::from(v))
     }
 
+    #[inline]
     pub fn is_zero(self) -> bool {
-        self.0 == [0, 0, 0, 0]
+        bool::from(self.0.is_zero())
     }
 
-    pub fn from_bytes_canonical(bytes: &[u8; 32]) -> Option<Self> {
-        let mut w = [0u64; 4];
-        for i in 0..4 {
-            let o = i * 8;
-            w[i] = u64::from_le_bytes([
-                bytes[o],
-                bytes[o + 1],
-                bytes[o + 2],
-                bytes[o + 3],
-                bytes[o + 4],
-                bytes[o + 5],
-                bytes[o + 6],
-                bytes[o + 7],
-            ]);
-        }
-        if cmp_u256(&w, &L_WORDS) != std::cmp::Ordering::Less {
-            return None;
-        }
-        Some(Self(w))
+    /// Strict canonical big-endian deserialization rejecting any integer $\ge n$.
+    pub fn from_bytes_canonical(bytes: &P384ScalarBytes) -> Option<Self> {
+        let fb = FieldBytes::from(bytes.0);
+        Option::<Scalar>::from(Scalar::from_repr(fb)).map(Self)
     }
 
-    pub fn from_bytes_mod_order_wide(bytes: &[u8; 64]) -> Self {
-        let mut wide = [0u64; 8];
-        for i in 0..8 {
-            let o = i * 8;
-            wide[i] = u64::from_le_bytes([
-                bytes[o],
-                bytes[o + 1],
-                bytes[o + 2],
-                bytes[o + 3],
-                bytes[o + 4],
-                bytes[o + 5],
-                bytes[o + 6],
-                bytes[o + 7],
-            ]);
-        }
-        Self(mod_l_512(&wide))
+    /// Exact unbiased reduction of a 576-bit (72-byte) big-endian integer modulo P-384 order $n$
+    /// (192 bits of excess entropy $\implies$ statistical bias $< 2^{-192}$).
+    pub fn from_bytes_mod_order_wide(bytes: &[u8; 72]) -> Self {
+        let arr = EcArray::<u8, U72>::from(*bytes);
+        Self(<Scalar as Reduce<EcArray<u8, U72>>>::reduce(&arr))
     }
 
-    /// Sample a uniform non-zero scalar $k \in \mathbb{Z}_\ell^\times$.
-    pub fn random_nonzero(rng: &mut impl Rng) -> Self {
+    /// Sample a uniform non-zero scalar $k \in \mathbb{Z}_n^\times$ from a cryptographic RNG.
+    pub fn random_nonzero(rng: &mut impl CryptoRng) -> Self {
+        let mut buf = [0u8; 72];
         loop {
-            let mut buf = [0u8; 64];
             rng.fill_bytes(&mut buf);
             let s = Self::from_bytes_mod_order_wide(&buf);
             if !s.is_zero() {
+                buf.zeroize();
                 return s;
             }
         }
     }
 
-    pub fn to_bytes(self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        for i in 0..4 {
-            out[i * 8..i * 8 + 8].copy_from_slice(&self.0[i].to_le_bytes());
-        }
-        out
+    #[inline]
+    pub fn to_bytes(self) -> P384ScalarBytes {
+        let repr = self.0.to_bytes();
+        let mut out = [0u8; P384_SCALAR_BYTES];
+        out.copy_from_slice(repr.as_slice());
+        P384ScalarBytes(out)
     }
 
+    #[inline]
     pub fn add(self, rhs: Self) -> Self {
-        let (sum, carry) = add_u256(&self.0, &rhs.0);
-        if carry || cmp_u256(&sum, &L_WORDS) != std::cmp::Ordering::Less {
-            Self(sub_u256(&sum, &L_WORDS).0)
-        } else {
-            Self(sum)
-        }
+        Self(self.0 + rhs.0)
     }
 
+    #[inline]
     pub fn sub(self, rhs: Self) -> Self {
-        if cmp_u256(&self.0, &rhs.0) != std::cmp::Ordering::Less {
-            Self(sub_u256(&self.0, &rhs.0).0)
-        } else {
-            let diff = sub_u256(&L_WORDS, &rhs.0).0;
-            Self(add_u256(&self.0, &diff).0)
-        }
+        Self(self.0 - rhs.0)
     }
 
+    #[inline]
     pub fn neg(self) -> Self {
-        if self.is_zero() {
-            Self::ZERO
-        } else {
-            Self(sub_u256(&L_WORDS, &self.0).0)
-        }
+        Self(-self.0)
     }
 
+    #[inline]
     pub fn mul(self, rhs: Self) -> Self {
-        let mut wide = [0u64; 8];
-        for i in 0..4 {
-            let mut carry = 0u128;
-            for j in 0..4 {
-                let prod = (self.0[i] as u128) * (rhs.0[j] as u128)
-                    + (wide[i + j] as u128)
-                    + carry;
-                wide[i + j] = prod as u64;
-                carry = prod >> 64;
-            }
-            wide[i + 4] += carry as u64;
-        }
-        Self(mod_l_512(&wide))
+        Self(self.0 * rhs.0)
     }
 
-    /// Multiplicative inverse $k^{\ell - 2} \bmod \ell$.
+    /// Constant-time multiplicative inverse $k^{-1} \bmod n$, or `None` if $k = 0$.
+    #[inline]
     pub fn invert(self) -> Option<Self> {
-        if self.is_zero() {
-            return None;
-        }
-        let exp = sub_u256(&L_WORDS, &[2, 0, 0, 0]).0;
-        let mut res = Self::ONE;
-        let mut base = self;
-        for &word in &exp {
-            let mut w = word;
-            for _ in 0..64 {
-                if (w & 1) != 0 {
-                    res = res.mul(base);
-                }
-                base = base.mul(base);
-                w >>= 1;
-            }
-        }
-        Some(res)
+        Option::<Scalar>::from(self.0.invert()).map(Self)
     }
 }
 
-fn inv8_mod_l() -> Scalar25519 {
-    static INV8: OnceLock<Scalar25519> = OnceLock::new();
-    *INV8.get_or_init(|| Scalar25519::from_u64(8).invert().expect("8 invertible mod l"))
-}
+/// Prime-order NIST P-384 (`secp384r1`, cofactor `h = 1`) group element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct P384Point(ProjectivePoint);
 
-/// Extended Twisted Edwards point $(X : Y : Z : T)$ on $-x^2 + y^2 = 1 + d x^2 y^2$.
-#[derive(Clone, Copy, Debug)]
-pub struct EdwardsPoint {
-    x: Fe25519,
-    y: Fe25519,
-    z: Fe25519,
-    t: Fe25519,
-}
+impl P384Point {
+    pub const IDENTITY: Self = Self(ProjectivePoint::IDENTITY);
 
-impl EdwardsPoint {
-    pub const IDENTITY: Self = Self {
-        x: Fe25519::ZERO,
-        y: Fe25519::ONE,
-        z: Fe25519::ONE,
-        t: Fe25519::ZERO,
-    };
-
+    #[inline]
     pub fn basepoint() -> Self {
-        static B: OnceLock<EdwardsPoint> = OnceLock::new();
-        *B.get_or_init(|| {
-            let y = Fe25519::from_u64(4).mul(Fe25519::from_u64(5).invert());
-            let bytes = y.to_bytes();
-            Self::decompress(&bytes).expect("RFC 8032 basepoint valid")
-        })
+        Self(ProjectivePoint::GENERATOR)
     }
 
-    pub fn compress(self) -> [u8; 32] {
-        let z_inv = self.z.invert();
-        let x = self.x.mul(z_inv);
-        let y = self.y.mul(z_inv);
-        let mut out = y.to_bytes();
-        if x.is_negative() {
-            out[31] |= 0x80;
+    #[inline]
+    pub fn is_identity(self) -> bool {
+        bool::from(self.0.is_identity())
+    }
+
+    /// Canonical 49-byte SEC1 compressed encoding (`0x02`/`0x03` || BE `x`).
+    /// Returns `P384PointBytes::ZERO` for `IDENTITY` (which `decompress` strictly rejects).
+    pub fn compress(self) -> P384PointBytes {
+        let affine = self.0.to_affine();
+        if bool::from(affine.is_identity()) {
+            return P384PointBytes::ZERO;
         }
-        out
+        let mut out = [0u8; P384_POINT_BYTES];
+        out[0] = if bool::from(affine.y_is_odd()) {
+            0x03
+        } else {
+            0x02
+        };
+        out[1..].copy_from_slice(affine.x().as_slice());
+        P384PointBytes(out)
     }
 
-    pub fn decompress(bytes: &[u8; 32]) -> Option<Self> {
-        let sign = (bytes[31] >> 7) & 1;
-        let mut y_bytes = *bytes;
-        y_bytes[31] &= 0x7F;
-        let y = Fe25519::from_bytes_canonical(&y_bytes)?;
-        let y2 = y.square();
-        let u = y2.sub(Fe25519::ONE);
-        let v = edwards_d().mul(y2).add(Fe25519::ONE);
-        let mut x = Fe25519::sqrt_ratio(u, v)?;
-        if x == Fe25519::ZERO && sign == 1 {
+    /// Strict canonical 49-byte SEC1 compressed decompression.
+    /// Rejects identity (`0x00`), uncompressed points (`0x04`), unknown prefix bytes,
+    /// non-canonical field coordinates ($x \ge p$), and off-curve $x$-coordinates.
+    /// Because NIST P-384 has prime order (cofactor `h = 1`), every point accepted here
+    /// is guaranteed to be a non-identity generator of the prime-order group $E(\mathbb{F}_p)$.
+    pub fn decompress(bytes: &P384PointBytes) -> Option<Self> {
+        let y_is_odd = match bytes.0[0] {
+            0x02 => 0u8,
+            0x03 => 1u8,
+            _ => return None,
+        };
+        let mut x_arr = [0u8; P384_SCALAR_BYTES];
+        x_arr.copy_from_slice(&bytes.0[1..]);
+        let fb = FieldBytes::from(x_arr);
+        let affine = Option::<AffinePoint>::from(AffinePoint::decompress(&fb, Choice::from(y_is_odd)))?;
+        if bool::from(affine.is_identity()) {
             return None;
         }
-        if u8::from(x.is_negative()) != sign {
-            x = x.neg();
-        }
-        let t = x.mul(y);
-        Some(Self {
-            x,
-            y,
-            z: Fe25519::ONE,
-            t,
-        })
+        Some(Self(ProjectivePoint::from(affine)))
     }
 
-    /// Unified extended Twisted Edwards addition (RFC 8032 Section 5.1.4).
-    pub fn add(self, rhs: Self) -> Self {
-        let a = self.y.sub(self.x).mul(rhs.y.sub(rhs.x));
-        let b = self.y.add(self.x).mul(rhs.y.add(rhs.x));
-        let two_d = edwards_d().add(edwards_d());
-        let c = self.t.mul(two_d).mul(rhs.t);
-        let d = self.z.add(self.z).mul(rhs.z);
-        let e = b.sub(a);
-        let f = d.sub(c);
-        let g = d.add(c);
-        let h = b.add(a);
-        Self {
-            x: e.mul(f),
-            y: g.mul(h),
-            z: f.mul(g),
-            t: e.mul(h),
+    /// Decode a Feldman constant-term commitment $F_0 = a_0 \cdot G$, which may legitimately be the
+    /// group identity $\mathcal{O} = 0 \cdot G$ (e.g., secret `0` or a zero reshare additive part),
+    /// encoded strictly as `P384PointBytes::ZERO`.
+    /// Any non-canonical `0x00`-prefixed byte pattern or invalid point is still rejected.
+    /// Do NOT use this for higher-degree Feldman commitments `commits[1..]`, encrypted deck wall
+    /// points, or Stage B DLEQ points.
+    pub(crate) fn decompress_feldman_commitment(bytes: &P384PointBytes) -> Option<Self> {
+        if *bytes == P384PointBytes::ZERO {
+            return Some(Self::IDENTITY);
         }
+        Self::decompress(bytes)
+    }
+
+    #[inline]
+    pub fn add(self, rhs: Self) -> Self {
+        Self(self.0 + rhs.0)
     }
 
     #[inline]
     pub fn double(self) -> Self {
-        self.add(self)
-    }
-
-    #[inline]
-    pub fn mul_by_cofactor(self) -> Self {
-        self.double().double().double()
+        Self(self.0.double())
     }
 
     #[inline]
@@ -614,189 +490,567 @@ impl EdwardsPoint {
         res
     }
 
-    pub fn mul_bits_le(self, bits_le: &[u8; 32]) -> Self {
-        let mut res = Self::IDENTITY;
-        let mut base = self;
-        for &byte in bits_le {
-            let mut b = byte;
-            for _ in 0..8 {
-                if (b & 1) != 0 {
-                    res = res.add(base);
-                }
-                base = base.double();
-                b >>= 1;
-            }
-        }
-        res
-    }
-
-    pub fn mul_scalar(self, s: Scalar25519) -> Self {
-        self.mul_bits_le(&s.to_bytes())
-    }
-
-    /// Cofactor-annihilating prime-order subgroup scalar multiplication:
-    /// $(s \cdot 8^{-1} \bmod \ell) \cdot (8 P) \in \mathcal{G}_\ell$.
-    /// Completely destroys any injected 8-torsion subgroup component in 3 doublings!
+    /// Constant-time precomputed-table generator multiplication `[s] G`.
     #[inline]
-    pub fn mul_prime_subgroup(self, s: Scalar25519) -> Self {
-        let adjusted = s.mul(inv8_mod_l());
-        self.mul_by_cofactor().mul_scalar(adjusted)
+    pub fn mul_basepoint(s: Scalar384) -> Self {
+        Self(ProjectivePoint::mul_by_generator(&s.0))
+    }
+
+    /// Constant-time prime-order group scalar multiplication (`h = 1`, no cofactor torsion).
+    #[inline]
+    pub fn mul_scalar(self, s: Scalar384) -> Self {
+        Self(self.0 * s.0)
+    }
+
+    /// Variable-time wNAF scalar multiplication for strictly PUBLIC verification transcripts only.
+    #[inline]
+    pub fn mul_scalar_vartime(self, s: Scalar384) -> Self {
+        Self(self.0.mul_vartime(&s.0))
     }
 }
 
-impl PartialEq for EdwardsPoint {
-    fn eq(&self, other: &Self) -> bool {
-        self.x.mul(other.z) == other.x.mul(self.z)
-            && self.y.mul(other.z) == other.y.mul(self.z)
+// --- Post-Quantum Digital Signatures: FIPS 204 ML-DSA-87 (NIST Category 5 / CNSA 2.0) ---
+
+/// Validated `2,592`-byte FIPS 204 `ML-DSA-87` verifying (public) key.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MlDsa87PublicKey(Vec<u8>);
+
+impl MlDsa87PublicKey {
+    pub fn from_bytes(bytes: Vec<u8>) -> Option<Self> {
+        if bytes.len() != ML_DSA_87_PK_BYTES {
+            return None;
+        }
+        Some(Self(bytes))
+    }
+
+    pub fn from_slice(slice: &[u8]) -> Option<Self> {
+        if slice.len() != ML_DSA_87_PK_BYTES {
+            return None;
+        }
+        Some(Self(slice.to_vec()))
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
     }
 }
-impl Eq for EdwardsPoint {}
 
-// --- RFC 8032 Ed25519 Signatures ---
-
-#[derive(Clone, Debug)]
-pub struct Ed25519Keypair {
-    seed: [u8; 32],
-    scalar_bytes: [u8; 32],
-    prefix: [u8; 32],
-    public_key: [u8; 32],
+impl Serialize for MlDsa87PublicKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_hex_bytes(&self.0, serializer)
+    }
 }
 
-impl Ed25519Keypair {
-    pub fn from_seed(seed: [u8; 32]) -> Self {
-        let digest = Sha512::digest(seed);
-        let mut scalar_bytes = [0u8; 32];
-        let mut prefix = [0u8; 32];
-        scalar_bytes.copy_from_slice(&digest[0..32]);
-        prefix.copy_from_slice(&digest[32..64]);
-        scalar_bytes[0] &= 248;
-        scalar_bytes[31] &= 127;
-        scalar_bytes[31] |= 64;
-        let public_key = EdwardsPoint::basepoint().mul_bits_le(&scalar_bytes).compress();
+impl<'de> Deserialize<'de> for MlDsa87PublicKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = deserialize_hex_bytes(deserializer, ML_DSA_87_PK_BYTES)?;
+        Ok(Self(raw))
+    }
+}
+
+/// Validated `4,627`-byte FIPS 204 `ML-DSA-87` digital signature.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MlDsa87Sig(Vec<u8>);
+
+impl MlDsa87Sig {
+    /// Zero-filled sentinel placeholder (strictly rejected by `ml_dsa87_verify`; used only for
+    /// deterministic bot-takeover actions that are never signature-authenticated as human).
+    pub fn zero_placeholder() -> Self {
+        Self(vec![0u8; ML_DSA_87_SIG_BYTES])
+    }
+
+    pub fn from_bytes(bytes: Vec<u8>) -> Option<Self> {
+        if bytes.len() != ML_DSA_87_SIG_BYTES {
+            return None;
+        }
+        Some(Self(bytes))
+    }
+
+    pub fn from_slice(slice: &[u8]) -> Option<Self> {
+        if slice.len() != ML_DSA_87_SIG_BYTES {
+            return None;
+        }
+        Some(Self(slice.to_vec()))
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Serialize for MlDsa87Sig {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_hex_bytes(&self.0, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for MlDsa87Sig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = deserialize_hex_bytes(deserializer, ML_DSA_87_SIG_BYTES)?;
+        Ok(Self(raw))
+    }
+}
+
+/// FIPS 204 `ML-DSA-87` signing keypair (secret material zeroized on drop).
+#[derive(Clone)]
+pub struct MlDsa87Keypair {
+    signing_key: SigningKey<MlDsa87>,
+    public_key: MlDsa87PublicKey,
+}
+
+impl fmt::Debug for MlDsa87Keypair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MlDsa87Keypair")
+            .field("public_key_len", &self.public_key.as_bytes().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl MlDsa87Keypair {
+    /// Deterministically derive an `ML-DSA-87` keypair from a 32-byte seed $\xi$ (FIPS 204 Alg. 6).
+    pub fn from_seed(seed: [u8; ML_DSA_87_SEED_BYTES]) -> Self {
+        let mut seed_arr = MlDsaSeed::from(seed);
+        let signing_key = SigningKey::<MlDsa87>::from_seed(&seed_arr);
+        seed_arr.zeroize();
+        let vk_enc = signing_key.as_ref().encode();
+        let public_key = MlDsa87PublicKey(vk_enc.as_slice().to_vec());
         Self {
-            seed,
-            scalar_bytes,
-            prefix,
+            signing_key,
             public_key,
         }
     }
 
-    pub fn generate(rng: &mut impl Rng) -> Self {
-        let mut seed = [0u8; 32];
-        rng.fill_bytes(&mut seed);
-        Self::from_seed(seed)
+    /// Generate a fresh `ML-DSA-87` keypair from a cryptographic RNG.
+    ///
+    /// Rejects non-`CryptoRng` generators at compile time:
+    ///
+    /// ```compile_fail,E0277
+    /// use core::convert::Infallible;
+    /// use rand::TryRng;
+    /// use arena_p2p::MlDsa87Keypair;
+    ///
+    /// struct WeakRng(u64);
+    /// impl TryRng for WeakRng {
+    ///     type Error = Infallible;
+    ///     fn try_next_u32(&mut self) -> Result<u32, Infallible> { Ok(self.try_next_u64()? as u32) }
+    ///     fn try_next_u64(&mut self) -> Result<u64, Infallible> { self.0 = self.0.wrapping_add(1); Ok(self.0) }
+    ///     fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
+    ///         for b in dst { *b = self.try_next_u32()? as u8; }
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// let mut weak = WeakRng(1);
+    /// let _ = MlDsa87Keypair::generate(&mut weak);
+    /// ```
+    pub fn generate(rng: &mut impl CryptoRng) -> Self {
+        let signing_key = SigningKey::<MlDsa87>::generate_from_rng(rng);
+        let vk_enc = signing_key.as_ref().encode();
+        let public_key = MlDsa87PublicKey(vk_enc.as_slice().to_vec());
+        Self {
+            signing_key,
+            public_key,
+        }
     }
 
     #[inline]
-    pub const fn public_key(&self) -> [u8; 32] {
-        self.public_key
+    pub fn public_key(&self) -> &MlDsa87PublicKey {
+        &self.public_key
     }
 
     #[inline]
-    pub const fn seed(&self) -> [u8; 32] {
-        self.seed
+    pub fn seed(&self) -> [u8; ML_DSA_87_SEED_BYTES] {
+        let s = self.signing_key.to_seed();
+        let mut out = [0u8; ML_DSA_87_SEED_BYTES];
+        out.copy_from_slice(s.as_slice());
+        out
     }
 
-    pub fn sign(&self, message: &[u8]) -> [u8; 64] {
-        let mut h_r = Sha512::new();
-        h_r.update(self.prefix);
-        h_r.update(message);
-        let r_wide: [u8; 64] = h_r.finalize().into();
-        let r = Scalar25519::from_bytes_mod_order_wide(&r_wide);
-        let big_r = EdwardsPoint::basepoint().mul_scalar(r).compress();
+    /// Sign `message` using FIPS 204 deterministic `ML-DSA-87` with domain context `ML_DSA_87_CONTEXT`.
+    pub fn sign(&self, message: &[u8]) -> MlDsa87Sig {
+        self.sign_with_context(message, ML_DSA_87_CONTEXT)
+            .expect("ML-DSA-87 deterministic signing with fixed context succeeds")
+    }
 
-        let mut h_k = Sha512::new();
-        h_k.update(big_r);
-        h_k.update(self.public_key);
-        h_k.update(message);
-        let k_wide: [u8; 64] = h_k.finalize().into();
-        let k = Scalar25519::from_bytes_mod_order_wide(&k_wide);
-
-        let mut s_wide = [0u8; 64];
-        s_wide[0..32].copy_from_slice(&self.scalar_bytes);
-        let a = Scalar25519::from_bytes_mod_order_wide(&s_wide);
-        let s = r.add(k.mul(a));
-
-        let mut sig = [0u8; 64];
-        sig[0..32].copy_from_slice(&big_r);
-        sig[32..64].copy_from_slice(&s.to_bytes());
-        sig
+    /// Sign `message` with an explicit FIPS 204 context string (`ctx.len() <= 255`).
+    pub fn sign_with_context(&self, message: &[u8], ctx: &[u8]) -> Option<MlDsa87Sig> {
+        let sig = self
+            .signing_key
+            .expanded_key()
+            .sign_deterministic(message, ctx)
+            .ok()?;
+        let enc = sig.encode();
+        Some(MlDsa87Sig(enc.as_slice().to_vec()))
     }
 }
 
-/// Cofactored RFC 8032 Ed25519 signature verification: $8 [S] B == 8 R + 8 [k] A$.
-pub fn ed25519_verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
-    let mut r_bytes = [0u8; 32];
-    let mut s_bytes = [0u8; 32];
-    r_bytes.copy_from_slice(&signature[0..32]);
-    s_bytes.copy_from_slice(&signature[32..64]);
+/// Verify a FIPS 204 `ML-DSA-87` signature using the default P2P context `ML_DSA_87_CONTEXT`.
+pub fn ml_dsa87_verify(
+    public_key: &MlDsa87PublicKey,
+    message: &[u8],
+    signature: &MlDsa87Sig,
+) -> bool {
+    ml_dsa87_verify_with_context(public_key, message, ML_DSA_87_CONTEXT, signature)
+}
 
-    let Some(s) = Scalar25519::from_bytes_canonical(&s_bytes) else {
-        return false;
-    };
-    let Some(big_a) = EdwardsPoint::decompress(public_key) else {
-        return false;
-    };
-    let Some(big_r) = EdwardsPoint::decompress(&r_bytes) else {
-        return false;
-    };
-    // Reject small-order / identity public keys and R points to prevent trivial cofactor forgery
-    // (where 8*A = O and 8*R = O would otherwise accept S = 0 on any message).
-    if big_a.mul_by_cofactor() == EdwardsPoint::IDENTITY
-        || big_r.mul_by_cofactor() == EdwardsPoint::IDENTITY
+/// Verify a FIPS 204 `ML-DSA-87` signature with an explicit domain context string (`ctx.len() <= 255`).
+pub fn ml_dsa87_verify_with_context(
+    public_key: &MlDsa87PublicKey,
+    message: &[u8],
+    ctx: &[u8],
+    signature: &MlDsa87Sig,
+) -> bool {
+    if ctx.len() > 255
+        || public_key.as_bytes().len() != ML_DSA_87_PK_BYTES
+        || signature.as_bytes().len() != ML_DSA_87_SIG_BYTES
     {
         return false;
     }
-
-    let mut h_k = Sha512::new();
-    h_k.update(r_bytes);
-    h_k.update(public_key);
-    h_k.update(message);
-    let k_wide: [u8; 64] = h_k.finalize().into();
-    let k = Scalar25519::from_bytes_mod_order_wide(&k_wide);
-
-    let lhs = EdwardsPoint::basepoint().mul_scalar(s).mul_by_cofactor();
-    let rhs = big_r.add(big_a.mul_scalar(k)).mul_by_cofactor();
-    lhs == rhs
+    let Ok(vk_arr) = EncodedVerifyingKey::<MlDsa87>::try_from(public_key.as_bytes()) else {
+        return false;
+    };
+    let Ok(sig_arr) = EncodedSignature::<MlDsa87>::try_from(signature.as_bytes()) else {
+        return false;
+    };
+    let Some(sig) = RawMlDsaSig::<MlDsa87>::decode(&sig_arr) else {
+        return false;
+    };
+    let vk = VerifyingKey::<MlDsa87>::decode(&vk_arr);
+    vk.verify_with_context(message, ctx, &sig)
 }
 
-// --- Nothing-Up-My-Sleeve Tile Basis in Prime Subgroup G_l ---
+// --- Post-Quantum Key Encapsulation + AEAD: FIPS 203 ML-KEM-1024 + AES-256-GCM ---
+
+/// Validated `1,568`-byte FIPS 203 `ML-KEM-1024` encapsulation (public) key.
+/// Rejects malformed keys failing FIPS 203 Section 7.2 modulus checks (`coeff < 3329`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MlKem1024EncapsKey(Vec<u8>);
+
+impl MlKem1024EncapsKey {
+    pub fn from_bytes(bytes: Vec<u8>) -> Option<Self> {
+        Self::from_slice(&bytes)
+    }
+
+    pub fn from_slice(slice: &[u8]) -> Option<Self> {
+        if slice.len() != ML_KEM_1024_EK_BYTES {
+            return None;
+        }
+        let arr = ml_kem::array::Array::try_from(slice).ok()?;
+        let _validated = EncapsulationKey1024::new(&arr).ok()?;
+        Some(Self(slice.to_vec()))
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    fn decode_inner(&self) -> Option<EncapsulationKey1024> {
+        let arr = ml_kem::array::Array::try_from(self.0.as_slice()).ok()?;
+        EncapsulationKey1024::new(&arr).ok()
+    }
+}
+
+impl Serialize for MlKem1024EncapsKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_hex_bytes(&self.0, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for MlKem1024EncapsKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = deserialize_hex_bytes(deserializer, ML_KEM_1024_EK_BYTES)?;
+        Self::from_bytes(raw)
+            .ok_or_else(|| de::Error::custom("invalid FIPS 203 ML-KEM-1024 encapsulation key"))
+    }
+}
+
+/// Validated `1,568`-byte FIPS 203 `ML-KEM-1024` ciphertext.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MlKem1024Ciphertext(Vec<u8>);
+
+impl MlKem1024Ciphertext {
+    pub fn from_slice(slice: &[u8]) -> Option<Self> {
+        if slice.len() != ML_KEM_1024_CT_BYTES {
+            return None;
+        }
+        Some(Self(slice.to_vec()))
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Serialize for MlKem1024Ciphertext {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_hex_bytes(&self.0, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for MlKem1024Ciphertext {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = deserialize_hex_bytes(deserializer, ML_KEM_1024_CT_BYTES)?;
+        Ok(Self(raw))
+    }
+}
+
+/// FIPS 203 `ML-KEM-1024` decapsulation keypair (secret material zeroized on drop).
+#[derive(Clone)]
+pub struct MlKem1024Keypair {
+    decaps_key: DecapsulationKey1024,
+    encaps_key: MlKem1024EncapsKey,
+}
+
+impl fmt::Debug for MlKem1024Keypair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MlKem1024Keypair")
+            .field("encaps_key_len", &self.encaps_key.as_bytes().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl MlKem1024Keypair {
+    /// Deterministically derive an `ML-KEM-1024` keypair from a 64-byte seed `(d || z)`.
+    pub fn from_seed(seed: [u8; ML_KEM_1024_SEED_BYTES]) -> Self {
+        let mut seed_arr = MlKemSeed::from(seed);
+        let decaps_key = DecapsulationKey1024::from_seed(seed_arr);
+        seed_arr.zeroize();
+        let ek_bytes = decaps_key.encapsulation_key().to_bytes();
+        let encaps_key = MlKem1024EncapsKey(ek_bytes.as_slice().to_vec());
+        Self {
+            decaps_key,
+            encaps_key,
+        }
+    }
+
+    /// Generate a fresh `ML-KEM-1024` keypair from a cryptographic RNG.
+    ///
+    /// Rejects non-`CryptoRng` generators at compile time:
+    ///
+    /// ```compile_fail,E0277
+    /// use core::convert::Infallible;
+    /// use rand::TryRng;
+    /// use arena_p2p::MlKem1024Keypair;
+    ///
+    /// struct WeakRng(u64);
+    /// impl TryRng for WeakRng {
+    ///     type Error = Infallible;
+    ///     fn try_next_u32(&mut self) -> Result<u32, Infallible> { Ok(self.try_next_u64()? as u32) }
+    ///     fn try_next_u64(&mut self) -> Result<u64, Infallible> { self.0 = self.0.wrapping_add(1); Ok(self.0) }
+    ///     fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
+    ///         for b in dst { *b = self.try_next_u32()? as u8; }
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// let mut weak = WeakRng(1);
+    /// let _ = MlKem1024Keypair::generate(&mut weak);
+    /// ```
+    pub fn generate(rng: &mut impl CryptoRng) -> Self {
+        let decaps_key = DecapsulationKey1024::generate_from_rng(rng);
+        let ek_bytes = decaps_key.encapsulation_key().to_bytes();
+        let encaps_key = MlKem1024EncapsKey(ek_bytes.as_slice().to_vec());
+        Self {
+            decaps_key,
+            encaps_key,
+        }
+    }
+
+    #[inline]
+    pub fn encaps_key(&self) -> &MlKem1024EncapsKey {
+        &self.encaps_key
+    }
+}
+
+/// Post-quantum authenticated encrypted envelope (`ML-KEM-1024` + `SHA-512` KDF + `AES-256-GCM`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqSealedEnvelope {
+    pub kem_ciphertext: MlKem1024Ciphertext,
+    #[serde(
+        serialize_with = "serialize_var_bytes",
+        deserialize_with = "deserialize_var_bytes"
+    )]
+    pub aead_ciphertext: Vec<u8>,
+}
+
+fn serialize_var_bytes<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    if serializer.is_human_readable() {
+        serializer.collect_seq(bytes.iter())
+    } else {
+        serializer.serialize_bytes(bytes)
+    }
+}
+
+fn deserialize_var_bytes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+    if deserializer.is_human_readable() {
+        Vec::<u8>::deserialize(deserializer)
+    } else {
+        struct VarBytesVisitor;
+
+        impl<'de> de::Visitor<'de> for VarBytesVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a byte string")
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(v.to_vec())
+            }
+
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+        }
+
+        deserializer.deserialize_byte_buf(VarBytesVisitor)
+    }
+}
+
+fn derive_pq_aead_key_and_nonce(
+    shared_secret: &[u8; 32],
+    kem_ct: &[u8],
+    aad: &[u8],
+) -> ([u8; 32], [u8; 12]) {
+    let mut h = Sha512::new();
+    h.update(b"Bakkai-P2P-MLKEM1024-AES256GCM-v1:");
+    h.update(shared_secret);
+    h.update(kem_ct);
+    h.update((aad.len() as u64).to_le_bytes());
+    h.update(aad);
+    let mut digest: [u8; 64] = h.finalize().into();
+    let mut key = [0u8; 32];
+    let mut nonce = [0u8; 12];
+    key.copy_from_slice(&digest[0..32]);
+    nonce.copy_from_slice(&digest[32..44]);
+    digest.zeroize();
+    (key, nonce)
+}
+
+/// Seal `plaintext` to `recipient_ek` using FIPS 203 `ML-KEM-1024` + `AES-256-GCM`, binding `aad`.
+///
+/// Requires a [`CryptoRng`]; passing a non-cryptographic RNG fails at compile time:
+///
+/// ```compile_fail,E0277
+/// use core::convert::Infallible;
+/// use rand::TryRng;
+/// use arena_p2p::{ML_KEM_1024_SEED_BYTES, MlKem1024Keypair, pq_seal};
+///
+/// struct WeakRng(u64);
+/// impl TryRng for WeakRng {
+///     type Error = Infallible;
+///     fn try_next_u32(&mut self) -> Result<u32, Infallible> { Ok(self.try_next_u64()? as u32) }
+///     fn try_next_u64(&mut self) -> Result<u64, Infallible> { self.0 = self.0.wrapping_add(1); Ok(self.0) }
+///     fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
+///         for b in dst { *b = self.try_next_u32()? as u8; }
+///         Ok(())
+///     }
+/// }
+///
+/// let kem = MlKem1024Keypair::from_seed([7u8; ML_KEM_1024_SEED_BYTES]);
+/// let mut weak = WeakRng(1);
+/// let _ = pq_seal(kem.encaps_key(), b"aad", b"pt", &mut weak);
+/// ```
+pub fn pq_seal(
+    recipient_ek: &MlKem1024EncapsKey,
+    aad: &[u8],
+    plaintext: &[u8],
+    rng: &mut impl CryptoRng,
+) -> Option<PqSealedEnvelope> {
+    let ek = recipient_ek.decode_inner()?;
+    let (ct, mut shared_key) = ek.encapsulate_with_rng(rng);
+
+    let mut ss = [0u8; 32];
+    ss.copy_from_slice(shared_key.as_slice());
+    shared_key.zeroize();
+
+    let (mut key_bytes, mut nonce_bytes) = derive_pq_aead_key_and_nonce(&ss, ct.as_slice(), aad);
+    ss.zeroize();
+
+    let cipher = Aes256Gcm::new(&AesKey::<Aes256Gcm>::from(key_bytes));
+    key_bytes.zeroize();
+    let nonce = AesNonce::from(nonce_bytes);
+    nonce_bytes.zeroize();
+
+    let aead_ciphertext = cipher
+        .encrypt(&nonce, Payload { msg: plaintext, aad })
+        .ok()?;
+    Some(PqSealedEnvelope {
+        kem_ciphertext: MlKem1024Ciphertext(ct.as_slice().to_vec()),
+        aead_ciphertext,
+    })
+}
+
+/// Open and authenticate a `PqSealedEnvelope` using `recipient_kp` and expected `aad`.
+/// Any ciphertext tampering, wrong recipient key (FIPS 203 implicit rejection), or AAD mismatch
+/// causes `AES-256-GCM` authentication failure and returns `None`.
+pub fn pq_open(
+    recipient_kp: &MlKem1024Keypair,
+    aad: &[u8],
+    envelope: &PqSealedEnvelope,
+) -> Option<Vec<u8>> {
+    if envelope.kem_ciphertext.as_bytes().len() != ML_KEM_1024_CT_BYTES
+        || envelope.aead_ciphertext.len() < PQ_AEAD_TAG_BYTES
+    {
+        return None;
+    }
+    let ct_arr = RawMlKemCt::<MlKem1024>::try_from(envelope.kem_ciphertext.as_bytes()).ok()?;
+    let mut shared_key = recipient_kp.decaps_key.decapsulate(&ct_arr);
+
+    let mut ss = [0u8; 32];
+    ss.copy_from_slice(shared_key.as_slice());
+    shared_key.zeroize();
+
+    let (mut key_bytes, mut nonce_bytes) =
+        derive_pq_aead_key_and_nonce(&ss, envelope.kem_ciphertext.as_bytes(), aad);
+    ss.zeroize();
+
+    let cipher = Aes256Gcm::new(&AesKey::<Aes256Gcm>::from(key_bytes));
+    key_bytes.zeroize();
+    let nonce = AesNonce::from(nonce_bytes);
+    nonce_bytes.zeroize();
+
+    cipher
+        .decrypt(
+            &nonce,
+            Payload {
+                msg: &envelope.aead_ciphertext,
+                aad,
+            },
+        )
+        .ok()
+}
+
+// --- Nothing-Up-My-Sleeve Tile Basis via RFC 9380 Hash-to-Curve (`P384_XMD:SHA-384_SSWU_RO_`) ---
 
 struct TileBasisTable {
-    points: [EdwardsPoint; 136],
-    compressed: [[u8; 32]; 136],
-    reverse: HashMap<[u8; 32], u8>,
+    points: [P384Point; 136],
+    compressed: [P384PointBytes; 136],
+    reverse: HashMap<P384PointBytes, u8>,
 }
 
 fn tile_basis() -> &'static TileBasisTable {
     static TABLE: OnceLock<TileBasisTable> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let mut points = [EdwardsPoint::IDENTITY; 136];
-        let mut compressed = [[0u8; 32]; 136];
+        let mut points = [P384Point::IDENTITY; 136];
+        let mut compressed = [P384PointBytes::ZERO; 136];
         let mut reverse = HashMap::with_capacity(136);
+        const DST: &[u8] = b"Bakkai-Mahjong-Tile-P384-v2:";
         for tid in 0..136u8 {
-            let mut ctr = 0u32;
-            let pt = loop {
-                let mut h = Sha512::new();
-                h.update(b"Bakkai-Mahjong-Tile-v1:");
-                h.update([tid]);
-                h.update(ctr.to_le_bytes());
-                let digest = h.finalize();
-                let mut cand = [0u8; 32];
-                cand.copy_from_slice(&digest[0..32]);
-                cand[31] &= 0x7F;
-                if let Some(raw_pt) = EdwardsPoint::decompress(&cand) {
-                    let prime_pt = raw_pt.mul_by_cofactor();
-                    if prime_pt != EdwardsPoint::IDENTITY {
-                        break prime_pt;
-                    }
-                }
-                ctr += 1;
-            };
+            let msg = [tid];
+            let proj = NistP384::hash_from_bytes(&[&msg], &[DST])
+                .expect("RFC 9380 P384_XMD:SHA-384_SSWU_RO_ hash_from_bytes valid");
+            let pt = P384Point(proj);
+            assert!(!pt.is_identity(), "RFC 9380 tile basis point must not be identity");
             let comp = pt.compress();
             points[tid as usize] = pt;
             compressed[tid as usize] = comp;
-            reverse.insert(comp, tid);
+            let prev = reverse.insert(comp, tid);
+            assert!(prev.is_none(), "tile basis points must be pairwise distinct");
         }
         TileBasisTable {
             points,
@@ -807,12 +1061,12 @@ fn tile_basis() -> &'static TileBasisTable {
 }
 
 #[inline]
-pub fn tile_point(tid: u8) -> EdwardsPoint {
+pub fn tile_point(tid: u8) -> P384Point {
     tile_basis().points[tid as usize]
 }
 
 #[inline]
-pub fn tile_point_bytes(tid: u8) -> [u8; 32] {
+pub fn tile_point_bytes(tid: u8) -> P384PointBytes {
     tile_basis().compressed[tid as usize]
 }
 
@@ -821,71 +1075,84 @@ pub fn is_valid_tile_for_players(tid: u8, num_players: u8) -> bool {
     tid < 136 && !(num_players == 3 && (4..32).contains(&tid))
 }
 
-pub fn lookup_tile_from_point(pt: &EdwardsPoint) -> Option<u8> {
-    let clean = pt.mul_prime_subgroup(Scalar25519::ONE);
-    tile_basis().reverse.get(&clean.compress()).copied()
+pub fn lookup_tile_from_point(pt: &P384Point) -> Option<u8> {
+    if pt.is_identity() {
+        return None;
+    }
+    tile_basis().reverse.get(&pt.compress()).copied()
 }
 
-/// Non-interactive Chaum-Pedersen / 2-witness Sigma DLEQ proof (`96 B`) for Shuffle Stage B.
+// --- Non-Interactive Chaum-Pedersen / 2-Witness Sigma DLEQ Proof over NIST P-384 ---
+
+/// Non-interactive Chaum-Pedersen / 2-witness Sigma DLEQ proof (`144 B`) for Shuffle Stage B.
 ///
-/// Proves in zero knowledge that `owner_seat` knows `(d_slot, inv_common)` such that:
-/// 1. `d_slot * B == F_{owner, slot, 0}` (binds the Feldman-escrowed unlock scalar)
-/// 2. `inv_common * Q_common == B` (binds the peer's single per-kyoku `common_lock` across all slots)
+/// Proves in zero knowledge over prime-order NIST P-384 (`h = 1`) that `owner_seat` knows
+/// `(d_slot, inv_common)` such that:
+/// 1. `d_slot * G == F_{owner, slot, 0}` (binds the Feldman-escrowed unlock scalar)
+/// 2. `inv_common * Q_common == G` (binds the peer's single per-kyoku `common_lock` across all slots)
 /// 3. `d_slot * out_pt == inv_common * in_pt` (proves `out_pt = (slot_lock / common_lock) * in_pt`)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StageBDleqProof {
-    pub challenge: [u8; 32],
-    pub resp_d: [u8; 32],
-    pub resp_u: [u8; 32],
+    pub challenge: P384ScalarBytes,
+    pub resp_d: P384ScalarBytes,
+    pub resp_u: P384ScalarBytes,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dleq_challenge(
     owner_seat: u8,
     slot: u16,
-    q_common: &[u8; 32],
-    in_pt: &[u8; 32],
-    out_pt: &[u8; 32],
-    f0: &[u8; 32],
-    a1: &[u8; 32],
-    a2: &[u8; 32],
-    a3: &[u8; 32],
-) -> Scalar25519 {
-    let mut h = Sha512::new();
-    h.update(b"Bakkai-P2P-StageB-DLEQ-v1:");
-    h.update([owner_seat]);
-    h.update(slot.to_le_bytes());
-    h.update(q_common);
-    h.update(in_pt);
-    h.update(out_pt);
-    h.update(f0);
-    h.update(a1);
-    h.update(a2);
-    h.update(a3);
-    let digest: [u8; 64] = h.finalize().into();
-    Scalar25519::from_bytes_mod_order_wide(&digest)
+    q_common: &P384PointBytes,
+    in_pt: &P384PointBytes,
+    out_pt: &P384PointBytes,
+    f0: &P384PointBytes,
+    a1: &P384PointBytes,
+    a2: &P384PointBytes,
+    a3: &P384PointBytes,
+) -> Scalar384 {
+    let mut wide = [0u8; 72];
+    let hash_block = |block_id: u8| -> [u8; 64] {
+        let mut h = Sha512::new();
+        h.update(b"Bakkai-P2P-StageB-DLEQ-P384-v2:");
+        h.update([block_id, owner_seat]);
+        h.update(slot.to_le_bytes());
+        h.update(q_common.as_bytes());
+        h.update(in_pt.as_bytes());
+        h.update(out_pt.as_bytes());
+        h.update(f0.as_bytes());
+        h.update(a1.as_bytes());
+        h.update(a2.as_bytes());
+        h.update(a3.as_bytes());
+        h.finalize().into()
+    };
+    let h0 = hash_block(0);
+    let h1 = hash_block(1);
+    wide[0..64].copy_from_slice(&h0);
+    wide[64..72].copy_from_slice(&h1[0..8]);
+    Scalar384::from_bytes_mod_order_wide(&wide)
 }
 
-/// Generate a Stage B DLEQ proof binding `in_pt -> out_pt` to `F_0 = d_slot * B` and `Q_common = common_lock * B`.
+/// Generate a Stage B DLEQ proof binding `in_pt -> out_pt` to `F_0 = d_slot * G` and `Q_common = common_lock * G`.
+#[allow(clippy::too_many_arguments)]
 pub fn stage_b_dleq_prove(
     owner_seat: u8,
     slot: u16,
-    d_slot: Scalar25519,
-    inv_common: Scalar25519,
-    q_common: EdwardsPoint,
-    in_pt: EdwardsPoint,
-    out_pt: EdwardsPoint,
-    f0_bytes: &[u8; 32],
-    rng: &mut impl Rng,
+    d_slot: Scalar384,
+    inv_common: Scalar384,
+    q_common: P384Point,
+    in_pt: P384Point,
+    out_pt: P384Point,
+    f0_bytes: &P384PointBytes,
+    rng: &mut impl CryptoRng,
 ) -> StageBDleqProof {
-    let g = EdwardsPoint::basepoint();
-    let r_d = Scalar25519::random_nonzero(rng);
-    let r_u = Scalar25519::random_nonzero(rng);
+    let mut r_d = Scalar384::random_nonzero(rng);
+    let mut r_u = Scalar384::random_nonzero(rng);
 
-    let a1 = g.mul_scalar(r_d).compress();
-    let a2 = q_common.mul_prime_subgroup(r_u).compress();
+    let a1 = P384Point::mul_basepoint(r_d).compress();
+    let a2 = q_common.mul_scalar(r_u).compress();
     let a3 = out_pt
-        .mul_prime_subgroup(r_d)
-        .add(in_pt.mul_prime_subgroup(r_u.neg()))
+        .mul_scalar(r_d)
+        .add(in_pt.mul_scalar(r_u.neg()))
         .compress();
 
     let q_bytes = q_common.compress();
@@ -896,6 +1163,8 @@ pub fn stage_b_dleq_prove(
     );
     let s_d = r_d.add(c.mul(d_slot));
     let s_u = r_u.add(c.mul(inv_common));
+    r_d.zeroize();
+    r_u.zeroize();
     StageBDleqProof {
         challenge: c.to_bytes(),
         resp_d: s_d.to_bytes(),
@@ -908,69 +1177,48 @@ pub fn stage_b_dleq_prove(
 pub fn stage_b_dleq_verify(
     owner_seat: u8,
     slot: u16,
-    q_common_bytes: &[u8; 32],
-    in_pt_bytes: &[u8; 32],
-    out_pt_bytes: &[u8; 32],
-    f0_bytes: &[u8; 32],
+    q_common_bytes: &P384PointBytes,
+    in_pt_bytes: &P384PointBytes,
+    out_pt_bytes: &P384PointBytes,
+    f0_bytes: &P384PointBytes,
     proof: &StageBDleqProof,
 ) -> bool {
     let (Some(c), Some(s_d), Some(s_u)) = (
-        Scalar25519::from_bytes_canonical(&proof.challenge),
-        Scalar25519::from_bytes_canonical(&proof.resp_d),
-        Scalar25519::from_bytes_canonical(&proof.resp_u),
+        Scalar384::from_bytes_canonical(&proof.challenge),
+        Scalar384::from_bytes_canonical(&proof.resp_d),
+        Scalar384::from_bytes_canonical(&proof.resp_u),
     ) else {
         return false;
     };
-    let (Some(q_raw), Some(in_raw), Some(out_raw), Some(f0_raw)) = (
-        EdwardsPoint::decompress(q_common_bytes),
-        EdwardsPoint::decompress(in_pt_bytes),
-        EdwardsPoint::decompress(out_pt_bytes),
-        EdwardsPoint::decompress(f0_bytes),
+    let (Some(q_pt), Some(in_pt), Some(out_pt), Some(f0_pt)) = (
+        P384Point::decompress(q_common_bytes),
+        P384Point::decompress(in_pt_bytes),
+        P384Point::decompress(out_pt_bytes),
+        P384Point::decompress(f0_bytes),
     ) else {
         return false;
     };
-    let q_pt = q_raw.mul_prime_subgroup(Scalar25519::ONE);
-    let in_pt = in_raw.mul_prime_subgroup(Scalar25519::ONE);
-    let out_pt = out_raw.mul_prime_subgroup(Scalar25519::ONE);
-    let f0_pt = f0_raw.mul_prime_subgroup(Scalar25519::ONE);
-    if q_pt == EdwardsPoint::IDENTITY
-        || in_pt == EdwardsPoint::IDENTITY
-        || out_pt == EdwardsPoint::IDENTITY
-        || f0_pt == EdwardsPoint::IDENTITY
-    {
-        return false;
-    }
 
-    let g = EdwardsPoint::basepoint();
     let neg_c = c.neg();
-    let a1 = g.mul_scalar(s_d).add(f0_pt.mul_prime_subgroup(neg_c)).compress();
+    let a1 = P384Point::mul_basepoint(s_d)
+        .add(f0_pt.mul_scalar_vartime(neg_c))
+        .compress();
     let a2 = q_pt
-        .mul_prime_subgroup(s_u)
-        .add(g.mul_scalar(neg_c))
+        .mul_scalar_vartime(s_u)
+        .add(P384Point::mul_basepoint(neg_c))
         .compress();
     let a3 = out_pt
-        .mul_prime_subgroup(s_d)
-        .add(in_pt.mul_prime_subgroup(s_u.neg()))
+        .mul_scalar_vartime(s_d)
+        .add(in_pt.mul_scalar_vartime(s_u.neg()))
         .compress();
 
-    let q_clean = q_pt.compress();
-    let in_clean = in_pt.compress();
-    let out_clean = out_pt.compress();
-    let f0_clean = f0_pt.compress();
-    if q_clean != *q_common_bytes
-        || in_clean != *in_pt_bytes
-        || out_clean != *out_pt_bytes
-        || f0_clean != *f0_bytes
-    {
-        return false;
-    }
     let expected_c = dleq_challenge(
         owner_seat,
         slot,
-        &q_clean,
-        &in_clean,
-        &out_clean,
-        &f0_clean,
+        q_common_bytes,
+        in_pt_bytes,
+        out_pt_bytes,
+        f0_bytes,
         &a1,
         &a2,
         &a3,
@@ -981,69 +1229,82 @@ pub fn stage_b_dleq_verify(
 // --- Per-Slot (t, K) Shamir Secret Sharing + Feldman Commitments + Proactive Resharing ---
 
 /// Split `secret` into `shares` for evaluation points $x \in \text{peer\_ids}$ ($x \ge 1$) with threshold $t \ge 1$,
-/// returning `(peer_shares, feldman_commitment_points)` where `commits[m] = coeff[m] * B`.
+/// returning `(peer_shares, feldman_commitment_points)` where `commits[m] = coeff[m] * G`.
 pub fn shamir_split_feldman(
-    secret: Scalar25519,
+    secret: Scalar384,
     threshold: usize,
     peer_x_coords: &[u8],
-    rng: &mut impl Rng,
-) -> (Vec<(u8, Scalar25519)>, Vec<[u8; 32]>) {
+    rng: &mut impl CryptoRng,
+) -> (Vec<(u8, Scalar384)>, Vec<P384PointBytes>) {
     assert!(threshold >= 1, "threshold must be >= 1");
     let mut coeffs = Vec::with_capacity(threshold);
     coeffs.push(secret);
     for _ in 1..threshold {
-        coeffs.push(Scalar25519::random_nonzero(rng));
+        coeffs.push(Scalar384::random_nonzero(rng));
     }
 
-    let g = EdwardsPoint::basepoint();
-    let commits: Vec<[u8; 32]> = coeffs.iter().map(|&c| g.mul_scalar(c).compress()).collect();
+    let commits: Vec<P384PointBytes> = coeffs
+        .iter()
+        .map(|&c| P384Point::mul_basepoint(c).compress())
+        .collect();
 
     let mut shares = Vec::with_capacity(peer_x_coords.len());
     for &x_u8 in peer_x_coords {
         assert!(x_u8 >= 1, "Shamir evaluation x must be >= 1");
-        let x = Scalar25519::from_u64(u64::from(x_u8));
-        let mut y = Scalar25519::ZERO;
+        let x = Scalar384::from_u64(u64::from(x_u8));
+        let mut y = Scalar384::ZERO;
         for &c in coeffs.iter().rev() {
             y = y.mul(x).add(c);
         }
         shares.push((x_u8, y));
     }
+    for c in &mut coeffs {
+        c.zeroize();
+    }
     (shares, commits)
 }
 
 /// Evaluate the public Feldman commitment point $\sum_{m=0}^{t-1} x^m F_m$ at small peer index $x \ge 1$.
-pub fn eval_feldman_point(commits: &[[u8; 32]], x_u8: u8) -> Option<EdwardsPoint> {
+/// Allows canonical identity `P384PointBytes::ZERO` only for the constant term `commits[0]`
+/// (e.g., secret `0` or a zero reshare additive part), while requiring all non-constant
+/// commitments `commits[1..]` to be valid non-identity P-384 points so the polynomial's
+/// effective threshold strictly matches `commits.len()`. Non-canonical `0x00`-prefixed
+/// encodings and off-curve points are always rejected.
+pub fn eval_feldman_point(commits: &[P384PointBytes], x_u8: u8) -> Option<P384Point> {
     if commits.is_empty() || x_u8 == 0 {
         return None;
     }
-    let mut acc = EdwardsPoint::IDENTITY;
-    for comp in commits.iter().rev() {
-        let pt = EdwardsPoint::decompress(comp)?;
+    let mut acc = P384Point::IDENTITY;
+    for (m, comp) in commits.iter().enumerate().rev() {
+        let pt = if m == 0 {
+            P384Point::decompress_feldman_commitment(comp)?
+        } else {
+            P384Point::decompress(comp)?
+        };
         acc = acc.mul_u8(x_u8).add(pt);
     }
     Some(acc)
 }
 
-/// Verify that `share` for `x_u8` matches the dealer's public `feldman_commits` (cofactor-cleared).
-pub fn verify_feldman_share(x_u8: u8, share: Scalar25519, commits: &[[u8; 32]]) -> bool {
+/// Verify that `share` for `x_u8` matches the dealer's public `feldman_commits`.
+pub fn verify_feldman_share(x_u8: u8, share: Scalar384, commits: &[P384PointBytes]) -> bool {
     let Some(expected) = eval_feldman_point(commits, x_u8) else {
         return false;
     };
-    let actual = EdwardsPoint::basepoint().mul_scalar(share);
-    actual.mul_by_cofactor() == expected.mul_by_cofactor()
+    P384Point::mul_basepoint(share) == expected
 }
 
-/// Verify a revealed unlock scalar $d$ directly against $F_0 = d \cdot B$.
-pub fn verify_revealed_scalar(d: Scalar25519, commit_zero: &[u8; 32]) -> bool {
-    let Some(f0) = EdwardsPoint::decompress(commit_zero) else {
+/// Verify a revealed unlock scalar $d$ directly against $F_0 = d \cdot G$.
+pub fn verify_revealed_scalar(d: Scalar384, commit_zero: &P384PointBytes) -> bool {
+    let Some(f0) = P384Point::decompress(commit_zero) else {
         return false;
     };
-    EdwardsPoint::basepoint().mul_scalar(d).mul_by_cofactor() == f0.mul_by_cofactor()
+    P384Point::mul_basepoint(d) == f0
 }
 
-/// Compute the Lagrange coefficient $\lambda_i(0) = \prod_{j \neq i} \frac{-x_j}{x_i - x_j} \bmod \ell$.
+/// Compute the Lagrange coefficient $\lambda_i(0) = \prod_{j \neq i} \frac{-x_j}{x_i - x_j} \bmod n$.
 /// Rejects `x_i == 0`, any `x_j == 0`, duplicate evaluation coordinates in `all_x`, or `x_i` absent from `all_x`.
-pub fn lagrange_coeff_at_zero(x_i: u8, all_x: &[u8]) -> Option<Scalar25519> {
+pub fn lagrange_coeff_at_zero(x_i: u8, all_x: &[u8]) -> Option<Scalar384> {
     if x_i == 0 || all_x.is_empty() {
         return None;
     }
@@ -1061,14 +1322,14 @@ pub fn lagrange_coeff_at_zero(x_i: u8, all_x: &[u8]) -> Option<Scalar25519> {
     if !found_xi {
         return None;
     }
-    let xi = Scalar25519::from_u64(u64::from(x_i));
-    let mut num = Scalar25519::ONE;
-    let mut den = Scalar25519::ONE;
+    let xi = Scalar384::from_u64(u64::from(x_i));
+    let mut num = Scalar384::ONE;
+    let mut den = Scalar384::ONE;
     for &x_j in all_x {
         if x_j == x_i {
             continue;
         }
-        let xj = Scalar25519::from_u64(u64::from(x_j));
+        let xj = Scalar384::from_u64(u64::from(x_j));
         num = num.mul(xj.neg());
         let diff = xi.sub(xj);
         if diff.is_zero() {
@@ -1080,12 +1341,12 @@ pub fn lagrange_coeff_at_zero(x_i: u8, all_x: &[u8]) -> Option<Scalar25519> {
 }
 
 /// Reconstruct secret $f(0)$ from $\ge t$ `(x, share)` pairs.
-pub fn shamir_reconstruct(shares: &[(u8, Scalar25519)]) -> Option<Scalar25519> {
+pub fn shamir_reconstruct(shares: &[(u8, Scalar384)]) -> Option<Scalar384> {
     if shares.is_empty() {
         return None;
     }
     let xs: Vec<u8> = shares.iter().map(|&(x, _)| x).collect();
-    let mut acc = Scalar25519::ZERO;
+    let mut acc = Scalar384::ZERO;
     for &(xi, yi) in shares {
         let lam = lagrange_coeff_at_zero(xi, &xs)?;
         acc = acc.add(lam.mul(yi));
@@ -1099,20 +1360,17 @@ pub fn shamir_reconstruct(shares: &[(u8, Scalar25519)]) -> Option<Scalar25519> {
 /// WITHOUT revealing or reconstructing the secret!
 pub fn reshare_generate_subshares(
     my_x: u8,
-    my_share: Scalar25519,
+    my_share: Scalar384,
     quorum_xs: &[u8],
     new_threshold: usize,
     target_xs: &[u8],
-    rng: &mut impl Rng,
-) -> Option<(Vec<(u8, Scalar25519)>, Vec<[u8; 32]>)> {
+    rng: &mut impl CryptoRng,
+) -> Option<(Vec<(u8, Scalar384)>, Vec<P384PointBytes>)> {
     let lam = lagrange_coeff_at_zero(my_x, quorum_xs)?;
-    let additive_part = lam.mul(my_share);
-    Some(shamir_split_feldman(
-        additive_part,
-        new_threshold,
-        target_xs,
-        rng,
-    ))
+    let mut additive_part = lam.mul(my_share);
+    let out = shamir_split_feldman(additive_part, new_threshold, target_xs, rng);
+    additive_part.zeroize();
+    Some(out)
 }
 
 /// Verify that a survivor `sender_x`'s reshared sub-share for `receiver_x` is consistent with
@@ -1120,10 +1378,10 @@ pub fn reshare_generate_subshares(
 pub fn verify_reshared_subshare(
     sender_x: u8,
     quorum_xs: &[u8],
-    orig_commits: &[[u8; 32]],
-    sub_commits: &[[u8; 32]],
+    orig_commits: &[P384PointBytes],
+    sub_commits: &[P384PointBytes],
     receiver_x: u8,
-    sub_share: Scalar25519,
+    sub_share: Scalar384,
 ) -> bool {
     if sub_commits.is_empty() {
         return false;
@@ -1134,10 +1392,10 @@ pub fn verify_reshared_subshare(
     let Some(orig_eval) = eval_feldman_point(orig_commits, sender_x) else {
         return false;
     };
-    let Some(sub_f0) = EdwardsPoint::decompress(&sub_commits[0]) else {
+    let Some(sub_f0) = P384Point::decompress_feldman_commitment(&sub_commits[0]) else {
         return false;
     };
-    if orig_eval.mul_scalar(lam).mul_by_cofactor() != sub_f0.mul_by_cofactor() {
+    if orig_eval.mul_scalar_vartime(lam) != sub_f0 {
         return false;
     }
     verify_feldman_share(receiver_x, sub_share, sub_commits)
@@ -1146,10 +1404,10 @@ pub fn verify_reshared_subshare(
 /// Sum verified sub-shares and sub-commitments across all `quorum_xs` to obtain the new
 /// `(new_threshold, |target_xs|)` share and Feldman commitment vector for the unopened slot!
 pub fn combine_reshared_packages(
-    sub_shares: &[Scalar25519],
-    sub_commit_vecs: &[Vec<[u8; 32]>],
-    orig_commit_zero: [u8; 32],
-) -> Option<(Scalar25519, Vec<[u8; 32]>)> {
+    sub_shares: &[Scalar384],
+    sub_commit_vecs: &[Vec<P384PointBytes>],
+    orig_commit_zero: P384PointBytes,
+) -> Option<(Scalar384, Vec<P384PointBytes>)> {
     if sub_shares.is_empty() || sub_shares.len() != sub_commit_vecs.len() {
         return None;
     }
@@ -1158,26 +1416,31 @@ pub fn combine_reshared_packages(
         return None;
     }
     // Verify that the sum of constant-term sub-commitments reproduces `orig_commit_zero`
-    // in the prime-order subgroup (prevents partial/forged quorum bundles from forging `F_0`).
-    let orig_f0 = EdwardsPoint::decompress(&orig_commit_zero)?;
-    let mut sum_f0 = EdwardsPoint::IDENTITY;
+    // in the prime-order P-384 group (prevents partial/forged quorum bundles from forging `F_0`).
+    let orig_f0 = P384Point::decompress_feldman_commitment(&orig_commit_zero)?;
+    let mut sum_f0 = P384Point::IDENTITY;
     for vec_c in sub_commit_vecs {
-        let pt0 = EdwardsPoint::decompress(&vec_c[0])?;
+        let pt0 = P384Point::decompress_feldman_commitment(&vec_c[0])?;
         sum_f0 = sum_f0.add(pt0);
     }
-    if sum_f0.mul_by_cofactor() != orig_f0.mul_by_cofactor() {
+    if sum_f0 != orig_f0 {
         return None;
     }
     let combined_share = sub_shares
         .iter()
-        .fold(Scalar25519::ZERO, |acc, &s| acc.add(s));
+        .fold(Scalar384::ZERO, |acc, &s| acc.add(s));
     let mut combined_commits = Vec::with_capacity(new_t);
     combined_commits.push(orig_commit_zero);
     for m in 1..new_t {
-        let mut sum_pt = EdwardsPoint::IDENTITY;
+        let mut sum_pt = P384Point::IDENTITY;
         for vec_c in sub_commit_vecs {
-            let pt = EdwardsPoint::decompress(&vec_c[m])?;
+            let pt = P384Point::decompress(&vec_c[m])?;
             sum_pt = sum_pt.add(pt);
+        }
+        // Reject cancellation of any non-constant commitment to identity O, which would
+        // publicly leak a zero coefficient and drop the effective threshold below `new_t`.
+        if sum_pt.is_identity() {
+            return None;
         }
         combined_commits.push(sum_pt.compress());
     }
@@ -1189,60 +1452,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rfc8032_basepoint_and_test_vectors_match_exactly() {
-        // RFC 8032 Section 5.1 basepoint encoding
-        let b_hex = hex::encode(EdwardsPoint::basepoint().compress());
-        assert_eq!(
-            b_hex,
-            "5866666666666666666666666666666666666666666666666666666666666666"
-        );
+    fn ml_dsa87_and_ml_kem1024_roundtrip_and_context_binding() {
+        let mut rng = rand::rng();
+        let kp = MlDsa87Keypair::generate(&mut rng);
+        assert_eq!(kp.public_key().as_bytes().len(), ML_DSA_87_PK_BYTES);
 
-        // RFC 8032 Section 7.1 TEST 1 (empty message)
-        let sk1: [u8; 32] = hex::decode(
-            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
-        let kp1 = Ed25519Keypair::from_seed(sk1);
-        assert_eq!(
-            hex::encode(kp1.public_key()),
-            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
-        );
-        let sig1 = kp1.sign(b"");
-        assert_eq!(
-            hex::encode(sig1),
-            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155\
-             5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
-        );
-        assert!(ed25519_verify(&kp1.public_key(), b"", &sig1));
-        assert!(!ed25519_verify(&kp1.public_key(), b"tamper", &sig1));
+        let msg = b"Bakkai P2P FIPS 204 ML-DSA-87 quorum vote";
+        let sig = kp.sign(msg);
+        assert_eq!(sig.as_bytes().len(), ML_DSA_87_SIG_BYTES);
+        assert!(ml_dsa87_verify(kp.public_key(), msg, &sig));
+        assert!(!ml_dsa87_verify(kp.public_key(), b"tampered", &sig));
+        assert!(!ml_dsa87_verify_with_context(
+            kp.public_key(),
+            msg,
+            b"wrong-context",
+            &sig
+        ));
+
+        let kem_kp = MlKem1024Keypair::generate(&mut rng);
+        assert_eq!(kem_kp.encaps_key().as_bytes().len(), ML_KEM_1024_EK_BYTES);
+        let aad = b"match:1|escrow|0->1";
+        let secret_payload = b"per-slot Shamir shares";
+        let env = pq_seal(kem_kp.encaps_key(), aad, secret_payload, &mut rng).unwrap();
+        assert_eq!(env.kem_ciphertext.as_bytes().len(), ML_KEM_1024_CT_BYTES);
+        let opened = pq_open(&kem_kp, aad, &env).unwrap();
+        assert_eq!(opened, secret_payload);
+        assert!(pq_open(&kem_kp, b"wrong-aad", &env).is_none());
     }
 
     #[test]
-    fn commutative_lock_torsion_annihilation_and_zero_decryption_reshare() {
+    fn p384_commutative_lock_and_zero_decryption_reshare() {
         let mut rng = rand::rng();
         let p52 = tile_point(52); // 5pr
-        let k0 = Scalar25519::random_nonzero(&mut rng);
-        let k1 = Scalar25519::random_nonzero(&mut rng);
+        let k0 = Scalar384::random_nonzero(&mut rng);
+        let k1 = Scalar384::random_nonzero(&mut rng);
         let d0 = k0.invert().unwrap();
         let d1 = k1.invert().unwrap();
 
-        let c01 = p52.mul_prime_subgroup(k0).mul_prime_subgroup(k1);
-        let c10 = p52.mul_prime_subgroup(k1).mul_prime_subgroup(k0);
+        let c01 = p52.mul_scalar(k0).mul_scalar(k1);
+        let c10 = p52.mul_scalar(k1).mul_scalar(k0);
         assert_eq!(c01, c10);
 
-        let unlocked = c01.mul_prime_subgroup(d0).mul_prime_subgroup(d1);
+        let unlocked = c01.mul_scalar(d0).mul_scalar(d1);
         assert_eq!(lookup_tile_from_point(&unlocked), Some(52));
 
-        // Split d0 into (3, 4) across peers x = [1, 2, 3, 4], then drop peer x=1 and reshare to (2, 3) across [2, 3, 4]!
+        // Split d0 into (3, 4) across peers x = [1, 2, 3, 4], drop peer x=1 and reshare to (2, 3) across [2, 3, 4]!
         let (shares_3of4, commits_3of4) = shamir_split_feldman(d0, 3, &[1, 2, 3, 4], &mut rng);
         for &(x, sh) in &shares_3of4 {
             assert!(verify_feldman_share(x, sh, &commits_3of4));
         }
-        // Any 2 shares CANNOT reconstruct d0
         assert_ne!(shamir_reconstruct(&shares_3of4[1..3]).unwrap(), d0);
-        // 3 shares CAN reconstruct d0
         assert_eq!(shamir_reconstruct(&shares_3of4[1..4]).unwrap(), d0);
 
         // Zero-decryption reshare from (3, 4) -> (2, 3) among survivors [2, 3, 4]

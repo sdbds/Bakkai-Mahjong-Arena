@@ -91,8 +91,8 @@ docker compose up -d --build
 > [!NOTE]
 > **실험적 기능 / 국 종료 후 감사(Post-Kyoku Audited) 방식**: Stage A 순열 증명은 아직 구현되지 않았습니다. Stage A 패 치환 공격에 대한 패산 무결성은 실시간 Bayer-Groth 영지식 셔플 증명 대신 국 종료 시 전체 패산 일대일 대응(bijection) 감사로 검증됩니다.
 
-- **멘탈 마작 셔플 + Stage B DLEQ + 국 종료 후 일대일 대응 감사**: Curve25519 소수 위수 부분군 기반 가환 셔플(`136`/`108`장)에 Stage B 슬롯별 재암호화 Chaum-Pedersen DLEQ 증명 및 국 종료 시 전체 패산 일대일 대응 검증을 결합합니다.
-- **호스트 장애 시 대국 지속(`4 -> 3 -> 2`) 및 스플릿 브레인 방지**: 슬롯별 `(t, K)` Shamir 비밀 분산 + Feldman 커밋먼트와 Desmedt-Jajodia 무복호화 능동 재분산(`(3, 4) -> (2, 3)`)을 통해 호스트나 피어가 이탈해도 쯔모 시 필요한 단 1개의 슬롯만 엄격하게 복호화합니다. 과반수 Ed25519 `QuorumCertificate`로 `2 vs 2` 스플릿 브레인 분기를 차단하며, `2 -> 1` 단독 생존 시 로컬 AI 연습 모드로 매끄럽게 전환합니다(`p2pIntegrity = "single_survivor_unrated"`).
+- **멘탈 마작 셔플 + Stage B DLEQ + 국 종료 후 일대일 대응 감사**: 소수 위수 **NIST P-384**(`secp384r1`, 여인자 `h = 1`, 256비트 Curve25519를 대체하는 잠정 고전군) 및 RFC 9380 `P384_XMD:SHA-384_SSWU_RO_` 패 기저 기반 가환 셔플(`136`/`108`장)에 Stage B 슬롯별 재암호화 Chaum-Pedersen DLEQ 증명 및 국 종료 시 전체 패산 일대일 대응 검증을 결합합니다.
+- **호스트 장애 시 대국 지속(`4 -> 3 -> 2`), 양자내성 봉투 및 스플릿 브레인 방지**: 슬롯별 `(t, K)` Shamir 비밀 분산 + Feldman 커밋먼트와 Desmedt-Jajodia 무복호화 능동 재분산(`(3, 4) -> (2, 3)`)의 비밀 셰어를 FIPS 203 **`ML-KEM-1024 + AES-256-GCM`**으로 암호화 봉인하여 호스트나 피어가 이탈해도 쯔모 시 필요한 단 1개의 슬롯만 엄격하게 복호화합니다. 과반수 FIPS 204 **`ML-DSA-87`**(`SHA-384` 보드 상태 다이제스트) `QuorumCertificate`로 `2 vs 2` 스플릿 브레인 분기를 차단하며, `2 -> 1` 단독 생존 시 로컬 AI 연습 모드로 매끄럽게 전환합니다(`p2pIntegrity = "single_survivor_unrated"`).
 - **암호학적 안티치트**: 모든 타패/후로/화료 시 `TileSlotProof`를 검증하여 패 바꿔치기 부정행위를 차단하고, 실시간 `EventWord32` 스트림에서 미공개 쯔모패를 마스킹하며, 국 종료 후 비공개 손패 및 전체 패산 감사를 수행해 증인 서명된 `SlashEvidence`를 생성합니다.
 
 ---
@@ -231,7 +231,7 @@ flowchart TB
 | [`crates/arena-replay`](../crates/arena-replay) | MJAI, 천봉 XML/아카이브, `BKR1` 바이너리 패보 변환기 및 SHA-256 해시 체인 `ReplayJournal`. |
 | [`crates/arena-cache`](../crates/arena-cache) | 모델 독립적 `CompactV4`(`DTB4`) 피처/라벨 빌더 및 `arena-cache-export` 스트리밍 CLI. |
 | [`crates/arena-env`](../crates/arena-env) | 모델 독립적 Rayon `ArenaVecEnv`(V5 배치 관측 및 제로 JSON 국 통계 포함) 및 반사실적 `ArenaRolloutPool`. |
-| [`crates/arena-p2p`](../crates/arena-p2p) | 순수 Rust `#![forbid(unsafe_code)]` 멘탈 마작 셔플, Shamir/Feldman 임계값 장애 조치 및 `Ed25519` 정족수 테이블 엔진. |
+| [`crates/arena-p2p`](../crates/arena-p2p) | 순수 Rust `#![forbid(unsafe_code)]` P-384 멘탈 마작 셔플, `ML-KEM-1024` 봉인 Shamir/Feldman 임계값 장애 조치 및 `ML-DSA-87` 정족수 테이블 엔진. |
 | [`crates/arena-py`](../crates/arena-py) | PyO3 네이티브 확장 모듈(`bakkai_arena._native`). |
 | [`python/bakkai_arena`](../python/bakkai_arena) | Python SDK(`VecEnv`, `compat`, `battle` 순수 CPU 하네스, `cache` `CompactV4`/Lance/CUDA 코덱, `gpu` CUDA MahJax 엔진, `server` 헤드리스 아레나). |
 
