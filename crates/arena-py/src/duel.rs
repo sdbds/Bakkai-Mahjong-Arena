@@ -75,6 +75,10 @@ impl NativeDuelMatch {
         Ok(self.as_ref()?.is_finished())
     }
 
+    fn is_in_settlement(&self) -> PyResult<bool> {
+        Ok(self.as_ref()?.is_in_settlement())
+    }
+
     fn active_elapsed_ms(&self) -> PyResult<u64> {
         Ok(self.as_ref()?.active_elapsed_ms())
     }
@@ -111,6 +115,10 @@ impl NativeDuelMatch {
 
     fn advance_active_ms(&mut self, delta_ms: u64) -> PyResult<()> {
         self.as_mut()?.advance_active_ms(delta_ms).map_err(val_err)
+    }
+
+    fn advance_settlement(&mut self) -> PyResult<()> {
+        self.as_mut()?.advance_settlement().map_err(val_err)
     }
 
     /// Finalize the match, seal and verify its private referee audit trail internally,

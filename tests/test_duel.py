@@ -280,3 +280,89 @@ def test_legacy_protocols_replays_and_scoring_reject_two_player_inputs(tmp_path:
     )
     with pytest.raises(ValueError):
         ba.MjSoulReplay.from_json(mjsoul_2p)
+
+
+def test_python_runner_handles_inter_hand_settlement_pause_without_stalling():
+    """Verify `_run_native_match` advances inter-hand settlement pauses (Mode T) instead of stalling."""
+    # Confirm native frozen R1 exposes is_in_settlement() == False and rejects premature advance_settlement().
+    native_r1 = ba._native.NativeDuelMatch("bakkai.riichi-duel.r1", seed=1)
+    assert native_r1.is_in_settlement() is False
+    with pytest.raises(ValueError):
+        native_r1.advance_settlement()
+
+    class _FakeTenSettlementMatch:
+        def __init__(self) -> None:
+            self.step = 0
+            self.in_settlement = False
+            self.finished = False
+            self.active_ms = 0
+            self.settlement_calls = 0
+
+        def is_finished(self) -> bool:
+            return self.finished
+
+        def is_in_settlement(self) -> bool:
+            return self.in_settlement and not self.finished
+
+        def request_json(self, seat: int) -> str | None:
+            if self.finished or self.in_settlement:
+                return None
+            if seat == 0:
+                return json.dumps(
+                    {
+                        "id": {"seat": "Seat0", "seq": self.step + 1},
+                        "prompt": {"Discrete": {"actions": ["Pass"]}},
+                    }
+                )
+            return None
+
+        def seat_view_json(self, seat: int) -> str:
+            return json.dumps({"seat": seat, "public": {"hand_index": self.step}})
+
+        def advance_active_ms(self, delta_ms: int) -> None:
+            if not self.in_settlement and not self.finished:
+                self.active_ms += delta_ms
+
+        def submit_json(self, seat: int, req_id_json: str, action_json: str) -> None:
+            assert seat == 0 and json.loads(action_json) == "Pass"
+            if self.step == 0:
+                self.in_settlement = True
+            else:
+                self.finished = True
+
+        def advance_settlement(self) -> None:
+            assert self.in_settlement
+            self.in_settlement = False
+            self.settlement_calls += 1
+            self.step += 1
+
+        def finish_public_replay_json(self) -> tuple[str, str]:
+            settlement = {
+                "preset_id": "riichi-city.ten.east-west-2025-03.v1",
+                "end_reason": "TimeLimitReached",
+                "final_scores": [11000, 10000],
+                "winner": "Seat0",
+                "hands_played": 2,
+            }
+            pub = {"header": {"format": "bakkai.duel.public.v1"}, "events": [], "settlement": settlement}
+            return json.dumps(settlement), json.dumps(pub)
+
+    class _ScriptedClock:
+        def __init__(self) -> None:
+            self.settlement_ticks = 0
+
+        def __call__(self, seat: int, req: dict) -> int:
+            return 500
+
+        def on_settlement(self) -> int:
+            self.settlement_ticks += 1
+            return 10_000  # must be ignored by referee while in settlement!
+
+    fake = _FakeTenSettlementMatch()
+    clk = _ScriptedClock()
+    res = ba.duel._run_native_match(fake, [ba.duel.FirstLegalDuelBot(), ba.duel.FirstLegalDuelBot()], clock=clk)
+    assert res.hands_played == 2
+    assert res.winner == 0
+    assert fake.settlement_calls == 1
+    assert clk.settlement_ticks == 1
+    assert fake.active_ms == 1_000  # only the two 500ms active moves counted; 10s settlement ignored!

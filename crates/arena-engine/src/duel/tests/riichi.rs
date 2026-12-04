@@ -166,7 +166,8 @@ fn r1_chi_pon_no_draw_kuikae_and_kan_budget_decrements_by_one() {
     let wall = build_wall(&placed);
     let (mut hand, mut events) = open_default_hand(wall);
 
-    // Seat0 first declares Ankan on 1m -> draws rinshan + moves live tail to dead wall -> budget decreases by 1 (39 -> 38), dora flips immediately!
+    // Seat0 first declares Ankan on 1m -> public Kokushi chankan window opens first (no premature dora flip!).
+    // Once Seat1 passes, Ankan completes: draws rinshan + moves live tail to dead wall -> budget 39 -> 38, dora flips!
     let dora_before = hand.dora_indicators().len();
     hand.apply_action(
         DuelSeat::Seat0,
@@ -174,9 +175,13 @@ fn r1_chi_pon_no_draw_kuikae_and_kan_budget_decrements_by_one() {
         &mut events,
     )
     .expect("seat0 ankan 1m");
+    assert_eq!(hand.dora_indicators().len(), dora_before, "kan dora must not flip before chankan window closes");
+    assert_eq!(discrete_actions(&hand, DuelSeat::Seat1), vec![DuelAction::Pass]);
+    hand.apply_action(DuelSeat::Seat1, DuelAction::Pass, &mut events)
+        .expect("seat1 pass chankan window");
     hand.verify_inventory().expect("inventory conserved after ankan");
     assert_eq!(hand.live_wall_remaining(), 38, "ankan reduces live wall budget by 1");
-    assert_eq!(hand.dora_indicators().len(), dora_before + 1, "ankan reveals kan dora immediately");
+    assert_eq!(hand.dora_indicators().len(), dora_before + 1, "ankan reveals kan dora immediately after pass");
 
     // Seat0 discards 2m(0)
     hand.apply_action(
@@ -344,6 +349,11 @@ fn r1_split_fourth_kan_allows_rinshan_and_discard_ron_before_suukaikan_and_four_
         hand2
             .apply_action(DuelSeat::Seat0, DuelAction::Ankan { kind: tk(k) }, &mut events2)
             .expect("seat0 4 kans");
+        if hand2.active_prompt(DuelSeat::Seat1).is_some() {
+            hand2
+                .apply_action(DuelSeat::Seat1, DuelAction::Pass, &mut events2)
+                .expect("seat1 pass chankan window");
+        }
     }
     hand2
         .apply_action(
@@ -1140,9 +1150,11 @@ fn r1_regressions_callability_masking_wall_exhaustion_suukaikan_riichi_and_melde
         WallFeed::Fixed(vec![build_wall(&placed_suuk_riichi).0]),
     )
     .unwrap();
-    // Seat0: Ankan East -> discard rinshan 8m(8,0)
+    // Seat0: Ankan East -> Seat1 passes public chankan window -> Seat0 discards rinshan 8m(8,0)
     let r0 = m_sr.request(DuelSeat::Seat0).unwrap();
     m_sr.submit(DuelSeat::Seat0, r0.id, DuelAction::Ankan { kind: tk(27) }).unwrap();
+    let r1 = m_sr.request(DuelSeat::Seat1).expect("Seat1 receives public chankan window on East Ankan");
+    m_sr.submit(DuelSeat::Seat1, r1.id, DuelAction::Pass).unwrap();
     let r0 = m_sr.request(DuelSeat::Seat0).unwrap();
     m_sr.submit(DuelSeat::Seat0, r0.id, DuelAction::Discard { tile: t(8, 0), riichi: false }).unwrap();
     // Seat1: chained Ankans South(28) -> West(29) -> North(30) (4th kan total, split 1+3 -> pending_suukaikan!)
@@ -1209,6 +1221,114 @@ fn r1_regressions_callability_masking_wall_exhaustion_suukaikan_riichi_and_melde
     let r0 = m_pa.request(DuelSeat::Seat0).unwrap();
     m_pa.submit(DuelSeat::Seat0, r0.id, DuelAction::Ankan { kind: tk(0) })
         .expect("legal post-riichi Ankan of 1m must succeed");
+    // Seat1 receives the public chankan window on terminal 1m Ankan and passes cleanly.
+    let r1 = m_pa.request(DuelSeat::Seat1).expect("Seat1 receives public chankan window on 1m Ankan");
+    m_pa.submit(DuelSeat::Seat1, r1.id, DuelAction::Pass).unwrap();
+
+    // 5. Ankan (Kokushi) & Kakan chankan window MUST NOT leak opponent's hidden wait before opponent acts!
+    // Table A: Seat1 holds 12 other yaochuu + duplicate 9m (Kokushi waiting on 1m!).
+    // Table B: Swap ONE hidden tile in Seat1's hand (Chun 33,0 <-> unseen 5p 13,2) -> NOT Kokushi!
+    let placed_ankan_leak = [
+        // Seat0: 4x 1m(0) + filler
+        (0, t(0, 0)), (1, t(0, 1)), (2, t(0, 2)), (3, t(0, 3)),
+        (4, t(3, 0)), (5, t(4, 1)), (6, t(5, 0)), (7, t(10, 0)),
+        (8, t(11, 0)), (9, t(12, 0)), (10, t(19, 0)), (11, t(20, 0)), (12, t(21, 0)),
+        // Seat1: Kokushi waiting on 1m (9m x2, 1p, 9p, 1s, 9s, E, S, W, N, P, F, C)
+        (13, t(8, 0)), (14, t(8, 1)), (15, t(9, 0)), (16, t(17, 0)),
+        (17, t(18, 0)), (18, t(26, 0)), (19, t(27, 0)), (20, t(28, 0)),
+        (21, t(29, 0)), (22, t(30, 0)), (23, t(31, 0)), (24, t(32, 0)), (25, t(33, 0)),
+        (26, t(14, 0)), // Seat0 draw 1 -> declares Ankan(1m)
+        (40, t(13, 2)), // unseen live tile to swap with Seat1's Chun(33,0) at idx 25
+    ];
+    let w_kok_a = build_wall(&placed_ankan_leak).0;
+    let mut w_kok_b = w_kok_a;
+    w_kok_b.swap(25, 40);
+
+    let mut m_ka = DuelMatch::open(DuelPreset::BakkaiRiichiDuelR1, WallFeed::Fixed(vec![w_kok_a])).unwrap();
+    let mut m_kb = DuelMatch::open(DuelPreset::BakkaiRiichiDuelR1, WallFeed::Fixed(vec![w_kok_b])).unwrap();
+    let rka = m_ka.request(DuelSeat::Seat0).unwrap();
+    let rkb = m_kb.request(DuelSeat::Seat0).unwrap();
+    m_ka.submit(DuelSeat::Seat0, rka.id, DuelAction::Ankan { kind: tk(0) }).unwrap();
+    m_kb.submit(DuelSeat::Seat0, rkb.id, DuelAction::Ankan { kind: tk(0) }).unwrap();
+
+    // Before Seat1 responds, Seat0 & public_view MUST be 100% identical (still 1 dora, no Seat0 prompt)!
+    assert_hidden_swap_invariance(&mut m_ka, &mut m_kb, DuelSeat::Seat0, &[]);
+    assert_eq!(m_ka.request(DuelSeat::Seat0), None);
+    assert_eq!(m_kb.request(DuelSeat::Seat0), None);
+    if let ModePublicView::Riichi { dora_indicators, .. } = m_kb.public_view().mode {
+        assert_eq!(dora_indicators.len(), 1, "2nd dora indicator must not flip before Seat1 responds");
+    } else {
+        unreachable!();
+    }
+    assert_eq!(match_discrete(&m_ka, DuelSeat::Seat1), vec![DuelAction::Pass, DuelAction::Ron]);
+    assert_eq!(match_discrete(&m_kb, DuelSeat::Seat1), vec![DuelAction::Pass]);
+
+    // Also verify passing a non-Kokushi [Pass]-only Ankan(1m) window does NOT cause furiten on a normal 1m/4m wait!
+    let placed_non_kok_1m_wait = [
+        // Seat0: 4x 1m(0) + 1m-non-conflicting filler? Wait: Seat0 holds all 4x 1m so test Seat1 waiting on 1m/4m ->
+        // after Seat1 passes Ankan(1m), Seat0 discards 4m -> Seat1 MUST STILL be allowed to Ron 4m (not furiten)!
+        (0, t(0, 0)), (1, t(0, 1)), (2, t(0, 2)), (3, t(0, 3)),
+        (4, t(3, 0)), (5, t(14, 0)), (6, t(15, 0)), (7, t(16, 0)),
+        (8, t(20, 0)), (9, t(21, 0)), (10, t(22, 0)), (11, t(28, 0)), (12, t(29, 0)),
+        // Seat1: 23m 456p 789p 234s 77s -> Pinfu tenpai waiting on 1m & 4m (NOT Kokushi)!
+        (13, t(1, 0)), (14, t(2, 0)), (15, t(12, 0)), (16, t(13, 1)), (17, t(14, 1)),
+        (18, t(15, 1)), (19, t(16, 1)), (20, t(17, 1)), (21, t(19, 0)), (22, t(20, 1)),
+        (23, t(21, 1)), (24, t(24, 0)), (25, t(24, 1)),
+        (26, t(30, 0)), // Seat0 draw 1 -> Ankan(1m) -> Seat1 passes [Pass] -> Seat0 discards 4m(3,0) -> Seat1 CAN Ron!
+        (66, t(31, 0)), // rinshan
+    ];
+    let mut m_nf = DuelMatch::open(
+        DuelPreset::BakkaiRiichiDuelR1,
+        WallFeed::Fixed(vec![build_wall(&placed_non_kok_1m_wait).0, Wall136::ordered().0]),
+    )
+    .unwrap();
+    let r0 = m_nf.request(DuelSeat::Seat0).unwrap();
+    m_nf.submit(DuelSeat::Seat0, r0.id, DuelAction::Ankan { kind: tk(0) }).unwrap();
+    let r1 = m_nf.request(DuelSeat::Seat1).unwrap();
+    assert_eq!(match_discrete(&m_nf, DuelSeat::Seat1), vec![DuelAction::Pass]);
+    m_nf.submit(DuelSeat::Seat1, r1.id, DuelAction::Pass).unwrap();
+    let r0 = m_nf.request(DuelSeat::Seat0).unwrap();
+    m_nf.submit(DuelSeat::Seat0, r0.id, DuelAction::Discard { tile: t(3, 0), riichi: false }).unwrap();
+    assert!(
+        match_discrete(&m_nf, DuelSeat::Seat1).contains(&DuelAction::Ron),
+        "passing a [Pass]-only non-Kokushi Ankan window must NOT trigger furiten on 4m Ron"
+    );
+
+    // 6. Kakan hidden-swap invariance: in 2P, Pon always comes from opp's public river so opp is publicly
+    //    discard-furiten on that kind; swapping opp's hidden tiles keeps Kakan 100% indistinguishable!
+    let placed_kakan_leak = [
+        (0, t(9, 0)), (1, t(9, 1)), (2, t(1, 0)), (3, t(3, 0)),
+        (4, t(5, 0)), (5, t(7, 0)), (6, t(13, 0)), (7, t(15, 0)),
+        (8, t(17, 0)), (9, t(19, 0)), (10, t(21, 0)), (11, t(23, 0)), (12, t(25, 0)),
+        (13, t(10, 0)), (14, t(11, 0)), (15, t(3, 1)), (16, t(4, 1)), (17, t(5, 1)),
+        (18, t(6, 1)), (19, t(7, 1)), (20, t(8, 1)), (21, t(21, 1)), (22, t(22, 1)),
+        (23, t(23, 1)), (24, t(25, 1)), (25, t(25, 2)),
+        (26, t(28, 0)), // Seat0 draw 1 -> discards 28,0
+        (27, t(9, 2)),  // Seat1 draw 1 -> discards 1p(9,2) -> Seat0 Pons -> discards 2m(1,0)
+        (28, t(29, 0)), // Seat1 draw 2 -> discards 29,0
+        (29, t(9, 3)),  // Seat0 draw 2 = 4th 1p -> Kakan!
+        (40, t(33, 2)), // unseen live tile to swap with Seat1's 2p(10,0) at idx 13
+    ];
+    let w_kk_a = build_wall(&placed_kakan_leak).0;
+    let mut w_kk_b = w_kk_a;
+    w_kk_b.swap(13, 40);
+    let mut m_kka = DuelMatch::open(DuelPreset::BakkaiRiichiDuelR1, WallFeed::Fixed(vec![w_kk_a])).unwrap();
+    let mut m_kkb = DuelMatch::open(DuelPreset::BakkaiRiichiDuelR1, WallFeed::Fixed(vec![w_kk_b])).unwrap();
+    for m in [&mut m_kka, &mut m_kkb] {
+        let r0 = m.request(DuelSeat::Seat0).unwrap();
+        m.submit(DuelSeat::Seat0, r0.id, DuelAction::Discard { tile: t(28, 0), riichi: false }).unwrap();
+        let r1 = m.request(DuelSeat::Seat1).unwrap();
+        m.submit(DuelSeat::Seat1, r1.id, DuelAction::Discard { tile: t(9, 2), riichi: false }).unwrap();
+        let r0 = m.request(DuelSeat::Seat0).unwrap();
+        m.submit(DuelSeat::Seat0, r0.id, DuelAction::Pon { consumed: [t(9, 0), t(9, 1)] }).unwrap();
+        let r0 = m.request(DuelSeat::Seat0).unwrap();
+        m.submit(DuelSeat::Seat0, r0.id, DuelAction::Discard { tile: t(1, 0), riichi: false }).unwrap();
+        let r1 = m.request(DuelSeat::Seat1).unwrap();
+        m.submit(DuelSeat::Seat1, r1.id, DuelAction::Discard { tile: t(29, 0), riichi: false }).unwrap();
+        let r0 = m.request(DuelSeat::Seat0).unwrap();
+        m.submit(DuelSeat::Seat0, r0.id, DuelAction::Kakan { tile: t(9, 3) }).unwrap();
+    }
+    assert_hidden_swap_invariance(&mut m_kka, &mut m_kkb, DuelSeat::Seat0, &[]);
 }
 
 

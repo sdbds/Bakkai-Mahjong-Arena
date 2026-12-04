@@ -722,4 +722,63 @@ fn ten_regressions_phase_a_callability_masking_inter_hand_clock_pause_wall_rollb
     );
     let r0 = m_pb.request(DuelSeat::Seat0).unwrap();
     m_pb.submit(DuelSeat::Seat0, r0.id, DuelAction::Ankan { kind: tk(0) }).unwrap();
+
+    // 4. Phase B old-quad Ankan (`phase_b_ankan_drawn_only == false`, `drawn.kind() != kind`):
+    //    Pre-draw 13 tiles: `1m,1m,1m,1m, 2m,3m, 456p, 789s, 9p` (wait strictly `[9p]`).
+    //    Phase B draw #1 = `4m` (`drawn.kind() != 1m`): kanning the old quad `1m` leaves 10 concealed tiles
+    //    `2m,3m,4m, 456p, 789s, 9p` + `Ankan(1m)` whose wait is STILL strictly `[9p]`!
+    //    Meanwhile drawing `5p` (which breaks the wait) MUST still reject `Ankan(1m)`.
+    let make_old_quad_wall = |draw1: Tile136| {
+        let placed = [
+            (0, t(0, 0)), (1, t(0, 1)), (2, t(0, 2)), (3, t(0, 3)),
+            (4, t(1, 0)), (5, t(2, 0)),
+            (6, t(12, 0)), (7, t(13, 1)), (8, t(14, 0)),
+            (9, t(24, 0)), (10, t(25, 0)), (11, t(26, 0)), (12, t(17, 0)),
+            (13, t(5, 2)), (14, t(7, 2)), (15, t(11, 2)), (16, t(15, 2)),
+            (17, t(19, 2)), (18, t(21, 2)), (19, t(23, 2)), (20, t(27, 2)),
+            (21, t(28, 2)), (22, t(30, 2)), (23, t(31, 2)), (24, t(32, 2)), (25, t(33, 2)),
+            (26, t(29, 0)),  // Seat0 draw 1 -> Declare discarding West(29,0)
+            (27, draw1),     // Phase B draw #1
+            (122, t(33, 0)), // rinshan #0
+        ];
+        build_wall(&placed)
+    };
+    let mut m_oq_ok = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Ten(TenDuelRules::east_west_2025_03_v1_draft()),
+        WallFeed::Fixed(vec![make_old_quad_wall(t(3, 0)), w_pad]), // draw 4m!
+    )
+    .unwrap();
+    let r0 = m_oq_ok.request(DuelSeat::Seat0).unwrap();
+    m_oq_ok
+        .submit(DuelSeat::Seat0, r0.id, DuelAction::Declare { discard: t(29, 0), riichi: false })
+        .unwrap();
+    let r1 = m_oq_ok.request(DuelSeat::Seat1).unwrap();
+    m_oq_ok
+        .submit(DuelSeat::Seat1, r1.id, DuelAction::Guess { kinds: [tk(31), tk(32)] })
+        .unwrap();
+    assert!(
+        discrete(&m_oq_ok, DuelSeat::Seat0).contains(&DuelAction::Ankan { kind: tk(0) }),
+        "old-quad Phase B Ankan of 1m after drawing 4m preserves wait [9p] and MUST be allowed"
+    );
+    let r0 = m_oq_ok.request(DuelSeat::Seat0).unwrap();
+    m_oq_ok.submit(DuelSeat::Seat0, r0.id, DuelAction::Ankan { kind: tk(0) }).unwrap();
+
+    // Negative control: drawing 5p(13,2) instead of 4m breaks the wait if 1m is kan'd -> MUST be rejected!
+    let mut m_oq_bad = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Ten(TenDuelRules::east_west_2025_03_v1_draft()),
+        WallFeed::Fixed(vec![make_old_quad_wall(t(13, 2)), w_pad]),
+    )
+    .unwrap();
+    let r0 = m_oq_bad.request(DuelSeat::Seat0).unwrap();
+    m_oq_bad
+        .submit(DuelSeat::Seat0, r0.id, DuelAction::Declare { discard: t(29, 0), riichi: false })
+        .unwrap();
+    let r1 = m_oq_bad.request(DuelSeat::Seat1).unwrap();
+    m_oq_bad
+        .submit(DuelSeat::Seat1, r1.id, DuelAction::Guess { kinds: [tk(31), tk(32)] })
+        .unwrap();
+    assert!(
+        !discrete(&m_oq_bad, DuelSeat::Seat0).contains(&DuelAction::Ankan { kind: tk(0) }),
+        "old-quad Phase B Ankan that breaks waits MUST still be rejected"
+    );
 }

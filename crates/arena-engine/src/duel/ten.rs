@@ -508,11 +508,13 @@ impl TenHand {
         {
             return false;
         }
+        // Executing Ankan removes ONLY the 4 copies of `kind`; when kanning a pre-existing quad
+        // (`drawn.kind() != kind`), `drawn` remains in the 3*(4-(n_meld+1))+1 concealed hand!
         let post_hand: Vec<Tile136> = st
             .hand
             .iter()
             .copied()
-            .filter(|t| t.kind() != kind && *t != drawn)
+            .filter(|t| t.kind() != kind)
             .collect();
         let mut post_melds = st.lut_melds();
         let quad: Vec<u8> = st

@@ -144,6 +144,8 @@ enum RiichiPhase {
         tile: Tile136,
         is_ankan: bool,
         kind: TileKind,
+        can_ron: bool,
+        responder_waited_on_tile: bool,
     },
     Finished,
 }
@@ -882,10 +884,16 @@ impl RiichiHand {
                     Some(RequestPrompt::Discrete { actions })
                 }
             }
-            RiichiPhase::WaitChankan { kan_seat, .. } if kan_seat.other() == seat => {
-                Some(RequestPrompt::Discrete {
-                    actions: vec![DuelAction::Pass, DuelAction::Ron],
-                })
+            RiichiPhase::WaitChankan {
+                kan_seat,
+                can_ron,
+                ..
+            } if kan_seat.other() == seat => {
+                let mut actions = vec![DuelAction::Pass];
+                if can_ron {
+                    actions.push(DuelAction::Ron);
+                }
+                Some(RequestPrompt::Discrete { actions })
             }
             _ => None,
         }
@@ -934,8 +942,20 @@ impl RiichiHand {
                 tile,
                 is_ankan,
                 kind,
+                can_ron,
+                responder_waited_on_tile,
             } if kan_seat.other() == seat => {
-                self.handle_chankan_response(seat, kan_seat, tile, is_ankan, kind, action, public_events)?;
+                self.handle_chankan_response(
+                    seat,
+                    kan_seat,
+                    tile,
+                    is_ankan,
+                    kind,
+                    can_ron,
+                    responder_waited_on_tile,
+                    action,
+                    public_events,
+                )?;
             }
             _ => return Err(DuelError::StaleRequest),
         }
@@ -982,12 +1002,21 @@ impl RiichiHand {
                     .find(|t| t.kind() == kind)
                     .ok_or(DuelError::IllegalAction)?;
                 let opp = seat.other();
-                if self.can_chankan(opp, sample_tile, true) {
+                // Branch ONLY on public facts (rule flag + terminal/honor kind + opp has no melds)
+                // so the kan player can never infer from immediate dora flip / prompt whether opp
+                // actually holds a Kokushi Musou chankan wait!
+                if self.rules.allows_ron_on_ankan_for_kokushi_musou
+                    && kind.is_terminal_or_honor()
+                    && self.seats[opp.index()].melds.is_empty()
+                {
+                    let can_ron = self.can_chankan(opp, sample_tile, true);
                     self.phase = RiichiPhase::WaitChankan {
                         kan_seat: seat,
                         tile: sample_tile,
                         is_ankan: true,
                         kind,
+                        can_ron,
+                        responder_waited_on_tile: false,
                     };
                     return Ok(());
                 }
@@ -996,12 +1025,23 @@ impl RiichiHand {
             DuelAction::Kakan { tile } => {
                 self.flush_pending_kan_dora(public_events);
                 let opp = seat.other();
-                if self.can_chankan(opp, tile, false) {
+                // Branch ONLY on public river furiten: if opp has never publicly discarded `tile.kind()`,
+                // open WaitChankan unconditionally so Kakan never leaks opp's hidden hand; if opp already
+                // discarded `tile.kind()` (always true in 2P when Pon came from opp), opp is publicly
+                // discard-furiten on `tile.kind()` so Chankan is publicly impossible.
+                let opp_publicly_discarded_kind =
+                    (self.seats[opp.index()].discarded_kinds_mask & (1u64 << tile.kind().get())) != 0;
+                if !opp_publicly_discarded_kind {
+                    let can_ron = self.can_chankan(opp, tile, false);
+                    let responder_waited_on_tile =
+                        self.seats[opp.index()].waits().contains(&tile.kind());
                     self.phase = RiichiPhase::WaitChankan {
                         kan_seat: seat,
                         tile,
                         is_ankan: false,
                         kind: tile.kind(),
+                        can_ron,
+                        responder_waited_on_tile,
                     };
                     return Ok(());
                 }
@@ -1310,11 +1350,13 @@ impl RiichiHand {
         tile: Tile136,
         is_ankan: bool,
         kind: TileKind,
+        can_ron: bool,
+        responder_waited_on_tile: bool,
         action: DuelAction,
         public_events: &mut Vec<PublicEvent>,
     ) -> Result<(), DuelError> {
         match action {
-            DuelAction::Ron => {
+            DuelAction::Ron if can_ron => {
                 // Robbed kan never completed -> no kan dora flipped, no rinshan, no suukaikan!
                 let value = self.evaluate_win(responder, tile, false, true);
                 self.outcome = Some(HandOutcome::Ron {
@@ -1329,9 +1371,13 @@ impl RiichiHand {
                 Ok(())
             }
             DuelAction::Pass => {
-                self.seats[responder.index()].doujun_furiten = true;
-                if self.seats[responder.index()].riichi {
-                    self.seats[responder.index()].riichi_furiten = true;
+                // Only apply missed-chankan furiten if the responder actually had a chankan wait
+                // (passing a non-Kokushi [Pass]-only Ankan window must never trigger furiten!).
+                if can_ron || (!is_ankan && responder_waited_on_tile) {
+                    self.seats[responder.index()].doujun_furiten = true;
+                    if self.seats[responder.index()].riichi {
+                        self.seats[responder.index()].riichi_furiten = true;
+                    }
                 }
                 if is_ankan {
                     self.complete_ankan(kan_seat, kind, public_events)

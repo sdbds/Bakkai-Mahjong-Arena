@@ -117,6 +117,15 @@ def _run_native_match(
         raise ValueError(f"play_local requires exactly 2 bots, got {len(bots)}")
 
     while not native_match.is_finished():
+        if native_match.is_in_settlement():
+            if clock is not None and hasattr(clock, "on_settlement"):
+                settle_delta = int(clock.on_settlement())
+                if settle_delta < 0:
+                    raise ValueError("clock delta_ms must be non-negative")
+                if settle_delta > 0:
+                    native_match.advance_active_ms(settle_delta)
+            native_match.advance_settlement()
+            continue
         progressed = False
         for seat in (0, 1):
             req_json = native_match.request_json(seat)
