@@ -43,6 +43,13 @@ pub struct PublicMeld {
     pub from_seat: Option<DuelSeat>,
 }
 
+/// Announcing a concealed kan reveals its kind, not whether the opponent can rob it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnkanDeclaration {
+    pub seat: DuelSeat,
+    pub kind: TileKind,
+}
+
 /// Publicly visible per-seat summary (never contains hidden hands, pools, or waits).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicSeatState {
@@ -74,6 +81,7 @@ pub enum ModePublicView {
         sealed_wall_count: u8,
         dora_indicators: Vec<Tile136>,
         kan_count: u8,
+        pending_ankan: Option<AnkanDeclaration>,
     },
     Minefield {
         hand_number: u8,
@@ -160,6 +168,7 @@ pub enum PublicEvent {
         tsumogiri: bool,
         riichi: bool,
     },
+    AnkanDeclared(AnkanDeclaration),
     MeldDeclared {
         seat: DuelSeat,
         meld: PublicMeld,

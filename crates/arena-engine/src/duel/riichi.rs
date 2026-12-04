@@ -16,8 +16,8 @@ use super::inventory::{
     RIICHI_SEALED_WALL_SLICE, RIICHI_URA_DORA_SLICE, TileInventory, TileZone, Wall136,
 };
 use super::view::{
-    ModePublicView, ModeSeatPrivateView, PublicEvent, PublicMeld, PublicRiverTile, PublicSeatState,
-    PublicView, RequestPrompt, SeatView,
+    AnkanDeclaration, ModePublicView, ModeSeatPrivateView, PublicEvent, PublicMeld, PublicRiverTile,
+    PublicSeatState, PublicView, RequestPrompt, SeatView,
 };
 use super::{DuelAction, DuelError, DuelSeat, RiichiDuelRules};
 
@@ -1001,6 +1001,7 @@ impl RiichiHand {
                     .iter()
                     .find(|t| t.kind() == kind)
                     .ok_or(DuelError::IllegalAction)?;
+                public_events.push(PublicEvent::AnkanDeclared(AnkanDeclaration { seat, kind }));
                 let opp = seat.other();
                 // Branch ONLY on public facts (rule flag + terminal/honor kind + opp has no melds)
                 // so the kan player can never infer from immediate dora flip / prompt whether opp
@@ -1584,6 +1585,12 @@ impl RiichiHand {
                 sealed_wall_count: self.sealed_wall.len() as u8,
                 dora_indicators: self.dora_indicators(),
                 kan_count: self.total_kans(),
+                pending_ankan: match self.phase {
+                    RiichiPhase::WaitChankan {
+                        kan_seat, kind, is_ankan: true, ..
+                    } => Some(AnkanDeclaration { seat: kan_seat, kind }),
+                    _ => None,
+                },
             },
         }
     }

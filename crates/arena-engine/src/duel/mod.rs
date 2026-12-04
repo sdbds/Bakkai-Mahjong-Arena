@@ -25,8 +25,8 @@ pub use self::inventory::{
     validate_wall_136,
 };
 pub use self::view::{
-    ModePublicView, ModeSeatPrivateView, PublicEvent, PublicMeld, PublicRiverTile, PublicSeatState,
-    PublicView, RequestPrompt, SeatRequest, SeatView,
+    AnkanDeclaration, ModePublicView, ModeSeatPrivateView, PublicEvent, PublicMeld, PublicRiverTile,
+    PublicSeatState, PublicView, RequestPrompt, SeatRequest, SeatView,
 };
 
 /// Two-seat player identity (fixed across hands; dealer rotates independently).

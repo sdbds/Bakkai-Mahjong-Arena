@@ -77,6 +77,58 @@ fn play_riichi_to_end(mut m: DuelMatch) -> (arena_engine::duel::DuelResult, aren
 }
 
 #[test]
+fn riichi_public_replay_distinguishes_announced_and_completed_ankan() {
+    use arena_engine::duel::PublicEvent;
+    use serde_json::{json, to_value};
+
+    for (kind, response) in [(0, DuelAction::Ron), (8, DuelAction::Ron), (0, DuelAction::Pass)] {
+        // The dealer holds the quad; the opponent has Kokushi waiting only on that kind.
+        let mut placed: Vec<_> = (0..4).map(|copy| (usize::from(copy), t(kind, copy))).collect();
+        let terminals = [0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33];
+        let hand = terminals.into_iter().filter(|&k| k != kind).map(|k| t(k, 0));
+        placed.extend((13..26).zip(hand.chain([t(33, 1)])));
+        let mut game = DuelMatch::open(
+            DuelPreset::BakkaiRiichiDuelR1,
+            WallFeed::Fixed(vec![build_wall(&placed)]),
+        )
+        .unwrap();
+
+        let id = game.request(DuelSeat::Seat0).unwrap().id;
+        game.submit(DuelSeat::Seat0, id, DuelAction::Ankan { kind: tk(kind) })
+            .unwrap();
+        let declaration = json!({"seat": "Seat0", "kind": kind});
+        let event = json!({"AnkanDeclared": declaration});
+        assert_eq!(to_value(&game.public_events()[1..]).unwrap(), json!([event]));
+        for view in [game.public_view(), game.view(DuelSeat::Seat1).public] {
+            let mode = &to_value(view.mode).unwrap()["Riichi"];
+            assert_eq!(mode["pending_ankan"], declaration);
+            assert_eq!(mode["kan_count"], 0);
+            assert_eq!(mode["dora_indicators"].as_array().unwrap().len(), 1);
+            assert!(view.seats[0].melds.is_empty());
+        }
+
+        let id = game.request(DuelSeat::Seat1).unwrap().id;
+        let robbed = response == DuelAction::Ron;
+        game.submit(DuelSeat::Seat1, id, response).unwrap();
+        assert!(to_value(game.public_view().mode).unwrap()["Riichi"]["pending_ankan"].is_null());
+        if robbed {
+            let (_, trail) = game.try_finish().expect("Kokushi busts the dealer");
+            let public = public_replay(&seal(trail).unwrap()).unwrap();
+            assert_eq!(to_value(&public.events[1]).unwrap(), event);
+            assert!(matches!(
+                &public.events[2..],
+                [PublicEvent::HandSettled { .. }, PublicEvent::MatchFinished { .. }]
+            ));
+        } else {
+            assert!(matches!(
+                &game.public_events()[2..],
+                [PublicEvent::MeldDeclared { .. }, PublicEvent::DoraRevealed { .. }]
+            ));
+        }
+    }
+}
+
+#[test]
 fn riichi_seal_replay_public_prefix_invariance_and_tamper_rejection() {
     // 1. Frozen public R1 match -> seal -> replay_audit -> public_replay -> JSON roundtrip.
     let m = DuelMatch::open(DuelPreset::BakkaiRiichiDuelR1, WallFeed::Seeded(0x1337_CAFE))
