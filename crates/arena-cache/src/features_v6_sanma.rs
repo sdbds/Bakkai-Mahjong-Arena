@@ -494,17 +494,27 @@ pub fn build_v6_sanma_features(
         }
     }
     if inv.pending_kan_present
-        && let Some(PublicEventSanma::KanDeclared { meld, .. }) = obs.events.last()
+        && let Some(PublicEventSanma::KanDeclared { actor, meld }) = obs.events.last()
     {
+        let kan_s = actor.index();
+        let mut add_pending_face = |f: TileFace29| {
+            let t = f.tile_type().index();
+            visible_melds_table[t] += 1;
+            meld_vis_dora[kan_s] = meld_vis_dora[kan_s].saturating_add(dora_cnt[t]);
+            if let Some(su) = f.red_suit() {
+                meld_red5[kan_s][su] = true;
+                meld_vis_dora[kan_s] = meld_vis_dora[kan_s].saturating_add(1);
+            }
+        };
         match meld.kind {
             MeldKindSanma::AddedKan => {
                 if let Some(&added) = meld.tiles.last() {
-                    visible_melds_table[added.tile_type().index()] += 1;
+                    add_pending_face(added);
                 }
             }
             MeldKindSanma::ClosedKan => {
                 for &f in &meld.tiles {
-                    visible_melds_table[f.tile_type().index()] += 1;
+                    add_pending_face(f);
                 }
             }
             _ => {}

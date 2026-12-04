@@ -380,10 +380,17 @@ fn build_decision_row(
                 }
                 PendingDecl::KanDeclared {
                     actor: p_actor,
+                    mp,
                     added_tid,
-                    ..
                 } if p_actor == abs => {
-                    if let Some(pos) = opp_tids.iter().position(|&id| id == added_tid) {
+                    if mp.kind() == MeldKindCompact::Ankan {
+                        let (tids, len, _) = mp.unpack_tids();
+                        for &kt in &tids[..len] {
+                            if let Some(pos) = opp_tids.iter().position(|&id| id == kt) {
+                                opp_tids.remove(pos);
+                            }
+                        }
+                    } else if let Some(pos) = opp_tids.iter().position(|&id| id == added_tid) {
                         opp_tids.remove(pos);
                     }
                 }
@@ -396,9 +403,36 @@ fn build_decision_row(
             count_target[oi][f29.tile_type().index()] += 1;
             concealed_f37.push(f29.to_face37());
         }
-        let mut rmelds = Vec::with_capacity(st.meld_counts[abs] as usize);
+        let mut rmelds = Vec::with_capacity(st.meld_counts[abs] as usize + 1);
         for mi in 0..(st.meld_counts[abs] as usize) {
             rmelds.push(meld_pack_to_reader_meld(st.melds[abs][mi])?);
+        }
+        if let Some(PendingDecl::KanDeclared {
+            actor: p_actor,
+            mp,
+            ..
+        }) = pending_decl
+            && p_actor == abs
+        {
+            match mp.kind() {
+                MeldKindCompact::Kakan => {
+                    let target_t34 = mp.base_tile34();
+                    let upgraded = meld_pack_to_reader_meld(mp)?;
+                    if let Some(pon) = rmelds.iter_mut().find(|m| {
+                        m.kind == RuleMeldKind::Pon
+                            && m.faces.first().copied().is_some_and(|f37| {
+                                TileFace29::from_face37(f37)
+                                    .is_ok_and(|f| f.tile_type().to_tile34() == target_t34)
+                            })
+                    }) {
+                        *pon = upgraded;
+                    }
+                }
+                MeldKindCompact::Ankan => {
+                    rmelds.push(meld_pack_to_reader_meld(mp)?);
+                }
+                _ => {}
+            }
         }
 
         // Collect all other publicly spent faces (own_hand + all unclaimed rivers + other melds + all Kitas + pending decl)
@@ -427,8 +461,21 @@ fn build_decision_row(
         if let Some(pd) = pending_decl {
             match pd {
                 PendingDecl::KitaDeclared { .. } => unavailable.push(30u8),
-                PendingDecl::KanDeclared { added_tid, .. } => {
-                    unavailable.push(TileFace29::from_tid(added_tid)?.to_face37());
+                PendingDecl::KanDeclared {
+                    actor: p_actor,
+                    mp,
+                    added_tid,
+                } => {
+                    if p_actor != abs {
+                        if mp.kind() == MeldKindCompact::Ankan {
+                            let (tids, len, _) = mp.unpack_tids();
+                            for &kt in &tids[..len] {
+                                unavailable.push(TileFace29::from_tid(kt)?.to_face37());
+                            }
+                        } else {
+                            unavailable.push(TileFace29::from_tid(added_tid)?.to_face37());
+                        }
+                    }
                 }
             }
         }
@@ -444,12 +491,30 @@ fn build_decision_row(
             st.own_river_mask64[abs] | st.riichi_pass_mask64[abs] | st.temp_pass_mask64[abs];
         let lut = arena_lut::lut::luts();
         let opp_wait_mask = if concealed_f37.len() + rmelds.len() * 3 == 13 {
-            lut.wait_mask_34_3p(
-                &st.counts34[abs],
-                &st.hands_base5[abs],
-                rmelds.len(),
-                &st.owned34[abs],
-            )
+            if pending_actor == Some(abs) {
+                let mut c34 = [0u8; 34];
+                let mut o34 = [0u8; 34];
+                for &f37 in &concealed_f37 {
+                    let t34 = TileFace29::from_face37(f37)?.tile_type().to_tile34() as usize;
+                    c34[t34] += 1;
+                    o34[t34] += 1;
+                }
+                for m in &rmelds {
+                    for &f37 in &m.faces {
+                        let t34 = TileFace29::from_face37(f37)?.tile_type().to_tile34() as usize;
+                        o34[t34] += 1;
+                    }
+                }
+                let codes = arena_lut::lut::encode34(&c34);
+                lut.wait_mask_34_3p(&c34, &codes, rmelds.len(), &o34)
+            } else {
+                lut.wait_mask_34_3p(
+                    &st.counts34[abs],
+                    &st.hands_base5[abs],
+                    rmelds.len(),
+                    &st.owned34[abs],
+                )
+            }
         } else {
             0u64
         };
@@ -830,6 +895,7 @@ fn export_one_sanma_kyoku(
                     *last_flag = true;
                 }
                 if kind == MeldKindCompact::Kakan && opts.call_response_per_kyoku > 0 {
+                    let added_tid = mp.unpack_tids().2.unwrap_or(tid);
                     for oi in 0..OPP_COUNT_3P {
                         let viewer = (actor + oi + 1) % SEAT_COUNT_3P;
                         let dec_id = format!("{game_id}:k{k_idx}:e{ev_idx}:kakan:s{viewer}");
@@ -846,7 +912,7 @@ fn export_one_sanma_kyoku(
                             Some(PendingDecl::KanDeclared {
                                 actor,
                                 mp,
-                                added_tid: tid,
+                                added_tid,
                             }),
                             tracker,
                             opts.window,
@@ -1301,5 +1367,255 @@ mod tests {
             .expect("6p must be a candidate");
         assert!(row.ron_target[ci_6p][0], "Discarding 4th 6p must deal into opp 0 (ron_target=1)");
         assert!(row.ron_eligible);
+    }
+
+    #[test]
+    fn sanma_pending_kakan_updates_meld_vis_dora_red5_and_teacher_labels() {
+        let doc = tenhou_xml_to_bkr_sanma_hanchan_aka(
+            sample_sanma_xml(),
+            BkrRecorderConfig::compact_selfplay(),
+        )
+        .unwrap();
+        let kf = doc.kyokus[0].build_keyframe(3, &doc.rule).unwrap();
+        let mut st = BkrTableState::from_keyframe(3, doc.rule, 0, &kf);
+
+        // Dora indicator = 4p (tid 48) -> 5p (Sanma27=4) is dora (+1 each).
+        // Seat 1 (opp 0 relative to viewer=0) has an open Pon of 3 black 5p (tids 53,54,55 -> 3 dora),
+        // and declares pending Kakan with red 0p (tid 52 -> +1 normal dora + 1 red5 = +2 dora, total 5!).
+        // Concealed (after removing 52): 2p3p4p(40,44,49) + 2s4s(76,84, kanchan wait on 3s) + 6s7s8s(92,96,100) + 7p7p(60,61)
+        // -> open Tanyao (1 han) + 5 dora = 6 han, Tsumo fu = 20 + 2(tsumo) + 2(kanchan) + 8(open kan 5p) = 32 -> 40 fu (bucket 3)
+        //    (vs a 3-tile Pon: 4 han, 26 -> 30 fu bucket 2; fu is not labeled at 6 han).
+        st.live_wall_remaining = 54;
+        st.dora_count = 1;
+        st.dora_indicators[0] = 48; // 4p -> 5p is dora
+        st.riichi_state = [0; 4];
+        st.kita_counts = [0; 4];
+        st.rivers = Default::default();
+        st.own_river_mask64 = [0; 4];
+        st.riichi_pass_mask64 = [0; 4];
+        st.temp_pass_mask64 = [0; 4];
+        st.meld_counts = [0; 4];
+
+        let s1_pon_5p = MeldPack32::pack_physical(
+            MeldKindCompact::Pon,
+            1,
+            3,
+            Some(0),
+            Some(53),
+            &[54, 55],
+            &doc.rule,
+            1,
+        )
+        .unwrap();
+        let s1_kakan_0p = MeldPack32::pack_physical(
+            MeldKindCompact::Kakan,
+            1,
+            3,
+            Some(0),
+            Some(52), // newly added red 0p
+            &[53, 54, 55],
+            &doc.rule,
+            2,
+        )
+        .unwrap();
+
+        st.concealed_tids[0] = vec![0, 1, 2, 32, 33, 34, 36, 37, 38, 39, 41, 42, 43];
+        st.concealed_tids[1] = vec![52, 40, 44, 49, 76, 84, 92, 96, 100, 60, 61];
+        st.concealed_tids[2] = vec![56, 57, 58, 62, 64, 65, 66, 68, 69, 70, 71, 108, 109];
+        st.melds[1][0] = s1_pon_5p;
+        st.meld_counts[1] = 1;
+        for s in 0..3 {
+            st.counts34[s] = [0; 34];
+            st.owned34[s] = [0; 34];
+            for &tid in &st.concealed_tids[s] {
+                let t34 = usize::from(tid / 4);
+                st.counts34[s][t34] += 1;
+                st.owned34[s][t34] += 1;
+            }
+            for mi in 0..(st.meld_counts[s] as usize) {
+                let (mtids, mlen, _) = st.melds[s][mi].unpack_tids();
+                for &mtid in &mtids[..mlen] {
+                    st.owned34[s][usize::from(mtid / 4)] += 1;
+                }
+            }
+            st.hands_base5[s] = arena_lut::lut::encode34(&st.counts34[s]);
+        }
+
+        let abs_events = vec![
+            AbsPublicEvent::Dora { face: TileFace29::from_tid(48).unwrap() },
+            AbsPublicEvent::Meld { actor: 1, mp: s1_pon_5p },
+        ];
+        let claimed_rivers: [Vec<bool>; SEAT_COUNT_3P] = Default::default();
+        let tracker = StyleTallyTrackerSanma::new();
+        let row = build_decision_row(
+            "pend-kakan:0".into(),
+            "pend-kakan".into(),
+            Split::Train,
+            0,
+            DecisionPhase::CallResponse,
+            &st,
+            &abs_events,
+            &claimed_rivers,
+            &[false; 3],
+            Some(PendingDecl::KanDeclared {
+                actor: 1,
+                mp: s1_kakan_0p,
+                added_tid: 52,
+            }),
+            &tracker,
+            160,
+            1.0,
+        )
+        .unwrap();
+
+        // Opp 0 (Seat 1) features must include pending red-0p Kakan (+1 normal dora + 1 red5 = 5 total).
+        assert!((row.features.opp_ctx[0][30] - 5.0 / 8.0).abs() < 1e-6);
+        assert!((row.features.opp_ctx[0][33] - 5.0 / 12.0).abs() < 1e-6);
+        assert!((row.features.opp_ctx[0][28] - 0.5).abs() < 1e-6);
+        assert!((row.features.opp_ctx[0][6] - 10.0 / 13.0).abs() < 1e-6);
+        assert_eq!(row.features.tiles[4 * 96 + 89], 1.0, "opp 0 meld_red5[5p] must reflect pending red-0p Kakan");
+        assert_eq!(
+            row.features.tiles[(27 + 4) * 96 + 92],
+            1.0,
+            "opp 1 other_vis_red5[5p] must reflect opp 0's pending red-0p Kakan"
+        );
+        assert_eq!(row.features.tiles[4 * 96 + 17], 0.0, "5p unseen must be 0");
+
+        // Teacher labels for Opp 0 (Seat 1) on Tsumo of 3s (tid 80, Sanma27=11) must reflect upgraded KanAdded:
+        // 1 han Tanyao + 4x 5p dora + 1 red 0p = 6 han (han >= 5 -> fu_valid=false).
+        let f_3s = TileFace29::from_tid(80).unwrap();
+        let tsu_idx = f_3s.index() * 2 + 1;
+        assert!(row.reader_labels[0].base_win_target[tsu_idx], "opp 0 must legally win by Tsumo on 3s");
+        assert_eq!(row.reader_labels[0].han_target[tsu_idx], 6.0, "Kakan teacher han_target must include pending 0p dora+red5");
+        assert!(!row.reader_labels[0].fu_valid[tsu_idx], "han >= 5 must keep fu_valid=false");
+
+        // Also test a <=4-han case (dora indicator = 1m tid=3 -> 5p NOT dora, only red 0p = 1 dora -> 2 han):
+        // Verify upgraded KanAdded raises Tsumo fu from 26->30 fu (bucket 2) to 32->40 fu (bucket 3)!
+        st.dora_indicators[0] = 3; // 1m (disjoint from hands) -> 9m is dora, 5p is NOT dora
+        // Seat 1 previously discarded its wait. The projected hand must still be tenpai, but furiten.
+        st.rivers[1].push((80, false, false));
+        st.own_river_mask64[1] |= 1 << (80 / 4);
+        st.live_wall_remaining -= 1;
+        let abs_events_low = vec![
+            AbsPublicEvent::Dora { face: TileFace29::from_tid(3).unwrap() },
+            AbsPublicEvent::Meld { actor: 1, mp: s1_pon_5p },
+            AbsPublicEvent::Discard { actor: 1, face: f_3s, origin: DiscardOrigin::Hand, declares_riichi: false },
+        ];
+        let row_low = build_decision_row(
+            "pend-kakan-low:0".into(),
+            "pend-kakan-low".into(),
+            Split::Train,
+            0,
+            DecisionPhase::CallResponse,
+            &st,
+            &abs_events_low,
+            &claimed_rivers,
+            &[false; 3],
+            Some(PendingDecl::KanDeclared {
+                actor: 1,
+                mp: s1_kakan_0p,
+                added_tid: 52,
+            }),
+            &tracker,
+            160,
+            1.0,
+        )
+        .unwrap();
+        assert!((row_low.features.opp_ctx[0][30] - 1.0 / 8.0).abs() < 1e-6, "non-dora red-0p Kakan must have 1 meld_vis_dora");
+        assert!(!row_low.reader_labels[0].base_win_target[tsu_idx - 1], "own-river furiten must block ron on 3s");
+        assert!(row_low.reader_labels[0].base_win_target[tsu_idx], "own-river furiten must not block tsumo");
+        assert_eq!(row_low.reader_labels[0].han_target[tsu_idx], 2.0, "Tanyao(1) + red 0p(1) = 2 han");
+        assert!(row_low.reader_labels[0].fu_valid[tsu_idx], "2 han must have fu_valid=true");
+        assert_eq!(row_low.reader_labels[0].fu_target[tsu_idx], 3, "Kakan teacher fu_target must upgrade Pon(30fu) -> KanAdded(40fu)");
+    }
+
+    #[test]
+    fn sanma_pending_ankan_updates_meld_vis_dora_red5_slots_and_teacher_labels() {
+        let doc = tenhou_xml_to_bkr_sanma_hanchan_aka(
+            sample_sanma_xml(),
+            BkrRecorderConfig::compact_selfplay(),
+        )
+        .unwrap();
+        let kf = doc.kyokus[0].build_keyframe(3, &doc.rule).unwrap();
+        let mut st = BkrTableState::from_keyframe(3, doc.rule, 0, &kf);
+
+        // Dora indicator = 4p (tid 48) -> 5p (Sanma27=4) is dora (+1 each).
+        // Seat 1 (opp 0) declares pending ClosedKan (Ankan) of all 4 copies of 5p (52=0p, 53, 54, 55 -> 5 dora).
+        // Remaining 10 concealed tiles: 2p3p4p(40,44,49) + 2s4s(76,84, wait 3s) + 6s7s8s(92,96,100) + 7p7p(60,61)
+        // -> Menzen Tsumo(1) + Tanyao(1) + 5 dora = 7 han, concealed slots = 10.
+        st.live_wall_remaining = 54;
+        st.dora_count = 1;
+        st.dora_indicators[0] = 48;
+        st.riichi_state = [0; 4];
+        st.kita_counts = [0; 4];
+        st.rivers = Default::default();
+        st.own_river_mask64 = [0; 4];
+        st.riichi_pass_mask64 = [0; 4];
+        st.temp_pass_mask64 = [0; 4];
+        st.meld_counts = [0; 4];
+
+        let s1_ankan_5p = MeldPack32::pack_physical(
+            MeldKindCompact::Ankan,
+            1,
+            3,
+            None,
+            None,
+            &[52, 53, 54, 55],
+            &doc.rule,
+            1,
+        )
+        .unwrap();
+
+        st.concealed_tids[0] = vec![0, 1, 2, 32, 33, 34, 36, 37, 38, 39, 41, 42, 43];
+        st.concealed_tids[1] = vec![52, 53, 54, 55, 40, 44, 49, 76, 84, 92, 96, 100, 60, 61];
+        st.concealed_tids[2] = vec![56, 57, 58, 62, 64, 65, 66, 68, 69, 70, 71, 108, 109];
+        for s in 0..3 {
+            st.counts34[s] = [0; 34];
+            st.owned34[s] = [0; 34];
+            for &tid in &st.concealed_tids[s] {
+                let t34 = usize::from(tid / 4);
+                st.counts34[s][t34] += 1;
+                st.owned34[s][t34] += 1;
+            }
+            st.hands_base5[s] = arena_lut::lut::encode34(&st.counts34[s]);
+        }
+
+        let abs_events = vec![AbsPublicEvent::Dora {
+            face: TileFace29::from_tid(48).unwrap(),
+        }];
+        let claimed_rivers: [Vec<bool>; SEAT_COUNT_3P] = Default::default();
+        let tracker = StyleTallyTrackerSanma::new();
+        let row = build_decision_row(
+            "pend-ankan:0".into(),
+            "pend-ankan".into(),
+            Split::Train,
+            0,
+            DecisionPhase::CallResponse,
+            &st,
+            &abs_events,
+            &claimed_rivers,
+            &[false; 3],
+            Some(PendingDecl::KanDeclared {
+                actor: 1,
+                mp: s1_ankan_5p,
+                added_tid: 52,
+            }),
+            &tracker,
+            160,
+            1.0,
+        )
+        .unwrap();
+
+        assert!((row.features.opp_ctx[0][30] - 5.0 / 8.0).abs() < 1e-6);
+        assert!((row.features.opp_ctx[0][33] - 5.0 / 12.0).abs() < 1e-6);
+        assert!((row.features.opp_ctx[0][28] - 0.5).abs() < 1e-6);
+        assert!((row.features.opp_ctx[0][6] - 10.0 / 13.0).abs() < 1e-6);
+        assert_eq!(row.features.tiles[4 * 96 + 89], 1.0);
+        assert_eq!(row.features.tiles[(27 + 4) * 96 + 92], 1.0);
+
+        let f_3s = TileFace29::from_tid(80).unwrap();
+        let tsu_idx = f_3s.index() * 2 + 1;
+        assert!(row.reader_labels[0].base_win_target[tsu_idx]);
+        assert_eq!(row.reader_labels[0].han_target[tsu_idx], 7.0, "Ankan teacher han_target must include MenzenTsumo+Tanyao+5 dora");
     }
 }

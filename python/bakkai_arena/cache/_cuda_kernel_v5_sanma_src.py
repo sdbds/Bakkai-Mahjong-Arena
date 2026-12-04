@@ -2,7 +2,17 @@
 
 CUDA_KERNEL_V5_SANMA_SRC = r'''
 #include <cuda_fp16.h>
+#if defined(__CUDACC_RTC__)
+typedef signed char int8_t;
+typedef unsigned char uint8_t;
+typedef short int16_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef long long int64_t;
+typedef unsigned long long uint64_t;
+#else
 #include <stdint.h>
+#endif
 
 __device__ __constant__ uint8_t C_FACE29_TO_T27[29] = {
     0,1,2,3,4,5,6,7,8,
@@ -247,6 +257,8 @@ extern "C" __global__ void decode_compact_v5_sanma_kernel(
         uint8_t cm_faces[3][4][4];
         uint8_t cm_cnt[3] = {0, 0, 0};
         uint8_t open_melds[3] = {0, 0, 0};
+        int pend_kan_s = -1, pend_kan_mk = -1, pend_kan_nt = 0;
+        uint8_t pend_kan_tiles[4] = {0, 0, 0, 0};
 
         uint32_t e_cur = ev_offs[row];
         uint32_t e_end = ev_offs[row + 1];
@@ -254,6 +266,7 @@ extern "C" __global__ void decode_compact_v5_sanma_kernel(
         while (e_cur < e_end && e_idx < max_l) {
             out_event_valid[(size_t)row * max_l + e_idx] = 1.0f;
             float* erow = out_events + ((size_t)row * max_l + e_idx) * 84;
+            pend_kan_s = -1; pend_kan_mk = -1; pend_kan_nt = 0;
             uint8_t b0 = ev_data[e_cur++];
             if (b0 < 0x04) {
                 int s = b0 & 3;
@@ -403,8 +416,10 @@ extern "C" __global__ void decode_compact_v5_sanma_kernel(
                         if (mk != 3) open_melds[s]++;
                     }
                 } else {
-                    if (mk == 2 && nt > 0) sh_vis_melds_tbl[C_FACE29_TO_T27[mt[nt - 1]]]++;
-                    else if (mk == 3) { for (int j = 0; j < nt && j < 4; ++j) sh_vis_melds_tbl[C_FACE29_TO_T27[mt[j]]]++; }
+                    pend_kan_s = s;
+                    pend_kan_mk = mk;
+                    pend_kan_nt = (nt < 4) ? nt : 4;
+                    for (int j = 0; j < pend_kan_nt; ++j) pend_kan_tiles[j] = mt[j];
                 }
             }
             e_idx++;
@@ -436,6 +451,33 @@ extern "C" __global__ void decode_compact_v5_sanma_kernel(
                 }
                 if (mi + 1 == cm_cnt[s] && mk == 0 && pf >= 0) {
                     sh_kuikae_blk[s][C_FACE29_TO_T27[pf]] = 1;
+                }
+            }
+        }
+
+        int pend_ckan_seat = -1;
+        if (phase == 2 && pend_kan_s >= 0 && pend_kan_nt > 0) {
+            int ks = pend_kan_s;
+            if (pend_kan_mk == 2) {
+                uint8_t f29 = pend_kan_tiles[pend_kan_nt - 1];
+                uint8_t t = C_FACE29_TO_T27[f29];
+                sh_vis_melds_tbl[t]++;
+                meld_vis_dora[ks] += sh_dora_cnt[t];
+                if (f29 == 27 || f29 == 28) {
+                    sh_meld_r5[ks][(f29 == 27) ? 0 : 1] = 1;
+                    meld_vis_dora[ks]++;
+                }
+            } else if (pend_kan_mk == 3) {
+                pend_ckan_seat = ks;
+                for (int j = 0; j < pend_kan_nt; ++j) {
+                    uint8_t f29 = pend_kan_tiles[j];
+                    uint8_t t = C_FACE29_TO_T27[f29];
+                    sh_vis_melds_tbl[t]++;
+                    meld_vis_dora[ks] += sh_dora_cnt[t];
+                    if (f29 == 27 || f29 == 28) {
+                        sh_meld_r5[ks][(f29 == 27) ? 0 : 1] = 1;
+                        meld_vis_dora[ks]++;
+                    }
                 }
             }
         }
@@ -503,7 +545,7 @@ extern "C" __global__ void decode_compact_v5_sanma_kernel(
             oc[3] = (float)cm_cnt[s] / 4.0f;
             oc[4] = (float)open_melds[s] / 4.0f;
             oc[5] = fminf((float)disc_cnt[s] / 20.0f, 2.0f);
-            int csl = 13 - 3 * (int)cm_cnt[s];
+            int csl = 13 - 3 * ((int)cm_cnt[s] + (pend_ckan_seat == s ? 1 : 0));
             oc[6] = (float)(csl > 1 ? csl : 1) / 13.0f;
             int sr = (sh_riichi_at[s] >= 0 && disc_cnt[s] > sh_riichi_at[s]) ? (disc_cnt[s] - sh_riichi_at[s]) : 0;
             oc[7] = fminf((float)sr / 20.0f, 2.0f);

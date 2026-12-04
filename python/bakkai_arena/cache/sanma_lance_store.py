@@ -91,13 +91,10 @@ def write_dtb5_stream_to_lance(
     buf_ipw: list[float] = []
     total_rows = 0
     last_meta: dict[str, Any] = {}
-    mode = "overwrite"
+    legacy_teacher = "native-reader-sanma-v1.0"
 
-    def flush() -> None:
-        nonlocal mode
-        if not buf_h:
-            return
-        table = pa.table(
+    def take_batch():
+        batch = pa.RecordBatch.from_pydict(
             {
                 "header": pa.array(buf_h, type=pa.binary(HEADER_V5_SANMA_BYTES)),
                 "var": pa.array(buf_v, type=pa.binary()),
@@ -111,8 +108,6 @@ def write_dtb5_stream_to_lance(
             },
             schema=schema,
         )
-        lance.write_dataset(table, str(ds_path), mode=mode)
-        mode = "append"
         buf_h.clear()
         buf_v.clear()
         buf_e.clear()
@@ -122,26 +117,43 @@ def write_dtb5_stream_to_lance(
         buf_ch.clear()
         buf_rn.clear()
         buf_ipw.clear()
+        return batch
 
-    for pkt in iter_dtb5_packets(stream_or_bytes):
-        last_meta = pkt["meta"]
-        headers, var_blobs, ev_blobs = unpack_dtb5_packet_blobs(pkt)
-        sp = pkt["style_prior"]
-        n = len(headers)
-        for i in range(n):
-            buf_h.append(headers[i].tobytes())
-            buf_v.append(var_blobs[i])
-            buf_e.append(ev_blobs[i])
-            buf_sp.append(sp[i].tobytes())
-            buf_did.append(str(last_meta["decision_ids"][i]))
-            buf_grp.append(str(last_meta["groups"][i]))
-            buf_ch.append(bool(last_meta["cheap_eligible"][i]))
-            buf_rn.append(bool(last_meta["ron_eligible"][i]))
-            buf_ipw.append(float(headers[i]["inverse_probability"]))
-            total_rows += 1
-        if len(buf_h) >= rows_per_batch:
-            flush()
-    flush()
+    def batches():
+        nonlocal last_meta, total_rows
+        for pkt in iter_dtb5_packets(stream_or_bytes):
+            meta = pkt["meta"]
+            version = meta.get("teacher_version", legacy_teacher)
+            previous = last_meta.get("teacher_version", legacy_teacher)
+            if last_meta and previous != version:
+                raise ValueError(
+                    f"mixed DTB5 teacher_version: {previous!r} and {version!r}; "
+                    "re-export or store the versions separately"
+                )
+            last_meta = meta
+            headers, var_blobs, ev_blobs = unpack_dtb5_packet_blobs(pkt)
+            sp = pkt["style_prior"]
+            for i in range(len(headers)):
+                buf_h.append(headers[i].tobytes())
+                buf_v.append(var_blobs[i])
+                buf_e.append(ev_blobs[i])
+                buf_sp.append(sp[i].tobytes())
+                buf_did.append(str(meta["decision_ids"][i]))
+                buf_grp.append(str(meta["groups"][i]))
+                buf_ch.append(bool(meta["cheap_eligible"][i]))
+                buf_rn.append(bool(meta["ron_eligible"][i]))
+                buf_ipw.append(float(headers[i]["inverse_probability"]))
+                total_rows += 1
+            if buf_h and len(buf_h) >= rows_per_batch:
+                yield take_batch()
+        if not total_rows:
+            raise ValueError("DTB5 stream produced zero rows")
+        if buf_h:
+            yield take_batch()
+
+    # One Lance commit: a later mismatched packet must not overwrite an existing dataset.
+    with pa.RecordBatchReader.from_batches(schema, batches()) as reader:
+        lance.write_dataset(reader, str(ds_path), mode="overwrite")
 
     manifest = {
         "schema": COMPACT_LANCE_V5_SANMA_SCHEMA,
@@ -151,7 +163,7 @@ def write_dtb5_stream_to_lance(
         "window": last_meta.get("window", 160),
         "feature_schema": last_meta.get("feature_schema", "defense-sanma-v6"),
         "label_schema": last_meta.get("label_schema", "defense-reader-sanma-label-v1"),
-        "teacher_version": last_meta.get("teacher_version", "native-reader-sanma-v1.0"),
+        "teacher_version": last_meta.get("teacher_version", legacy_teacher),
         "row_encoding": row_encoding,
     }
     (out_path / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")

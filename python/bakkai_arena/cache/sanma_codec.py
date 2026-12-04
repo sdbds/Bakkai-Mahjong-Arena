@@ -368,10 +368,12 @@ class CompactV5SanmaCodec:
             last_disc_info: tuple[int, int, int] | None = None
             unclaimed_river_cnt = np.zeros(SANMA27_COUNT, dtype=np.int32)
             committed_meld_faces: list[list[tuple[int, tuple[int, ...]]]] = [[], [], []]
+            pend_kan_info: tuple[int, int, tuple[int, ...]] | None = None
 
             for e_i, ev in enumerate(evs):
                 event_valid[row_i, e_i] = 1.0
                 et = ev[0]
+                pend_kan_info = None
                 erow = events[row_i, e_i]
                 if et == "draw":
                     s = ev[1]
@@ -514,11 +516,7 @@ class CompactV5SanmaCodec:
                             if mk != 3:
                                 open_melds[s] += 1
                     else:
-                        if mk == 2 and mtiles:
-                            vis_melds_tbl[int(_FACE29_TO_TYPE27[mtiles[-1]])] += 1
-                        elif mk == 3:
-                            for f29 in mtiles:
-                                vis_melds_tbl[int(_FACE29_TO_TYPE27[f29])] += 1
+                        pend_kan_info = (s, mk, mtiles)
                 elif et == "kita":
                     s = ev[1]
                     erow[s] = 1.0
@@ -584,6 +582,25 @@ class CompactV5SanmaCodec:
                             consumed_in_meld[s, t] += 1
                     if mi + 1 == len(m_list) and mk == 0 and pf is not None:
                         kuikae_blk[s, int(_FACE29_TO_TYPE27[pf])] = True
+
+            # Include pending CallResponse KanDeclared (AddedKan / ClosedKan) in visible melds, dora, and red-5
+            pend_ckan_seat = -1
+            if phase == 2 and pend_kan_info is not None:
+                ks, kmk, ktiles = pend_kan_info
+                if kmk == 2 and ktiles:
+                    extra_f29: tuple[int, ...] = (ktiles[-1],)
+                elif kmk == 3 and ktiles:
+                    pend_ckan_seat = ks
+                    extra_f29 = ktiles
+                else:
+                    extra_f29 = ()
+                for f29 in extra_f29:
+                    t = int(_FACE29_TO_TYPE27[f29])
+                    vis_melds_tbl[t] += 1
+                    meld_vis_dora[ks] += int(dora_cnt[t])
+                    if f29 in (27, 28):
+                        meld_red5[ks][0 if f29 == 27 else 1] = True
+                        meld_vis_dora[ks] += 1
 
             table_kita = kita_cnt[0] + kita_cnt[1] + kita_cnt[2] + pending_kita_cnt
             vis = own_cnt + unclaimed_river_cnt + vis_melds_tbl + dora_ind
@@ -652,7 +669,7 @@ class CompactV5SanmaCodec:
                 oc[3] = meld_cnts[s] / 4.0
                 oc[4] = open_melds[s] / 4.0
                 oc[5] = min(disc_cnt[s] / 20.0, 2.0)
-                cslots = max(1, 13 - 3 * meld_cnts[s])
+                cslots = max(1, 13 - 3 * (meld_cnts[s] + (1 if pend_ckan_seat == s else 0)))
                 oc[6] = cslots / 13.0
                 sr = max(0, disc_cnt[s] - riichi_at[s]) if riichi_at[s] >= 0 else 0
                 oc[7] = min(sr / 20.0, 2.0)
