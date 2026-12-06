@@ -16,6 +16,30 @@ pub struct WallState {
     pub salt: String,
     pub seed: Option<u64>,
     pub hand_index: u64,
+    pub preset_walls: Vec<Vec<u8>>,
+    preset_start_hand: u64,
+}
+
+pub fn validate_wall_4p(tiles: &[u8]) -> Result<(), String> {
+    if tiles.len() != TILES_4P {
+        return Err(format!(
+            "custom 4P wall must contain exactly {} tiles, got {}",
+            TILES_4P,
+            tiles.len()
+        ));
+    }
+    let mut seen = [false; TILES_4P];
+    for &t in tiles {
+        let idx = usize::from(t);
+        if idx >= TILES_4P {
+            return Err(format!("custom 4P wall contains out-of-range tile id {t}"));
+        }
+        if seen[idx] {
+            return Err(format!("custom 4P wall contains duplicate tile id {t}"));
+        }
+        seen[idx] = true;
+    }
+    Ok(())
 }
 
 impl WallState {
@@ -30,11 +54,27 @@ impl WallState {
             salt: String::new(),
             seed,
             hand_index: 0,
+            preset_walls: Vec::new(),
+            preset_start_hand: 0,
         }
     }
 
+    pub fn set_preset_walls(&mut self, walls: Vec<Vec<u8>>) -> Result<(), String> {
+        for (i, w) in walls.iter().enumerate() {
+            validate_wall_4p(w).map_err(|e| format!("preset wall[{i}]: {e}"))?;
+        }
+        self.preset_walls = walls;
+        self.restart_preset_walls();
+        Ok(())
+    }
+
+    pub(super) fn restart_preset_walls(&mut self) {
+        self.preset_start_hand = self.hand_index;
+    }
+
     pub fn shuffle(&mut self) {
-        let mut w: Vec<u8> = (0..TILES_4P as u8).collect();
+        // Replay rewinds hand_index to reconstruct a wall. Use the same clock for presets and RNG.
+        let preset_idx = self.hand_index.wrapping_sub(self.preset_start_hand);
         let mut rng = if let Some(episode_seed) = self.seed {
             let hand_seed = splitmix64(episode_seed.wrapping_add(self.hand_index));
             self.hand_index = self.hand_index.wrapping_add(1);
@@ -44,7 +84,13 @@ impl WallState {
             StdRng::from_rng(&mut rand::rng())
         };
 
-        w.shuffle(&mut rng);
+        let mut w: Vec<u8> = if preset_idx < self.preset_walls.len() as u64 {
+            self.preset_walls[preset_idx as usize].clone()
+        } else {
+            let mut fresh: Vec<u8> = (0..TILES_4P as u8).collect();
+            fresh.shuffle(&mut rng);
+            fresh
+        };
         self.salt = format!("{:016x}", rng.next_u64());
 
         let mut hasher = Sha256::new();

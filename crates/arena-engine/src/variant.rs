@@ -40,6 +40,44 @@ impl GameStateVariant {
         ))
     }
 
+    pub fn try_new_with_walls(
+        game_mode: u8,
+        skip_event_logging: bool,
+        seed: Option<u64>,
+        round_wind: u8,
+        rule: GameRule,
+        preset_walls: Vec<Vec<u8>>,
+    ) -> Result<Self, String> {
+        if game_mode > 5 {
+            return Err(format!(
+                "unsupported legacy game_mode {game_mode}; expected 0..=5 (two-player duels use arena_engine::duel)"
+            ));
+        }
+        if game_mode >= 3 {
+            if !preset_walls.is_empty() {
+                return Err("custom preset_walls are currently supported for 4P modes only".to_owned());
+            }
+            Ok(GameStateVariant::ThreePlayer(Box::new(GameState3P::new(
+                game_mode,
+                skip_event_logging,
+                seed,
+                round_wind,
+                rule,
+            ))))
+        } else {
+            Ok(GameStateVariant::FourPlayer(Box::new(
+                GameState::new_with_walls(
+                    game_mode,
+                    skip_event_logging,
+                    seed,
+                    round_wind,
+                    rule,
+                    preset_walls,
+                )?,
+            )))
+        }
+    }
+
     pub fn new(
         game_mode: u8,
         skip_event_logging: bool,

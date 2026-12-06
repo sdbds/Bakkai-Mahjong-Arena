@@ -496,28 +496,31 @@ def _run_vec_pass(
         batch = vec.observe()
         n = len(batch)
         if n == 0:
-            break
-        actions = np.argmax(batch.legal_mask, axis=1).astype(np.uint16)
+            done_matches = vec.step([])
+            if not done_matches:
+                break
+        else:
+            actions = np.argmax(batch.legal_mask, axis=1).astype(np.uint16)
 
-        # Only query agents for active games with `game_id < target_games` (avoids short-game bias & wasted work)
-        active_mask = batch.game_id < target_games
-        if active_mask.any():
-            decisions += int(active_mask.sum())
-            if fixed_rotation is not None:
-                rot_arr = np.full(n, fixed_rotation % np_players, dtype=np.int64)
-            elif rotate_seats:
-                rot_arr = (batch.game_id % np_players).astype(np.int64)
-            else:
-                rot_arr = np.zeros(n, dtype=np.int64)
-            row_agent = (batch.seat.astype(np.int64) + rot_arr) % np_players
+            # Only query agents for active games with `game_id < target_games` (avoids short-game bias & wasted work)
+            active_mask = batch.game_id < target_games
+            if active_mask.any():
+                decisions += int(active_mask.sum())
+                if fixed_rotation is not None:
+                    rot_arr = np.full(n, fixed_rotation % np_players, dtype=np.int64)
+                elif rotate_seats:
+                    rot_arr = (batch.game_id % np_players).astype(np.int64)
+                else:
+                    rot_arr = np.zeros(n, dtype=np.int64)
+                row_agent = (batch.seat.astype(np.int64) + rot_arr) % np_players
 
-            for ag_idx in range(np_players):
-                sub_rows = np.flatnonzero(active_mask & (row_agent == ag_idx))
-                if len(sub_rows) > 0:
-                    sub_batch = slice_arena_batch(batch, sub_rows)
-                    actions[sub_rows] = invoke_agent(agents[ag_idx], sub_batch)
+                for ag_idx in range(np_players):
+                    sub_rows = np.flatnonzero(active_mask & (row_agent == ag_idx))
+                    if len(sub_rows) > 0:
+                        sub_batch = slice_arena_batch(batch, sub_rows)
+                        actions[sub_rows] = invoke_agent(agents[ag_idx], sub_batch)
 
-        done_matches = vec.step(actions)
+            done_matches = vec.step(actions)
         for fm in done_matches:
             gid = int(fm.game_id)
             if gid < target_games and gid not in collected:

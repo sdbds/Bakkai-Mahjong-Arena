@@ -182,7 +182,13 @@ class BranchOutcome:
 
 
 class VecEnv:
-    """GIL-free Rayon-parallel vectorized Mahjong environment for RL & inference servers."""
+    """GIL-free Rayon-parallel vectorized Mahjong environment for RL & inference servers.
+
+    In 4P games, all slots use the same optional sequence of 136-tile walls, one
+    per hand, then resume seeded shuffling. A new match starts at the first wall.
+    If no rows need decisions but `all_done` is false, call `step([])` to collect
+    matches that finished automatically.
+    """
 
     def __init__(
         self,
@@ -202,9 +208,11 @@ class VecEnv:
         fuse_riichi_discard: bool = False,
         enable_v5_tracker: bool = False,
         track_kyoku_stats: bool = True,
+        walls: Sequence[Sequence[int]] | None = None,
     ) -> None:
         resolved_rule = preset_rule(rule) if isinstance(rule, str) else rule
         seed_list = None if seeds is None else [int(s) for s in seeds]
+        wall_list = None if walls is None else [[int(t) for t in w] for w in walls]
         eff_envs = len(seed_list) if seed_list is not None else int(num_envs)
         self._native = _native.NativeVecEnv(
             eff_envs,
@@ -222,6 +230,7 @@ class VecEnv:
             fuse_riichi_discard=fuse_riichi_discard,
             enable_v5_tracker=enable_v5_tracker,
             track_kyoku_stats=track_kyoku_stats,
+            walls=wall_list,
         )
 
     @property

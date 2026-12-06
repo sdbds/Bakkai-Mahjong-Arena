@@ -447,7 +447,7 @@ struct EnvSlot {
     game_id: u64,
     seed: u64,
     pending: Vec<SeatDecision>,
-    done: bool,
+    result_delivered: bool,
     event_word_cursor: usize,
     mjai_cursors: [usize; 4],
     v5_trackers: Option<Box<[OnlineV5Tracker; 4]>>,
@@ -1141,14 +1141,26 @@ pub(crate) fn assemble_batch(
     batch
 }
 
-fn new_slot(seed: u64, game_id: u64, config: &ArenaEnvConfig) -> EnvSlot {
-    let mut variant = GameStateVariant::new(
-        config.game_mode,
-        !config.needs_event_log(),
-        Some(seed),
-        0,
-        config.rule,
-    );
+fn new_slot(seed: u64, game_id: u64, config: &ArenaEnvConfig, preset_walls: &[Vec<u8>]) -> EnvSlot {
+    let mut variant = if preset_walls.is_empty() {
+        GameStateVariant::new(
+            config.game_mode,
+            !config.needs_event_log(),
+            Some(seed),
+            0,
+            config.rule,
+        )
+    } else {
+        GameStateVariant::try_new_with_walls(
+            config.game_mode,
+            !config.needs_event_log(),
+            Some(seed),
+            0,
+            config.rule,
+            preset_walls.to_vec(),
+        )
+        .expect("preset_walls validated at ArenaVecEnv construction")
+    };
     advance_until_decision(&mut variant, config);
     let done = is_variant_done(&variant);
     let pending = if done {
@@ -1176,7 +1188,7 @@ fn new_slot(seed: u64, game_id: u64, config: &ArenaEnvConfig) -> EnvSlot {
         game_id,
         seed,
         pending,
-        done,
+        result_delivered: false,
         event_word_cursor: 0,
         mjai_cursors: [0; 4],
         v5_trackers,
@@ -1275,11 +1287,30 @@ fn map_action_to_v5_code(act: &Action, rule: &GameRule) -> Option<u8> {
 pub struct ArenaVecEnv {
     slots: Vec<EnvSlot>,
     config: ArenaEnvConfig,
+    preset_walls: Vec<Vec<u8>>,
+    finished_before_reset: Vec<FinishedMatch>,
     seed_stride: u64,
     next_seed: u64,
     next_game_id: u64,
     games_finished: u64,
     illegal_action_count: u64,
+}
+
+fn validate_preset_walls_for_config(
+    walls: &[Vec<u8>],
+    config: &ArenaEnvConfig,
+) -> Result<(), String> {
+    if walls.is_empty() {
+        return Ok(());
+    }
+    if config.game_mode >= 3 {
+        return Err("custom walls are currently supported for 4P modes only".to_owned());
+    }
+    for (i, w) in walls.iter().enumerate() {
+        arena_engine::state_4p::wall::validate_wall_4p(w)
+            .map_err(|e| format!("walls[{i}]: {e}"))?;
+    }
+    Ok(())
 }
 
 impl ArenaVecEnv {
@@ -1293,52 +1324,77 @@ impl ArenaVecEnv {
         seed_stride: u64,
         config: ArenaEnvConfig,
     ) -> Self {
-        assert!(
-            config.game_mode <= 5,
-            "unsupported legacy game_mode {}; expected 0..=5",
-            config.game_mode
-        );
+        Self::new_with_stride_and_walls(num_envs, base_seed, seed_stride, config, Vec::new())
+            .expect("empty preset_walls is always valid")
+    }
+
+    pub fn new_with_stride_and_walls(
+        num_envs: usize,
+        base_seed: u64,
+        seed_stride: u64,
+        config: ArenaEnvConfig,
+        preset_walls: Vec<Vec<u8>>,
+    ) -> Result<Self, String> {
+        config.validate()?;
+        validate_preset_walls_for_config(&preset_walls, &config)?;
         let _ = luts();
         let stride = seed_stride.max(1);
         let slots: Vec<EnvSlot> = (0..num_envs)
             .into_par_iter()
             .map(|env| {
                 let seed = base_seed.wrapping_add((env as u64).wrapping_mul(stride));
-                new_slot(seed, env as u64, &config)
+                new_slot(seed, env as u64, &config, &preset_walls)
             })
             .collect();
-        Self {
+        Ok(Self {
             slots,
             config,
+            preset_walls,
+            finished_before_reset: Vec::new(),
             seed_stride: stride,
             next_seed: base_seed.wrapping_add((num_envs as u64).wrapping_mul(stride)),
             next_game_id: num_envs as u64,
             games_finished: 0,
             illegal_action_count: 0,
-        }
+        })
     }
 
     /// Construct an `ArenaVecEnv` with an explicit seed per environment slot (for paired evaluation).
     pub fn new_with_seeds(seeds: &[u64], config: ArenaEnvConfig) -> Self {
+        Self::new_with_seeds_and_walls(seeds, config, Vec::new())
+            .expect("empty preset_walls is always valid")
+    }
+
+    /// Construct an `ArenaVecEnv` with explicit per-slot seeds and shared per-kyoku 136-tile walls.
+    pub fn new_with_seeds_and_walls(
+        seeds: &[u64],
+        config: ArenaEnvConfig,
+        preset_walls: Vec<Vec<u8>>,
+    ) -> Result<Self, String> {
+        config.validate()?;
+        validate_preset_walls_for_config(&preset_walls, &config)?;
         let _ = luts();
         let slots: Vec<EnvSlot> = seeds
             .par_iter()
             .enumerate()
-            .map(|(env, &seed)| new_slot(seed, env as u64, &config))
+            .map(|(env, &seed)| new_slot(seed, env as u64, &config, &preset_walls))
             .collect();
         let last_seed = seeds.last().copied().unwrap_or(0);
-        Self {
+        Ok(Self {
             slots,
             config,
+            preset_walls,
+            finished_before_reset: Vec::new(),
             seed_stride: 1,
             next_seed: last_seed.wrapping_add(1),
             next_game_id: seeds.len() as u64,
             games_finished: 0,
             illegal_action_count: 0,
-        }
+        })
     }
 
     /// Reset specific environment slots in parallel (optionally supplying exact new seeds).
+    /// A completed match that has not been delivered is returned by the next step.
     pub fn reset_envs(
         &mut self,
         env_indices: &[usize],
@@ -1373,11 +1429,15 @@ impl ArenaVecEnv {
             plan.push((env_idx, seed, gid));
         }
         let config = self.config;
+        let preset_walls = &self.preset_walls;
         let built: Vec<(usize, EnvSlot)> = plan
             .into_par_iter()
-            .map(|(env_idx, seed, gid)| (env_idx, new_slot(seed, gid, &config)))
+            .map(|(env_idx, seed, gid)| (env_idx, new_slot(seed, gid, &config, preset_walls)))
             .collect();
         for (env_idx, slot) in built {
+            if let Some(fm) = take_finished_match(env_idx, &mut self.slots[env_idx], &config) {
+                self.finished_before_reset.push(fm);
+            }
             self.slots[env_idx] = slot;
         }
         Ok(())
@@ -1399,9 +1459,10 @@ impl ArenaVecEnv {
         self.illegal_action_count
     }
 
-    /// Returns `true` when every env slot has finished (meaningful when `stop_on_done == true`).
+    /// Returns `true` when every env slot has finished and its `FinishedMatch` has been delivered
+    /// (meaningful when `stop_on_done == true`).
     pub fn all_done(&self) -> bool {
-        self.slots.iter().all(|s| s.done)
+        self.finished_before_reset.is_empty() && self.slots.iter().all(|s| s.result_delivered)
     }
 
     /// Returns current pending `(env, seat)` rows in canonical order.
@@ -1613,6 +1674,7 @@ impl ArenaVecEnv {
     }
 
     /// Step all active environments in parallel given one encoded `action_id` per row in the latest `ArenaBatch`.
+    /// An empty batch can still yield matches that finished automatically.
     pub fn step(&mut self, action_ids: &[u16]) -> Result<Vec<FinishedMatch>, String> {
         let total_pending: usize = self.slots.iter().map(|s| s.pending.len()).sum();
         if action_ids.len() != total_pending {
@@ -1668,7 +1730,7 @@ impl ArenaVecEnv {
             .zip(validated.into_par_iter().enumerate())
             .map(|(slot, (env_idx, (action_map, follow_up_discards)))| {
                 if action_map.is_empty() {
-                    return (false, None);
+                    return (false, take_finished_match(env_idx, slot, &config));
                 }
 
                 step_variant(&mut slot.variant, &action_map);
@@ -1686,15 +1748,11 @@ impl ArenaVecEnv {
                 advance_until_decision(&mut slot.variant, &config);
                 slot.sync_trackers_and_stats();
 
-                if is_variant_done(&slot.variant) {
-                    slot.done = true;
-                    slot.pending.clear();
-                    let fm = finalize_slot(env_idx, slot, &config);
-                    (had_err, Some(fm))
-                } else {
+                let finished = take_finished_match(env_idx, slot, &config);
+                if finished.is_none() {
                     slot.pending = build_seat_decisions(&slot.variant, &config);
-                    (had_err, None)
                 }
+                (had_err, finished)
             })
             .collect();
 
@@ -1727,7 +1785,7 @@ impl ArenaVecEnv {
             .zip(env_slices.into_par_iter())
             .map(|(slot, (env_idx, acts))| {
                 if acts.is_empty() {
-                    return Ok((false, None));
+                    return Ok((false, take_finished_match(env_idx, slot, &config)));
                 }
                 let mut action_map: HashMap<u8, Action> = HashMap::with_capacity(acts.len());
                 for (d, act) in slot.pending.iter().zip(acts.iter()) {
@@ -1738,15 +1796,11 @@ impl ArenaVecEnv {
                 advance_until_decision(&mut slot.variant, &config);
                 slot.sync_trackers_and_stats();
 
-                if is_variant_done(&slot.variant) {
-                    slot.done = true;
-                    slot.pending.clear();
-                    let fm = finalize_slot(env_idx, slot, &config);
-                    Ok((had_err, Some(fm)))
-                } else {
+                let finished = take_finished_match(env_idx, slot, &config);
+                if finished.is_none() {
                     slot.pending = build_seat_decisions(&slot.variant, &config);
-                    Ok((had_err, None))
                 }
+                Ok((had_err, finished))
             })
             .collect();
 
@@ -1757,7 +1811,9 @@ impl ArenaVecEnv {
         &mut self,
         done_list: Vec<(bool, Option<FinishedMatch>)>,
     ) -> Result<Vec<FinishedMatch>, String> {
-        let mut finished = Vec::new();
+        // These slots have already been replaced manually; only current matches need auto-reset.
+        let mut finished = std::mem::take(&mut self.finished_before_reset);
+        self.games_finished += finished.len() as u64;
         let mut to_reset = Vec::new();
         for (had_err, opt_fm) in done_list {
             if had_err {
@@ -1778,9 +1834,10 @@ impl ArenaVecEnv {
         }
         if !to_reset.is_empty() {
             let config = self.config;
+            let preset_walls = &self.preset_walls;
             let rebuilt: Vec<(usize, EnvSlot)> = to_reset
                 .into_par_iter()
-                .map(|(env_idx, seed, gid)| (env_idx, new_slot(seed, gid, &config)))
+                .map(|(env_idx, seed, gid)| (env_idx, new_slot(seed, gid, &config, preset_walls)))
                 .collect();
             for (env_idx, slot) in rebuilt {
                 self.slots[env_idx] = slot;
@@ -1790,7 +1847,16 @@ impl ArenaVecEnv {
     }
 }
 
-fn finalize_slot(env_idx: usize, slot: &mut EnvSlot, config: &ArenaEnvConfig) -> FinishedMatch {
+fn take_finished_match(
+    env_idx: usize,
+    slot: &mut EnvSlot,
+    config: &ArenaEnvConfig,
+) -> Option<FinishedMatch> {
+    if slot.result_delivered || !is_variant_done(&slot.variant) {
+        return None;
+    }
+    slot.result_delivered = true;
+    slot.pending.clear();
     let scores = slot.variant.scores();
     let (ranks, payoffs_pt) = compute_ranks_and_payoffs(&scores, &config.rule);
     let stats = slot
@@ -1808,7 +1874,7 @@ fn finalize_slot(env_idx: usize, slot: &mut EnvSlot, config: &ArenaEnvConfig) ->
     } else {
         Vec::new()
     };
-    FinishedMatch {
+    Some(FinishedMatch {
         env: env_idx as u32,
         game_id: slot.game_id,
         seed: slot.seed,
@@ -1818,7 +1884,7 @@ fn finalize_slot(env_idx: usize, slot: &mut EnvSlot, config: &ArenaEnvConfig) ->
         stats,
         mjai_log,
         events,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1971,5 +2037,189 @@ mod tests {
                 "discarding drawn duplicate must be tsumogiri (discard_from_hand == false)"
             );
         }
+    }
+
+    #[test]
+    fn vec_env_preset_walls_multi_kyoku_and_validation() {
+        let mut wall0: Vec<u8> = (0..136u8).collect();
+        let mut wall1: Vec<u8> = (0..136u8).rev().collect();
+        // Put distinct known tiles at dora indicator #0 (index 131) and first live draw (index 52)
+        wall0.swap(131, 135);
+        wall1.swap(131, 134);
+
+        let cfg = ArenaEnvConfig {
+            game_mode: 2, // 4p hanchan
+            rule: GameRule::default_mleague(),
+            stop_on_done: true,
+            record_mjai_log: true,
+            ..Default::default()
+        };
+
+        // Validation checks
+        let bad_len = vec![vec![0u8; 135]];
+        assert!(ArenaVecEnv::new_with_seeds_and_walls(&[1], cfg.clone(), bad_len).is_err());
+
+        let mut dup = (0..136u8).collect::<Vec<_>>();
+        dup[135] = 0;
+        assert!(ArenaVecEnv::new_with_seeds_and_walls(&[1], cfg.clone(), vec![dup]).is_err());
+
+        let mut oor = (0..136u8).collect::<Vec<_>>();
+        oor[0] = 136;
+        assert!(ArenaVecEnv::new_with_seeds_and_walls(&[1], cfg.clone(), vec![oor]).is_err());
+
+        let cfg_3p = ArenaEnvConfig {
+            game_mode: 5,
+            rule: GameRule::default_sanma_tenhou(),
+            stop_on_done: true,
+            ..Default::default()
+        };
+        assert!(
+            ArenaVecEnv::new_with_seeds_and_walls(&[1], cfg_3p, vec![wall0.clone()]).is_err()
+        );
+
+        // Two tables with identical preset walls [wall0, wall1] + fallback to seeded RNG on kyoku >= 2
+        let mut env = ArenaVecEnv::new_with_seeds_and_walls(
+            &[4242, 4242],
+            cfg,
+            vec![wall0.clone(), wall1.clone()],
+        )
+        .expect("valid preset walls must construct ArenaVecEnv");
+
+        // Verify kyoku 0 opening dora indicator (#0 = wall0[131]) and dealer's first draw (wall0[52])
+        let b0 = env.observe();
+        assert_eq!(b0.len(), 2);
+        for r in 0..2 {
+            assert_eq!(b0.dora_indicators[r * MAX_DORA], i16::from(wall0[131]));
+            assert_eq!(b0.drawn_tile[r], i16::from(wall0[52]));
+        }
+
+        // Play both tables to full hanchan completion (exercising kyoku 0, kyoku 1, and RNG fallback >= 2)
+        let mut finished = Vec::new();
+        for _ in 0..5000 {
+            if env.all_done() {
+                break;
+            }
+            let b = env.observe();
+            let mut acts = Vec::with_capacity(b.len());
+            for r in 0..b.len() {
+                let base = r * b.action_space;
+                let aid = (0..b.action_space)
+                    .find(|&a| b.legal_mask[base + a])
+                    .unwrap() as u16;
+                acts.push(aid);
+            }
+            finished.extend(env.step(&acts).unwrap());
+        }
+        assert!(env.all_done());
+        assert_eq!(finished.len(), 2);
+        assert_eq!(env.illegal_action_count(), 0);
+
+        // Both slots followed identical deterministic actions on identical walls -> identical MJAI logs!
+        assert_eq!(finished[0].mjai_log, finished[1].mjai_log);
+        let start_kyokus: Vec<serde_json::Value> = finished[0]
+            .mjai_log
+            .iter()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("start_kyoku"))
+            .collect();
+        assert!(
+            start_kyokus.len() >= 8,
+            "hanchan must have at least 8 kyokus, got {}",
+            start_kyokus.len()
+        );
+        // Verify kyoku 1 used wall1[131] as its dora marker!
+        let expected_dora1 = arena_lut::parser::tid_to_mjai(wall1[131]);
+        assert_eq!(
+            start_kyokus[1].get("dora_marker").and_then(|v| v.as_str()),
+            Some(expected_dora1.as_str())
+        );
+    }
+
+    fn make_dealer_tenhou_wall() -> Vec<u8> {
+        // 1m2m3m 4m5m6m 7m8m9m 1p2p3p + East pair
+        let win_tiles: [u8; 14] = [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 108, 109];
+        let oya_slots: [usize; 14] = [0, 1, 2, 3, 16, 17, 18, 19, 32, 33, 34, 35, 48, 52];
+        let mut used = [false; 136];
+        let mut wall = vec![u8::MAX; 136];
+        for (&slot, &tid) in oya_slots.iter().zip(win_tiles.iter()) {
+            wall[slot] = tid;
+            used[tid as usize] = true;
+        }
+        let mut rem = (0..136u8).filter(|&t| !used[t as usize]);
+        for cell in &mut wall {
+            if *cell == u8::MAX {
+                *cell = rem.next().unwrap();
+            }
+        }
+        wall
+    }
+
+    #[test]
+    fn vec_env_opening_auto_win_delivers_finished_match_and_auto_resets() {
+        let tenhou_wall = make_dealer_tenhou_wall();
+
+        // 1. stop_on_done = true: standard loop / step(&[]) delivers FinishedMatch once and marks all_done.
+        let cfg_stop = ArenaEnvConfig {
+            game_mode: 0, // 4p-red-single
+            rule: GameRule::default_tenhou(),
+            auto_win: true,
+            stop_on_done: true,
+            record_mjai_log: true,
+            track_kyoku_stats: true,
+            ..Default::default()
+        };
+        let mut env_stop =
+            ArenaVecEnv::new_with_seeds_and_walls(&[7], cfg_stop, vec![tenhou_wall.clone()])
+                .expect("tenhou wall must be valid");
+        assert!(!env_stop.all_done(), "must remain not-all-done until FinishedMatch is delivered");
+        assert!(env_stop.observe().is_empty());
+        assert_eq!(env_stop.games_finished(), 0);
+
+        let finished = env_stop.step(&[]).unwrap();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(env_stop.games_finished(), 1);
+        assert!(env_stop.all_done());
+        assert_eq!(finished[0].env, 0);
+        assert_eq!(finished[0].game_id, 0);
+        assert_eq!(finished[0].seed, 7);
+        assert_eq!(finished[0].stats.wins[0], 1);
+        assert!(finished[0].scores[0] > 25_000);
+        assert!(finished[0].mjai_log.iter().any(|l| l.contains("\"hora\"")));
+        assert!(finished[0].mjai_log.iter().any(|l| l.contains("\"end_game\"")));
+
+        // Subsequent step(&[]) must not double-deliver.
+        assert!(env_stop.step(&[]).unwrap().is_empty());
+        assert_eq!(env_stop.games_finished(), 1);
+
+        // step_actions(&[]) path also delivers after reset_envs.
+        env_stop.reset_envs(&[0], Some(&[8])).unwrap();
+        assert!(!env_stop.all_done());
+        let finished_actions = env_stop.step_actions(&[]).unwrap();
+        assert_eq!(finished_actions.len(), 1);
+        assert_eq!(finished_actions[0].game_id, 1);
+        assert_eq!(finished_actions[0].seed, 8);
+        assert_eq!(env_stop.games_finished(), 2);
+        assert!(env_stop.all_done());
+
+        // 2. stop_on_done = false: delivers FinishedMatch and auto-starts next game on the slot.
+        let cfg_cont = ArenaEnvConfig {
+            stop_on_done: false,
+            ..cfg_stop
+        };
+        let mut env_cont =
+            ArenaVecEnv::new_with_seeds_and_walls(&[100], cfg_cont, vec![tenhou_wall])
+                .expect("tenhou wall must be valid");
+        let done1 = env_cont.step(&[]).unwrap();
+        assert_eq!(done1.len(), 1);
+        assert_eq!(done1[0].game_id, 0);
+        assert_eq!(done1[0].seed, 100);
+        assert_eq!(env_cont.games_finished(), 1);
+        assert!(!env_cont.all_done());
+
+        let done2 = env_cont.step(&[]).unwrap();
+        assert_eq!(done2.len(), 1);
+        assert_eq!(done2[0].game_id, 1);
+        assert_eq!(done2[0].seed, 101);
+        assert_eq!(env_cont.games_finished(), 2);
     }
 }

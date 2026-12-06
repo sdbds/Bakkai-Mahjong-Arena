@@ -98,6 +98,28 @@ def test_pure_cpu_battle_4p_and_3p_zero_sum() -> None:
     assert all(st.games == 6 for st in sum_3p.standings)
 
 
+@pytest.mark.parametrize("num_envs", [1, 2])
+def test_cpu_battle_counts_opening_tsumo_without_an_agent_decision(num_envs: int) -> None:
+    # The dealer wins on the first draw for this seed, without a preset wall.
+    summary = run_cpu_battle(
+        [FirstLegalAgent() for _ in range(4)],
+        num_games=num_envs,
+        num_envs=num_envs,
+        game_mode="4p-red-single",
+        rule="tenhou",
+        base_seed=101521,
+        auto_win=True,
+        threads=1,
+    )
+    assert [match.game_id for match in summary.matches] == list(range(num_envs))
+    stats = summary.matches[0].stats
+    assert stats is not None and stats.wins[0] == 1
+    if num_envs == 1:
+        assert summary.total_decisions == 0
+    else:
+        assert summary.total_decisions > 0
+
+
 def test_duplicate_battle_rotates_all_seats_and_cancels_identical_agents() -> None:
     # When all 4 seats run identical deterministic agents across all 4 rotations of every deal,
     # every agent plays the exact same sequence of hands and must achieve identical mean_pt & mean_rank!

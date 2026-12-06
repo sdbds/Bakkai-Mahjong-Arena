@@ -552,3 +552,33 @@ impl Game {
         events::capture(self, before, actions, start)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arena_engine::state_4p::GameState;
+
+    #[test]
+    fn replay_recovers_each_preset_wall_after_a_new_game_reset() {
+        let walls: Vec<Vec<u8>> = vec![(0..136).collect(), (0..136).rev().collect()];
+        let mut state = GameState::new_with_walls(
+            2,
+            false,
+            Some(42),
+            0,
+            GameRule::default_tenhou(),
+            walls.clone(),
+        )
+        .unwrap();
+        state.reset();
+        for (oya, expected) in walls.into_iter().enumerate() {
+            state._initialize_round(oya as u8, 0, 0, 0, None, None);
+            let game = Game::from_state(
+                "yonma",
+                GameStateVariant::FourPlayer(Box::new(state.clone())),
+                Vec::new(),
+            );
+            assert_eq!(game.seeded_order().unwrap(), expected);
+        }
+    }
+}

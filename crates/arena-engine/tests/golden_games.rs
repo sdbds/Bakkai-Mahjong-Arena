@@ -315,3 +315,42 @@ fn p0_hora_event_word_preserves_win_tile_and_kuikae_disabled_avoids_deadlock() {
         "4m must be discardable when kuikae_forbidden=false"
     );
 }
+
+#[test]
+fn regression_game_state_reset_restarts_preset_walls_from_first() {
+    let wall0: Vec<u8> = (0..136u8).collect();
+    let wall1: Vec<u8> = (0..136u8).rev().collect();
+    assert_eq!(wall0[52], 52);
+    assert_eq!(wall1[52], 83);
+
+    let mut st = GameState4P::new_with_walls(
+        2,
+        true,
+        Some(42),
+        0,
+        GameRule::default_tenhou(),
+        vec![wall0, wall1],
+    )
+    .expect("preset walls must be valid");
+    assert_eq!(st.drawn_tile, Some(52));
+
+    // Reuse the same GameState to restart a new game: must start from wall0 again, not wall1.
+    st.reset();
+    st._initialize_round(0, 0, 0, 0, None, Some(vec![25_000; 4]));
+    assert_eq!(st.drawn_tile, Some(52));
+
+    // Next round within the restarted game must advance to wall1 (first draw 83).
+    st._initialize_round(1, 0, 0, 0, None, None);
+    assert_eq!(st.drawn_tile, Some(83));
+}
+
+#[test]
+fn reset_without_presets_continues_the_seeded_wall_sequence() {
+    let mut state = GameState4P::new(2, true, Some(42), 0, GameRule::default_tenhou());
+    let mut uninterrupted = state.clone();
+    uninterrupted._initialize_round(0, 0, 0, 0, None, None);
+
+    state.reset();
+    state._initialize_round(0, 0, 0, 0, None, None);
+    assert_eq!(state.wall.wall_digest, uninterrupted.wall.wall_digest);
+}

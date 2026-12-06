@@ -229,7 +229,8 @@ impl NativeVecEnv {
         stop_on_done=false,
         fuse_riichi_discard=false,
         enable_v5_tracker=false,
-        track_kyoku_stats=true
+        track_kyoku_stats=true,
+        walls=None
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -249,6 +250,7 @@ impl NativeVecEnv {
         fuse_riichi_discard: bool,
         enable_v5_tracker: bool,
         track_kyoku_stats: bool,
+        walls: Option<Vec<Vec<u8>>>,
     ) -> PyResult<Self> {
         let gm = parse_game_mode(game_mode)?;
         let resolved_rule = rule.map_or_else(
@@ -274,6 +276,7 @@ impl NativeVecEnv {
             record_events: false,
             track_kyoku_stats,
         };
+        let preset_walls = walls.unwrap_or_default();
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
@@ -282,14 +285,28 @@ impl NativeVecEnv {
             if explicit_seeds.is_empty() {
                 return Err(val_err("seeds must not be empty"));
             }
-            py.detach(|| pool.install(|| ArenaVecEnv::new_with_seeds(&explicit_seeds, config)))
+            py.detach(|| {
+                pool.install(|| {
+                    ArenaVecEnv::new_with_seeds_and_walls(&explicit_seeds, config, preset_walls)
+                })
+            })
+            .map_err(val_err)?
         } else {
             if num_envs == 0 {
                 return Err(val_err("num_envs must be >= 1"));
             }
             py.detach(|| {
-                pool.install(|| ArenaVecEnv::new_with_stride(num_envs, base_seed, seed_stride, config))
+                pool.install(|| {
+                    ArenaVecEnv::new_with_stride_and_walls(
+                        num_envs,
+                        base_seed,
+                        seed_stride,
+                        config,
+                        preset_walls,
+                    )
+                })
             })
+            .map_err(val_err)?
         };
         Ok(Self { inner, pool })
     }

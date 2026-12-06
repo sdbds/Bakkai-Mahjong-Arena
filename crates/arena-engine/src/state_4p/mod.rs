@@ -86,9 +86,24 @@ impl GameState {
         round_wind: u8,
         rule: GameRule,
     ) -> Self {
+        Self::new_with_walls(game_mode, skip_mjai_logging, seed, round_wind, rule, Vec::new())
+            .expect("empty preset_walls is always valid")
+    }
+
+    pub fn new_with_walls(
+        game_mode: u8,
+        skip_mjai_logging: bool,
+        seed: Option<u64>,
+        round_wind: u8,
+        rule: GameRule,
+        preset_walls: Vec<Vec<u8>>,
+    ) -> Result<Self, String> {
         let mode = GameModeConfig::from_game_mode(game_mode, rule);
         let players = [(); 4].map(|_| PlayerState::new(mode.starting_score()));
-        let wall = WallState::new(seed);
+        let mut wall = WallState::new(seed);
+        if !preset_walls.is_empty() {
+            wall.set_preset_walls(preset_walls)?;
+        }
 
         let mut state = Self {
             wall,
@@ -134,12 +149,13 @@ impl GameState {
 
         state.push_event(EngineEvent::StartGame);
         state._initialize_round(0, round_wind, 0, 0, None, None);
-        state
+        Ok(state)
     }
 
     /// Clear logs and event counters in preparation for a new game.
     /// Call `_initialize_round()` afterwards to set up the first round.
     pub fn reset(&mut self) {
+        self.wall.restart_preset_walls();
         self.events.clear();
         self.event_words.clear();
         self.player_event_counts = [0; NP];
