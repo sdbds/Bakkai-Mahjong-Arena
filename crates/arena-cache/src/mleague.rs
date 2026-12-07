@@ -1,4 +1,4 @@
-//! M-League & Tenhou decision record converter (`defense-mleague-export-v2`).
+//! M-League & standard MJAI decision record converter (`defense-mleague-export-v2`).
 use crate::{
     features::{DefenseFeatures, build_features},
     labels::{
@@ -7,7 +7,7 @@ use crate::{
     },
     observation::{DecisionPhase, PublicObservation},
     schema::*,
-    tenhou::{TENHOU_DOMAIN, TENHOU_LABEL_SOURCE},
+    mjai_export::{NATIVE_LABEL_SOURCE, STANDARD_YONMA_DOMAIN},
 };
 use arena_rules::{
     analysis::{AnalysisInput, analyze},
@@ -138,8 +138,8 @@ fn native_waits(counts: &[u8], melds: &[Vec<TileFace>]) -> Result<Vec<bool>> {
     Ok(waits)
 }
 
-pub fn tenhou_binding() -> Result<RuleBinding> {
-    RuleBinding::native(RISK_CONTRACT, TENHOU_DOMAIN)
+pub fn standard_binding() -> Result<RuleBinding> {
+    RuleBinding::native(RISK_CONTRACT, STANDARD_YONMA_DOMAIN)
 }
 
 pub fn convert(line: &str, binding: &RuleBinding, window: usize) -> Result<Converted> {
@@ -152,7 +152,7 @@ fn convert_reader_record(
     binding: &RuleBinding,
     window: usize,
 ) -> Result<(Converted, Value)> {
-    if record.labels.source != LABEL_SOURCE && record.labels.source != TENHOU_LABEL_SOURCE {
+    if record.labels.source != LABEL_SOURCE && record.labels.source != NATIVE_LABEL_SOURCE {
         return Err(CacheError(
             "reader context requires a supported real source".into(),
         ));
@@ -171,7 +171,7 @@ fn convert_reader_record_raw(
     window: usize,
     build_v5_features: bool,
 ) -> Result<(Converted, Vec<ReaderLabels>)> {
-    if record.labels.source != LABEL_SOURCE && record.labels.source != TENHOU_LABEL_SOURCE {
+    if record.labels.source != LABEL_SOURCE && record.labels.source != NATIVE_LABEL_SOURCE {
         return Err(CacheError(
             "reader context requires a supported real source".into(),
         ));
@@ -239,12 +239,12 @@ fn convert_record_inner(
     window: usize,
     build_v5_features: bool,
 ) -> Result<Converted> {
-    static TENHOU: OnceLock<std::result::Result<RuleBinding, CacheError>> = OnceLock::new();
+    static STANDARD: OnceLock<std::result::Result<RuleBinding, CacheError>> = OnceLock::new();
     let (binding, prefix) = match record.labels.source.as_str() {
         LABEL_SOURCE => (binding, "mleague"),
-        TENHOU_LABEL_SOURCE => (
-            TENHOU.get_or_init(tenhou_binding).as_ref().map_err(Clone::clone)?,
-            "tenhou",
+        NATIVE_LABEL_SOURCE => (
+            STANDARD.get_or_init(standard_binding).as_ref().map_err(Clone::clone)?,
+            "standard",
         ),
         _ => return Err(CacheError("unsupported record label source".into())),
     };

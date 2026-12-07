@@ -27,7 +27,7 @@ def _sample_mjai_game_jsonl(seed: int = 42) -> tuple[list[dict], str]:
 
 def test_rust_dtb4_export_and_python_codec_bitwise_roundtrip() -> None:
     _, mjai_jsonl = _sample_mjai_game_jsonl(seed=42)
-    dtb4 = ba.cache.export_tenhou_game_dtb4(
+    dtb4 = ba.cache.export_mjai_game_dtb4(
         "arena-dtb4-seed42",
         mjai_jsonl,
         split="train",
@@ -96,7 +96,7 @@ def test_cli_arena_cache_export_on_gzip_archive(tmp_path: Path) -> None:
     proc = subprocess.run(
         [
             str(cli_bin),
-            "--tenhou-raw",
+            "--mjai-raw",
             str(gz_path),
             "--split",
             "train",
@@ -117,7 +117,7 @@ def test_lance_v4_roundtrip_and_existing_cache_readback(tmp_path: Path) -> None:
     pytest.importorskip("pyarrow")
 
     _, mjai_jsonl = _sample_mjai_game_jsonl(seed=77)
-    dtb4 = ba.cache.export_tenhou_game_dtb4("lance-game-77", mjai_jsonl, split="train", per_kyoku=4)
+    dtb4 = ba.cache.export_mjai_game_dtb4("lance-game-77", mjai_jsonl, split="train", per_kyoku=4)
     out_dir = tmp_path / "compact_v4_test_cache"
 
     stats = ba.cache.write_dtb4_stream_to_lance(
@@ -167,7 +167,7 @@ def test_cuda_decode_compact_v4_bitwise_parity() -> None:
         pytest.skip("CUDA + CuPy + PyTorch required for GPU CompactV4 decode test")
 
     _, mjai_jsonl = _sample_mjai_game_jsonl(seed=99)
-    dtb4 = ba.cache.export_tenhou_game_dtb4(
+    dtb4 = ba.cache.export_mjai_game_dtb4(
         "cuda-dtb4-seed99",
         mjai_jsonl,
         split="train",

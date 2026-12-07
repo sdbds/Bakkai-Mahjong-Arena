@@ -343,7 +343,7 @@ pub fn generate_opponents(
     let observation = &row.observation;
     let rule_profile = match observation.rule_binding.deployment_domain.as_str() {
         crate::mleague::MLEAGUE_DOMAIN => ReaderRuleProfile::MLeague,
-        crate::tenhou::TENHOU_DOMAIN => ReaderRuleProfile::Tenhou,
+        crate::mjai_export::STANDARD_YONMA_DOMAIN => ReaderRuleProfile::Standard,
         _ => return Err(error("unsupported reader rule domain")),
     };
     let cheap = row
@@ -377,7 +377,7 @@ pub fn generate_opponents(
         let actual_counts_u8: Vec<u8> = actual_counts.iter().map(|&c| c as u8).collect();
         let source_shanten = match rule_profile {
             ReaderRuleProfile::MLeague => source.db_shanten,
-            ReaderRuleProfile::Tenhou | ReaderRuleProfile::TenhouSanma => source.native_shanten,
+            ReaderRuleProfile::Standard | ReaderRuleProfile::StandardSanma => source.native_shanten,
         };
         if actual_counts_u8 != counts[j]
             || source.source_state_event_id == 0
@@ -553,7 +553,7 @@ pub fn generate_opponents(
             viewer_ron_face37_mask: 0,
         };
         let labels = generate(&input).map_err(error)?;
-        if rule_profile == ReaderRuleProfile::Tenhou
+        if rule_profile == ReaderRuleProfile::Standard
             && source.native_shanten != Some(labels.shanten as i8)
         {
             return Err(error("native replay shanten differs from reader teacher"));

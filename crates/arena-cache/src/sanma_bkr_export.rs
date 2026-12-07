@@ -1,4 +1,4 @@
-//! Zero-JSON / Zero-MJAI native Sanma `BKR1` (and direct `.mjlog` XML) -> `DTB5S` exporter.
+//! Zero-JSON / Zero-MJAI native Sanma `BKR1` (and direct replay XML) -> `DTB5S` exporter.
 //!
 //! Steps `BkrTableState` directly over `EventWord32` words with zero JSON parsing,
 //! computes ground-truth labels via `arena_rules::reader_teacher::generate_sanma`,
@@ -21,7 +21,7 @@ use crate::style_tally::StyleTallyTrackerSanma;
 use arena_lut::bitpack::{MeldKindCompact, MeldPack32};
 use arena_replay::{
     BkrDocument, BkrKyoku, BkrRecorderConfig, BkrTableState, EventOpcode,
-    tenhou_xml_to_bkr_sanma_hanchan_aka,
+    xml_to_bkr_sanma_hanchan_aka,
 };
 use arena_rules::notation::MeldKind as RuleMeldKind;
 use arena_rules::reader_teacher::{
@@ -531,7 +531,7 @@ fn build_decision_row(
         let opp_is_kita_window = is_kita_window && pending_actor != Some(abs);
         let rl = if concealed_f37.len() + rmelds.len() * 3 == 13 {
             let inp = ReaderInput {
-                rule_profile: ReaderRuleProfile::TenhouSanma,
+                rule_profile: ReaderRuleProfile::StandardSanma,
                 concealed: concealed_f37,
                 melds: rmelds,
                 indicators: dora_faces37.clone(),
@@ -1008,15 +1008,15 @@ pub fn export_bkr_sanma_dtb5_bytes(
     Ok((out, stats))
 }
 
-/// Export a raw Tenhou Hanchan Red-Dora Sanma `.mjlog` XML string directly into `DTB5` (`CompactV5-Sanma`) bytes
+/// Export a raw standard Hanchan Red-Dora Sanma replay XML string directly into `DTB5` (`CompactV5-Sanma`) bytes
 /// via zero-JSON XML -> `BKR1` -> `DTB5S`.
-pub fn export_mjlog_sanma_dtb5_bytes(
+pub fn export_xml_sanma_dtb5_bytes(
     game_id: &str,
     xml_text: &str,
     opts: SanmaExportOptions,
     format_tag: &str,
 ) -> Result<(Vec<u8>, SanmaExportStats)> {
-    let doc = tenhou_xml_to_bkr_sanma_hanchan_aka(xml_text, BkrRecorderConfig::compact_selfplay())
+    let doc = xml_to_bkr_sanma_hanchan_aka(xml_text, BkrRecorderConfig::compact_selfplay())
         .map_err(CacheError)?;
     let mut stats = SanmaExportStats::default();
     let rows = export_bkr_sanma_rows(game_id, &doc, opts, &mut stats)?;
@@ -1046,7 +1046,7 @@ mod tests {
     }
 
     #[test]
-    fn sanma_mjlog_to_bkr_to_dtb5_zero_json_pipeline_validates_108_tiles_and_kita() {
+    fn sanma_xml_to_bkr_to_dtb5_zero_json_pipeline_validates_108_tiles_and_kita() {
         let opts = SanmaExportOptions {
             split: Split::Train,
             window: 160,
@@ -1055,13 +1055,13 @@ mod tests {
             call_response_per_kyoku: 2,
             seed: 42,
         };
-        let doc = tenhou_xml_to_bkr_sanma_hanchan_aka(
+        let doc = xml_to_bkr_sanma_hanchan_aka(
             sample_sanma_xml(),
             BkrRecorderConfig::compact_selfplay(),
         )
         .unwrap();
         let mut row_stats = SanmaExportStats::default();
-        let rows = export_bkr_sanma_rows("tenhou-sanma-sample-001", &doc, opts, &mut row_stats).unwrap();
+        let rows = export_bkr_sanma_rows("sanma-sample-001", &doc, opts, &mut row_stats).unwrap();
         assert_eq!(row_stats.kyokus_rejected, 0);
         assert_eq!(row_stats.audit_ron_not_eligible, 0);
         assert!(rows.len() >= 5);
@@ -1092,8 +1092,8 @@ mod tests {
         }
         assert!(saw_all_negative_discard, "expected at least one all-negative discard row in sample");
 
-        let (dtb5, stats) = export_mjlog_sanma_dtb5_bytes(
-            "tenhou-sanma-sample-001",
+        let (dtb5, stats) = export_xml_sanma_dtb5_bytes(
+            "sanma-sample-001",
             sample_sanma_xml(),
             opts,
             "compact-v5-sanma",
@@ -1111,7 +1111,7 @@ mod tests {
 
     #[test]
     fn sanma_bkr_export_houtei_only_ron_marks_ron_target_while_keeping_base_win_static() {
-        let doc = tenhou_xml_to_bkr_sanma_hanchan_aka(
+        let doc = xml_to_bkr_sanma_hanchan_aka(
             sample_sanma_xml(),
             BkrRecorderConfig::compact_selfplay(),
         )
@@ -1259,7 +1259,7 @@ mod tests {
 
     #[test]
     fn sanma_bkr_export_fourth_copy_own_hand_ron_is_positive_with_zero_unseen() {
-        let doc = tenhou_xml_to_bkr_sanma_hanchan_aka(
+        let doc = xml_to_bkr_sanma_hanchan_aka(
             sample_sanma_xml(),
             BkrRecorderConfig::compact_selfplay(),
         )
@@ -1371,7 +1371,7 @@ mod tests {
 
     #[test]
     fn sanma_pending_kakan_updates_meld_vis_dora_red5_and_teacher_labels() {
-        let doc = tenhou_xml_to_bkr_sanma_hanchan_aka(
+        let doc = xml_to_bkr_sanma_hanchan_aka(
             sample_sanma_xml(),
             BkrRecorderConfig::compact_selfplay(),
         )
@@ -1531,7 +1531,7 @@ mod tests {
 
     #[test]
     fn sanma_pending_ankan_updates_meld_vis_dora_red5_slots_and_teacher_labels() {
-        let doc = tenhou_xml_to_bkr_sanma_hanchan_aka(
+        let doc = xml_to_bkr_sanma_hanchan_aka(
             sample_sanma_xml(),
             BkrRecorderConfig::compact_selfplay(),
         )

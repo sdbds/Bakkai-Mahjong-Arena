@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Model-agnostic Mahjong dataset cache schema, public observation inventory,
-//! causal opponent style tallies, Tenhou/M-League replay label derivation, and
+//! causal opponent style tallies, standard MJAI/M-League replay label derivation, and
 //! bit-exact `CompactV4` (`DTB4`) binary packet encoding.
 
 pub mod dtb4;
@@ -20,4 +20,4 @@ pub mod sanma_obs;
 pub mod sanma_schema;
 pub mod schema;
 pub mod style_tally;
-pub mod tenhou;
+pub mod mjai_export;

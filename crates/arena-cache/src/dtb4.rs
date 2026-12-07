@@ -5,7 +5,7 @@
 //! with zero dependency on any neural network model architecture.
 
 use crate::{
-    features_v6::seat_ranks,
+    features_v6::seat_ranks_for_domain,
     labels::{Split, TrainingRow},
     mleague,
     observation::{DecisionPhase, MeldKind as ObsMeldKind, PublicEvent},
@@ -13,8 +13,8 @@ use crate::{
         CacheError, EVENT_SCHEMA_V2, FEATURE_SCHEMA_V6, LABEL_SCHEMA_V3, Result, TileType,
     },
     style_tally::pack_opp_hist_active21,
-    tenhou::{
-        GameSplit, Stats as TenhouStats, export_game_reader_v3,
+    mjai_export::{
+        GameSplit, Stats as ReplayStats, export_game_reader_v3,
         export_game_reader_v3_staged_train_k_slice,
     },
 };
@@ -347,7 +347,7 @@ pub fn write_compact_v4_packet<W: Write>(
         ];
         let round_wind = p.round_wind.index().min(3);
         let dealer = p.dealer.index();
-        let (ranks, ordered_scores) = seat_ranks(scores, dealer, kyoku);
+        let (ranks, ordered_scores) = seat_ranks_for_domain(scores, dealer, kyoku, !domain_ml);
         let is_all_last = (round_wind == 1 && kyoku == 4) || round_wind >= 2;
         let under_30k = is_all_last && ordered_scores[0] < 30_000;
         let round_info: u16 = (round_wind as u16)
@@ -685,7 +685,7 @@ pub fn write_compact_v4_packet<W: Write>(
 
 /// Export one MJAI game log directly into a `DTB4` packet byte buffer.
 #[allow(clippy::too_many_arguments)]
-pub fn export_tenhou_game_dtb4_bytes(
+pub fn export_mjai_game_dtb4_bytes(
     game_id: &str,
     mjai_jsonl: &str,
     split: Split,
@@ -769,7 +769,7 @@ pub fn export_events_game_dtb4_bytes(
         Split::Calibration | Split::Dev => GameSplit::Calibration,
         Split::Test => GameSplit::Test,
     };
-    let mut stats = TenhouStats::new();
+    let mut stats = ReplayStats::new();
     let mut rejected = Vec::new();
     let records = match (game_split, stage_per_band) {
         (GameSplit::Train, Some(per_stage)) => export_game_reader_v3_staged_train_k_slice(
@@ -818,7 +818,7 @@ pub fn export_events_game_dtb4_bytes(
     Ok(out)
 }
 
-/// Export pre-labelled decision JSONL records (`defense-mleague-export-v2` / Tenhou JSONL) into `DTB4` bytes.
+/// Export pre-labelled decision JSONL records (`defense-mleague-export-v2` / standard MJAI JSONL) into `DTB4` bytes.
 pub fn export_records_dtb4_bytes(
     jsonl_text: &str,
     split: Option<Split>,

@@ -1,4 +1,4 @@
-//! Tenhou MJAI logs -> verified Mahjong decision & ground-truth hand records.
+//! Standard 4P MJAI logs -> verified Mahjong decision & ground-truth hand records.
 use crate::style_tally::StyleTallyTracker;
 use arena_rules::mjai_replay::MjaiReplay;
 use serde::Serialize;
@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const TENHOU_LABEL_SOURCE: &str = "tenhou-mjai-native-replay-v1";
-pub const TENHOU_DOMAIN: &str = "tenhou.houou.yonma";
+pub const NATIVE_LABEL_SOURCE: &str = "mjai-native-replay-v1";
+pub const STANDARD_YONMA_DOMAIN: &str = "standard.yonma";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GameSplit {
@@ -438,7 +438,7 @@ impl Kyoku {
                 "db_waits": waits,
                 "opponent_melds": opp_melds,
                 "ron": ron,
-                "source": TENHOU_LABEL_SOURCE,
+                "source": NATIVE_LABEL_SOURCE,
             },
         }))
     }
@@ -524,7 +524,7 @@ impl Kyoku {
                 "db_waits": waits,
                 "opponent_melds": opp_melds,
                 "ron": [],
-                "source": TENHOU_LABEL_SOURCE,
+                "source": NATIVE_LABEL_SOURCE,
             },
         }))
     }
@@ -714,7 +714,7 @@ fn stage_samples(
         let draw = (0u64..)
             .map(|attempt| {
                 hash64(&format!(
-                    "tenhou-stage-v1:{seed}:{game_id}:{kyoku}:{stage}:{attempt}"
+                    "mjai-stage-v1:{seed}:{game_id}:{kyoku}:{stage}:{attempt}"
                 ))
             })
             .find(|&x| x >= threshold)
@@ -774,7 +774,7 @@ fn stage_samples_k_slice(
                 let draw = (0u64..)
                     .map(|attempt| {
                         hash64(&format!(
-                            "tenhou-stage-v2:{seed}:{game_id}:{kyoku}:{stage}:{step}:{attempt}"
+                            "mjai-stage-v2:{seed}:{game_id}:{kyoku}:{stage}:{step}:{attempt}"
                         ))
                     })
                     .find(|&x| x >= threshold)
@@ -875,7 +875,7 @@ fn stage_samples_k_slices(
             let draw = (0u64..)
                 .map(|attempt| {
                     hash64(&format!(
-                        "tenhou-stage-v2:{seed}:{game_id}:{kyoku}:{stage}:{step}:{attempt}"
+                        "mjai-stage-v2:{seed}:{game_id}:{kyoku}:{stage}:{step}:{attempt}"
                     ))
                 })
                 .find(|&x| x >= threshold)
@@ -930,6 +930,27 @@ pub fn export_game_reader_v2(
         stats,
         Some(rejected),
     )
+}
+
+pub fn export_game_reader_v2_staged_train(
+    game_id: &str,
+    events: &[Value],
+    seed: u64,
+    stats: &mut Stats,
+    rejected: &mut Vec<KyokuRejection>,
+) -> Vec<Value> {
+    export_game_reader_v2_staged_train_k(game_id, events, seed, 1, stats, rejected)
+}
+
+pub fn export_game_reader_v2_staged_train_k(
+    game_id: &str,
+    events: &[Value],
+    seed: u64,
+    per_stage: usize,
+    stats: &mut Stats,
+    rejected: &mut Vec<KyokuRejection>,
+) -> Vec<Value> {
+    export_game_reader_v2_staged_train_k_slice(game_id, events, seed, per_stage, 0, stats, rejected)
 }
 
 pub fn export_game_reader_v2_staged_train_k_slice(
@@ -1055,6 +1076,158 @@ pub fn export_game_reader_v3_staged_train_k_slices(
     )
 }
 
+/// Compact per-decision style payload for upgrading existing `CompactV4` train slices.
+#[derive(Clone, Copy, Debug)]
+pub struct StyleSample {
+    pub kyoku_idx: u16,
+    pub round_info_low6: u8,
+    pub honba_clamped: u8,
+    pub is_call_response: u8,
+    pub slice_mask: u64,
+    pub completed_hands: u8,
+    pub live_bytes: [u8; 126],
+    pub prior_bytes: [u8; 126],
+}
+
+#[inline]
+fn pack_style_bytes_126(tallies: &[crate::style_tally::StyleTally; 3]) -> [u8; 126] {
+    let mut out = [0u8; 126];
+    for (oi, t) in tallies.iter().enumerate() {
+        let act = crate::style_tally::pack_opp_hist_active21(&crate::style_tally::opp_hist_row(t));
+        for (k, &fv) in act.iter().enumerate() {
+            let off = (oi * 21 + k) * 2;
+            out[off..off + 2].copy_from_slice(&crate::dtb4::f32_to_f16_bits(fv).to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Fast style-only replay for multi-slice train exports: uses the exact same
+/// `stage_samples_k_slices`, `call_response_samples`, and `StyleTallyTracker` causal boundaries
+/// as `export_game_reader_v3_staged_train_k_slices`, skipping `MjaiReplay` and `reader_teacher`.
+pub fn export_game_style_only_staged_train_k_slices(
+    game_id: &str,
+    events: &[Value],
+    seed: u64,
+    per_stage: usize,
+    slices: &[usize],
+    call_response_per_kyoku: usize,
+) -> Result<Vec<StyleSample>, String> {
+    assert!(per_stage >= 1, "per_stage must be at least 1");
+    assert!(
+        !slices.is_empty() && slices.len() <= 64,
+        "slices must contain 1..=64 entries"
+    );
+    let winds = ["E", "S", "W", "N"];
+    let mut out = Vec::new();
+    let mut style_tracker = StyleTallyTracker::new();
+    let starts: Vec<usize> = (0..events.len())
+        .filter(|&i| events[i]["type"] == "start_kyoku")
+        .collect();
+
+    for (kyoku, &begin) in starts.iter().enumerate() {
+        let end = starts.get(kyoku + 1).copied().unwrap_or(events.len());
+        let discards: Vec<usize> = (begin..end)
+            .filter(|&i| events[i]["type"] == "dahai")
+            .collect();
+        let mut kyoku_style = style_tracker.clone();
+        let mut kyoku_samples = Vec::new();
+        let walked = (|| -> Result<(), String> {
+            let start_ev = &events[begin];
+            let round_wind = winds
+                .iter()
+                .position(|w| start_ev["bakaze"] == *w)
+                .ok_or("field:bakaze")?
+                .min(3) as u8;
+            let kyoku_num = start_ev["kyoku"]
+                .as_u64()
+                .filter(|&k| (1..=4).contains(&k))
+                .ok_or("field:kyoku")? as u8;
+            let oya = seat_field(start_ev, "oya")?;
+            let honba_clamped = start_ev["honba"].as_u64().ok_or("field:honba")?.min(10) as u8;
+
+            let call_keep = call_response_samples(
+                game_id,
+                kyoku,
+                events,
+                begin,
+                &discards,
+                end,
+                seed,
+                call_response_per_kyoku,
+                slices,
+            )?;
+            let keep: BTreeMap<usize, u64> =
+                stage_samples_k_slices(game_id, kyoku, events, &discards, seed, per_stage, slices)?
+                    .into_iter()
+                    .map(|(i, _, _, mask)| (i, mask))
+                    .collect();
+
+            let snap = |st: &StyleTallyTracker, viewer: usize| {
+                match (
+                    st.opp_tallies(viewer),
+                    st.opp_prior_tallies(viewer),
+                    st.completed_hands(),
+                ) {
+                    (Some(live), Some(prior), Some(ch)) => {
+                        (ch, pack_style_bytes_126(&live), pack_style_bytes_126(&prior))
+                    }
+                    _ => (255u8, [0u8; 126], [0u8; 126]),
+                }
+            };
+
+            for (i, e) in events.iter().enumerate().take(end).skip(begin) {
+                if let Some(&mask) = keep.get(&i) {
+                    let a = seat_field(e, "actor")?;
+                    let dealer_rel = ((oya + 4 - a) % 4) as u8;
+                    let ri_low6 = round_wind | ((kyoku_num - 1) << 2) | (dealer_rel << 4);
+                    let (completed_hands, live_bytes, prior_bytes) = snap(&kyoku_style, a);
+                    kyoku_samples.push(StyleSample {
+                        kyoku_idx: kyoku as u16,
+                        round_info_low6: ri_low6,
+                        honba_clamped,
+                        is_call_response: 0,
+                        slice_mask: mask,
+                        completed_hands,
+                        live_bytes,
+                        prior_bytes,
+                    });
+                }
+                kyoku_style.observe_mjai(e).map_err(|err| err.to_string())?;
+                if let Some(call_entries) = call_keep.get(&i) {
+                    for &(viewer, _, mask) in call_entries {
+                        let dealer_rel = ((oya + 4 - viewer) % 4) as u8;
+                        let ri_low6 = round_wind | ((kyoku_num - 1) << 2) | (dealer_rel << 4);
+                        let (completed_hands, live_bytes, prior_bytes) = snap(&kyoku_style, viewer);
+                        kyoku_samples.push(StyleSample {
+                            kyoku_idx: kyoku as u16,
+                            round_info_low6: ri_low6,
+                            honba_clamped,
+                            is_call_response: 1,
+                            slice_mask: mask,
+                            completed_hands,
+                            live_bytes,
+                            prior_bytes,
+                        });
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        match walked {
+            Ok(()) => {
+                style_tracker = kyoku_style;
+                out.extend(kyoku_samples);
+            }
+            Err(_) => {
+                style_tracker.invalidate();
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub fn discard_stage_bands(events: &[Value]) -> Result<Vec<Option<usize>>, String> {
     let mut bands = vec![None; events.len()];
     let mut ordinal = [0usize; 4];
@@ -1138,13 +1311,13 @@ fn call_response_samples(
         if !riichi_pool.is_empty() && rem > 0 {
             let mut rp = riichi_pool.clone();
             rp.sort_by_key(|&(idx, _)| {
-                hash64(&format!("tenhou-call-r:{seed}:{game_id}:{kyoku}:{slice}:{idx}"))
+                hash64(&format!("mjai-call-r:{seed}:{game_id}:{kyoku}:{slice}:{idx}"))
             });
             let k = rem.min(rp.len());
             for &(idx, actor) in &rp[..k] {
                 let offset = 1
                     + (hash64(&format!(
-                        "tenhou-call-v:{seed}:{game_id}:{kyoku}:{slice}:{idx}"
+                        "mjai-call-v:{seed}:{game_id}:{kyoku}:{slice}:{idx}"
                     )) % 3) as usize;
                 chosen.push((idx, (actor + offset) % 4, 1.0));
             }
@@ -1153,13 +1326,13 @@ fn call_response_samples(
         if !normal_pool.is_empty() && rem > 0 {
             let mut np = normal_pool.clone();
             np.sort_by_key(|&(idx, _)| {
-                hash64(&format!("tenhou-call-n:{seed}:{game_id}:{kyoku}:{slice}:{idx}"))
+                hash64(&format!("mjai-call-n:{seed}:{game_id}:{kyoku}:{slice}:{idx}"))
             });
             let k = rem.min(np.len());
             for &(idx, actor) in &np[..k] {
                 let offset = 1
                     + (hash64(&format!(
-                        "tenhou-call-v:{seed}:{game_id}:{kyoku}:{slice}:{idx}"
+                        "mjai-call-v:{seed}:{game_id}:{kyoku}:{slice}:{idx}"
                     )) % 3) as usize;
                 chosen.push((idx, (actor + offset) % 4, 1.0));
             }

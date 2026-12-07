@@ -30,7 +30,7 @@ pub struct DefenseFeaturesV6Sanma {
     pub window: usize,
 }
 
-/// 3-player rank order (`0 = 1st`, `1 = 2nd`, `2 = 3rd`) breaking ties by Tenhou chicha priority.
+/// 3-player rank order (`0 = 1st`, `1 = 2nd`, `2 = 3rd`) breaking ties by starting-dealer (chicha) priority.
 pub fn seat_ranks_3p(scores: &[i32; SEAT_COUNT_3P], dealer: usize, kyoku: u8) -> ([usize; 3], [i32; 3]) {
     let init_east = (dealer + 3 - usize::from(kyoku.saturating_sub(1)) % 3) % 3;
     let mut order = [0usize, 1, 2];

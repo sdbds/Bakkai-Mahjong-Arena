@@ -1,6 +1,6 @@
 //! Standalone streaming `CompactV4` (`DTB4`) exporter CLI (`arena-cache-export`).
 //!
-//! Model-agnostic high-speed dataset cache exporter for Tenhou MJAI `.jsonl.gz` archives
+//! Model-agnostic high-speed dataset cache exporter for standard MJAI `.jsonl.gz` archives
 //! and M-League `.jsonl.gz` decision shards. Emits `DTB4` packets directly to stdout.
 
 use arena_cache::{
@@ -8,8 +8,8 @@ use arena_cache::{
     labels::{Split, TrainingRow},
     mleague,
     observation::DecisionPhase,
-    tenhou::{
-        GameSplit, Stats as TenhouStats, discard_stage_bands, export_game_reader_v3,
+    mjai_export::{
+        GameSplit, Stats as ReplayStats, discard_stage_bands, export_game_reader_v3,
         export_game_reader_v3_staged_train_k_slice, export_game_reader_v3_staged_train_k_slices,
         split_of,
     },
@@ -29,8 +29,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 struct Args {
     shards: Vec<PathBuf>,
-    tenhou_raw: Vec<PathBuf>,
-    sanma_mjlog: Vec<PathBuf>,
+    mjai_raw: Vec<PathBuf>,
+    sanma_xml: Vec<PathBuf>,
     sanma_bkr: Vec<PathBuf>,
     convert_sanma_bkr: Option<PathBuf>,
     format_tag: String,
@@ -59,8 +59,8 @@ impl Args {
     fn parse() -> Result<Self> {
         let mut result = Self {
             shards: vec![],
-            tenhou_raw: vec![],
-            sanma_mjlog: vec![],
+            mjai_raw: vec![],
+            sanma_xml: vec![],
             sanma_bkr: vec![],
             convert_sanma_bkr: None,
             format_tag: DEFAULT_FORMAT_TAG.into(),
@@ -96,7 +96,7 @@ impl Args {
                 }
                 "--help" | "-h" => {
                     eprintln!(
-                        "arena-cache-export (--shard FILE.gz | --tenhou-raw FILE.gz) [--split train|calibration|test] [--window 256] [--chunk 128] [--stage-per-band 4] [--stage-slices 0,1,2,3] [--call-response-per-kyoku K] [--quarantine-rejects FILE.jsonl] [--stats-out FILE.json]"
+                        "arena-cache-export (--shard FILE.gz | --mjai-raw FILE.gz | --sanma-xml PATH | --sanma-bkr PATH) [--split train|calibration|test] [--window 256] [--chunk 128] [--stage-per-band 4] [--stage-slices 0,1,2,3] [--call-response-per-kyoku K] [--quarantine-rejects FILE.jsonl] [--stats-out FILE.json]"
                     );
                     std::process::exit(0);
                 }
@@ -105,8 +105,8 @@ impl Args {
             let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
             match arg.as_str() {
                 "--shard" => result.shards.push(value.into()),
-                "--tenhou-raw" => result.tenhou_raw.push(value.into()),
-                "--sanma-mjlog" => result.sanma_mjlog.push(value.into()),
+                "--mjai-raw" => result.mjai_raw.push(value.into()),
+                "--sanma-xml" => result.sanma_xml.push(value.into()),
                 "--sanma-bkr" => result.sanma_bkr.push(value.into()),
                 "--convert-sanma-bkr" => result.convert_sanma_bkr = Some(value.into()),
                 "--arch" | "--format-tag" => result.format_tag = value,
@@ -181,13 +181,13 @@ impl Args {
             return Err("invalid test/cal per-mille split".into());
         }
         let sources = usize::from(!result.shards.is_empty())
-            + usize::from(!result.tenhou_raw.is_empty())
-            + usize::from(!result.sanma_mjlog.is_empty())
+            + usize::from(!result.mjai_raw.is_empty())
+            + usize::from(!result.sanma_xml.is_empty())
             + usize::from(!result.sanma_bkr.is_empty());
         if sources != 1 {
-            return Err("specify exactly one of --shard, --tenhou-raw, --sanma-mjlog, or --sanma-bkr".into());
+            return Err("specify exactly one of --shard, --mjai-raw, --sanma-xml, or --sanma-bkr".into());
         }
-        if !result.sanma_mjlog.is_empty() || !result.sanma_bkr.is_empty() {
+        if !result.sanma_xml.is_empty() || !result.sanma_bkr.is_empty() {
             if result.format_tag == DEFAULT_FORMAT_TAG {
                 result.format_tag = arena_cache::sanma_schema::DEFAULT_SANMA_FORMAT_TAG.into();
             }
@@ -203,8 +203,8 @@ impl Args {
             return Err("arena-cache-export supports CompactV4 (reader-v3 DTB4 packets)".into());
         }
         if result.stage_per_band.is_some() {
-            if result.tenhou_raw.is_empty() || result.split != Split::Train {
-                return Err("--stage-per-band requires --tenhou-raw with --split train".into());
+            if result.mjai_raw.is_empty() || result.split != Split::Train {
+                return Err("--stage-per-band requires --mjai-raw with --split train".into());
             }
             if explicit_per_kyoku {
                 return Err("--stage-per-band cannot be combined with --per-kyoku".into());
@@ -292,12 +292,12 @@ fn run_sanma_export(args: &Args) -> Result<()> {
     use arena_cache::sanma_bkr_export::{
         SanmaExportOptions, SanmaExportStats, export_bkr_sanma_rows, split_of_sanma_game,
     };
-    use arena_replay::{BkrDocument, BkrRecorderConfig, tenhou_xml_to_bkr_sanma_hanchan_aka};
+    use arena_replay::{BkrDocument, BkrRecorderConfig, xml_to_bkr_sanma_hanchan_aka};
     use rayon::prelude::*;
 
-    let from_mjlog = !args.sanma_mjlog.is_empty();
-    let files = if from_mjlog {
-        collect_files_recursive(&args.sanma_mjlog, &[".mjlog", ".xml", ".mjlog.gz", ".xml.gz"])?
+    let from_xml = !args.sanma_xml.is_empty();
+    let files = if from_xml {
+        collect_files_recursive(&args.sanma_xml, &[".mjlog", ".xml", ".mjlog.gz", ".xml.gz"])?
     } else {
         collect_files_recursive(&args.sanma_bkr, &[".bkr", ".bkr.gz"])?
     };
@@ -338,9 +338,9 @@ fn run_sanma_export(args: &Args) -> Result<()> {
                     .unwrap_or("sanma-game")
                     .to_owned();
                 let res = (|| -> std::result::Result<_, String> {
-                    let doc = if from_mjlog {
+                    let doc = if from_xml {
                         let xml = read_text_maybe_gz(path).map_err(|e| e.to_string())?;
-                        let d = tenhou_xml_to_bkr_sanma_hanchan_aka(
+                        let d = xml_to_bkr_sanma_hanchan_aka(
                             &xml,
                             BkrRecorderConfig::compact_selfplay(),
                         )?;
@@ -468,7 +468,7 @@ fn run_sanma_export(args: &Args) -> Result<()> {
 
 fn main() -> Result<()> {
     let args = Args::parse()?;
-    if !args.sanma_mjlog.is_empty() || !args.sanma_bkr.is_empty() {
+    if !args.sanma_xml.is_empty() || !args.sanma_bkr.is_empty() {
         return run_sanma_export(&args);
     }
     let mut reject_writer = match &args.quarantine_rejects {
@@ -530,10 +530,10 @@ fn main() -> Result<()> {
     };
 
     let binding = mleague::binding()?;
-    if !args.tenhou_raw.is_empty() {
-        let mut tenhou_stats = TenhouStats::new();
+    if !args.mjai_raw.is_empty() {
+        let mut replay_stats = ReplayStats::new();
         let mut stop = false;
-        for archive in &args.tenhou_raw {
+        for archive in &args.mjai_raw {
             if stop {
                 break;
             }
@@ -581,7 +581,7 @@ fn main() -> Result<()> {
                         }
                         continue;
                     }
-                    return Err("raw Tenhou game missing game_id or log".into());
+                    return Err("raw MJAI game missing game_id or log".into());
                 };
                 let events: std::result::Result<Vec<Value>, _> = log
                     .lines()
@@ -656,7 +656,7 @@ fn main() -> Result<()> {
                             per_stage,
                             slices,
                             args.call_response_per_kyoku,
-                            &mut tenhou_stats,
+                            &mut replay_stats,
                             &mut replay_rejected,
                         )
                     }
@@ -668,7 +668,7 @@ fn main() -> Result<()> {
                             per_stage,
                             args.stage_slice,
                             args.call_response_per_kyoku,
-                            &mut tenhou_stats,
+                            &mut replay_stats,
                             &mut replay_rejected,
                         )
                         .into_iter()
@@ -681,7 +681,7 @@ fn main() -> Result<()> {
                         game_split,
                         args.per_kyoku,
                         args.call_response_per_kyoku,
-                        &mut tenhou_stats,
+                        &mut replay_stats,
                         &mut replay_rejected,
                     )
                     .into_iter()
@@ -920,7 +920,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        if tenhou_stats
+        if replay_stats
             .get("audit:ron-NOT-eligible")
             .copied()
             .unwrap_or(0)

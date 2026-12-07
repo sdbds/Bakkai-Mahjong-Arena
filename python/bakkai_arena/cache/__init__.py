@@ -127,7 +127,7 @@ def export_bkr_sanma_dtb5(
     )
 
 
-def export_mjlog_sanma_dtb5(
+def export_xml_sanma_dtb5(
     game_id: str,
     xml_text: str,
     *,
@@ -139,9 +139,9 @@ def export_mjlog_sanma_dtb5(
     seed: int = 42,
     format_tag: str = "compact-v5-sanma",
 ) -> bytes:
-    """Export one Tenhou Hanchan Red-Dora Sanma `.mjlog` XML directly into `DTB5` bytes (zero JSON/MJAI)."""
+    """Export one standard Hanchan Red-Dora Sanma replay XML directly into `DTB5` bytes (zero JSON/MJAI)."""
     return bytes(
-        _native.export_mjlog_sanma_dtb5(
+        _native.export_xml_sanma_dtb5(
             game_id,
             xml_text,
             split=split,
@@ -155,7 +155,7 @@ def export_mjlog_sanma_dtb5(
     )
 
 
-def export_tenhou_game_dtb4(
+def export_mjai_game_dtb4(
     game_id: str,
     mjai_jsonl: str,
     *,
@@ -169,8 +169,8 @@ def export_tenhou_game_dtb4(
     chunk_size: int = 128,
     format_tag: str = "compact-v4",
 ) -> bytes:
-    """Export one MJAI / Tenhou 4P game JSONL directly into a `DTB4` (`CompactV4`) binary byte stream."""
-    return _native.export_tenhou_game_dtb4(
+    """Export one standard 4P MJAI game JSONL directly into a `DTB4` (`CompactV4`) binary byte stream."""
+    return _native.export_mjai_game_dtb4(
         game_id,
         mjai_jsonl,
         split=split,
@@ -234,8 +234,8 @@ __all__ = [
     "cuda_decode_v4_available",
     "decode_compact_v4_cuda",
     "encode_events_v4_batch",
+    "export_mjai_game_dtb4",
     "export_records_dtb4",
-    "export_tenhou_game_dtb4",
     "headers_v4_to_arrow",
     "is_legacy_fu_50plus",
     "iter_dtb4_packets",

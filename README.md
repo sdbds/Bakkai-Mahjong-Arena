@@ -81,7 +81,7 @@ The request contains only what that seat can see. `K` counts legal candidates; `
 
 Keep `.bkr` to replay the match. For decision samples, export `DTB4` for four players or `DTB5` for three. [Export API](https://github.com/sdbds/Bakkai-Mahjong-Arena/blob/main/python/bakkai_arena/bkr.py)
 
-**Sanma cache compatibility:** Check `teacher_version` in DTB5 packet metadata or the Lance manifest. `native-reader-sanma-v1.1` corrects labels during pending declarations. Old packets remain readable, but decoding cannot repair stored labels. For v1.0 or unversioned exports with call-response sampling enabled, re-export shards whose source replays contain added kan or kita from the original BKR or Tenhou logs. Discard-only exports (`call_response_per_kyoku=0`) and four-player caches are unaffected. Keep different teacher versions in separate Lance datasets.
+**Sanma cache compatibility:** Check `teacher_version` in DTB5 packet metadata or the Lance manifest. `native-reader-sanma-v1.1` corrects labels during pending declarations. Old packets remain readable, but decoding cannot repair stored labels. For v1.0 or unversioned exports with call-response sampling enabled, re-export shards whose source replays contain added kan or kita from the original BKR or XML logs. Discard-only exports (`call_response_per_kyoku=0`) and four-player caches are unaffected. Keep different teacher versions in separate Lance datasets.
 
 <details>
 <summary>Open the byte layouts: BKR1 replay and DTB4 packet</summary>

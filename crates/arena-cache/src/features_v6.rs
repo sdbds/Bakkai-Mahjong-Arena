@@ -19,23 +19,40 @@ fn flag(v: bool) -> f32 {
     if v { 1.0 } else { 0.0 }
 }
 
+/// Rank of each relative seat `0..4` (`0` = 1st .. `3` = 4th) and descending `ordered_scores`.
+///
+/// When `tie_break_by_start_order` is `true` (standard rules), equal scores are broken by starting
+/// East seat order `(s + 4 - init_east) % 4` where `init_east = (dealer + 4 - (kyoku - 1)) % 4`.
+/// When `false` (M-League rules, shared ranks on tie), equal scores share the same standard
+/// competition rank `r = count(o : scores[o] > scores[s])`.
+pub fn seat_ranks_for_domain(
+    scores: [i32; 4],
+    dealer: usize,
+    kyoku: u8,
+    tie_break_by_start_order: bool,
+) -> ([usize; 4], [i32; 4]) {
+    let init_east = (dealer + 4 - usize::from(kyoku.saturating_sub(1)) % 4) % 4;
+    let start_order = |s: usize| (s + 4 - init_east) % 4;
+    let mut ordered_scores = scores;
+    ordered_scores.sort_unstable_by(|a, b| b.cmp(a));
+    let mut ranks = [0usize; 4];
+    for s in 0..4 {
+        ranks[s] = (0..4)
+            .filter(|&o| {
+                scores[o] > scores[s]
+                    || (tie_break_by_start_order
+                        && scores[o] == scores[s]
+                        && start_order(o) < start_order(s))
+            })
+            .count();
+    }
+    (ranks, ordered_scores)
+}
+
 /// Rank of each relative seat `0..4` (`0` = 1st .. `3` = 4th), breaking ties by
 /// starting East seat order `(s + 4 - init_east) % 4` where `init_east = (dealer + 4 - (kyoku - 1)) % 4`.
 pub fn seat_ranks(scores: [i32; 4], dealer: usize, kyoku: u8) -> ([usize; 4], [i32; 4]) {
-    let init_east = (dealer + 4 - usize::from(kyoku.saturating_sub(1)) % 4) % 4;
-    let start_order = |s: usize| (s + 4 - init_east) % 4;
-    let mut ranks = [0usize; 4];
-    let mut ordered_scores = [0i32; 4];
-    for s in 0..4 {
-        let r = (0..4)
-            .filter(|&o| {
-                scores[o] > scores[s] || (scores[o] == scores[s] && start_order(o) < start_order(s))
-            })
-            .count();
-        ranks[s] = r;
-        ordered_scores[r] = scores[s];
-    }
-    (ranks, ordered_scores)
+    seat_ranks_for_domain(scores, dealer, kyoku, true)
 }
 
 pub fn event_payload_v6(event: &PublicEvent) -> [f32; EVENT_V6_DIM] {
@@ -392,12 +409,12 @@ pub fn build_v6_features(
     ];
     let round_wind = p.round_wind.index();
     let dealer = p.dealer.index();
-    let (ranks, ordered_scores) = seat_ranks(scores, dealer, kyoku);
+    let domain_is_mleague = p.rule_binding.deployment_domain.contains("mleague")
+        || p.rule_binding.deployment_domain.contains("m-league");
+    let (ranks, ordered_scores) = seat_ranks_for_domain(scores, dealer, kyoku, !domain_is_mleague);
     let is_all_last = (round_wind == 1 && kyoku == 4) || round_wind >= 2;
     let is_south3_plus = (round_wind == 1 && kyoku >= 3) || round_wind >= 2;
     let pot_bonus = i32::from(p.honba) * 300 + i32::from(p.riichi_sticks) * 1000;
-    let domain_is_mleague = p.rule_binding.deployment_domain.contains("mleague")
-        || p.rule_binding.deployment_domain.contains("m-league");
 
     let mut global_ctx = [0f32; GLOBAL_CTX_V6_DIM];
     global_ctx[round_wind.min(3)] = 1.0;

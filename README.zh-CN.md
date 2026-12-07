@@ -97,7 +97,7 @@ print(res.preset_id, res.final_scores, res.end_reason)
 
 复盘用 `.bkr`；做数据集时，四麻导出 `DTB4`，三麻导出 `DTB5`。 [导出接口](python/bakkai_arena/bkr.py)
 
-**三麻缓存兼容性：** 查看 DTB5 包元数据或 Lance 清单中的 `teacher_version`。`native-reader-sanma-v1.1` 修正了宣告响应期间的训练标签。旧包仍可读取，但解码不会重算已存的标签。对于 v1.0 或未标版本的旧数据，若导出时启用了响应采样，请从原始 BKR 或天凤牌谱重新导出含加杠或拔北的分片。只采样切牌（`call_response_per_kyoku=0`）的旧数据及四麻缓存不受影响。不同标签版本应分开写入 Lance 数据集。
+**三麻缓存兼容性：** 查看 DTB5 包元数据或 Lance 清单中的 `teacher_version`。`native-reader-sanma-v1.1` 修正了宣告响应期间的训练标签。旧包仍可读取，但解码不会重算已存的标签。对于 v1.0 或未标版本的旧数据，若导出时启用了响应采样，请从原始 BKR 或 XML 牌谱重新导出含加杠或拔北的分片。只采样切牌（`call_response_per_kyoku=0`）的旧数据及四麻缓存不受影响。不同标签版本应分开写入 Lance 数据集。
 
 <details>
 <summary>展开字节布局图：BKR1 牌谱与 DTB4 样本包</summary>

@@ -1,4 +1,4 @@
-"""Unit & CUDA parity tests for native Zero-JSON Tenhou Sanma `.mjlog` -> `BKR1` -> `DTB5` -> NumPy / CUDA."""
+"""Unit & CUDA parity tests for native Zero-JSON Sanma replay XML -> `BKR1` -> `DTB5` -> NumPy / CUDA."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from bakkai_arena.cache import (
     CompactV5SanmaCodec,
     cuda_decode_v5_sanma_available,
     export_bkr_sanma_dtb5,
-    export_mjlog_sanma_dtb5,
+    export_xml_sanma_dtb5,
     iter_dtb5_packets,
     unpack_dtb5_packet_blobs,
     verify_cuda_decode_v5_sanma_parity,
@@ -34,12 +34,12 @@ SAMPLE_SANMA_XML = r"""<mjloggm ver="2.3">
 </mjloggm>"""
 
 
-def test_sanma_mjlog_bkr_dtb5_roundtrip_and_numpy_decode():
+def test_sanma_xml_bkr_dtb5_roundtrip_and_numpy_decode():
     bkr = BkrReplay.from_tenhou_sanma_xml(SAMPLE_SANMA_XML)
     assert bkr.kyoku_count == 1
 
     dtb5_from_bkr = export_bkr_sanma_dtb5("sanma-001", bkr.to_bytes(), call_response_per_kyoku=2)
-    dtb5_direct = export_mjlog_sanma_dtb5("sanma-001", SAMPLE_SANMA_XML, call_response_per_kyoku=2)
+    dtb5_direct = export_xml_sanma_dtb5("sanma-001", SAMPLE_SANMA_XML, call_response_per_kyoku=2)
     assert dtb5_from_bkr == dtb5_direct
 
     pkts = list(iter_dtb5_packets(dtb5_direct))
@@ -104,7 +104,7 @@ def test_sanma_mjlog_bkr_dtb5_roundtrip_and_numpy_decode():
 def test_sanma_compact_v5_cuda_decode_parity():
     if not cuda_decode_v5_sanma_available():
         pytest.skip("CUDA/CuPy unavailable")
-    dtb5 = export_mjlog_sanma_dtb5("sanma-cuda-001", SAMPLE_SANMA_XML, call_response_per_kyoku=2)
+    dtb5 = export_xml_sanma_dtb5("sanma-cuda-001", SAMPLE_SANMA_XML, call_response_per_kyoku=2)
     pkt = next(iter_dtb5_packets(dtb5))
     headers, var_blobs, ev_blobs = unpack_dtb5_packet_blobs(pkt)
     for sm in ("live", "prior", "zero"):
@@ -151,7 +151,7 @@ SAMPLE_SANMA_KAKAN_XML = (
 
 @pytest.fixture
 def pending_kan_packets():
-    dtb5 = export_mjlog_sanma_dtb5("sanma-kakan-001", SAMPLE_SANMA_KAKAN_XML, call_response_per_kyoku=4)
+    dtb5 = export_xml_sanma_dtb5("sanma-kakan-001", SAMPLE_SANMA_KAKAN_XML, call_response_per_kyoku=4)
     pkt = next(iter_dtb5_packets(dtb5))
     headers, var_blobs, ev_blobs = unpack_dtb5_packet_blobs(pkt)
     prior = pkt["style_prior"]
@@ -224,7 +224,7 @@ def test_sanma_pending_kan_cuda_parity(pending_kan_packets):
 
 def test_sanma_lance_does_not_publish_mixed_teacher_versions(tmp_path):
     pytest.importorskip("lance")
-    packet = export_mjlog_sanma_dtb5("teacher-versions", SAMPLE_SANMA_XML)
+    packet = export_xml_sanma_dtb5("teacher-versions", SAMPLE_SANMA_XML)
     end = 8 + int.from_bytes(packet[4:8], "little")
     meta = json.loads(packet[8:end])
 

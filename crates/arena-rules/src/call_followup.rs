@@ -57,7 +57,11 @@ pub fn legal_discards(hand: &TileHand, call: &MeldNotation) -> Result<Vec<Face>,
         true,
         Some(0),
         0,
-        GameRule::default_tenhou(),
+        if hand.mode() == Mode::Sanma {
+            GameRule::default_sanma_tenhou()
+        } else {
+            GameRule::default_tenhou()
+        },
     );
     let actions = match &mut state {
         GameStateVariant::FourPlayer(s) => {

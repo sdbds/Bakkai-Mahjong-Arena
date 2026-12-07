@@ -19,7 +19,7 @@ pub const GLOBAL_CTX_V6_DIM: usize = 36;
 pub const OPP_CTX_V6_DIM: usize = 36;
 pub const PAYMENT_SEMANTICS: &str = "ordinary-full-discarder-payment";
 pub const ACCEPTANCE_SEMANTICS: &str = "all-eligible-accept-v1";
-pub const RISK_CONTRACT: &str = "riichienv-default-tenhou-double-ron-triple-draw.1";
+pub const RISK_CONTRACT: &str = "riichienv-default-standard-double-ron-triple-draw.1";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CacheError(pub String);

@@ -5,6 +5,7 @@ pub mod duel;
 pub mod journal;
 pub mod legacy_replay;
 pub mod mjai;
+pub mod stats;
 pub mod tenhou;
 
 pub use bkr::{
@@ -14,7 +15,8 @@ pub use bkr::{
     SETTLEMENT_DRAW_BYTES, SETTLEMENT_WIN_BYTES, SIDECAR_FRAME_BYTES, SettlementDraw,
     SettlementWin, SidecarFrame, TenhouGoType, TenhouRoomTier, bkr_to_mjai, mjai_to_bkr,
     parse_tenhou_go_type, read_bkr_file, sidecar_frames_to_raw_bytes, tenhou_xml_to_bkr,
-    tenhou_xml_to_bkr_direct, tenhou_xml_to_bkr_sanma_hanchan_aka, write_bkr_file,
+    tenhou_xml_to_bkr_direct, tenhou_xml_to_bkr_sanma_hanchan_aka,
+    tenhou_xml_to_bkr_sanma_hanchan_aka as xml_to_bkr_sanma_hanchan_aka, write_bkr_file,
 };
 
 pub use journal::{JournalDocument, JournalStatus, JournalWriter, read_journal};

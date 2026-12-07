@@ -99,7 +99,7 @@ docker compose up -d --build
 
 ### 4. 📦 `CompactV4`（`DTB4` + Lance 2.2）データセットキャッシュアーキテクチャ（`crates/arena-cache` & `bakkai_arena.cache`）
 
-- **牌譜からサンプルを書き出す**：`arena-cache-export` または `ba.cache.export_tenhou_game_dtb4` / `export_records_dtb4` で MJAI・天鳳・Mリーグの牌譜を `DTB4` に変換します。公開イベントではツモが `1 B`、打牌が `2 B` で、副露には牌の一覧も付きます。
+- **牌譜からサンプルを書き出す**：`arena-cache-export` または `ba.cache.export_mjai_game_dtb4` / `export_records_dtb4` で MJAI や Mリーグの牌譜を `DTB4` に変換します。公開イベントではツモが `1 B`、打牌が `2 B` で、副露には牌の一覧も付きます。
 - **純 NumPy & ゼロコピー PyTorch コーデック（`CompactV4Codec`）**：純 NumPy（`as_torch=False`）またはゼロコピー PyTorch ビュー（`as_torch=True`）で `CompactV4` 行をロスレスにエンコード・デコードします。
 - **メモリ上限管理付き Lance 2.2 ストア（`CompactLanceV4Storage`、`write_dtb4_stream_to_lance`）**：既存の `defense-compact-lance-v4` データセットと互換性があり、`"live"`・`"prior"`・`"zero"` の相手スタイルモードおよび GPU デコード向け生バイト取得（`raw_batch`）に対応します。
 - **CUDA 融合デコーダー（`decode_compact_v4_cuda`）**：CuPy `RawKernel` + DLPack により、すべての特徴量・ラベルテンソルを GPU VRAM 上に直接復元します。
@@ -157,7 +157,7 @@ print(summary.format_table())
 import bakkai_arena as ba
 
 # Rust 側で MJAI 牌譜を直接 CompactV4 DTB4 バイナリパケットへ変換（Python / モデルオーバーヘッドゼロ）
-dtb4_bytes = ba.cache.export_tenhou_game_dtb4("sample-game-001", mjai_jsonl_text, split="train")
+dtb4_bytes = ba.cache.export_mjai_game_dtb4("sample-game-001", mjai_jsonl_text, split="train")
 
 # 純 CPU（NumPy）上でデコード、または Lance 2.2 データセットへストリーム書き込み
 codec = ba.cache.CompactV4Codec()

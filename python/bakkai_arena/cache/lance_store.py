@@ -384,7 +384,7 @@ def write_dtb4_stream_to_lance(
     max_rows_per_file: int = 1_048_576,
     verify_roundtrip: bool = True,
     readback_samples: int = 16,
-    domain: str = "tenhou",
+    domain: str = "standard",
 ) -> dict[str, Any]:
     """Stream `DTB4` packets directly into a verified Lance 2.2 `CompactV4` dataset directory.
 

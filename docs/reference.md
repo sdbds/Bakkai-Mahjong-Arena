@@ -99,7 +99,7 @@ Built-in presets for **4-Player (`yonma`)** and **3-Player (`sanma`)**:
 
 ### 4. 📦 `CompactV4` (`DTB4` + Lance 2.2) Dataset Cache Architecture (`crates/arena-cache` & `bakkai_arena.cache`)
 
-- **Export samples from replays**: Use `arena-cache-export` or `ba.cache.export_tenhou_game_dtb4` / `export_records_dtb4` to convert MJAI, Tenhou, or M-League logs to `DTB4`. A public draw takes `1 B`, a discard takes `2 B`, and a meld also carries its tile list.
+- **Export samples from replays**: Use `arena-cache-export` or `ba.cache.export_mjai_game_dtb4` / `export_records_dtb4` to convert MJAI or M-League logs to `DTB4`. A public draw takes `1 B`, a discard takes `2 B`, and a meld also carries its tile list.
 - **Pure-NumPy & Zero-Copy PyTorch Codec (`CompactV4Codec`)**: Losslessly encodes/decodes `CompactV4` rows in pure NumPy (`as_torch=False`) or zero-copy PyTorch views (`as_torch=True`).
 - **Memory-Capped Lance 2.2 Store (`CompactLanceV4Storage`, `write_dtb4_stream_to_lance`)**: Compatible with existing `defense-compact-lance-v4` datasets; supports `"live"`, `"prior"`, and `"zero"` opponent style modes plus raw byte fetching (`raw_batch`) for GPU decoding.
 - **CUDA Fused Decoder (`decode_compact_v4_cuda`)**: Reconstructs all feature and label tensors directly in GPU VRAM via CuPy `RawKernel` + DLPack.
@@ -157,7 +157,7 @@ print(summary.format_table())
 import bakkai_arena as ba
 
 # Export MJAI game directly to CompactV4 DTB4 binary packet in Rust (zero Python/model overhead)
-dtb4_bytes = ba.cache.export_tenhou_game_dtb4("sample-game-001", mjai_jsonl_text, split="train")
+dtb4_bytes = ba.cache.export_mjai_game_dtb4("sample-game-001", mjai_jsonl_text, split="train")
 
 # Decode on pure CPU (NumPy) or stream into a Lance 2.2 dataset
 codec = ba.cache.CompactV4Codec()

@@ -4,7 +4,8 @@ use crate::{
         SANMA27_COUNT, SANMA27_TO_TILE34, SANMA29_COUNT, SANMA29_TO_FACE37,
     },
     mahjax_lut::{
-        CompactMeld, dora_next_kind_sanma, encode34, fast_score_14, fast_wait_shapes, luts,
+        CompactMeld, dora_next_kind_sanma, encode34, fast_score_14_with_double_wind,
+        fast_wait_shapes, luts,
     },
     notation::MeldKind,
 };
@@ -91,15 +92,20 @@ pub struct ReaderMeld {
 pub enum ReaderRuleProfile {
     #[default]
     MLeague,
-    Tenhou,
-    TenhouSanma,
+    Standard,
+    StandardSanma,
 }
 
 impl ReaderRuleProfile {
+    /// Whether a double-wind pair scores 4 fu (`true` for standard rules) or 2 fu (`false` for M-League).
+    pub const fn double_wind_4fu(self) -> bool {
+        matches!(self, Self::Standard | Self::StandardSanma)
+    }
+
     fn score_rule(self) -> GameRule {
         match self {
-            Self::Tenhou => GameRule::default_tenhou(),
-            Self::TenhouSanma => GameRule::default_sanma_tenhou(),
+            Self::Standard => GameRule::default_tenhou(),
+            Self::StandardSanma => GameRule::default_sanma_tenhou(),
             Self::MLeague => GameRule {
                 is_kokushi_musou_13machi_double: false,
                 is_suuankou_tanki_double: false,
@@ -462,7 +468,7 @@ pub fn generate(input: &ReaderInput) -> Result<ReaderLabels, &'static str> {
                 continue;
             }
             let index = usize::from(face) * 2 + method;
-            let score = fast_score_14(
+            let score = fast_score_14_with_double_wind(
                 table,
                 &counts13,
                 &codes13,
@@ -477,6 +483,7 @@ pub fn generate(input: &ReaderInput) -> Result<ReaderLabels, &'static str> {
                 input.double_riichi,
                 input.player_wind,
                 input.round_wind,
+                input.rule_profile.double_wind_4fu(),
             );
             if !score.is_win {
                 continue;
@@ -695,7 +702,7 @@ pub fn generate_sanma(input: &ReaderInput) -> Result<ReaderLabelsSanma, &'static
                 continue;
             }
             let index = f29 * 2 + method;
-            let score = fast_score_14(
+            let score = fast_score_14_with_double_wind(
                 table,
                 &counts13,
                 &codes13,
@@ -710,6 +717,7 @@ pub fn generate_sanma(input: &ReaderInput) -> Result<ReaderLabelsSanma, &'static
                 input.double_riichi,
                 input.player_wind,
                 input.round_wind,
+                input.rule_profile.double_wind_4fu(),
             );
             if !score.is_win {
                 continue;
@@ -759,7 +767,7 @@ mod sanma_tests {
 
     fn base_sanma_input() -> ReaderInput {
         ReaderInput {
-            rule_profile: ReaderRuleProfile::TenhouSanma,
+            rule_profile: ReaderRuleProfile::StandardSanma,
             concealed: vec![],
             melds: vec![],
             indicators: vec![0], // 1m -> 9m is dora in Sanma!

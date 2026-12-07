@@ -181,7 +181,7 @@ while not env.done():
     obs = env.step({{pid: o.legal_actions()[0] for pid, o in obs.items() if o.legal_actions()}})
 mjai_jsonl = "\\n".join(__import__("json").dumps(ev) for ev in env.mjai_log) + "\\n"
 
-dtb4 = ba.cache.export_tenhou_game_dtb4("cpu-only-game", mjai_jsonl, split="train", per_kyoku=4)
+dtb4 = ba.cache.export_mjai_game_dtb4("cpu-only-game", mjai_jsonl, split="train", per_kyoku=4)
 pkts = list(ba.cache.iter_dtb4_packets(dtb4))
 assert len(pkts) >= 1
 hdrs, v_blobs, e_blobs = ba.cache.unpack_dtb4_packet_blobs(pkts[0])

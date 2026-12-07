@@ -759,7 +759,7 @@ fn parse_split_str(split: &str) -> PyResult<arena_cache::labels::Split> {
     format_tag="compact-v4",
 ))]
 #[allow(clippy::too_many_arguments)]
-fn export_tenhou_game_dtb4<'py>(
+fn export_mjai_game_dtb4<'py>(
     py: Python<'py>,
     game_id: &str,
     mjai_jsonl: &str,
@@ -779,7 +779,7 @@ fn export_tenhou_game_dtb4<'py>(
     let tag = format_tag.to_owned();
     let buf = py
         .detach(move || {
-            arena_cache::dtb4::export_tenhou_game_dtb4_bytes(
+            arena_cache::dtb4::export_mjai_game_dtb4_bytes(
                 &gid,
                 &jsonl,
                 sp,
@@ -1175,7 +1175,7 @@ fn export_bkr_sanma_dtb5<'py>(
     format_tag="compact-v5-sanma"
 ))]
 #[allow(clippy::too_many_arguments)]
-fn export_mjlog_sanma_dtb5<'py>(
+fn export_xml_sanma_dtb5<'py>(
     py: Python<'py>,
     game_id: &str,
     xml_text: &str,
@@ -1201,7 +1201,7 @@ fn export_mjlog_sanma_dtb5<'py>(
     };
     let (buf, _) = py
         .detach(move || {
-            arena_cache::sanma_bkr_export::export_mjlog_sanma_dtb5_bytes(&gid, &xml, opts, &tag)
+            arena_cache::sanma_bkr_export::export_xml_sanma_dtb5_bytes(&gid, &xml, opts, &tag)
         })
         .map_err(val_err)?;
     Ok(PyBytes::new(py, &buf))
@@ -1452,7 +1452,7 @@ fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(deal_fingerprint_jsonl, m)?)?;
     m.add_function(wrap_pyfunction!(verify_replay_journal_json, m)?)?;
     m.add_function(wrap_pyfunction!(canonical_digest_json, m)?)?;
-    m.add_function(wrap_pyfunction!(export_tenhou_game_dtb4, m)?)?;
+    m.add_function(wrap_pyfunction!(export_mjai_game_dtb4, m)?)?;
     m.add_function(wrap_pyfunction!(export_records_dtb4, m)?)?;
     m.add_function(wrap_pyfunction!(mjai_jsonl_to_bkr_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(tenhou_xml_to_bkr_bytes, m)?)?;
@@ -1466,6 +1466,6 @@ fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(export_bkr_game_dtb4, m)?)?;
     m.add_function(wrap_pyfunction!(tenhou_sanma_xml_to_bkr_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(export_bkr_sanma_dtb5, m)?)?;
-    m.add_function(wrap_pyfunction!(export_mjlog_sanma_dtb5, m)?)?;
+    m.add_function(wrap_pyfunction!(export_xml_sanma_dtb5, m)?)?;
     Ok(())
 }
