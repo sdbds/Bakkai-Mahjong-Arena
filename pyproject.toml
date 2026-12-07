@@ -10,9 +10,47 @@ readme = "README.md"
 license = "AGPL-3.0-or-later"
 license-files = ["LICENSE", "NOTICE", "LICENSES/Apache-2.0.txt"]
 requires-python = ">=3.11"
+authors = [
+    { name = "sdbds" },
+]
+keywords = [
+    "mahjong",
+    "riichi",
+    "riichi-mahjong",
+    "sanma",
+    "reinforcement-learning",
+    "game-engine",
+    "rust",
+    "pyo3",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Topic :: Games/Entertainment :: Board Games",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
 dependencies = [
     "numpy>=1.26",
 ]
+
+[project.urls]
+Homepage = "https://github.com/sdbds/Bakkai-Mahjong-Arena"
+Repository = "https://github.com/sdbds/Bakkai-Mahjong-Arena"
+Documentation = "https://github.com/sdbds/Bakkai-Mahjong-Arena/blob/main/docs/reference.md"
+Issues = "https://github.com/sdbds/Bakkai-Mahjong-Arena/issues"
+Changelog = "https://github.com/sdbds/Bakkai-Mahjong-Arena/releases"
 
 [project.optional-dependencies]
 cpu = [

@@ -4,6 +4,15 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      pypi_target:
+        description: Publish distributions to TestPyPI or PyPI after verification
+        type: choice
+        default: none
+        options:
+          - none
+          - testpypi
+          - pypi
 
 permissions: {}
 
@@ -63,10 +72,92 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  sdist:
+    name: Build source distribution
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Build sdist
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          command: sdist
+          maturin-version: v1.16.0
+          rust-toolchain: "1.92.0"
+          manylinux: 'off'
+          args: --out dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+
+  verify:
+    name: Verify distributions
+    needs: [build, sdist]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+          architecture: x64
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sdist
+          path: dist
+
+      - name: Validate metadata and release tag version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python -m pip install --upgrade "twine>=6.1"
+          ls -lh dist/
+          python -m twine check --strict dist/*
+          if [ "$EVENT_NAME" = "release" ]; then
+            python - <<'PY'
+          import os
+          import pathlib
+          import re
+          from packaging.version import Version
+
+          tag = os.environ["RELEASE_TAG"]
+          expected = Version(tag[1:] if tag.startswith("v") else tag)
+          files = sorted(pathlib.Path("dist").iterdir())
+          assert files, "No distribution files found in dist/"
+          for path in files:
+              m = re.match(r"^bakkai_mahjong_arena-([^-]+?)(?:-|\.tar\.gz$)", path.name)
+              assert m, f"Unexpected distribution filename: {path.name}"
+              found = Version(m.group(1))
+              assert found == expected, (
+                  f"Version mismatch for {path.name}: got {found}, expected {expected} from tag {tag!r}"
+              )
+          print(f"Verified {len(files)} distributions match release tag {tag!r}.")
+          PY
+          fi
+
   publish:
-    name: Attach wheels to the release
+    name: Attach distributions to the release
     if: github.event_name == 'release'
-    needs: build
+    needs: [verify]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -78,9 +169,76 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sdist
+          path: dist
+
       - name: Upload release assets
         env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$RELEASE_TAG" dist/*.whl --clobber
+        run: gh release upload "$RELEASE_TAG" dist/*.whl dist/*.tar.gz --clobber
+
+  publish-testpypi:
+    name: Publish to TestPyPI
+    if: github.event_name == 'workflow_dispatch' && inputs.pypi_target == 'testpypi'
+    needs: [verify]
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/bakkai-mahjong-arena
+    permissions:
+      id-token: write
+
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sdist
+          path: dist
+
+      - name: Publish distributions to TestPyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist
+          verify-metadata: true
+          skip-existing: true
+
+  publish-pypi:
+    name: Publish to PyPI
+    if: >-
+      (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease) ||
+      (github.event_name == 'workflow_dispatch' && inputs.pypi_target == 'pypi')
+    needs: [verify]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/bakkai-mahjong-arena
+    permissions:
+      id-token: write
+
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sdist
+          path: dist
+
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist
+          verify-metadata: true
