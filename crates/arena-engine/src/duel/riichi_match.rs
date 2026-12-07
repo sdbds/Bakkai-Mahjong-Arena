@@ -149,6 +149,9 @@ impl RiichiMatch {
         public_events: &mut Vec<PublicEvent>,
     ) -> Result<Self, DuelError> {
         RiichiHand::validate_rules(&rules)?;
+        if rules.format == RiichiDuelFormat::EndlessEast && !rules.tobi_below_zero {
+            return Err(DuelError::InvalidRuleset);
+        }
         let scores = [rules.starting_score, rules.starting_score];
         let wall = wall_source.next_wall()?;
         let current_hand = RiichiHand::open(
@@ -178,10 +181,11 @@ impl RiichiMatch {
         })
     }
 
-    fn max_hand_number(&self) -> u8 {
+    fn max_hand_number(&self) -> Option<u8> {
         match self.rules.format {
-            RiichiDuelFormat::EastOnly => 1, // East 1 (0), East 2 (1)
-            RiichiDuelFormat::Hanchan => 3,  // E1 (0), E2 (1), S1 (2), S2 (3)
+            RiichiDuelFormat::EastOnly => Some(1), // East 1 (0), East 2 (1)
+            RiichiDuelFormat::Hanchan => Some(3),  // E1 (0), E2 (1), S1 (2), S2 (3)
+            RiichiDuelFormat::EndlessEast => None, // Perpetual East 1 <-> East 2 until bust
         }
     }
 
@@ -272,7 +276,9 @@ impl RiichiMatch {
         //    - If rotation would leave final hand -> end (CompletedSchedule).
         //    - If dealer renchans on non-abortive outcome and strictly leads -> end (AllLastDealerLead).
         //    - Tie on all-last renchan OR abortive draw on all-last -> continue (renchan)!
-        let is_all_last = self.hand_number >= self.max_hand_number();
+        let is_all_last = self
+            .max_hand_number()
+            .is_some_and(|max| self.hand_number >= max);
         if is_all_last {
             if !s.renchan {
                 self.finalize_match(MatchEndReason::CompletedSchedule, public_events);
@@ -291,12 +297,17 @@ impl RiichiMatch {
         self.honba = s.next_honba;
         if !s.renchan {
             self.dealer = self.dealer.other();
-            self.hand_number += 1;
-            self.round_wind = if self.hand_number < 2 {
-                Wind::East
+            if self.rules.format == RiichiDuelFormat::EndlessEast {
+                self.hand_number = (self.hand_number + 1) % 2;
+                self.round_wind = Wind::East;
             } else {
-                Wind::South
-            };
+                self.hand_number += 1;
+                self.round_wind = if self.hand_number < 2 {
+                    Wind::East
+                } else {
+                    Wind::South
+                };
+            }
         }
         self.hand_index += 1;
         let next_wall = wall_source.next_wall()?;

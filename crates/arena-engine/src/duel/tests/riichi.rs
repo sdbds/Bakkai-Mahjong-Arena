@@ -1331,5 +1331,133 @@ fn r1_regressions_callability_masking_wall_exhaustion_suukaikan_riichi_and_melde
     assert_hidden_swap_invariance(&mut m_kka, &mut m_kkb, DuelSeat::Seat0, &[]);
 }
 
+#[test]
+fn r1_endless_east_cycles_east1_east2_until_strict_negative_bust() {
+    use crate::duel::{
+        DuelError, DuelMatch, DuelRuleset, MatchEndReason, ModePublicView, ModeSeatPrivateView,
+        RiichiDuelFormat, WallFeed,
+    };
+
+    // Guard: EndlessEast without tobi_below_zero is rejected to avoid non-terminating matches.
+    let mut bad_rules = RiichiDuelRules::r1_with_format(RiichiDuelFormat::EndlessEast);
+    bad_rules.tobi_below_zero = false;
+    let err = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Riichi(bad_rules),
+        WallFeed::Seeded(1),
+    )
+    .unwrap_err();
+    assert_eq!(err, DuelError::InvalidRuleset);
+
+    // Exhaustive-draw wall where neither player is tenpai -> dealer rotates without busting.
+    let mut draw_placed = Vec::new();
+    let h0 = [
+        t(1, 0), t(1, 1), t(3, 0), t(5, 0), t(7, 0),
+        t(10, 0), t(12, 0), t(14, 0), t(16, 0),
+        t(19, 0), t(21, 0), t(23, 0), t(25, 0),
+    ];
+    let h1 = [
+        t(1, 2), t(2, 0), t(4, 1), t(6, 0), t(7, 1),
+        t(10, 1), t(11, 0), t(13, 1), t(15, 0),
+        t(19, 1), t(20, 0), t(22, 1), t(24, 0),
+    ];
+    for (i, &tile) in h0.iter().enumerate() {
+        draw_placed.push((i, tile));
+    }
+    for (i, &tile) in h1.iter().enumerate() {
+        draw_placed.push((13 + i, tile));
+    }
+    let draw_wall = build_wall(&draw_placed).0;
+
+    // Dealer Tenhou wall (Seat0 opens with 13-tile wait and draws winning tile at index 26 -> 48,000 tsumo -> Seat1 at -23,000 busts!).
+    let mut bust_placed = Vec::new();
+    let tenhou_h0 = [
+        t(0, 0), t(8, 0), t(9, 0), t(17, 0), t(18, 0), t(26, 0),
+        t(27, 0), t(28, 0), t(29, 0), t(30, 0), t(31, 0), t(32, 0), t(33, 0),
+    ];
+    for (i, &tile) in tenhou_h0.iter().enumerate() {
+        bust_placed.push((i, tile));
+    }
+    bust_placed.push((26, t(0, 1)));
+    let bust_wall = build_wall(&bust_placed).0;
+
+    // 4 consecutive exhaustive draws (E1 -> E2 -> E1 -> E2 -> E1) then bust on hand 5 (index 4).
+    let rules = RiichiDuelRules::r1_with_format(RiichiDuelFormat::EndlessEast);
+    let mut m = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Riichi(rules),
+        WallFeed::Fixed(vec![draw_wall, draw_wall, draw_wall, draw_wall, bust_wall]),
+    )
+    .expect("open endless east match");
+
+    let mut seen_rounds = Vec::new();
+    let mut last_hand_index = u32::MAX;
+    while !m.is_finished() {
+        let pv = m.public_view();
+        if pv.hand_index != last_hand_index {
+            last_hand_index = pv.hand_index;
+            let ModePublicView::Riichi {
+                round_wind,
+                hand_number,
+                ..
+            } = pv.mode
+            else {
+                panic!("expected riichi mode public view");
+            };
+            seen_rounds.push((pv.hand_index, round_wind, hand_number, pv.dealer));
+        }
+        let acted = DuelSeat::ALL.into_iter().find_map(|seat| {
+            let req = m.request(seat)?;
+            let RequestPrompt::Discrete { actions } = req.prompt else {
+                panic!("expected discrete prompt");
+            };
+            let action = if actions.contains(&DuelAction::Tsumo) {
+                DuelAction::Tsumo
+            } else if actions.contains(&DuelAction::Pass) {
+                DuelAction::Pass
+            } else {
+                let sv = m.view(seat);
+                let drawn = match sv.private {
+                    ModeSeatPrivateView::Riichi { just_drawn, .. } => just_drawn,
+                    _ => None,
+                };
+                if let Some(d) = drawn {
+                    let cand = DuelAction::Discard { tile: d, riichi: false };
+                    if actions.contains(&cand) {
+                        cand
+                    } else {
+                        actions.into_iter().find(|a| matches!(a, DuelAction::Discard { riichi: false, .. })).unwrap()
+                    }
+                } else {
+                    actions.into_iter().find(|a| matches!(a, DuelAction::Discard { riichi: false, .. })).unwrap()
+                }
+            };
+            Some((seat, req.id, action))
+        });
+        let (seat, id, action) = acted.expect("active request while match unfinished");
+        m.submit(seat, id, action).expect("submit endless east action");
+    }
+
+    assert_eq!(
+        seen_rounds,
+        vec![
+            (0, Wind::East, 0, DuelSeat::Seat0),
+            (1, Wind::East, 1, DuelSeat::Seat1),
+            (2, Wind::East, 0, DuelSeat::Seat0),
+            (3, Wind::East, 1, DuelSeat::Seat1),
+            (4, Wind::East, 0, DuelSeat::Seat0),
+        ],
+        "EndlessEast must cycle East 1 <-> East 2 without advancing to South or ending early"
+    );
+    let (result, _trail) = m.try_finish().expect("finished result");
+    assert_eq!(result.hands_played, 5);
+    assert_eq!(result.winner, Some(DuelSeat::Seat0));
+    assert_eq!(
+        result.end_reason,
+        MatchEndReason::PlayerBusted {
+            seat: DuelSeat::Seat1
+        }
+    );
+    assert!(result.final_scores[1] < 0);
+}
+
 
 
