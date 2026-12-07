@@ -36,6 +36,19 @@ impl RulesAdapter {
         adapter.recording_seed = Some(seed.to_ascii_lowercase());
         Ok(adapter)
     }
+    pub fn recording_with_rule(
+        mode: &str,
+        round_mode: &str,
+        seed: &str,
+        rule: arena_lut::rule::GameRule,
+    ) -> Result<Self, &'static str> {
+        let mut adapter = Self::new(Game::with_rule(mode, round_mode, seed, rule)?);
+        adapter.recording_seed = Some(seed.to_ascii_lowercase());
+        Ok(adapter)
+    }
+    pub fn game(&self) -> Option<&Game> {
+        self.game.as_ref()
+    }
     pub fn is_recording(&self) -> bool {
         self.recording_seed.is_some()
     }
@@ -96,6 +109,10 @@ impl RulesAdapter {
     }
     pub fn engine_frame(&self) -> Result<Value, &'static str> {
         Ok(self.game.as_ref().ok_or("unavailable")?.read())
+    }
+    /// Trusted replicas also commit to submitted but unresolved calls, not just public progress.
+    pub fn replica_state(&self) -> Result<Value, &'static str> {
+        Ok(self.game.as_ref().ok_or("unavailable")?.replica_state())
     }
     pub fn submit_for(
         &mut self,

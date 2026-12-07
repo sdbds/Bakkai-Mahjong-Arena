@@ -467,8 +467,13 @@ fn river(v: &Value, mode: Mode, owner: usize) -> bool {
         && nullable(&v["calledBy"], |s| seat(s, mode) && number(s) != owner)
 }
 fn result(v: &Value, mode: Mode) -> bool {
-    record(v, &["points", "rank", "reason"])
-        && vector(&v["points"], mode)
+    // placementTenths is optional: older records leave it out.
+    (if v.get("placementTenths").is_some() {
+        record(v, &["points", "rank", "reason", "placementTenths"])
+            && vector(&v["placementTenths"], mode)
+    } else {
+        record(v, &["points", "rank", "reason"])
+    }) && vector(&v["points"], mode)
         && list(&v["rank"], mode.seat_count(), mode.seat_count(), |r| {
             int(r, 1, mode.seat_count() as i64)
         })
@@ -693,35 +698,131 @@ pub fn validate_event(e: &Value, mode: Mode, viewer: usize) -> Result<(), &'stat
         Err("invalid current rules event")
     }
 }
+fn tenpai_hint(h: &Value, mode: Mode, refs: &HashMap<String, Value>) -> bool {
+    let tier = |t: &Value| {
+        ["mangan", "haneman", "baiman", "sanbaiman", "yakuman"]
+            .iter()
+            .any(|k| t == *k)
+    };
+    let cond = |c: &Value| match c["kind"].as_str() {
+        Some("riichi" | "declared") => record(c, &["kind"]),
+        Some("tiles") => {
+            record(c, &["kind", "tiles"])
+                && tiles(&c["tiles"], mode, 1, 34)
+                && unique(array(&c["tiles"]))
+        }
+        _ => false,
+    };
+    let yaku = |y: &Value| {
+        record(y, &["name", "han", "yakuman", "cond"])
+            && y["name"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && s.encode_utf16().count() <= 64)
+            && ((int(&y["han"], 1, MAX) && y["yakuman"].is_null())
+                || (y["han"].is_null() && int(&y["yakuman"], 1, MAX)))
+            && nullable(&y["cond"], cond)
+    };
+    let wait = |w: &Value| {
+        record(
+            w,
+            &[
+                "tile",
+                "left",
+                "ron",
+                "basePoints",
+                "baseTier",
+                "maxPoints",
+                "maxTier",
+            ],
+        ) && tile(&w["tile"], mode)
+            && !w["tile"].as_str().is_some_and(|s| s.ends_with('0'))
+            && int(&w["left"], 0, 4)
+            && w["ron"].is_boolean()
+            && nullable(&w["basePoints"], |x| int(x, 0, MAX))
+            && nullable(&w["baseTier"], tier)
+            && nullable(&w["maxPoints"], |x| int(x, 0, MAX))
+            && nullable(&w["maxTier"], tier)
+    };
+    let preview = |p: &Value| {
+        record(
+            p,
+            &[
+                "waits",
+                "certain",
+                "possible",
+                "certainHan",
+                "possibleHan",
+                "minTier",
+                "maxTier",
+                "furiten",
+                "karaten",
+                "luck",
+            ],
+        ) && list(&p["waits"], 1, 34, wait)
+            && unique_by(array(&p["waits"]), "tile")
+            && list(&p["certain"], 0, 64, yaku)
+            && list(&p["possible"], 0, 64, yaku)
+            && nullable(&p["certainHan"], |x| int(x, 0, MAX))
+            && nullable(&p["possibleHan"], |x| int(x, 0, MAX))
+            && nullable(&p["minTier"], tier)
+            && nullable(&p["maxTier"], tier)
+            && p["furiten"].is_boolean()
+            && p["karaten"].is_boolean()
+            && p["luck"].is_boolean()
+    };
+    record(h, &["discards", "previews", "riichiPreviews", "current"])
+        && list(&h["discards"], 0, 14, |r| {
+            id(r) && refs.contains_key(r.as_str().unwrap_or(""))
+        })
+        && unique(array(&h["discards"]))
+        && h["previews"].as_object().is_some_and(|m| {
+            m.len() == array(&h["discards"]).len()
+                && array(&h["discards"])
+                    .iter()
+                    .all(|r| r.as_str().is_some_and(|k| m.get(k).is_some_and(preview)))
+        })
+        && h["riichiPreviews"].as_object().is_some_and(|m| {
+            m.iter().all(|(k, p)| {
+                array(&h["discards"])
+                    .iter()
+                    .any(|r| r.as_str() == Some(k.as_str()))
+                    && preview(p)
+            })
+        })
+        && nullable(&h["current"], preview)
+        && (!array(&h["discards"]).is_empty() || !h["current"].is_null())
+}
 fn valid(v: &Value, mode: Mode) -> bool {
     let n = mode.seat_count();
-    if !record(
-        v,
-        &[
-            "contractVersion",
-            "adapterVersion",
-            "profileId",
-            "runtimeVersion",
-            "viewerSeat",
-            "seatCount",
-            "tableLayoutId",
-            "initialDealerSeat",
-            "status",
-            "hand",
-            "turnSeat",
-            "points",
-            "wallRemaining",
-            "indicators",
-            "seats",
-            "reveals",
-            "pendingKan",
-            "self",
-            "decision",
-            "result",
-            "pendingKita",
-            "wall",
-        ],
-    ) || v["contractVersion"] != "bakkai.rules-view.1"
+    let mut keys = vec![
+        "contractVersion",
+        "adapterVersion",
+        "profileId",
+        "runtimeVersion",
+        "viewerSeat",
+        "seatCount",
+        "tableLayoutId",
+        "initialDealerSeat",
+        "status",
+        "hand",
+        "turnSeat",
+        "points",
+        "wallRemaining",
+        "indicators",
+        "seats",
+        "reveals",
+        "pendingKan",
+        "self",
+        "decision",
+        "result",
+        "pendingKita",
+        "wall",
+    ];
+    if v.get("tenpaiHint").is_some() {
+        keys.push("tenpaiHint");
+    }
+    if !record(v, &keys)
+        || v["contractVersion"] != "bakkai.rules-view.1"
         || v["adapterVersion"] != "bakkai-riichienv-adapter.1"
         || v["runtimeVersion"] != "bakkai-riichienv-runtime.1"
         || v["tableLayoutId"] != "bakkai.square-four-anchors.1"
@@ -824,6 +925,7 @@ fn valid(v: &Value, mode: Mode) -> bool {
     if v["status"] == "Ended" {
         let r = &v["result"];
         return v["decision"].is_null()
+            && v.get("tenpaiHint").is_none_or(Value::is_null)
             && result(r, mode)
             && r["points"] == v["points"]
             && v["turnSeat"].is_null()
@@ -831,21 +933,6 @@ fn valid(v: &Value, mode: Mode) -> bool {
             && v["pendingKita"].is_null();
     }
     if !v["result"].is_null() {
-        return false;
-    }
-    if v["decision"].is_null() {
-        return true;
-    }
-    let d = &v["decision"];
-    if !record(d, &["decisionId", "kind", "actions"])
-        || !id(&d["decisionId"])
-        || !["OwnTurn", "Respond"].iter().any(|k| d["kind"] == *k)
-        || (if d["kind"] == "OwnTurn" {
-            v["turnSeat"] != v["viewerSeat"]
-        } else {
-            v["turnSeat"] == v["viewerSeat"]
-        })
-    {
         return false;
     }
     let mut refs: HashMap<String, Value> = array(&v["self"]["concealed"])
@@ -863,6 +950,27 @@ fn valid(v: &Value, mode: Mode) -> bool {
             t["ref"].as_str().unwrap_or("").to_owned(),
             t["tile"].clone(),
         );
+    }
+    if !v
+        .get("tenpaiHint")
+        .is_none_or(|h| nullable(h, |x| tenpai_hint(x, mode, &refs)))
+    {
+        return false;
+    }
+    if v["decision"].is_null() {
+        return true;
+    }
+    let d = &v["decision"];
+    if !record(d, &["decisionId", "kind", "actions"])
+        || !id(&d["decisionId"])
+        || !["OwnTurn", "Respond"].iter().any(|k| d["kind"] == *k)
+        || (if d["kind"] == "OwnTurn" {
+            v["turnSeat"] != v["viewerSeat"]
+        } else {
+            v["turnSeat"] == v["viewerSeat"]
+        })
+    {
+        return false;
     }
     list(&d["actions"], 1, 256, |a| action(a, v, mode, &refs))
         && unique_by(array(&d["actions"]), "actionId")

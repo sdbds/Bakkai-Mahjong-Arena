@@ -99,9 +99,9 @@ pub fn frame(game: &Game) -> Value {
         } else {
             Value::Null
         };
-        json!({
+        let mut value = json!({
             "schema": "bakkai.riichienv.frame.1", "revision": game.revision,
-            "mode": game.mode, "akaCounts": [s.rule.aka_man, s.rule.aka_pin, s.rule.aka_sou],
+            "mode": game.mode,
             "handKey": s.wall.hand_index.to_string(),
             "phase": if s.is_done { "match-ended" } else if s.needs_initialize_next_round { "hand-ended" } else { "playing" },
             "turnSeat": s.current_player, "activeSeats": game.active_seats(),
@@ -121,6 +121,16 @@ pub fn frame(game: &Game) -> Value {
                 "replacementCount": s.wall.rinshan_draw_count,
             },
             "events": game.events, "handResults": game.hand_results, "matchResult": match_result, "review": review,
-        })
+        });
+        let aka = [s.rule.aka_man, s.rule.aka_pin, s.rule.aka_sou];
+        let default_aka = if game.mode == "sanma" {
+            [0, 1, 1]
+        } else {
+            [1, 1, 1]
+        };
+        if aka != default_aka {
+            value["akaCounts"] = json!(aka);
+        }
+        value
     })
 }

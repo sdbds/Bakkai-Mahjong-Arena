@@ -341,6 +341,10 @@ impl Game {
         dto::frame(self)
     }
 
+    pub(crate) fn replica_state(&self) -> Value {
+        json!({"frame": self.read(), "pending": self.pending, "menus": self.menus})
+    }
+
     pub fn active_seats(&self) -> Vec<u8> {
         self.menus
             .iter()

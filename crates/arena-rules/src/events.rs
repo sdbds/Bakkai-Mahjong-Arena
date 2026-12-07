@@ -381,9 +381,12 @@ pub fn capture(
             _ => {}
         }
 
-        let raw_mjai = ev.render_mjai(None, &rule);
-        let mjai_val: Value =
-            serde_json::from_str(&raw_mjai).map_err(|_| "engine event is invalid")?;
+        let mjai_val: Value = if matches!(ev, EngineEvent::EndGame { .. }) {
+            json!({"type": "end_game"})
+        } else {
+            let raw_mjai = ev.render_mjai(None, &rule);
+            serde_json::from_str(&raw_mjai).map_err(|_| "engine event is invalid")?
+        };
         game.events.push(json!({
             "index": index,
             "handKey": hand_key,
@@ -513,7 +516,7 @@ fn win_result(
 }
 
 fn draw_result(game: &Game, reason: &str, deltas: &[i32]) -> Value {
-    let is_exhaustive = reason == "exhaustive";
+    let is_exhaustive = reason == "exhaustive_draw";
     let tenpai: Vec<usize> = if is_exhaustive {
         let lut = luts();
         match &game.state {

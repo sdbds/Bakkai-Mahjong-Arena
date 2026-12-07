@@ -43,6 +43,30 @@ fn default_true() -> bool {
 pub struct MatchRuleConfig {
     #[serde(default)]
     pub match_length: MatchLength,
+    /// Starting score per player (`0` = mode default: `25_000` for 4P, `35_000` for 3P).
+    #[serde(default)]
+    pub starting_score: i32,
+    /// Return/target score required to finish at All-Last (`0` = mode default: `30_000` 4P, `40_000` 3P).
+    #[serde(default)]
+    pub min_win_score: i32,
+    /// Placement bonus (`uma`) in points excluding `oka` (`None` = mode default Tenhou uma).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uma: Option<[i32; 4]>,
+    /// Number of red 5m tiles (`None` = mode default: `1` for 4P, `0` for 3P).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aka_man: Option<u8>,
+    /// Number of red 5p tiles (`None` = mode default: `1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aka_pin: Option<u8>,
+    /// Number of red 5s tiles (`None` = mode default: `1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aka_sou: Option<u8>,
+    /// Whether open tanyao (kuitan) is allowed.
+    #[serde(default = "default_true")]
+    pub kuitan_allowed: bool,
+    /// Round `4 han 30 fu` and `3 han 60 fu` up to Mangan (`2_000` base points).
+    #[serde(default)]
+    pub kiriage_mangan: bool,
     #[serde(default)]
     pub allows_ron_on_ankan_for_kokushi_musou: bool,
     #[serde(default)]
@@ -71,8 +95,30 @@ impl Default for MatchRuleConfig {
 
 impl MatchRuleConfig {
     pub fn from_game_rule(match_length: MatchLength, rule: GameRule) -> Self {
+        Self::from_game_rule_for("yonma", match_length, rule)
+    }
+
+    pub fn from_game_rule_for(mode: &str, match_length: MatchLength, rule: GameRule) -> Self {
+        let base = default_rule(mode).unwrap_or_else(|_| GameRule::default_tenhou());
+        let aka_man = if mode == "sanma" { 0 } else { rule.aka_man };
         Self {
             match_length,
+            starting_score: if rule.starting_score == 0 || rule.starting_score == base.starting_score {
+                0
+            } else {
+                rule.starting_score
+            },
+            min_win_score: if rule.min_win_score == 0 || rule.min_win_score == base.min_win_score {
+                0
+            } else {
+                rule.min_win_score
+            },
+            uma: if rule.uma == base.uma { None } else { Some(rule.uma) },
+            aka_man: if aka_man == base.aka_man { None } else { Some(aka_man) },
+            aka_pin: if rule.aka_pin == base.aka_pin { None } else { Some(rule.aka_pin) },
+            aka_sou: if rule.aka_sou == base.aka_sou { None } else { Some(rule.aka_sou) },
+            kuitan_allowed: rule.kuitan_allowed,
+            kiriage_mangan: rule.kiriage_mangan,
             allows_ron_on_ankan_for_kokushi_musou: rule.allows_ron_on_ankan_for_kokushi_musou,
             is_kokushi_musou_13machi_double: rule.is_kokushi_musou_13machi_double,
             is_suuankou_tanki_double: rule.is_suuankou_tanki_double,
@@ -93,7 +139,7 @@ impl MatchRuleConfig {
                     1 => MatchLength::East,
                     _ => MatchLength::Half,
                 };
-                Self::from_game_rule(length, s.rule)
+                Self::from_game_rule_for("yonma", length, s.rule)
             }
             GameStateVariant::ThreePlayer(s) => {
                 let length = match s.game_mode {
@@ -101,13 +147,22 @@ impl MatchRuleConfig {
                     4 => MatchLength::East,
                     _ => MatchLength::Half,
                 };
-                Self::from_game_rule(length, s.rule)
+                Self::from_game_rule_for("sanma", length, s.rule)
             }
         }
     }
 
     pub fn to_game_rule(self) -> GameRule {
+        let base = GameRule::default();
         GameRule {
+            starting_score: if self.starting_score > 0 { self.starting_score } else { base.starting_score },
+            min_win_score: if self.min_win_score > 0 { self.min_win_score } else { base.min_win_score },
+            uma: self.uma.unwrap_or(base.uma),
+            aka_man: self.aka_man.unwrap_or(base.aka_man).min(4),
+            aka_pin: self.aka_pin.unwrap_or(base.aka_pin).min(4),
+            aka_sou: self.aka_sou.unwrap_or(base.aka_sou).min(4),
+            kuitan_allowed: self.kuitan_allowed,
+            kiriage_mangan: self.kiriage_mangan,
             allows_ron_on_ankan_for_kokushi_musou: self.allows_ron_on_ankan_for_kokushi_musou,
             is_kokushi_musou_13machi_double: self.is_kokushi_musou_13machi_double,
             is_suuankou_tanki_double: self.is_suuankou_tanki_double,
@@ -117,13 +172,92 @@ impl MatchRuleConfig {
             sanchaho_is_draw: self.sanchaho_is_draw,
             kuikae_forbidden: self.kuikae_forbidden,
             dealer_first_discard_is_tedashi: self.dealer_first_discard_is_tedashi,
-            ..GameRule::default()
+            ..base
         }
     }
 
     pub fn to_game_rule_for(self, mode: &str) -> Result<GameRule, String> {
         let base = default_rule(mode)?;
+        if self.starting_score != 0
+            && (!(1_000..=200_000).contains(&self.starting_score) || self.starting_score % 100 != 0)
+        {
+            return Err("startingScore must be 0 or 1000..=200000 in steps of 100".into());
+        }
+        if self.min_win_score != 0
+            && (!(1_000..=200_000).contains(&self.min_win_score) || self.min_win_score % 100 != 0)
+        {
+            return Err("minWinScore must be 0 or 1000..=200000 in steps of 100".into());
+        }
+        let starting_score = if self.starting_score == 0 {
+            base.starting_score
+        } else {
+            self.starting_score
+        };
+        let min_win_score = if self.min_win_score == 0 {
+            base.min_win_score
+        } else {
+            self.min_win_score
+        };
+        if min_win_score < starting_score {
+            return Err("minWinScore must be >= startingScore".into());
+        }
+        for (label, value) in [
+            ("akaMan", self.aka_man),
+            ("akaPin", self.aka_pin),
+            ("akaSou", self.aka_sou),
+        ] {
+            if let Some(count) = value
+                && count > 4
+            {
+                return Err(format!("{label} must be 0..=4"));
+            }
+        }
+        let aka_man = if mode == "sanma" {
+            0
+        } else {
+            self.aka_man.unwrap_or(base.aka_man)
+        };
+        let aka_pin = self.aka_pin.unwrap_or(base.aka_pin);
+        let aka_sou = self.aka_sou.unwrap_or(base.aka_sou);
+        let uma = if let Some(u) = self.uma {
+            for entry in u {
+                if !(-100_000..=100_000).contains(&entry) || entry % 100 != 0 {
+                    return Err("uma entries must be -100000..=100000 in steps of 100".into());
+                }
+            }
+            if mode == "sanma" {
+                if u[3] != 0 {
+                    return Err("sanma uma[3] must be 0".into());
+                }
+                if !(u[0] >= u[1] && u[1] >= u[2]) {
+                    return Err("sanma uma must be non-increasing".into());
+                }
+                let sum = i64::from(u[0]) + i64::from(u[1]) + i64::from(u[2]);
+                if sum != 0 {
+                    return Err("sanma uma must sum to 0".into());
+                }
+            } else {
+                if !(u[0] >= u[1] && u[1] >= u[2] && u[2] >= u[3]) {
+                    return Err("yonma uma must be non-increasing".into());
+                }
+                let sum = i64::from(u[0]) + i64::from(u[1]) + i64::from(u[2]) + i64::from(u[3]);
+                if sum != 0 {
+                    return Err("yonma uma must sum to 0".into());
+                }
+            }
+            u
+        } else {
+            base.uma
+        };
         Ok(GameRule {
+            starting_score,
+            min_win_score,
+            uma,
+            aka_man,
+            aka_pin,
+            aka_sou,
+            kuitan_allowed: self.kuitan_allowed,
+            kiriage_mangan: self.kiriage_mangan,
             allows_ron_on_ankan_for_kokushi_musou: self.allows_ron_on_ankan_for_kokushi_musou,
             is_kokushi_musou_13machi_double: self.is_kokushi_musou_13machi_double,
             is_suuankou_tanki_double: self.is_suuankou_tanki_double,
