@@ -52,12 +52,3 @@ THIRD-PARTY SOFTWARE NOTICES AND MODIFICATION RECORD
    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
    THE SOFTWARE.
-
-3. Epsilon (Epsilon-Prism)
-   - Upstream repository: https://github.com/KoutaChan/Epsilon
-   - Upstream license: GNU General Public License v3.0 (combined with AGPL-3.0-or-later
-     per AGPL-3.0 Section 13)
-   - `crates/arena-rules/src/{agari_order,ura_expectation,seat_streams,ledger}.rs`
-     adapt terminal win-order certification, analytical ura-dora expectation,
-     per-seat draw streams, and zero-mean exogenous control-variate tracking
-     concepts from Epsilon.
