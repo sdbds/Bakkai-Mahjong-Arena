@@ -15,7 +15,7 @@ pub const RIICHI_OMOTE_DORA_SLICE: core::ops::Range<usize> = 70..75;
 pub const RIICHI_URA_DORA_SLICE: core::ops::Range<usize> = 75..80;
 pub const RIICHI_SEALED_WALL_SLICE: core::ops::Range<usize> = 80..136;
 
-/// Canonical 136-tile wall layout constants for Mode M (`riichi-city.minefield.casual-duo.v1`).
+/// Canonical 136-tile wall layout constants for Mode M (`bakkai.minefield.casual-duo.v1`).
 pub const MINEFIELD_SEAT0_POOL_SLICE: core::ops::Range<usize> = 0..34;
 pub const MINEFIELD_SEAT1_POOL_SLICE: core::ops::Range<usize> = 34..68;
 pub const MINEFIELD_UNUSED_SLICE: core::ops::Range<usize> = 68..136;

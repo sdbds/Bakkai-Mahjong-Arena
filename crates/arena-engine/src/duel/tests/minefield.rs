@@ -1,4 +1,4 @@
-//! Tests for Riichi City Minefield casual duo (`M-1`, `M-2`, `M-3`, `M-4`, G-M dual checks,
+//! Tests for two-player Minefield casual duo (`M-1`, `M-2`, `M-3`, `M-4`, G-M dual checks,
 //! hidden-pool masking, concurrent locking & late-timeout isolation).
 
 use arena_lut::Tile136;
@@ -43,10 +43,10 @@ fn m1_m3_build_validation_concurrent_locks_timeouts_34_discards_and_hidden_maski
     // Public factory MUST still reject unfrozen Minefield preset!
     let w = Wall136::ordered().0;
     assert_eq!(
-        DuelMatch::open(DuelPreset::RiichiCityMinefieldCasualDuoV1, WallFeed::Fixed(vec![w]))
+        DuelMatch::open(DuelPreset::BakkaiMinefieldCasualDuoV1, WallFeed::Fixed(vec![w]))
             .err(),
         Some(DuelError::RulesNotFrozen(
-            DuelPreset::RiichiCityMinefieldCasualDuoV1.id()
+            DuelPreset::BakkaiMinefieldCasualDuoV1.id()
         ))
     );
 

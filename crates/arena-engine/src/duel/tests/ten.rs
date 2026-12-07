@@ -1,4 +1,4 @@
-//! Tests for Riichi City Ten 2025-03 East-West battle (`T-1`, `T-2`, `T-3`, `T-4`,
+//! Tests for two-player Ten 2025-03 East-West battle (`T-1`, `T-2`, `T-3`, `T-4`,
 //! G-T dual hypotheses, hidden-wait masking, 8-minute clock, and replay determinism).
 
 use arena_lut::{Tile136, TileKind, Wind};
@@ -66,10 +66,10 @@ fn t1_declare_constraints_self_furiten_low_score_no_direct_win_18_turns_and_non_
     // Public factory MUST reject unfrozen Ten preset!
     let w0 = Wall136::ordered().0;
     assert_eq!(
-        DuelMatch::open(DuelPreset::RiichiCityTenEastWest202503V1, WallFeed::Fixed(vec![w0]))
+        DuelMatch::open(DuelPreset::BakkaiTenEastWest202503V1, WallFeed::Fixed(vec![w0]))
             .err(),
         Some(DuelError::RulesNotFrozen(
-            DuelPreset::RiichiCityTenEastWest202503V1.id()
+            DuelPreset::BakkaiTenEastWest202503V1.id()
         ))
     );
 

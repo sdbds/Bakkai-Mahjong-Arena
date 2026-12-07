@@ -41,8 +41,10 @@ def test_frozen_riichi_duel_local_bots_seat_swap_masking_and_replay() -> None:
     from bakkai_arena import duel
 
     assert "bakkai.riichi-duel.r1" in duel.FROZEN_PRESETS
-    assert "riichi-city.minefield.casual-duo.v1" not in duel.FROZEN_PRESETS
-    assert "riichi-city.ten.east-west-2025-03.v1" not in duel.FROZEN_PRESETS
+    assert "bakkai.minefield.casual-duo.v1" in duel.ALL_PRESETS
+    assert "bakkai.ten.east-west-2025-03.v1" in duel.ALL_PRESETS
+    assert "bakkai.minefield.casual-duo.v1" not in duel.FROZEN_PRESETS
+    assert "bakkai.ten.east-west-2025-03.v1" not in duel.FROZEN_PRESETS
 
     res1 = duel.play_local("bakkai.riichi-duel.r1", [_first_legal_bot, _TsumogiriBot()], seed=20261203)
     res2 = duel.play_local("bakkai.riichi-duel.r1", [_first_legal_bot, _TsumogiriBot()], seed=20261203)
@@ -93,8 +95,8 @@ def test_frozen_riichi_duel_local_bots_seat_swap_masking_and_replay() -> None:
         ("bakkai.riichi-duel.r1", [_first_legal_bot]),
         ("bakkai.riichi-duel.r1", [_first_legal_bot, _TsumogiriBot(), _first_legal_bot]),
         ("unknown.duel.v1", [_first_legal_bot, _TsumogiriBot()]),
-        ("riichi-city.minefield.casual-duo.v1", [_first_legal_bot, _TsumogiriBot()]),
-        ("riichi-city.ten.east-west-2025-03.v1", [_first_legal_bot, _TsumogiriBot()]),
+        ("bakkai.minefield.casual-duo.v1", [_first_legal_bot, _TsumogiriBot()]),
+        ("bakkai.ten.east-west-2025-03.v1", [_first_legal_bot, _TsumogiriBot()]),
     ],
 )
 def test_play_local_rejects_bad_bot_counts_unknown_and_unfrozen_presets(
@@ -110,8 +112,8 @@ def test_play_local_rejects_bad_bot_counts_unknown_and_unfrozen_presets(
     "bad_mode,exc_type",
     [
         ("bakkai.riichi-duel.r1", ValueError),
-        ("riichi-city.minefield.casual-duo.v1", ValueError),
-        ("riichi-city.ten.east-west-2025-03.v1", ValueError),
+        ("bakkai.minefield.casual-duo.v1", ValueError),
+        ("bakkai.ten.east-west-2025-03.v1", ValueError),
         ("2p-east", ValueError),
         ("unknown-mode", ValueError),
         (6, ValueError),
@@ -243,9 +245,9 @@ def test_legacy_protocols_replays_and_scoring_reject_two_player_inputs(tmp_path:
     with pytest.raises(ValueError):
         ba.BkrReplay.from_tenhou_xml(tenhou_2p_xml)
     with pytest.raises(ValueError):
-        ba._native.export_tenhou_game_dtb4("g2p", mjai_2p)
+        ba._native.export_mjai_game_dtb4("g2p", mjai_2p)
     with pytest.raises(ValueError):
-        ba._native.export_mjlog_sanma_dtb5("g2p", tenhou_2p_xml)
+        ba._native.export_xml_sanma_dtb5("g2p", tenhou_2p_xml)
 
     # BKR1 & BAP1 binary decoders reject duel audit/public JSON bytes cleanly
     duel_public_bytes = b'{"format":"bakkai.duel.public.v1"}'
@@ -338,7 +340,7 @@ def test_python_runner_handles_inter_hand_settlement_pause_without_stalling():
 
         def finish_public_replay_json(self) -> tuple[str, str]:
             settlement = {
-                "preset_id": "riichi-city.ten.east-west-2025-03.v1",
+                "preset_id": "bakkai.ten.east-west-2025-03.v1",
                 "end_reason": "TimeLimitReached",
                 "final_scores": [11000, 10000],
                 "winner": "Seat0",

@@ -1,4 +1,4 @@
-//! Two-player Minefield (决斗十七步 — Riichi City casual duo 4-hand target).
+//! Two-player Minefield (决斗十七步 — casual duo 4-hand target).
 //!
 //! Private 34-tile build pools, concurrent 13-tile hand locking + per-seat timeout handling,
 //! 17-discard-per-seat rounds (no draws, no calls), and separated shape / mangan-threshold / furiten flags.
@@ -592,7 +592,7 @@ impl MinefieldMatch {
 
 impl DuelMode for MinefieldMatch {
     fn preset_id(&self) -> &'static str {
-        DuelPreset::RiichiCityMinefieldCasualDuoV1.id()
+        DuelPreset::BakkaiMinefieldCasualDuoV1.id()
     }
 
     fn ruleset(&self) -> DuelRuleset {

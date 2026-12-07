@@ -60,12 +60,23 @@ mod tests {
             RiichiDuelFormat::Hanchan,
         )))
         .expect("R hanchan hash");
-        let h_m = preset_rule_hash(DuelPreset::RiichiCityMinefieldCasualDuoV1).expect("M hash");
-        let h_t = preset_rule_hash(DuelPreset::RiichiCityTenEastWest202503V1).expect("T hash");
+        let h_r_endless = duel_rule_hash(&DuelRuleset::Riichi(RiichiDuelRules::r1_with_format(
+            RiichiDuelFormat::EndlessEast,
+        )))
+        .expect("R endless east hash");
+        let h_m = preset_rule_hash(DuelPreset::BakkaiMinefieldCasualDuoV1).expect("M hash");
+        let h_t = preset_rule_hash(DuelPreset::BakkaiTenEastWest202503V1).expect("T hash");
 
         assert_eq!(h_r_east.len(), 64);
+        assert_eq!(h_r_endless.len(), 64);
         assert_eq!(h_r_east, h_r_east_repeat, "same ruleset must hash identically");
         assert_ne!(h_r_east, h_r_hanchan, "changing R match format must change rule hash");
+        assert_ne!(h_r_east, h_r_endless, "endless east must have distinct rule hash");
+        assert_ne!(h_r_hanchan, h_r_endless, "endless east must differ from hanchan hash");
+        assert_ne!(h_r_endless, h_m);
+        assert_ne!(h_r_endless, h_t);
+        assert_ne!(h_r_endless, BASELINE_YONMA_RULE_HASH);
+        assert_ne!(h_r_endless, BASELINE_SANMA_RULE_HASH);
         assert_ne!(h_r_east, h_m);
         assert_ne!(h_r_east, h_t);
         assert_ne!(h_m, h_t);

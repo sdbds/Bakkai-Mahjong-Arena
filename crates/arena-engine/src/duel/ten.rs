@@ -1,4 +1,4 @@
-//! Two-player Ten (《天》二人攻防战 — Riichi City 2025-03 East-West collaboration target).
+//! Two-player Ten (《天》二人攻防战 — 2025-03 East-West attack/defense target).
 //!
 //! Phase A race-to-declare (`Declare { discard, riichi }`), Phase B atomic two-guess defense
 //! (`Guess { kinds }`) + up to 5 attacker draws, off-table reward ledger, 100,000 target, and 8-minute clock.
@@ -857,7 +857,7 @@ impl TenMatch {
 
 impl DuelMode for TenMatch {
     fn preset_id(&self) -> &'static str {
-        DuelPreset::RiichiCityTenEastWest202503V1.id()
+        DuelPreset::BakkaiTenEastWest202503V1.id()
     }
 
     fn ruleset(&self) -> DuelRuleset {

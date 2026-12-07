@@ -73,30 +73,30 @@ pub struct RequestId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum DuelPreset {
     BakkaiRiichiDuelR1,
-    RiichiCityMinefieldCasualDuoV1,
-    RiichiCityTenEastWest202503V1,
+    BakkaiMinefieldCasualDuoV1,
+    BakkaiTenEastWest202503V1,
 }
 
 impl DuelPreset {
     pub const ALL: [DuelPreset; 3] = [
         DuelPreset::BakkaiRiichiDuelR1,
-        DuelPreset::RiichiCityMinefieldCasualDuoV1,
-        DuelPreset::RiichiCityTenEastWest202503V1,
+        DuelPreset::BakkaiMinefieldCasualDuoV1,
+        DuelPreset::BakkaiTenEastWest202503V1,
     ];
 
     pub const fn id(self) -> &'static str {
         match self {
             DuelPreset::BakkaiRiichiDuelR1 => "bakkai.riichi-duel.r1",
-            DuelPreset::RiichiCityMinefieldCasualDuoV1 => "riichi-city.minefield.casual-duo.v1",
-            DuelPreset::RiichiCityTenEastWest202503V1 => "riichi-city.ten.east-west-2025-03.v1",
+            DuelPreset::BakkaiMinefieldCasualDuoV1 => "bakkai.minefield.casual-duo.v1",
+            DuelPreset::BakkaiTenEastWest202503V1 => "bakkai.ten.east-west-2025-03.v1",
         }
     }
 
     pub fn from_id(id: &str) -> Result<Self, DuelError> {
         match id {
             "bakkai.riichi-duel.r1" => Ok(DuelPreset::BakkaiRiichiDuelR1),
-            "riichi-city.minefield.casual-duo.v1" => Ok(DuelPreset::RiichiCityMinefieldCasualDuoV1),
-            "riichi-city.ten.east-west-2025-03.v1" => Ok(DuelPreset::RiichiCityTenEastWest202503V1),
+            "bakkai.minefield.casual-duo.v1" => Ok(DuelPreset::BakkaiMinefieldCasualDuoV1),
+            "bakkai.ten.east-west-2025-03.v1" => Ok(DuelPreset::BakkaiTenEastWest202503V1),
             other => Err(DuelError::UnknownPreset(other.to_string())),
         }
     }
@@ -105,18 +105,18 @@ impl DuelPreset {
     pub const fn is_frozen(self) -> bool {
         match self {
             DuelPreset::BakkaiRiichiDuelR1 => true,
-            DuelPreset::RiichiCityMinefieldCasualDuoV1 => false,
-            DuelPreset::RiichiCityTenEastWest202503V1 => false,
+            DuelPreset::BakkaiMinefieldCasualDuoV1 => false,
+            DuelPreset::BakkaiTenEastWest202503V1 => false,
         }
     }
 
     pub fn default_ruleset(self) -> DuelRuleset {
         match self {
             DuelPreset::BakkaiRiichiDuelR1 => DuelRuleset::Riichi(RiichiDuelRules::r1_default()),
-            DuelPreset::RiichiCityMinefieldCasualDuoV1 => {
+            DuelPreset::BakkaiMinefieldCasualDuoV1 => {
                 DuelRuleset::Minefield(MinefieldDuelRules::casual_duo_v1_draft())
             }
-            DuelPreset::RiichiCityTenEastWest202503V1 => {
+            DuelPreset::BakkaiTenEastWest202503V1 => {
                 DuelRuleset::Ten(TenDuelRules::east_west_2025_03_v1_draft())
             }
         }
@@ -130,6 +130,8 @@ pub enum RiichiDuelFormat {
     EastOnly,
     /// East 1, East 2, South 1, and South 2.
     Hanchan,
+    /// Perpetual East round (East 1 <-> East 2) until either seat busts (`score < 0`).
+    EndlessEast,
 }
 
 /// Pure rule & match-format parameters for Bakkai ordinary two-player Riichi (`R1`).
@@ -200,7 +202,7 @@ impl RiichiDuelRules {
     }
 }
 
-/// Pure rule parameters for Riichi City Minefield casual duo (`M`).
+/// Pure rule parameters for two-player Minefield casual duo (`M`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MinefieldDuelRules {
     pub preset_id: String,
@@ -230,7 +232,7 @@ pub struct MinefieldDuelRules {
 impl MinefieldDuelRules {
     pub fn casual_duo_v1_draft() -> Self {
         Self {
-            preset_id: DuelPreset::RiichiCityMinefieldCasualDuoV1.id().to_string(),
+            preset_id: DuelPreset::BakkaiMinefieldCasualDuoV1.id().to_string(),
             starting_score: 50_000,
             max_hands: 4,
             pool_size: 34,
@@ -256,7 +258,7 @@ impl MinefieldDuelRules {
     }
 }
 
-/// Pure rule parameters for Riichi City Ten 2025-03 East-West battle (`T`).
+/// Pure rule parameters for two-player Ten 2025-03 East-West battle (`T`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TenDuelRules {
     pub preset_id: String,
@@ -287,7 +289,7 @@ pub struct TenDuelRules {
 impl TenDuelRules {
     pub fn east_west_2025_03_v1_draft() -> Self {
         Self {
-            preset_id: DuelPreset::RiichiCityTenEastWest202503V1.id().to_string(),
+            preset_id: DuelPreset::BakkaiTenEastWest202503V1.id().to_string(),
             starting_score: 10_000,
             target_score: 100_000,
             time_limit_ms: 480_000,
