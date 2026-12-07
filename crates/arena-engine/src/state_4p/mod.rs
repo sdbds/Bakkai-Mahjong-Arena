@@ -428,11 +428,8 @@ impl GameState {
                             pai: tile,
                             consumed: cons3,
                         });
-
-                        while self.wall.pending_kan_dora_count > 0 {
-                            self.wall.pending_kan_dora_count -= 1;
-                            self._reveal_kan_dora();
-                        }
+                        // Defer draining `pending_kan_dora_count` into `_resolve_kan` so Chankan
+                        // checks/wins do not observe an unflipped prior kan-dora (Tenhou timing).
 
                         let tile = act.tile.or(act.consume_tiles.first().copied()).unwrap_or(0);
                         let tile_class = tile / 4;
@@ -922,6 +919,9 @@ impl GameState {
                 self._initialize_next_round(oya_won, false);
             } else if let Some((claimer, action)) = call_claim {
                 self._accept_riichi();
+                // Reveal deferred Daiminkan/Kakan kan-dora only after Ron response closes without Ron
+                // (Tenhou MJAI timing: `dahai -> (reach_accepted) -> dora -> chi/pon/daiminkan`).
+                self._drain_pending_kan_dora();
                 self.is_rinshan_flag = false;
                 self.is_first_turn = false;
 
@@ -1063,6 +1063,9 @@ impl GameState {
                     if self.check_abortive_draw() {
                         return;
                     }
+                    if self.wall.drawable_count > 0 {
+                        self._drain_pending_kan_dora();
+                    }
                     self.turn_count += 1;
                     self.current_player = (self.current_player + 1) % np as u8;
                     self._deal_next();
@@ -1117,11 +1120,8 @@ impl GameState {
             self.riichi_pending_acceptance = Some(pid);
         }
 
-        while self.wall.pending_kan_dora_count > 0 {
-            self.wall.pending_kan_dora_count -= 1;
-            self._reveal_kan_dora();
-        }
-
+        // Defer draining `pending_kan_dora_count` until WaitResponse resolves without Ron
+        // (matching Tenhou rules: Rinshan-discard Ron does not flip the deferred kan-dora).
         self.push_event(EngineEvent::Dahai {
             actor: pid,
             pai: tile,
@@ -1162,6 +1162,9 @@ impl GameState {
                 self._accept_riichi();
             }
             if !self.check_abortive_draw() {
+                if self.wall.drawable_count > 0 {
+                    self._drain_pending_kan_dora();
+                }
                 self.turn_count += 1;
                 self.current_player = (pid + 1) % np as u8;
                 self._deal_next();
@@ -1273,10 +1276,7 @@ impl GameState {
                 _ => {}
             }
 
-            while self.wall.pending_kan_dora_count > 0 {
-                self.wall.pending_kan_dora_count -= 1;
-                self._reveal_kan_dora();
-            }
+            self._drain_pending_kan_dora();
 
             if action.action_type == ActionType::Ankan {
                 self._reveal_kan_dora();
@@ -1765,6 +1765,13 @@ impl GameState {
         }
 
         None
+    }
+
+    fn _drain_pending_kan_dora(&mut self) {
+        while self.wall.pending_kan_dora_count > 0 {
+            self.wall.pending_kan_dora_count -= 1;
+            self._reveal_kan_dora();
+        }
     }
 
     pub fn _reveal_kan_dora(&mut self) {

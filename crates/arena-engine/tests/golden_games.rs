@@ -354,3 +354,135 @@ fn reset_without_presets_continues_the_seeded_wall_sequence() {
     state._initialize_round(0, 0, 0, 0, None, None);
     assert_eq!(state.wall.wall_digest, uninterrupted.wall.wall_digest);
 }
+
+#[test]
+fn r2_14_deferred_kan_dora_waits_for_wait_response_resolution() {
+    use arena_engine::EngineEvent;
+    use arena_lut::action::{Action, ActionType, Phase};
+    use arena_lut::types::{Meld, MeldType};
+    use std::collections::HashMap;
+
+    // 1. Pending kan-dora from Daiminkan/Kakan must NOT flip before `Dahai` or during `WaitResponse`.
+    let mut base = GameState4P::new(0, false, Some(777), 0, GameRule::default_tenhou());
+    let init_dora_len = base.wall.dora_indicators.len();
+    assert_eq!(init_dora_len, 1);
+    base.wall.pending_kan_dora_count = 1;
+    // Seat 0 holds 1m(0) to discard (plus filler tiles).
+    base.players[0].hand = vec![0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52];
+    base.players[0].sync_cache();
+    base.drawn_tile = Some(52);
+    // Seat 1 is tenpai on 1m with Yakuhai Pon (White dragon 124,125,126) AND holds pair of 1m(1,2) so both Ron & Pon are legal!
+    base.players[1].melds = vec![Meld::new(MeldType::Pon, vec![124, 125, 126], true, 2, Some(124))];
+    base.players[1].hand = vec![1, 2, 12, 16, 20, 24, 28, 32, 40, 41];
+    base.players[1].sync_cache();
+    base.current_player = 0;
+    base.active_players = vec![0];
+    base.phase = Phase::WaitAct;
+    base.events.clear();
+
+    let mut disc = HashMap::new();
+    disc.insert(0, Action::new(ActionType::Discard, Some(0), vec![], Some(0)));
+    base.step(&disc);
+
+    assert_eq!(base.phase, Phase::WaitResponse);
+    assert_eq!(
+        base.wall.dora_indicators.len(),
+        init_dora_len,
+        "deferred kan-dora must stay unflipped while WaitResponse is open"
+    );
+    assert!(
+        !base.events.iter().any(|e| matches!(e, EngineEvent::Dora { .. })),
+        "no Dora event may precede Dahai / WaitResponse"
+    );
+
+    // 1a. Ron on Rinshan discard must NOT flip the deferred kan-dora before Hora.
+    let mut on_ron = base.clone();
+    let mut ron_acts = HashMap::new();
+    ron_acts.insert(1, Action::new(ActionType::Ron, Some(0), vec![], Some(1)));
+    on_ron.step(&ron_acts);
+    let hora_pos = on_ron
+        .events
+        .iter()
+        .position(|e| matches!(e, EngineEvent::Hora { .. }))
+        .expect("Ron must emit Hora");
+    assert!(
+        !on_ron.events[..hora_pos]
+            .iter()
+            .any(|e| matches!(e, EngineEvent::Dora { .. })),
+        "Rinshan-discard Ron must not reveal deferred kan-dora before Hora"
+    );
+
+    // 1b. All Pass reveals Dora strictly AFTER Dahai and BEFORE Tsumo.
+    let mut on_pass = base.clone();
+    let mut pass_acts = HashMap::new();
+    pass_acts.insert(1, Action::new(ActionType::Pass, None, vec![], Some(1)));
+    on_pass.step(&pass_acts);
+    assert_eq!(on_pass.wall.dora_indicators.len(), init_dora_len + 1);
+    let dahai_pos = on_pass
+        .events
+        .iter()
+        .position(|e| matches!(e, EngineEvent::Dahai { .. }))
+        .unwrap();
+    let dora_pos = on_pass
+        .events
+        .iter()
+        .position(|e| matches!(e, EngineEvent::Dora { .. }))
+        .expect("All Pass must reveal deferred kan-dora");
+    let tsumo_pos = on_pass
+        .events
+        .iter()
+        .position(|e| matches!(e, EngineEvent::Tsumo { .. }))
+        .unwrap();
+    assert!(dahai_pos < dora_pos && dora_pos < tsumo_pos);
+
+    // 1c. Pon claim reveals Dora strictly AFTER Dahai and BEFORE Pon.
+    let mut on_pon = base.clone();
+    let mut pon_acts = HashMap::new();
+    pon_acts.insert(1, Action::new(ActionType::Pon, Some(0), vec![1, 2], Some(1)));
+    on_pon.step(&pon_acts);
+    assert_eq!(on_pon.wall.dora_indicators.len(), init_dora_len + 1);
+    let dahai_p = on_pon
+        .events
+        .iter()
+        .position(|e| matches!(e, EngineEvent::Dahai { .. }))
+        .unwrap();
+    let dora_p = on_pon
+        .events
+        .iter()
+        .position(|e| matches!(e, EngineEvent::Dora { .. }))
+        .expect("Pon claim must reveal deferred kan-dora");
+    let pon_p = on_pon
+        .events
+        .iter()
+        .position(|e| matches!(e, EngineEvent::Pon { .. }))
+        .unwrap();
+    assert!(dahai_p < dora_p && dora_p < pon_p);
+
+    // 2. Chained Kakan with pending_kan_dora_count=1 must not reveal before Chankan WaitResponse.
+    let mut st_kk = GameState4P::new(0, false, Some(778), 0, GameRule::default_tenhou());
+    st_kk.wall.pending_kan_dora_count = 1;
+    st_kk.players[0].melds = vec![Meld::new(MeldType::Pon, vec![0, 1, 2], true, 2, Some(0))];
+    st_kk.players[0].hand = vec![3, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48];
+    st_kk.players[0].sync_cache();
+    st_kk.drawn_tile = Some(3);
+    // Seat 1 waits on 1m for Chankan (2m,3m + 3 complete sets + pair).
+    st_kk.players[1].hand = vec![4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 88, 89];
+    st_kk.players[1].sync_cache();
+    st_kk.current_player = 0;
+    st_kk.active_players = vec![0];
+    st_kk.phase = Phase::WaitAct;
+    st_kk.events.clear();
+
+    let mut kk_acts = HashMap::new();
+    kk_acts.insert(0, Action::new(ActionType::Kakan, Some(3), vec![0, 1, 2], Some(0)));
+    st_kk.step(&kk_acts);
+    assert_eq!(st_kk.phase, Phase::WaitResponse);
+    assert_eq!(st_kk.wall.dora_indicators.len(), 1, "Chankan window must not see unflipped prior kan-dora");
+    assert!(!st_kk.events.iter().any(|e| matches!(e, EngineEvent::Dora { .. })));
+
+    let mut kk_pass = HashMap::new();
+    kk_pass.insert(1, Action::new(ActionType::Pass, None, vec![], Some(1)));
+    st_kk.step(&kk_pass);
+    assert_eq!(st_kk.wall.dora_indicators.len(), 2, "passing Chankan reveals prior kan-dora");
+    assert_eq!(st_kk.wall.pending_kan_dora_count, 1, "new Kakan queues its own deferred kan-dora");
+}
