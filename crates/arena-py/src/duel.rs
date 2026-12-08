@@ -46,11 +46,7 @@ impl NativeDuelMatch {
 impl NativeDuelMatch {
     #[new]
     #[pyo3(signature = (preset_id, seed=None, walls=None))]
-    fn new(
-        preset_id: &str,
-        seed: Option<u64>,
-        walls: Option<Vec<Vec<u8>>>,
-    ) -> PyResult<Self> {
+    fn new(preset_id: &str, seed: Option<u64>, walls: Option<Vec<Vec<u8>>>) -> PyResult<Self> {
         let preset = DuelPreset::from_id(preset_id).map_err(val_err)?;
         let feed = if let Some(raw_walls) = walls {
             let mut parsed = Vec::with_capacity(raw_walls.len());

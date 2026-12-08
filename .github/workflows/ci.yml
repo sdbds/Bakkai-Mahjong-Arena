@@ -29,8 +29,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
       - name: Run cargo clippy
-        run: cargo clippy --workspace --exclude arena-py --all-targets --locked -- -D clippy::correctness
+        run: cargo clippy --workspace --exclude arena-py --all-targets --locked -- -D warnings
 
       - name: Run Rust workspace tests
         run: cargo test --workspace --exclude arena-py --locked

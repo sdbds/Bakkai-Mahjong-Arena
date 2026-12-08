@@ -269,13 +269,13 @@ impl EngineEvent {
                     let _ = write!(s, "{sc}");
                 }
                 s.push_str("],\"tehais\":[");
-                for i in 0..np {
+                for (i, tehai) in tehais.iter().take(np).enumerate() {
                     if i > 0 {
                         s.push(',');
                     }
                     s.push('[');
                     let hide = viewer.is_some_and(|v| usize::from(v) != i);
-                    for (j, &t) in tehais[i].iter().enumerate() {
+                    for (j, &t) in tehai.iter().enumerate() {
                         if j > 0 {
                             s.push(',');
                         }
@@ -387,10 +387,7 @@ impl EngineEvent {
             }
             Self::Kita { actor, pai } => {
                 let p = tid_to_mjai_with_rule(*pai, rule);
-                let _ = write!(
-                    s,
-                    "{{\"actor\":{actor},\"pai\":\"{p}\",\"type\":\"kita\"}}"
-                );
+                let _ = write!(s, "{{\"actor\":{actor},\"pai\":\"{p}\",\"type\":\"kita\"}}");
             }
             Self::Reach { actor } => {
                 let _ = write!(s, "{{\"actor\":{actor},\"type\":\"reach\"}}");

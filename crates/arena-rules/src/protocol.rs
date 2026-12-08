@@ -34,9 +34,7 @@ pub(crate) fn compute_public_unseen_and_exhausted(game: &Game) -> ([u32; 4], u64
         let mut vis34 = [0u8; 34];
         let mut vis_aka = [0u8; 3];
         if np == 3 {
-            for t in 1..=7 {
-                vis34[t] = 4;
-            }
+            vis34[1..=7].fill(4);
         }
         let mut mark = |tid: u8| {
             let t34 = (tid >> 2) as usize;
@@ -97,7 +95,9 @@ fn public_hand_results(game: &Game, rule: &GameRule) -> Vec<Value> {
                     .as_array()
                     .map(|arr| {
                         arr.iter()
-                            .filter_map(|v| v.as_u64().map(|id| tid_to_mjai_with_rule(id as u8, rule)))
+                            .filter_map(|v| {
+                                v.as_u64().map(|id| tid_to_mjai_with_rule(id as u8, rule))
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
@@ -105,7 +105,9 @@ fn public_hand_results(game: &Game, rule: &GameRule) -> Vec<Value> {
                     .as_array()
                     .map(|arr| {
                         arr.iter()
-                            .filter_map(|v| v.as_u64().map(|id| tid_to_mjai_with_rule(id as u8, rule)))
+                            .filter_map(|v| {
+                                v.as_u64().map(|id| tid_to_mjai_with_rule(id as u8, rule))
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
@@ -347,7 +349,11 @@ pub fn public_snapshot(game: &Game) -> Value {
 
 /// Strictly seat-masked view for `viewer_seat` using native `EventWord32` + Base-5 + `TileSet64` bitmasks
 /// (zero MJAI string log serialization by default; pass `include_mjai = true` only for legacy MJAI bot bridges).
-pub fn seat_view(game: &Game, viewer_seat: u8, since_event_idx: usize) -> Result<Value, &'static str> {
+pub fn seat_view(
+    game: &Game,
+    viewer_seat: u8,
+    since_event_idx: usize,
+) -> Result<Value, &'static str> {
     seat_view_with_options(game, viewer_seat, since_event_idx, false, 0)
 }
 
@@ -367,7 +373,8 @@ pub fn seat_view_with_options(
     base["viewerSeat"] = json!(viewer_seat);
     let viewer_active = visible_active_seats(game, Some(viewer_seat));
     base["responseWindow"] = json!(
-        with_state!(game, s, s.phase == Phase::WaitResponse) && viewer_active.contains(&viewer_seat)
+        with_state!(game, s, s.phase == Phase::WaitResponse)
+            && viewer_active.contains(&viewer_seat)
     );
     base["activeSeats"] = json!(viewer_active);
 
@@ -538,7 +545,9 @@ pub fn default_timeout_candidate_id(game: &Game, seat: u8) -> Option<String> {
         }
     });
     if let Some(dt) = drawn
-        && let Some(tsumo_disc) = menu.iter().find(|c| c.kind == "Discard" && c.tile_id == Some(dt))
+        && let Some(tsumo_disc) = menu
+            .iter()
+            .find(|c| c.kind == "Discard" && c.tile_id == Some(dt))
     {
         return Some(tsumo_disc.id.clone());
     }
@@ -664,10 +673,16 @@ pub fn submit_protocol_with_frames(
     };
 
     if seat >= np {
-        return Ok((make_receipt(game, false, "rejected", Some("invalid-seat")), Vec::new()));
+        return Ok((
+            make_receipt(game, false, "rejected", Some("invalid-seat")),
+            Vec::new(),
+        ));
     }
     if revision != game.revision {
-        return Ok((make_receipt(game, false, "rejected", Some("stale-revision")), Vec::new()));
+        return Ok((
+            make_receipt(game, false, "rejected", Some("stale-revision")),
+            Vec::new(),
+        ));
     }
     let expected_req = request_id_for(match_id, game.revision, seat);
     if let Some(rid) = request_id
@@ -695,7 +710,10 @@ pub fn submit_protocol_with_frames(
     let raw_out = game.submit(revision, seat, candidate_id)?;
     if raw_out["accepted"] != true {
         let reason = raw_out["reason"].as_str().unwrap_or("invalid-candidate");
-        return Ok((make_receipt(game, false, "rejected", Some(reason)), Vec::new()));
+        return Ok((
+            make_receipt(game, false, "rejected", Some(reason)),
+            Vec::new(),
+        ));
     }
     let (status, committed_frames) = if game.revision > prev_rev {
         let fs = raw_out["frames"].as_array().cloned().unwrap_or_default();
@@ -743,6 +761,5 @@ pub fn apply_timeout(
     seat: u8,
     expected_revision: Option<u32>,
 ) -> Result<Value, &'static str> {
-    apply_timeout_with_frames(game, match_id, seat, expected_revision)
-        .map(|(receipt, _)| receipt)
+    apply_timeout_with_frames(game, match_id, seat, expected_revision).map(|(receipt, _)| receipt)
 }

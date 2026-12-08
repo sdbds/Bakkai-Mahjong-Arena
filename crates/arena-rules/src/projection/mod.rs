@@ -136,6 +136,8 @@ fn emit(
     Ok(())
 }
 
+type WaitsCacheEntry = (String, Vec<Tile>, usize, Vec<u8>);
+
 pub struct Projector {
     mode: String,
     profile: String,
@@ -155,7 +157,7 @@ pub struct Projector {
     missed_riichi: Vec<bool>,
     pending_dahai: Option<(usize, Tile)>,
     first_cycle: bool,
-    waits_cache: Vec<Option<(String, Vec<Tile>, usize, Vec<u8>)>>,
+    waits_cache: Vec<Option<WaitsCacheEntry>>,
     hint_cache: Vec<
         Option<(
             crate::tenpai_hint::TenpaiHintInput,
@@ -317,11 +319,11 @@ impl Projector {
                 raw_view["self"] = catalog.own.clone();
                 raw_view["decision"] = catalog.decision.clone();
                 let mut view = raw_view.clone();
-                if frame.phase == "playing" {
-                    if let Some(hint) = self.tenpai_hint_for_seat(raw, &frame, &choices)? {
-                        view["tenpaiHint"] =
-                            serde_json::to_value(hint).map_err(|_| "invalid tenpai hint")?;
-                    }
+                if frame.phase == "playing"
+                    && let Some(hint) = self.tenpai_hint_for_seat(raw, &frame, &choices)?
+                {
+                    view["tenpaiHint"] =
+                        serde_json::to_value(hint).map_err(|_| "invalid tenpai hint")?;
                 }
                 let recipient_events: Vec<Value> = events
                     .iter()
@@ -400,7 +402,10 @@ impl Projector {
                 waits,
             ));
         }
-        Ok(&self.waits_cache[raw].as_ref().unwrap().3)
+        self.waits_cache[raw]
+            .as_ref()
+            .map(|entry| entry.3.as_slice())
+            .ok_or("waits cache missing after populate")
     }
     fn mark_missed_discard(
         &mut self,
@@ -486,10 +491,10 @@ impl Projector {
                 }
             }
         }
-        if !self.pending_kan.is_null() || !self.pending_kita.is_null() {
-            if let Some(ev) = frame.events.last() {
-                visible_outside_own.extend(ev.physical_tile_ids.iter().map(|&t| u8::from(t)));
-            }
+        if (!self.pending_kan.is_null() || !self.pending_kita.is_null())
+            && let Some(ev) = frame.events.last()
+        {
+            visible_outside_own.extend(ev.physical_tile_ids.iter().map(|&t| u8::from(t)));
         }
         let own_river_kinds: Vec<u8> = player.river.iter().map(|r| r.tile_id.kind()).collect();
         let riichi_established = matches!(player.riichi_state.as_str(), "pending" | "established");
@@ -538,10 +543,10 @@ impl Projector {
             ippatsu_eligible,
             discard_candidates,
         };
-        if let Some((cached_in, cached_out)) = &self.hint_cache[raw] {
-            if *cached_in == input {
-                return Ok(cached_out.clone());
-            }
+        if let Some((cached_in, cached_out)) = &self.hint_cache[raw]
+            && *cached_in == input
+        {
+            return Ok(cached_out.clone());
         }
         let out = crate::tenpai_hint::compute_tenpai_hint(&input)?;
         self.hint_cache[raw] = Some((input, out.clone()));

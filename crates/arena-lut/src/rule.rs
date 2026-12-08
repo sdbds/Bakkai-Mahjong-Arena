@@ -438,10 +438,34 @@ impl GameRule {
             mult += match id {
                 ID_TENHO | ID_CHIHO | ID_DAISANGEN | ID_SUANKO | ID_TSUISO | ID_RYUISOU
                 | ID_CHINROUTO | ID_KOKUSHI | ID_SHOUSUUSHI | ID_SUKANTSU | ID_CHUUREN => 1,
-                ID_KOKUSHI_13 => if self.is_kokushi_musou_13machi_double { 2 } else { 1 },
-                ID_SUANKO_TANKI => if self.is_suuankou_tanki_double { 2 } else { 1 },
-                ID_JUNSEI_CHUUREN => if self.is_junsei_chuurenpoutou_double { 2 } else { 1 },
-                ID_DAISUUSHI => if self.is_daisuushii_double { 2 } else { 1 },
+                ID_KOKUSHI_13 => {
+                    if self.is_kokushi_musou_13machi_double {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                ID_SUANKO_TANKI => {
+                    if self.is_suuankou_tanki_double {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                ID_JUNSEI_CHUUREN => {
+                    if self.is_junsei_chuurenpoutou_double {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                ID_DAISUUSHI => {
+                    if self.is_daisuushii_double {
+                        2
+                    } else {
+                        1
+                    }
+                }
                 _ => 0,
             };
         }

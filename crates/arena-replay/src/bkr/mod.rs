@@ -8,12 +8,10 @@ pub mod recorder;
 pub mod state_tracker;
 pub mod tenhou_direct;
 
-pub use codec::{BkrDocument, BkrKyoku, read_bkr_file, sidecar_frames_to_raw_bytes, write_bkr_file};
-pub use convert::{bkr_to_mjai, mjai_to_bkr, tenhou_xml_to_bkr};
-pub use tenhou_direct::{
-    TenhouGoType, TenhouRoomTier, parse_tenhou_go_type, tenhou_xml_to_bkr_direct,
-    tenhou_xml_to_bkr_sanma_hanchan_aka,
+pub use codec::{
+    BkrDocument, BkrKyoku, read_bkr_file, sidecar_frames_to_raw_bytes, write_bkr_file,
 };
+pub use convert::{bkr_to_mjai, mjai_to_bkr, tenhou_xml_to_bkr};
 pub use format::{
     BKR_FOOTER_BYTES, BKR_HEADER_BYTES, BKR_MAGIC, BkrFooterSeal, BkrHeader, BkrRecorderConfig,
     BkrStatus, DrawReason, EventOpcode, EventWord32, KYOKU_KEYFRAME_BYTES, KyokuKeyframe,
@@ -22,12 +20,16 @@ pub use format::{
 };
 pub use recorder::{BkrRecorder, CommittedSeatInput};
 pub use state_tracker::{BkrTableState, encode_event_action_id};
+pub use tenhou_direct::{
+    TenhouGoType, TenhouRoomTier, parse_tenhou_go_type, tenhou_xml_to_bkr_direct,
+    tenhou_xml_to_bkr_sanma_hanchan_aka,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arena_rules::game::Game;
     use arena_lut::rule::GameRule;
+    use arena_rules::game::Game;
 
     fn play_full_match_with_recorder(
         mode: &str,
@@ -109,7 +111,11 @@ mod tests {
         assert!(!doc_with_sc.sidecar.is_empty());
         let bytes_sc = doc_with_sc.to_bytes().unwrap();
         let hdr = BkrHeader::from_bytes(bytes_sc[0..BKR_HEADER_BYTES].try_into().unwrap()).unwrap();
-        assert_eq!(hdr.sidecar_offset % 64, 0, "sidecar_offset must be 64B aligned");
+        assert_eq!(
+            hdr.sidecar_offset % 64,
+            0,
+            "sidecar_offset must be 64B aligned"
+        );
         let decoded_sc = BkrDocument::from_bytes(&bytes_sc).unwrap();
         assert_eq!(decoded_sc.sidecar, doc_with_sc.sidecar);
 
@@ -139,7 +145,10 @@ mod tests {
             .iter()
             .flat_map(|k| &k.events)
             .any(|w| w.opcode() == EventOpcode::CallPassMeta);
-        assert!(has_pass_op, "human_match config should record CallPassMeta words");
+        assert!(
+            has_pass_op,
+            "human_match config should record CallPassMeta words"
+        );
         let wrc_mjai = bkr_to_mjai(&doc_pass).unwrap();
         let wrc_str = serde_json::to_string(&wrc_mjai).unwrap();
         assert!(
@@ -148,7 +157,12 @@ mod tests {
         );
 
         // Roundtrip MJAI -> BKR -> MJAI
-        let rebuilt = mjai_to_bkr(&wrc_mjai, Some(GameRule::default_wrc()), BkrRecorderConfig::compact_selfplay()).unwrap();
+        let rebuilt = mjai_to_bkr(
+            &wrc_mjai,
+            Some(GameRule::default_wrc()),
+            BkrRecorderConfig::compact_selfplay(),
+        )
+        .unwrap();
         assert_eq!(rebuilt.kyokus.len(), doc_pass.kyokus.len());
         assert_eq!(rebuilt.final_scores, doc_pass.final_scores);
 
@@ -175,7 +189,8 @@ mod tests {
         let mut tested = false;
         for seed in 1u64..40 {
             let seed_hex = format!("{seed:016x}");
-            let mut game = Game::with_rule("yonma", "east", &seed_hex, GameRule::default_tenhou()).unwrap();
+            let mut game =
+                Game::with_rule("yonma", "east", &seed_hex, GameRule::default_tenhou()).unwrap();
             let mut rec = BkrRecorder::from_game(
                 &game,
                 seed,
@@ -272,12 +287,16 @@ mod tests {
 
             // 3. MJAI validation and MJAI -> BKR roundtrip must succeed and preserve `final_scores`!
             crate::mjai::validate_mjai_game(&mjai, Some(doc.rule)).unwrap();
-            let rebuilt = mjai_to_bkr(&mjai, Some(doc.rule), BkrRecorderConfig::compact_selfplay()).unwrap();
+            let rebuilt =
+                mjai_to_bkr(&mjai, Some(doc.rule), BkrRecorderConfig::compact_selfplay()).unwrap();
             assert_eq!(rebuilt.final_scores, doc.final_scores);
 
             tested = true;
             break;
         }
-        assert!(tested, "expected at least one seed to end with unclaimed riichi sticks");
+        assert!(
+            tested,
+            "expected at least one seed to end with unclaimed riichi sticks"
+        );
     }
 }

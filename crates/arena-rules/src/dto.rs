@@ -10,22 +10,21 @@ pub fn frame(game: &Game) -> Value {
             .pending_kan
             .as_ref()
             .filter(|(_, a)| a.action_type == ActionType::Kita)
-            .map(|(seat, action)| (*seat, action.tile.unwrap()));
+            .and_then(|(seat, action)| action.tile.map(|tile| (*seat, tile)));
         let pending_added = s
             .pending_kan
             .as_ref()
             .filter(|(_, a)| a.action_type == ActionType::Kakan)
-            .map(|(seat, action)| (*seat, action.tile.unwrap()));
+            .and_then(|(seat, action)| action.tile.map(|tile| (*seat, tile)));
         let players: Vec<Value> = s.players.iter().enumerate().map(|(seat, p)| {
             let drawn = if seat == s.current_player as usize && s.phase == Phase::WaitAct {
                 s.drawn_tile.filter(|id| p.hand.contains(id))
             } else { None };
             let mut concealed = p.hand.clone();
-            if let Some(tile) = drawn {
-                if let Some(index) = concealed.iter().position(|&id| id == tile) {
+            if let Some(tile) = drawn
+                && let Some(index) = concealed.iter().position(|&id| id == tile) {
                     concealed.remove(index);
                 }
-            }
             let melds: Vec<Value> = p.melds.iter().enumerate().map(|(index, m)| {
                 let proposed = pending_added.filter(|(owner, tile)| *owner == seat as u8 && m.tiles.contains(tile));
                 let tiles: Vec<u8> = m.tiles.iter().copied().filter(|id| proposed.is_none_or(|(_, tile)| *id != tile)).collect();
@@ -69,13 +68,13 @@ pub fn frame(game: &Game) -> Value {
                     .enumerate()
                     .map(|(seat, p)| {
                         let mut hand = p.hand.clone();
-                        if seat == s.current_player as usize && s.phase == Phase::WaitAct {
-                            if let Some(index) = s
+                        if seat == s.current_player as usize
+                            && s.phase == Phase::WaitAct
+                            && let Some(index) = s
                                 .drawn_tile
                                 .and_then(|id| hand.iter().position(|&t| t == id))
-                            {
-                                hand.remove(index);
-                            }
+                        {
+                            hand.remove(index);
                         }
                         let waits = if game.mode == "sanma" {
                             arena_lut::evaluator::HandEvaluator3P::with_rule(

@@ -791,10 +791,9 @@ pub fn compute_tenpai_hint(input: &TenpaiHintInput) -> Result<Option<TenpaiHint>
                 visible_tiles: Vec::new(),
             })?;
             if full_analysis.shanten <= 0 {
-                let mut eval_cache: BTreeMap<
-                    (u8, bool, bool),
-                    (Option<TenpaiPreview>, Option<TenpaiPreview>),
-                > = BTreeMap::new();
+                type DiscardEvalKey = (u8, bool, bool);
+                type DiscardEvalPair = (Option<TenpaiPreview>, Option<TenpaiPreview>);
+                let mut eval_cache: BTreeMap<DiscardEvalKey, DiscardEvalPair> = BTreeMap::new();
                 for candidate in &input.discard_candidates {
                     let is_aka = [16, 52, 88].contains(&candidate.tile_id);
                     let key = (candidate.tile_id / 4, is_aka, candidate.riichi_allowed);
@@ -914,12 +913,15 @@ mod tests {
         (physical.tiles, physical.melds, physical.visible_tiles)
     }
 
+    type LabeledTile = (String, u8);
+    type ParsedHandWithDraw = (Vec<LabeledTile>, LabeledTile, Vec<HandMeld>, Vec<u8>);
+
     fn parse_hand_with_draw(
         mode: Mode,
         spec_13: &str,
         draw_face: &str,
         indicators: &[&str],
-    ) -> (Vec<(String, u8)>, (String, u8), Vec<HandMeld>, Vec<u8>) {
+    ) -> ParsedHandWithDraw {
         let hand = TileHand::decode(mode, spec_13).unwrap();
         let drawn_face: Face = draw_face.parse().unwrap();
         let mut vis = vec![drawn_face];
@@ -1080,7 +1082,8 @@ mod tests {
         assert_eq!(preview.certain_han, Some(2));
         assert_eq!(preview.possible_han, Some(3));
 
-        let waits_summary: Vec<(&str, Option<u32>, Option<u32>, Option<ScoreTier>)> = preview
+        type WaitSummary<'a> = (&'a str, Option<u32>, Option<u32>, Option<ScoreTier>);
+        let waits_summary: Vec<WaitSummary<'_>> = preview
             .waits
             .iter()
             .map(|w| (w.tile.as_str(), w.base_points, w.max_points, w.max_tier))

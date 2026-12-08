@@ -103,7 +103,9 @@ impl MatchRuleConfig {
         let aka_man = if mode == "sanma" { 0 } else { rule.aka_man };
         Self {
             match_length,
-            starting_score: if rule.starting_score == 0 || rule.starting_score == base.starting_score {
+            starting_score: if rule.starting_score == 0
+                || rule.starting_score == base.starting_score
+            {
                 0
             } else {
                 rule.starting_score
@@ -113,10 +115,26 @@ impl MatchRuleConfig {
             } else {
                 rule.min_win_score
             },
-            uma: if rule.uma == base.uma { None } else { Some(rule.uma) },
-            aka_man: if aka_man == base.aka_man { None } else { Some(aka_man) },
-            aka_pin: if rule.aka_pin == base.aka_pin { None } else { Some(rule.aka_pin) },
-            aka_sou: if rule.aka_sou == base.aka_sou { None } else { Some(rule.aka_sou) },
+            uma: if rule.uma == base.uma {
+                None
+            } else {
+                Some(rule.uma)
+            },
+            aka_man: if aka_man == base.aka_man {
+                None
+            } else {
+                Some(aka_man)
+            },
+            aka_pin: if rule.aka_pin == base.aka_pin {
+                None
+            } else {
+                Some(rule.aka_pin)
+            },
+            aka_sou: if rule.aka_sou == base.aka_sou {
+                None
+            } else {
+                Some(rule.aka_sou)
+            },
             kuitan_allowed: rule.kuitan_allowed,
             kiriage_mangan: rule.kiriage_mangan,
             allows_ron_on_ankan_for_kokushi_musou: rule.allows_ron_on_ankan_for_kokushi_musou,
@@ -155,8 +173,16 @@ impl MatchRuleConfig {
     pub fn to_game_rule(self) -> GameRule {
         let base = GameRule::default();
         GameRule {
-            starting_score: if self.starting_score > 0 { self.starting_score } else { base.starting_score },
-            min_win_score: if self.min_win_score > 0 { self.min_win_score } else { base.min_win_score },
+            starting_score: if self.starting_score > 0 {
+                self.starting_score
+            } else {
+                base.starting_score
+            },
+            min_win_score: if self.min_win_score > 0 {
+                self.min_win_score
+            } else {
+                base.min_win_score
+            },
             uma: self.uma.unwrap_or(base.uma),
             aka_man: self.aka_man.unwrap_or(base.aka_man).min(4),
             aka_pin: self.aka_pin.unwrap_or(base.aka_pin).min(4),

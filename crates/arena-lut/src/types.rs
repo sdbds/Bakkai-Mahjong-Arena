@@ -11,6 +11,15 @@ pub struct TileKind(u8);
 impl TileKind {
     pub const COUNT: usize = TILE_MAX;
     pub const MAX: u8 = (TILE_MAX - 1) as u8;
+    pub const ALL: [Self; Self::COUNT] = {
+        let mut arr = [Self(0); Self::COUNT];
+        let mut i = 0usize;
+        while i < Self::COUNT {
+            arr[i] = Self(i as u8);
+            i += 1;
+        }
+        arr
+    };
 
     #[inline]
     pub const fn new(raw: u8) -> Option<Self> {
@@ -19,6 +28,12 @@ impl TileKind {
         } else {
             None
         }
+    }
+
+    /// Return the `copy`-th (`0..=3`, masked via `& 3`) physical `Tile136` entity of this kind.
+    #[inline]
+    pub const fn tile_copy(self, copy: u8) -> Tile136 {
+        Tile136(self.0 * 4 + (copy & 3))
     }
 
     #[inline]
@@ -43,7 +58,7 @@ impl TileKind {
 
     #[inline]
     pub const fn is_terminal_or_honor(self) -> bool {
-        self.0 >= 27 || self.0 % 9 == 0 || self.0 % 9 == 8
+        self.0 >= 27 || self.0.is_multiple_of(9) || self.0 % 9 == 8
     }
 
     #[inline]
@@ -77,7 +92,8 @@ impl fmt::Display for TileKind {
 impl<'de> Deserialize<'de> for TileKind {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = u8::deserialize(deserializer)?;
-        Self::new(raw).ok_or_else(|| serde::de::Error::custom(format!("TileKind out of range: {raw}")))
+        Self::new(raw)
+            .ok_or_else(|| serde::de::Error::custom(format!("TileKind out of range: {raw}")))
     }
 }
 
@@ -89,6 +105,16 @@ pub struct Tile136(u8);
 impl Tile136 {
     pub const COUNT: usize = TILES_4P;
     pub const MAX: u8 = (TILES_4P - 1) as u8;
+    pub const ZERO: Self = Self(0);
+    pub const ALL: [Self; Self::COUNT] = {
+        let mut arr = [Self::ZERO; Self::COUNT];
+        let mut i = 0usize;
+        while i < Self::COUNT {
+            arr[i] = Self(i as u8);
+            i += 1;
+        }
+        arr
+    };
 
     #[inline]
     pub const fn new(raw: u8) -> Option<Self> {
@@ -151,7 +177,8 @@ impl fmt::Display for Tile136 {
 impl<'de> Deserialize<'de> for Tile136 {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = u8::deserialize(deserializer)?;
-        Self::new(raw).ok_or_else(|| serde::de::Error::custom(format!("Tile136 out of range: {raw}")))
+        Self::new(raw)
+            .ok_or_else(|| serde::de::Error::custom(format!("Tile136 out of range: {raw}")))
     }
 }
 
@@ -238,8 +265,7 @@ impl From<u8> for Wind {
             0 => Wind::East,
             1 => Wind::South,
             2 => Wind::West,
-            3 => Wind::North,
-            _ => unreachable!(),
+            _ => Wind::North,
         }
     }
 }

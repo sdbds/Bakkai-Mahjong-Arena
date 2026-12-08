@@ -7,16 +7,14 @@
 use crate::{
     features_v6::seat_ranks_for_domain,
     labels::{Split, TrainingRow},
-    mleague,
-    observation::{DecisionPhase, MeldKind as ObsMeldKind, PublicEvent},
-    schema::{
-        CacheError, EVENT_SCHEMA_V2, FEATURE_SCHEMA_V6, LABEL_SCHEMA_V3, Result, TileType,
-    },
-    style_tally::pack_opp_hist_active21,
     mjai_export::{
         GameSplit, Stats as ReplayStats, export_game_reader_v3,
         export_game_reader_v3_staged_train_k_slice,
     },
+    mleague,
+    observation::{DecisionPhase, MeldKind as ObsMeldKind, PublicEvent},
+    schema::{CacheError, EVENT_SCHEMA_V2, FEATURE_SCHEMA_V6, LABEL_SCHEMA_V3, Result, TileType},
+    style_tally::pack_opp_hist_active21,
 };
 use arena_rules::reader_teacher::{
     FU_BUCKETS, ReaderLabels, SHAPE_NAMES, TEACHER_VERSION_V3, YAKU_NAMES,
@@ -107,7 +105,9 @@ pub fn encode_event_v4(event: &PublicEvent, out: &mut Vec<u8>) -> Result<()> {
                 let pos = tile_list[..nt]
                     .iter()
                     .position(|&x| x == pfi)
-                    .ok_or_else(|| CacheError("meld primary face not present in meld tiles".into()))?;
+                    .ok_or_else(|| {
+                        CacheError("meld primary face not present in meld tiles".into())
+                    })?;
                 if meld.kind == ObsMeldKind::AddedKan {
                     tile_list[pos..nt].rotate_left(1);
                 } else {
@@ -139,7 +139,11 @@ pub fn check_physical_inventory(value: &Value) -> std::result::Result<(), String
     for field in ["own_hand", "dora_indicators"] {
         faces.extend(value["observation"][field].as_array().into_iter().flatten());
     }
-    for seat in value["observation"]["seats"].as_array().into_iter().flatten() {
+    for seat in value["observation"]["seats"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
         for discard in seat["discards"].as_array().into_iter().flatten() {
             if discard["claimed"] == false {
                 faces.push(&discard["face"]);
@@ -224,7 +228,9 @@ pub fn write_compact_v4_packet<W: Write>(
             return Err(err("V6 features require a complete public prefix"));
         }
         if p.events.len() > window {
-            return Err(err("nonempty/truncated history prefix cannot be omitted in CompactV4"));
+            return Err(err(
+                "nonempty/truncated history prefix cannot be omitted in CompactV4",
+            ));
         }
         let kyoku = p
             .kyoku
@@ -259,22 +265,26 @@ pub fn write_compact_v4_packet<W: Write>(
         cheap.validate()?;
         let (Some(counts), Some(waits), Some(ready)) = (&cheap.counts, &cheap.waits, cheap.tenpai)
         else {
-            return Err(err("CompactV4 requires fully populated count/wait/tenpai labels"));
+            return Err(err(
+                "CompactV4 requires fully populated count/wait/tenpai labels",
+            ));
         };
         if cheap.count_valid != [true; 3]
             || cheap.wait_valid != [true; 3]
             || cheap.tenpai_valid != [true; 3]
         {
-            return Err(err("CompactV4 requires fully verified count/wait/tenpai masks"));
+            return Err(err(
+                "CompactV4 requires fully verified count/wait/tenpai masks",
+            ));
         }
-        for j in 0..3 {
-            if counts[j].iter().map(|&c| usize::from(c)).sum::<usize>()
+        for (j, opp_counts) in counts.iter().enumerate() {
+            if opp_counts.iter().map(|&c| usize::from(c)).sum::<usize>()
                 != usize::from(inv_state.slots()[j])
             {
                 return Err(err("count labels do not fill opponent slots"));
             }
-            for t in 0..34 {
-                let c = usize::from(counts[j][t]);
+            for (t, &cnt) in opp_counts.iter().enumerate() {
+                let c = usize::from(cnt);
                 let domain = inv_state.support(j, TileType::new(t as u8)?)?;
                 if c < domain.min || c > domain.max {
                     return Err(err("count label outside public hard support"));
@@ -528,7 +538,10 @@ pub fn write_compact_v4_packet<W: Write>(
             for face in 0..37 {
                 let sh_off = face * 7;
                 let sv0 = opp.shape_valid[sh_off];
-                if opp.shape_valid[sh_off..sh_off + 7].iter().any(|&v| v != sv0) {
+                if opp.shape_valid[sh_off..sh_off + 7]
+                    .iter()
+                    .any(|&v| v != sv0)
+                {
                     return Err(err("shape_valid differs across shape axis"));
                 }
                 if sv0 {
@@ -639,8 +652,8 @@ pub fn write_compact_v4_packet<W: Write>(
         header["slice_masks"] = json!(masks);
     }
     let header_bytes = serde_json::to_vec(&header).map_err(|e| CacheError(e.to_string()))?;
-    let header_len = u32::try_from(header_bytes.len())
-        .map_err(|_| err("compact v4 packet header too large"))?;
+    let header_len =
+        u32::try_from(header_bytes.len()).map_err(|_| err("compact v4 packet header too large"))?;
 
     let mut meta_buf = Vec::with_capacity(
         headers_raw.len()
@@ -774,7 +787,7 @@ pub fn export_events_game_dtb4_bytes(
     let records = match (game_split, stage_per_band) {
         (GameSplit::Train, Some(per_stage)) => export_game_reader_v3_staged_train_k_slice(
             game_id,
-            &events,
+            events,
             stage_seed,
             per_stage,
             stage_slice,
@@ -784,7 +797,7 @@ pub fn export_events_game_dtb4_bytes(
         ),
         _ => export_game_reader_v3(
             game_id,
-            &events,
+            events,
             game_split,
             per_kyoku,
             call_response_per_kyoku,
@@ -839,8 +852,7 @@ pub fn export_records_dtb4_bytes(
         }
         let val: Value =
             serde_json::from_str(line).map_err(|e| CacheError(format!("line {}: {e}", idx + 1)))?;
-        check_physical_inventory(&val)
-            .map_err(|e| CacheError(format!("line {}: {e}", idx + 1)))?;
+        check_physical_inventory(&val).map_err(|e| CacheError(format!("line {}: {e}", idx + 1)))?;
         let (conv, l) = mleague::convert_reader_value_raw_v6(val, &binding, window)
             .map_err(|e| CacheError(format!("line {}: {e}", idx + 1)))?;
         if let Some(expected) = split

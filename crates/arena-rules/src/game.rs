@@ -280,7 +280,12 @@ impl Game {
             for &t in &p.hand {
                 let is_forbidden = p.forbidden_discards.iter().any(|&f| f / 4 == t / 4);
                 if !is_forbidden && tenpai_kind[usize::from(t / 4)] {
-                    out.push(Action::new(ActionType::Discard, Some(t), vec![], Some(seat)));
+                    out.push(Action::new(
+                        ActionType::Discard,
+                        Some(t),
+                        vec![],
+                        Some(seat),
+                    ));
                 }
             }
             out
@@ -310,7 +315,9 @@ impl Game {
                         vec![vec![action.clone()]]
                     };
                     for actions in sequences {
-                        let last = actions.last().unwrap();
+                        let Some(last) = actions.last() else {
+                            continue;
+                        };
                         let consumed = if action.action_type == ActionType::Kakan {
                             action.tile.into_iter().collect()
                         } else {
@@ -408,8 +415,11 @@ impl Game {
         let changed_hand = with_state!(committed, s, s.wall.hand_index != hand_index);
         let chosen: HashMap<u8, Action> = sequences
             .iter()
-            .map(|(&seat, c)| (seat, c.actions.last().unwrap().clone()))
-            .collect();
+            .map(|(&seat, c)| {
+                let last = c.actions.last().ok_or("engine candidate has no actions")?;
+                Ok((seat, last.clone()))
+            })
+            .collect::<Result<_, &'static str>>()?;
         let mut frames = Vec::new();
 
         if changed_hand {
@@ -434,25 +444,28 @@ impl Game {
             settled["matchResult"] = Value::Null;
             settled["events"]
                 .as_array_mut()
-                .unwrap()
+                .ok_or("settled observation events must be an array")?
                 .retain(|e| e["mjai"]["type"] != "end_game");
             let np = committed.state.num_players() as usize;
             let (next_start, next_scores) = with_state!(committed, s, {
-                let idx = (log_start..s.events.len())
-                    .find(|&i| matches!(s.events[i], EngineEvent::StartKyoku { .. }))
-                    .ok_or("engine round boundary is missing")?;
-                let sc = match &s.events[idx] {
-                    EngineEvent::StartKyoku { scores, .. } => scores[..np].to_vec(),
-                    _ => unreachable!(),
-                };
-                (idx, sc)
+                (log_start..s.events.len())
+                    .find_map(|i| match &s.events[i] {
+                        EngineEvent::StartKyoku { scores, .. } => Some((i, scores[..np].to_vec())),
+                        _ => None,
+                    })
+                    .ok_or("engine round boundary is missing")?
             });
             let scores: Vec<i32> = settled["players"]
                 .as_array()
-                .unwrap()
+                .ok_or("settled observation players must be an array")?
                 .iter()
-                .map(|p| p["score"].as_i64().unwrap() as i32)
-                .collect();
+                .map(|p| {
+                    p["score"]
+                        .as_i64()
+                        .ok_or("settled observation player score must be an integer")
+                        .map(|v| v as i32)
+                })
+                .collect::<Result<_, &'static str>>()?;
             if scores != next_scores {
                 return Err("engine settlement observation disagrees with match");
             }
@@ -478,7 +491,7 @@ impl Game {
     /// Returns `Ok((status_code, candidate_kind))` where `status_code` is:
     /// - `1` (`applied`): all active seats submitted and the engine stepped in-place
     /// - `2` (`accepted_pending`): waiting for remaining active seats in `WaitResponse`
-    /// Or `Err(reason_code)`: `1=invalid_seat, 2=stale_revision, 4=already_submitted, 5=inactive_seat, 6=invalid_candidate`.
+    ///   Or `Err(reason_code)`: `1=invalid_seat, 2=stale_revision, 4=already_submitted, 5=inactive_seat, 6=invalid_candidate`.
     pub fn submit_binary_fast(
         &mut self,
         revision: u32,
@@ -529,8 +542,9 @@ impl Game {
     }
 
     fn run_sequences(&mut self, sequences: &BTreeMap<u8, Candidate>) -> Result<(), &'static str> {
-        if sequences.len() == 1 {
-            let (&seat, candidate) = sequences.first_key_value().unwrap();
+        if sequences.len() == 1
+            && let Some((&seat, candidate)) = sequences.first_key_value()
+        {
             for action in &candidate.actions {
                 if !Self::legal(&self.state, seat).contains(action) {
                     return Err("engine composite candidate is invalid");

@@ -4,9 +4,9 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 
+use arena_lut::rule::GameRule;
 use arena_rules::mjai_replay::MjaiReplay;
 use flate2::read::MultiGzDecoder;
-use arena_lut::rule::GameRule;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -21,8 +21,8 @@ pub fn parse_mjai_jsonl(text: &str) -> Result<Vec<Value>, String> {
         if trimmed.is_empty() {
             continue;
         }
-        let ev: Value = serde_json::from_str(trimmed)
-            .map_err(|e| format!("MJAI line {}: {e}", idx + 1))?;
+        let ev: Value =
+            serde_json::from_str(trimmed).map_err(|e| format!("MJAI line {}: {e}", idx + 1))?;
         events.push(ev);
     }
     Ok(events)

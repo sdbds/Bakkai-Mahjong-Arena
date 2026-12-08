@@ -113,7 +113,10 @@ mod tests {
         assert!(post[2].mu > post[0].mu);
         assert!(post[0].mu > post[3].mu);
         assert!(post[3].mu > post[1].mu);
-        assert!(post.iter().all(|r| r.sigma > 0.0 && r.sigma < DEFAULT_SIGMA));
+        assert!(
+            post.iter()
+                .all(|r| r.sigma > 0.0 && r.sigma < DEFAULT_SIGMA)
+        );
         assert!(update(&players, &[0, 0, 1, 2]).is_err());
         assert!(update(&players, &[0, 1, 2]).is_err());
     }

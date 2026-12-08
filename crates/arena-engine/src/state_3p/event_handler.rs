@@ -1,7 +1,8 @@
-use arena_lut::action::{ActionType, Phase};
+use arena_lut::action::{Action, ActionType, Phase};
+use arena_lut::evaluator::evaluate_from_tiles_and_codes;
 use arena_lut::lut::luts;
 use arena_lut::parser::mjai_to_tid;
-use arena_lut::types::{INITIAL_HAND_SIZE, Meld, MeldType, TILES_3P, Wind};
+use arena_lut::types::{Conditions, INITIAL_HAND_SIZE, Meld, MeldType, TILES_3P, Wind};
 
 use crate::replay_types::{LogAction, MjaiEvent};
 use crate::state_3p::GameState3P;
@@ -18,6 +19,48 @@ pub trait GameState3PEventHandler {
 
 impl GameState3PEventHandler for GameState3P {
     fn apply_mjai_event(&mut self, event: MjaiEvent) {
+        let clears_pending_wait = matches!(
+            &event,
+            MjaiEvent::Tsumo { .. }
+                | MjaiEvent::Dahai { .. }
+                | MjaiEvent::Pon { .. }
+                | MjaiEvent::Chi { .. }
+                | MjaiEvent::Kan { .. }
+                | MjaiEvent::Ankan { .. }
+                | MjaiEvent::Kakan { .. }
+                | MjaiEvent::Kita { .. }
+        );
+        if clears_pending_wait {
+            // R5-13: Mark skipped legal Ron claims as doujun (and riichi) furiten before clearing.
+            for (seat_u8, claims) in self.current_claims.drain() {
+                if claims.iter().any(|a| a.action_type == ActionType::Ron)
+                    && let Some(p) = self.players.get_mut(seat_u8 as usize)
+                {
+                    p.missed_agari_doujun = true;
+                    if p.riichi_declared {
+                        p.missed_agari_riichi = true;
+                    }
+                }
+            }
+            // R5-11: In pure MJAI replay (no `step(Pass)`), finalize deferred Kokushi-chankan `Ankan`.
+            if let Some((pk_pid, pk_act)) = self.pending_kan.take()
+                && pk_act.action_type == ActionType::Ankan
+            {
+                let pid = pk_pid as usize;
+                if pid < self.players.len() {
+                    for &t in &pk_act.consume_tiles {
+                        self.players[pid].remove_hand_tile(t);
+                    }
+                    self.players[pid].melds.push(Meld {
+                        meld_type: MeldType::Ankan,
+                        tiles: pk_act.consume_tiles,
+                        opened: false,
+                        from_who: -1,
+                        called_tile: None,
+                    });
+                }
+            }
+        }
         if matches!(
             &event,
             MjaiEvent::Pon { .. }
@@ -28,6 +71,10 @@ impl GameState3PEventHandler for GameState3P {
                 | MjaiEvent::Kita { .. }
         ) {
             self.is_first_turn = false;
+            // R5-12: Any open call, kan, or kita breaks every player's ippatsu cycle.
+            for p in &mut self.players {
+                p.ippatsu_cycle = false;
+            }
         }
         match event {
             MjaiEvent::StartGame { .. } => {
@@ -119,6 +166,8 @@ impl GameState3PEventHandler for GameState3P {
                 let tile = parse_mjai_tile(&pai);
                 self.current_player = actor as u8;
                 self.drawn_tile = Some(tile);
+                // R4-11: Propagate deferred kan/kita->tsumo rinshan status into `is_rinshan_flag`.
+                self.is_rinshan_flag = std::mem::replace(&mut self.is_after_kan, false);
                 self.players[actor].add_hand_tile(tile);
                 self.players[actor].hand.sort();
                 self.players[actor].forbidden_discards.clear();
@@ -148,15 +197,28 @@ impl GameState3PEventHandler for GameState3P {
                     self.last_tedashis[actor] = Some(tile);
                 }
                 self.drawn_tile = None;
+                // R4-11: Clear rinshan/after-kan flags BEFORE claim evaluation so Houtei Ron is enabled.
+                self.is_rinshan_flag = false;
+                self.is_after_kan = false;
                 self.turn_count += 1;
                 if self.turn_count >= self.players.len() as u32 {
                     self.is_first_turn = false;
                 }
 
+                // R5-12 + R5-13: Own discard ends actor's ippatsu window and clears doujun furiten.
+                self.players[actor].ippatsu_cycle = false;
+                self.players[actor].missed_agari_doujun = false;
+
                 if self.players[actor].riichi_stage {
                     self.riichi_sutehais[actor] = Some(tile);
                     self.players[actor].riichi_declared = true;
+                    if self.is_first_turn {
+                        self.players[actor].double_riichi_declared = true;
+                    }
+                    self.players[actor].riichi_declaration_index =
+                        Some(self.players[actor].discards.len().saturating_sub(1));
                     self.players[actor].riichi_stage = false;
+                    self.riichi_pending_acceptance = Some(actor as u8);
                 }
 
                 // Populate current_claims for reaction phase (pon/ron)
@@ -168,8 +230,13 @@ impl GameState3PEventHandler for GameState3P {
                     if i == actor as u8 {
                         continue;
                     }
-                    let (legals, _missed) =
-                        self._get_claim_actions_for_player(i, actor as u8, tile);
+                    let (legals, missed) = self._get_claim_actions_for_player(i, actor as u8, tile);
+                    if missed {
+                        self.players[i as usize].missed_agari_doujun = true;
+                        if self.players[i as usize].riichi_declared {
+                            self.players[i as usize].missed_agari_riichi = true;
+                        }
+                    }
                     if !legals.is_empty() {
                         claim_active.push(i);
                         self.current_claims.insert(i, legals);
@@ -213,6 +280,8 @@ impl GameState3PEventHandler for GameState3P {
                     called_tile: Some(tile),
                 });
                 self.drawn_tile = None;
+                self.is_rinshan_flag = false;
+                self.is_after_kan = false;
                 self.phase = Phase::WaitAct;
                 self.active_players = vec![actor as u8];
                 self.needs_tsumo = false;
@@ -251,6 +320,8 @@ impl GameState3PEventHandler for GameState3P {
                     called_tile: Some(tile),
                 });
                 self.drawn_tile = None;
+                self.is_rinshan_flag = false;
+                self.is_after_kan = false;
                 self.phase = Phase::WaitAct;
                 self.active_players = vec![actor as u8];
                 self.needs_tsumo = false;
@@ -284,6 +355,9 @@ impl GameState3PEventHandler for GameState3P {
                     called_tile: Some(tile),
                 });
                 self.current_player = actor as u8;
+                self.is_rinshan_flag = false;
+                self.is_after_kan = true;
+                self.drawn_tile = None;
                 self.phase = Phase::WaitAct;
                 self.active_players = vec![actor as u8];
                 self.needs_tsumo = true;
@@ -292,10 +366,84 @@ impl GameState3PEventHandler for GameState3P {
                 if actor >= self.players.len() {
                     return;
                 }
-                let mut tiles = Vec::new();
-                for c in &consumed {
-                    let t = parse_mjai_tile(c);
-                    tiles.push(t);
+                let tiles: Vec<u8> = consumed.iter().map(|c| parse_mjai_tile(c)).collect();
+                self.current_player = actor as u8;
+                self.is_rinshan_flag = false;
+                self.is_after_kan = true;
+                self.drawn_tile = None;
+                self.current_claims.clear();
+                self.active_players.clear();
+                // R5-11: Check Kokushi Musou Chankan before mutating hand/melds (mirrors `state_3p/mod.rs`).
+                let mut chankan_ronners = Vec::new();
+                if self.rule.allows_ron_on_ankan_for_kokushi_musou
+                    && let Some(&tile) = tiles.first()
+                {
+                    let np = self.players.len() as u8;
+                    let lut = luts();
+                    let tile_class = tile / 4;
+                    for i in 0..np {
+                        if i == actor as u8 {
+                            continue;
+                        }
+                        let p = &self.players[i as usize];
+                        if p.missed_agari_riichi || p.missed_agari_doujun {
+                            continue;
+                        }
+                        let wmask = lut.wait_mask_34_3p(
+                            &p.counts34,
+                            &p.base5_codes,
+                            p.melds.len(),
+                            &p.counts34,
+                        );
+                        if (wmask & (1u64 << tile_class)) == 0 || (wmask & p.discard_mask34) != 0 {
+                            continue;
+                        }
+                        let p_wind = (i + np - self.oya) % np;
+                        let cond = Conditions {
+                            tsumo: false,
+                            riichi: p.riichi_declared,
+                            chankan: true,
+                            player_wind: Wind::from(p_wind),
+                            round_wind: Wind::from(self.round_wind),
+                            is_sanma: true,
+                            num_players: np,
+                            kita_count: p.kita_tiles.len() as u8,
+                            ..Default::default()
+                        };
+                        let res = evaluate_from_tiles_and_codes(
+                            &p.hand,
+                            &p.counts34,
+                            &p.base5_codes,
+                            &p.melds,
+                            &self.rule,
+                            tile,
+                            &self.wall.dora_indicators,
+                            &[],
+                            cond,
+                            true,
+                        );
+                        if res.is_win && (res.yaku.contains(&42) || res.yaku.contains(&49)) {
+                            chankan_ronners.push(i);
+                            self.current_claims.entry(i).or_default().push(Action::new(
+                                ActionType::Ron,
+                                Some(tile),
+                                vec![],
+                                Some(i),
+                            ));
+                        }
+                    }
+                    if !chankan_ronners.is_empty() {
+                        let ankan_act =
+                            Action::new(ActionType::Ankan, Some(tile), tiles, Some(actor as u8));
+                        self.pending_kan = Some((actor as u8, ankan_act));
+                        self.phase = Phase::WaitResponse;
+                        self.active_players = chankan_ronners;
+                        self.last_discard = Some((actor as u8, tile));
+                        self.needs_tsumo = true;
+                        return;
+                    }
+                }
+                for &t in &tiles {
                     self.players[actor].remove_hand_tile(t);
                 }
                 self.players[actor].melds.push(Meld {
@@ -305,7 +453,6 @@ impl GameState3PEventHandler for GameState3P {
                     from_who: -1,
                     called_tile: None,
                 });
-                self.current_player = actor as u8;
                 self.phase = Phase::WaitAct;
                 self.active_players = vec![actor as u8];
                 self.needs_tsumo = true;
@@ -327,20 +474,110 @@ impl GameState3PEventHandler for GameState3P {
                     }
                 }
                 self.current_player = actor as u8;
-                self.phase = Phase::WaitAct;
-                self.active_players = vec![actor as u8];
+                self.drawn_tile = None;
+                self.is_rinshan_flag = false;
+                self.is_after_kan = true;
+                // R4-11: Evaluate opponent Chankan (robbing a kan) Ron claims with `chankan: true`.
+                let np = self.players.len() as u8;
+                let tile_class = tile / 4;
+                let lut = luts();
+                self.current_claims.clear();
+                self.active_players.clear();
+                let mut chankan_ronners = Vec::new();
+                for i in 0..np {
+                    if i == actor as u8 {
+                        continue;
+                    }
+                    let p = &self.players[i as usize];
+                    if p.missed_agari_riichi || p.missed_agari_doujun {
+                        continue;
+                    }
+                    let wmask = lut.wait_mask_34_3p(
+                        &p.counts34,
+                        &p.base5_codes,
+                        p.melds.len(),
+                        &p.counts34,
+                    );
+                    if (wmask & (1u64 << tile_class)) == 0 || (wmask & p.discard_mask34) != 0 {
+                        continue;
+                    }
+                    let p_wind = (i + np - self.oya) % np;
+                    let cond = Conditions {
+                        tsumo: false,
+                        riichi: p.riichi_declared,
+                        double_riichi: p.double_riichi_declared,
+                        ippatsu: p.ippatsu_cycle,
+                        player_wind: Wind::from(p_wind),
+                        round_wind: Wind::from(self.round_wind),
+                        chankan: true,
+                        haitei: false,
+                        houtei: false,
+                        rinshan: false,
+                        tsumo_first_turn: false,
+                        riichi_sticks: self.riichi_sticks,
+                        honba: u32::from(self.honba),
+                        kita_count: p.kita_tiles.len() as u8,
+                        is_sanma: true,
+                        num_players: np,
+                    };
+                    let res = evaluate_from_tiles_and_codes(
+                        &p.hand,
+                        &p.counts34,
+                        &p.base5_codes,
+                        &p.melds,
+                        &self.rule,
+                        tile,
+                        &self.wall.dora_indicators,
+                        &[],
+                        cond,
+                        true,
+                    );
+                    if res.is_win && (res.yakuman || res.han >= 1) {
+                        chankan_ronners.push(i);
+                        self.current_claims.entry(i).or_default().push(Action::new(
+                            ActionType::Ron,
+                            Some(tile),
+                            vec![],
+                            Some(i),
+                        ));
+                    }
+                }
+                if !chankan_ronners.is_empty() {
+                    // R5-11: Populate `pending_kan` so subsequent `step(Ron)` awards Chankan yaku
+                    // and `step(Pass)` runs `_resolve_kan` instead of dealing a normal turn to next seat.
+                    self.pending_kan = Some((
+                        actor as u8,
+                        Action::new(ActionType::Kakan, Some(tile), vec![], Some(actor as u8)),
+                    ));
+                    self.phase = Phase::WaitResponse;
+                    self.active_players = chankan_ronners;
+                    self.last_discard = Some((actor as u8, tile));
+                } else {
+                    self.pending_kan = None;
+                    self.phase = Phase::WaitAct;
+                    self.active_players = vec![actor as u8];
+                }
                 self.needs_tsumo = true;
             }
             MjaiEvent::Reach { actor } => {
-                if actor < self.players.len() {
+                if actor < self.players.len() && !self.players[actor].riichi_declared {
                     self.players[actor].riichi_stage = true;
                 }
                 // Keep current_player and phase so that the agent can
                 // select a riichi discard tile via legal_actions.
             }
             MjaiEvent::ReachAccepted { actor } => {
-                if actor < self.players.len() {
+                // R5-12: Idempotent guard via `riichi_pending_acceptance` (no duplicate -1000) + track ippatsu.
+                if actor < self.players.len()
+                    && (self.riichi_pending_acceptance == Some(actor as u8)
+                        || (self.riichi_pending_acceptance.is_none()
+                            && !self.players[actor].riichi_declared))
+                {
+                    let had_intervening_call =
+                        self.current_player != actor as u8 && self.current_player != u8::MAX;
+                    self.riichi_pending_acceptance = None;
                     self.players[actor].riichi_declared = true;
+                    self.players[actor].ippatsu_cycle = !had_intervening_call;
                     self.riichi_sticks += 1;
                     self.players[actor].score -= 1000;
                 }
@@ -362,6 +599,9 @@ impl GameState3PEventHandler for GameState3P {
                 // Kita can be ronned; populate current_claims for reaction phase
                 let np = self.players.len() as u8;
                 self.current_player = actor as u8;
+                self.drawn_tile = None;
+                self.is_rinshan_flag = false;
+                self.is_after_kan = true;
                 self.current_claims.clear();
                 self.active_players.clear();
                 if let Some(tile) = kita_tile {
@@ -371,8 +611,14 @@ impl GameState3PEventHandler for GameState3P {
                             continue;
                         }
                         // For kita, only ron is possible (no pon/kan)
-                        let (legals, _missed) =
+                        let (legals, missed) =
                             self._get_claim_actions_for_player(i, actor as u8, tile);
+                        if missed {
+                            self.players[i as usize].missed_agari_doujun = true;
+                            if self.players[i as usize].riichi_declared {
+                                self.players[i as usize].missed_agari_riichi = true;
+                            }
+                        }
                         let ron_only: Vec<_> = legals
                             .into_iter()
                             .filter(|a| a.action_type == ActionType::Ron)
@@ -383,9 +629,16 @@ impl GameState3PEventHandler for GameState3P {
                         }
                     }
                     if !claim_active.is_empty() {
+                        // R5-11: Populate both `last_discard` and `pending_kan` (mirrors `state_3p/sanma.rs`).
+                        self.pending_kan = Some((
+                            actor as u8,
+                            Action::new(ActionType::Kita, Some(tile), vec![], Some(actor as u8)),
+                        ));
+                        self.last_discard = Some((actor as u8, tile));
                         self.phase = Phase::WaitResponse;
                         self.active_players = claim_active;
                     } else {
+                        self.pending_kan = None;
                         self.phase = Phase::WaitAct;
                         self.active_players.clear();
                         self.current_player = u8::MAX;
@@ -883,6 +1136,11 @@ impl GameState3PEventHandler for GameState3P {
                 self.is_done = true;
             }
             LogAction::LiuJu { .. } => {
+                // R4-21: Finalize pending riichi deposit (matching `state_4p/event_handler.rs`).
+                if let Some(rp) = self.riichi_pending_acceptance.take() {
+                    self.players[rp as usize].score -= 1000;
+                    self.riichi_sticks += 1;
+                }
                 self.is_done = true;
             }
             _ => {}

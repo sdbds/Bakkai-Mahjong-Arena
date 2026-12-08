@@ -95,14 +95,10 @@ pub fn split_of_sanma_game(game_id: &str, test_per_mille: u64, cal_per_mille: u6
 
 #[inline]
 fn rel_seat(abs: usize, viewer: usize) -> RelativeSeat3 {
-    RelativeSeat3::new(((abs + SEAT_COUNT_3P - viewer) % SEAT_COUNT_3P) as u8).unwrap()
+    RelativeSeat3::from_seats(abs, viewer)
 }
 
-fn meld_pack_to_public(
-    mp: MeldPack32,
-    owner_abs: usize,
-    viewer: usize,
-) -> Result<PublicMeldSanma> {
+fn meld_pack_to_public(mp: MeldPack32, owner_abs: usize, viewer: usize) -> Result<PublicMeldSanma> {
     let kind = match mp.kind() {
         MeldKindCompact::Pon => MeldKindSanma::Pon,
         MeldKindCompact::Daiminkan => MeldKindSanma::OpenKan,
@@ -214,11 +210,13 @@ fn build_decision_row(
                     concealed_slots = concealed_slots.saturating_sub(1);
                 }
                 PendingDecl::KanDeclared {
-                    actor: p_actor,
-                    mp,
-                    ..
+                    actor: p_actor, mp, ..
                 } if p_actor == abs => {
-                    let delta = if mp.kind() == MeldKindCompact::Ankan { 4 } else { 1 };
+                    let delta = if mp.kind() == MeldKindCompact::Ankan {
+                        4
+                    } else {
+                        1
+                    };
                     concealed_slots = concealed_slots.saturating_sub(delta);
                 }
                 _ => {}
@@ -408,9 +406,7 @@ fn build_decision_row(
             rmelds.push(meld_pack_to_reader_meld(st.melds[abs][mi])?);
         }
         if let Some(PendingDecl::KanDeclared {
-            actor: p_actor,
-            mp,
-            ..
+            actor: p_actor, mp, ..
         }) = pending_decl
             && p_actor == abs
         {
@@ -454,9 +450,10 @@ fn build_decision_row(
                     }
                 }
             }
-            for _ in 0..obs.seats[s_rel].kita_count {
-                unavailable.push(30u8); // North
-            }
+            unavailable.extend(std::iter::repeat_n(
+                30u8,
+                usize::from(obs.seats[s_rel].kita_count),
+            )); // North
         }
         if let Some(pd) = pending_decl {
             match pd {
@@ -808,12 +805,21 @@ fn export_one_sanma_kyoku(
                         .observation
                         .candidates
                         .iter()
-                        .position(|c| c.face == disc_f29 && c.declares_riichi == word.dahai_riichi())
-                        .or_else(|| row.observation.candidates.iter().position(|c| c.face == disc_f29));
+                        .position(|c| {
+                            c.face == disc_f29 && c.declares_riichi == word.dahai_riichi()
+                        })
+                        .or_else(|| {
+                            row.observation
+                                .candidates
+                                .iter()
+                                .position(|c| c.face == disc_f29)
+                        });
                     let ron_ok = cand_pos
                         .and_then(|ci| row.ron_target.get(ci))
                         .map(|r| r[winner_oi])
-                        .unwrap_or_else(|| row.reader_labels[winner_oi].base_win_target[disc_f29.index() * 2]);
+                        .unwrap_or_else(|| {
+                            row.reader_labels[winner_oi].base_win_target[disc_f29.index() * 2]
+                        });
                     if !ron_ok {
                         stats.audit_ron_not_eligible += 1;
                     }
@@ -887,7 +893,8 @@ fn export_one_sanma_kyoku(
                     EventOpcode::Ankan => MeldKindCompact::Ankan,
                     _ => MeldKindCompact::Kakan,
                 };
-                let mp = MeldPack32::from_payload18(kind, word.payload18(), &doc.rule, st.event_idx);
+                let mp =
+                    MeldPack32::from_payload18(kind, word.payload18(), &doc.rule, st.event_idx);
                 if matches!(kind, MeldKindCompact::Pon | MeldKindCompact::Daiminkan)
                     && let Some((src_abs, _)) = st.last_discard
                     && let Some(last_flag) = claimed_rivers[usize::from(src_abs)].last_mut()
@@ -962,7 +969,9 @@ fn export_one_sanma_kyoku(
         let n = discard_rows.len();
         let ipw = (n as f32) / (limit as f32);
         let mut indices: Vec<usize> = (0..n).collect();
-        let mut rng = splitmix64(opts.seed ^ hash_game_id(game_id) ^ (k_idx as u64).wrapping_mul(0x9E37_79B9));
+        let mut rng = splitmix64(
+            opts.seed ^ hash_game_id(game_id) ^ (k_idx as u64).wrapping_mul(0x9E37_79B9),
+        );
         for i in 0..limit {
             rng = splitmix64(rng);
             let j = i + (rng as usize) % (n - i);
@@ -1055,11 +1064,9 @@ mod tests {
             call_response_per_kyoku: 2,
             seed: 42,
         };
-        let doc = xml_to_bkr_sanma_hanchan_aka(
-            sample_sanma_xml(),
-            BkrRecorderConfig::compact_selfplay(),
-        )
-        .unwrap();
+        let doc =
+            xml_to_bkr_sanma_hanchan_aka(sample_sanma_xml(), BkrRecorderConfig::compact_selfplay())
+                .unwrap();
         let mut row_stats = SanmaExportStats::default();
         let rows = export_bkr_sanma_rows("sanma-sample-001", &doc, opts, &mut row_stats).unwrap();
         assert_eq!(row_stats.kyokus_rejected, 0);
@@ -1078,19 +1085,33 @@ mod tests {
         }
 
         // Bug 4: All discard rows (even all-negative Ron rows) MUST have ron_eligible=true and header flags bit 1 set!
-        let discard_rows: Vec<&SanmaTrainingRow> =
-            rows.iter().filter(|r| !r.observation.candidates.is_empty()).collect();
+        let discard_rows: Vec<&SanmaTrainingRow> = rows
+            .iter()
+            .filter(|r| !r.observation.candidates.is_empty())
+            .collect();
         assert!(!discard_rows.is_empty());
         let mut saw_all_negative_discard = false;
         for r in &discard_rows {
-            assert!(r.ron_eligible, "discard row {} must have ron_eligible=true", r.decision_id);
+            assert!(
+                r.ron_eligible,
+                "discard row {} must have ron_eligible=true",
+                r.decision_id
+            );
             let hdr = crate::dtb5_sanma::encode_header_v5_sanma(r).unwrap();
-            assert_ne!(hdr[0] & 0x02, 0, "header ron_present bit 1 must be set on {}", r.decision_id);
+            assert_ne!(
+                hdr[0] & 0x02,
+                0,
+                "header ron_present bit 1 must be set on {}",
+                r.decision_id
+            );
             if r.ron_target.iter().all(|pair| !pair[0] && !pair[1]) {
                 saw_all_negative_discard = true;
             }
         }
-        assert!(saw_all_negative_discard, "expected at least one all-negative discard row in sample");
+        assert!(
+            saw_all_negative_discard,
+            "expected at least one all-negative discard row in sample"
+        );
 
         let (dtb5, stats) = export_xml_sanma_dtb5_bytes(
             "sanma-sample-001",
@@ -1111,11 +1132,9 @@ mod tests {
 
     #[test]
     fn sanma_bkr_export_houtei_only_ron_marks_ron_target_while_keeping_base_win_static() {
-        let doc = xml_to_bkr_sanma_hanchan_aka(
-            sample_sanma_xml(),
-            BkrRecorderConfig::compact_selfplay(),
-        )
-        .unwrap();
+        let doc =
+            xml_to_bkr_sanma_hanchan_aka(sample_sanma_xml(), BkrRecorderConfig::compact_selfplay())
+                .unwrap();
         let kf = doc.kyokus[0].build_keyframe(3, &doc.rule).unwrap();
         let mut st = BkrTableState::from_keyframe(3, doc.rule, 0, &kf);
 
@@ -1204,7 +1223,11 @@ mod tests {
                 continue;
             }
             // Don't discard 1s (t34=18) or 9m (t34=8) into Seat 1's river so Seat 1 stays non-furiten!
-            let seat = if t34 == 18 || t34 == 8 { 2 } else { added_river % 3 };
+            let seat = if t34 == 18 || t34 == 8 {
+                2
+            } else {
+                added_river % 3
+            };
             st.rivers[seat].push((tid, false, false));
             st.own_river_mask64[seat] |= 1u64 << t34;
             claimed_rivers[seat].push(false);
@@ -1259,11 +1282,9 @@ mod tests {
 
     #[test]
     fn sanma_bkr_export_fourth_copy_own_hand_ron_is_positive_with_zero_unseen() {
-        let doc = xml_to_bkr_sanma_hanchan_aka(
-            sample_sanma_xml(),
-            BkrRecorderConfig::compact_selfplay(),
-        )
-        .unwrap();
+        let doc =
+            xml_to_bkr_sanma_hanchan_aka(sample_sanma_xml(), BkrRecorderConfig::compact_selfplay())
+                .unwrap();
         let kf = doc.kyokus[0].build_keyframe(3, &doc.rule).unwrap();
         let mut st = BkrTableState::from_keyframe(3, doc.rule, 0, &kf);
 
@@ -1331,9 +1352,17 @@ mod tests {
 
         // Exact 108-tile conservation: own(14) + opp0(10+3) + opp1(10+3) + dora(1) + live_wall(54) + unseen_dead(13) = 108!
         let abs_events = vec![
-            AbsPublicEvent::Dora { face: TileFace29::from_tid(2).unwrap() },
-            AbsPublicEvent::Meld { actor: 1, mp: s1_pon_haku },
-            AbsPublicEvent::Meld { actor: 2, mp: s2_pon_6p },
+            AbsPublicEvent::Dora {
+                face: TileFace29::from_tid(2).unwrap(),
+            },
+            AbsPublicEvent::Meld {
+                actor: 1,
+                mp: s1_pon_haku,
+            },
+            AbsPublicEvent::Meld {
+                actor: 2,
+                mp: s2_pon_6p,
+            },
         ];
         let claimed_rivers: [Vec<bool>; SEAT_COUNT_3P] = Default::default();
         let tracker = StyleTallyTrackerSanma::new();
@@ -1356,26 +1385,37 @@ mod tests {
 
         let f_6p = TileFace29::from_tid(59).unwrap();
         let t_6p = f_6p.tile_type().index();
-        assert_eq!(row.features.tiles[t_6p * 96 + 17], 0.0, "6p must have 0 unseen copies");
-        assert!(row.reader_labels[0].base_win_target[f_6p.index() * 2], "Ron on 4th 6p must be positive");
-        assert!(!row.reader_labels[0].base_win_target[f_6p.index() * 2 + 1], "Tsumo on 4th 6p must stay negative");
+        assert_eq!(
+            row.features.tiles[t_6p * 96 + 17],
+            0.0,
+            "6p must have 0 unseen copies"
+        );
+        assert!(
+            row.reader_labels[0].base_win_target[f_6p.index() * 2],
+            "Ron on 4th 6p must be positive"
+        );
+        assert!(
+            !row.reader_labels[0].base_win_target[f_6p.index() * 2 + 1],
+            "Tsumo on 4th 6p must stay negative"
+        );
         let ci_6p = row
             .observation
             .candidates
             .iter()
             .position(|c| c.face == f_6p)
             .expect("6p must be a candidate");
-        assert!(row.ron_target[ci_6p][0], "Discarding 4th 6p must deal into opp 0 (ron_target=1)");
+        assert!(
+            row.ron_target[ci_6p][0],
+            "Discarding 4th 6p must deal into opp 0 (ron_target=1)"
+        );
         assert!(row.ron_eligible);
     }
 
     #[test]
     fn sanma_pending_kakan_updates_meld_vis_dora_red5_and_teacher_labels() {
-        let doc = xml_to_bkr_sanma_hanchan_aka(
-            sample_sanma_xml(),
-            BkrRecorderConfig::compact_selfplay(),
-        )
-        .unwrap();
+        let doc =
+            xml_to_bkr_sanma_hanchan_aka(sample_sanma_xml(), BkrRecorderConfig::compact_selfplay())
+                .unwrap();
         let kf = doc.kyokus[0].build_keyframe(3, &doc.rule).unwrap();
         let mut st = BkrTableState::from_keyframe(3, doc.rule, 0, &kf);
 
@@ -1442,8 +1482,13 @@ mod tests {
         }
 
         let abs_events = vec![
-            AbsPublicEvent::Dora { face: TileFace29::from_tid(48).unwrap() },
-            AbsPublicEvent::Meld { actor: 1, mp: s1_pon_5p },
+            AbsPublicEvent::Dora {
+                face: TileFace29::from_tid(48).unwrap(),
+            },
+            AbsPublicEvent::Meld {
+                actor: 1,
+                mp: s1_pon_5p,
+            },
         ];
         let claimed_rivers: [Vec<bool>; SEAT_COUNT_3P] = Default::default();
         let tracker = StyleTallyTrackerSanma::new();
@@ -1473,7 +1518,11 @@ mod tests {
         assert!((row.features.opp_ctx[0][33] - 5.0 / 12.0).abs() < 1e-6);
         assert!((row.features.opp_ctx[0][28] - 0.5).abs() < 1e-6);
         assert!((row.features.opp_ctx[0][6] - 10.0 / 13.0).abs() < 1e-6);
-        assert_eq!(row.features.tiles[4 * 96 + 89], 1.0, "opp 0 meld_red5[5p] must reflect pending red-0p Kakan");
+        assert_eq!(
+            row.features.tiles[4 * 96 + 89],
+            1.0,
+            "opp 0 meld_red5[5p] must reflect pending red-0p Kakan"
+        );
         assert_eq!(
             row.features.tiles[(27 + 4) * 96 + 92],
             1.0,
@@ -1485,9 +1534,18 @@ mod tests {
         // 1 han Tanyao + 4x 5p dora + 1 red 0p = 6 han (han >= 5 -> fu_valid=false).
         let f_3s = TileFace29::from_tid(80).unwrap();
         let tsu_idx = f_3s.index() * 2 + 1;
-        assert!(row.reader_labels[0].base_win_target[tsu_idx], "opp 0 must legally win by Tsumo on 3s");
-        assert_eq!(row.reader_labels[0].han_target[tsu_idx], 6.0, "Kakan teacher han_target must include pending 0p dora+red5");
-        assert!(!row.reader_labels[0].fu_valid[tsu_idx], "han >= 5 must keep fu_valid=false");
+        assert!(
+            row.reader_labels[0].base_win_target[tsu_idx],
+            "opp 0 must legally win by Tsumo on 3s"
+        );
+        assert_eq!(
+            row.reader_labels[0].han_target[tsu_idx], 6.0,
+            "Kakan teacher han_target must include pending 0p dora+red5"
+        );
+        assert!(
+            !row.reader_labels[0].fu_valid[tsu_idx],
+            "han >= 5 must keep fu_valid=false"
+        );
 
         // Also test a <=4-han case (dora indicator = 1m tid=3 -> 5p NOT dora, only red 0p = 1 dora -> 2 han):
         // Verify upgraded KanAdded raises Tsumo fu from 26->30 fu (bucket 2) to 32->40 fu (bucket 3)!
@@ -1497,9 +1555,19 @@ mod tests {
         st.own_river_mask64[1] |= 1 << (80 / 4);
         st.live_wall_remaining -= 1;
         let abs_events_low = vec![
-            AbsPublicEvent::Dora { face: TileFace29::from_tid(3).unwrap() },
-            AbsPublicEvent::Meld { actor: 1, mp: s1_pon_5p },
-            AbsPublicEvent::Discard { actor: 1, face: f_3s, origin: DiscardOrigin::Hand, declares_riichi: false },
+            AbsPublicEvent::Dora {
+                face: TileFace29::from_tid(3).unwrap(),
+            },
+            AbsPublicEvent::Meld {
+                actor: 1,
+                mp: s1_pon_5p,
+            },
+            AbsPublicEvent::Discard {
+                actor: 1,
+                face: f_3s,
+                origin: DiscardOrigin::Hand,
+                declares_riichi: false,
+            },
         ];
         let row_low = build_decision_row(
             "pend-kakan-low:0".into(),
@@ -1521,21 +1589,37 @@ mod tests {
             1.0,
         )
         .unwrap();
-        assert!((row_low.features.opp_ctx[0][30] - 1.0 / 8.0).abs() < 1e-6, "non-dora red-0p Kakan must have 1 meld_vis_dora");
-        assert!(!row_low.reader_labels[0].base_win_target[tsu_idx - 1], "own-river furiten must block ron on 3s");
-        assert!(row_low.reader_labels[0].base_win_target[tsu_idx], "own-river furiten must not block tsumo");
-        assert_eq!(row_low.reader_labels[0].han_target[tsu_idx], 2.0, "Tanyao(1) + red 0p(1) = 2 han");
-        assert!(row_low.reader_labels[0].fu_valid[tsu_idx], "2 han must have fu_valid=true");
-        assert_eq!(row_low.reader_labels[0].fu_target[tsu_idx], 3, "Kakan teacher fu_target must upgrade Pon(30fu) -> KanAdded(40fu)");
+        assert!(
+            (row_low.features.opp_ctx[0][30] - 1.0 / 8.0).abs() < 1e-6,
+            "non-dora red-0p Kakan must have 1 meld_vis_dora"
+        );
+        assert!(
+            !row_low.reader_labels[0].base_win_target[tsu_idx - 1],
+            "own-river furiten must block ron on 3s"
+        );
+        assert!(
+            row_low.reader_labels[0].base_win_target[tsu_idx],
+            "own-river furiten must not block tsumo"
+        );
+        assert_eq!(
+            row_low.reader_labels[0].han_target[tsu_idx], 2.0,
+            "Tanyao(1) + red 0p(1) = 2 han"
+        );
+        assert!(
+            row_low.reader_labels[0].fu_valid[tsu_idx],
+            "2 han must have fu_valid=true"
+        );
+        assert_eq!(
+            row_low.reader_labels[0].fu_target[tsu_idx], 3,
+            "Kakan teacher fu_target must upgrade Pon(30fu) -> KanAdded(40fu)"
+        );
     }
 
     #[test]
     fn sanma_pending_ankan_updates_meld_vis_dora_red5_slots_and_teacher_labels() {
-        let doc = xml_to_bkr_sanma_hanchan_aka(
-            sample_sanma_xml(),
-            BkrRecorderConfig::compact_selfplay(),
-        )
-        .unwrap();
+        let doc =
+            xml_to_bkr_sanma_hanchan_aka(sample_sanma_xml(), BkrRecorderConfig::compact_selfplay())
+                .unwrap();
         let kf = doc.kyokus[0].build_keyframe(3, &doc.rule).unwrap();
         let mut st = BkrTableState::from_keyframe(3, doc.rule, 0, &kf);
 
@@ -1616,6 +1700,9 @@ mod tests {
         let f_3s = TileFace29::from_tid(80).unwrap();
         let tsu_idx = f_3s.index() * 2 + 1;
         assert!(row.reader_labels[0].base_win_target[tsu_idx]);
-        assert_eq!(row.reader_labels[0].han_target[tsu_idx], 7.0, "Ankan teacher han_target must include MenzenTsumo+Tanyao+5 dora");
+        assert_eq!(
+            row.reader_labels[0].han_target[tsu_idx], 7.0,
+            "Ankan teacher han_target must include MenzenTsumo+Tanyao+5 dora"
+        );
     }
 }

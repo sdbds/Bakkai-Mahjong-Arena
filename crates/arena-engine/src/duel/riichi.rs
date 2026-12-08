@@ -16,8 +16,8 @@ use super::inventory::{
     RIICHI_SEALED_WALL_SLICE, RIICHI_URA_DORA_SLICE, TileInventory, TileZone, Wall136,
 };
 use super::view::{
-    AnkanDeclaration, ModePublicView, ModeSeatPrivateView, PublicEvent, PublicMeld, PublicRiverTile,
-    PublicSeatState, PublicView, RequestPrompt, SeatView,
+    AnkanDeclaration, ModePublicView, ModeSeatPrivateView, PublicEvent, PublicMeld,
+    PublicRiverTile, PublicSeatState, PublicView, RequestPrompt, SeatView,
 };
 use super::{DuelAction, DuelError, DuelSeat, RiichiDuelRules};
 
@@ -185,6 +185,9 @@ pub struct RiichiHand {
     unannounced_post_discard_draw: Option<DuelSeat>,
     /// Pending riichi accepted immediately after discard/pass (before opponent acts publicly).
     unannounced_riichi_accepted: Option<DuelSeat>,
+    /// Deferred kan-dora revealed internally for the post-discard drawer, held back from
+    /// `public_events` and opponent `projected_public_view` until the drawer acts publicly (`R4-10`).
+    unannounced_kan_dora_count: usize,
 
     phase: RiichiPhase,
     outcome: Option<HandOutcome>,
@@ -293,6 +296,7 @@ impl RiichiHand {
             pending_suukaikan: false,
             unannounced_post_discard_draw: None,
             unannounced_riichi_accepted: None,
+            unannounced_kan_dora_count: 0,
             phase: RiichiPhase::WaitAct { seat: dealer },
             outcome: None,
         };
@@ -484,6 +488,32 @@ impl RiichiHand {
         }
     }
 
+    fn flush_pending_kan_dora_unannounced(&mut self) {
+        if !self.rules.kan_dora_enabled {
+            self.pending_kan_dora = 0;
+            return;
+        }
+        while self.pending_kan_dora > 0 && self.dora_revealed < 5 {
+            self.pending_kan_dora -= 1;
+            self.dora_revealed += 1;
+            self.unannounced_kan_dora_count += 1;
+        }
+    }
+
+    fn emit_unannounced_kan_dora(&mut self, public_events: &mut Vec<PublicEvent>) {
+        if self.unannounced_kan_dora_count > 0 {
+            let start = self
+                .dora_revealed
+                .saturating_sub(self.unannounced_kan_dora_count);
+            for idx in start..self.dora_revealed {
+                public_events.push(PublicEvent::DoraRevealed {
+                    indicator: self.omote_dora_pool[idx],
+                });
+            }
+            self.unannounced_kan_dora_count = 0;
+        }
+    }
+
     fn reveal_one_kan_dora_immediately(&mut self, public_events: &mut Vec<PublicEvent>) {
         if self.rules.kan_dora_enabled && self.dora_revealed < 5 {
             let ind = self.omote_dora_pool[self.dora_revealed];
@@ -628,11 +658,11 @@ impl RiichiHand {
                 kind_counts[t.kind().as_usize()] += 1;
             }
             for (k_idx, &cnt) in kind_counts.iter().enumerate() {
-                if cnt == 4 {
-                    let kind = TileKind::new(k_idx as u8).expect("valid kind");
-                    if !st.riichi || self.can_post_riichi_ankan_for(seat, kind) {
-                        actions.push(DuelAction::Ankan { kind });
-                    }
+                if cnt == 4
+                    && let Some(kind) = TileKind::new(k_idx as u8)
+                    && (!st.riichi || self.can_post_riichi_ankan_for(seat, kind))
+                {
+                    actions.push(DuelAction::Ankan { kind });
                 }
             }
             if !st.riichi {
@@ -712,9 +742,8 @@ impl RiichiHand {
         if !self.rules.kuikae_forbidden {
             return hand.len() > removed.len();
         }
-        hand.iter().any(|t| {
-            !removed.contains(t) && (forbidden_mask & (1u64 << t.kind().get())) == 0
-        })
+        hand.iter()
+            .any(|t| !removed.contains(t) && (forbidden_mask & (1u64 << t.kind().get())) == 0)
     }
 
     fn legal_discard_response_actions(
@@ -738,12 +767,8 @@ impl RiichiHand {
         // 2. Calls (forbidden on last discard, during pending suukaikan, or while riichi)
         if !was_last_discard && !self.pending_suukaikan && !st.riichi {
             let k = discard_tile.kind();
-            let mut same_kind: Vec<Tile136> = st
-                .hand
-                .iter()
-                .copied()
-                .filter(|t| t.kind() == k)
-                .collect();
+            let mut same_kind: Vec<Tile136> =
+                st.hand.iter().copied().filter(|t| t.kind() == k).collect();
             same_kind.sort();
 
             // Pon (distinguish red vs non-red combinations canonically)
@@ -778,8 +803,8 @@ impl RiichiHand {
                 let rank = k.rank();
                 let base = suit * 9;
                 let patterns: &[(i8, i8, Option<u8>)] = &[
-                    (-2, -1, rank.checked_sub(3)),             // high end: (r-2, r-1) + r -> forbids r and r-3
-                    (-1, 1, None),                             // kanchan: (r-1, r+1) + r -> forbids r only
+                    (-2, -1, rank.checked_sub(3)), // high end: (r-2, r-1) + r -> forbids r and r-3
+                    (-1, 1, None),                 // kanchan: (r-1, r+1) + r -> forbids r only
                     (1, 2, (rank + 3 < 9).then_some(rank + 3)), // low end: r + (r+1, r+2) -> forbids r and r+3
                 ];
                 for &(d1, d2, opp_rank) in patterns {
@@ -788,20 +813,16 @@ impl RiichiHand {
                     if !(0..9).contains(&r1) || !(0..9).contains(&r2) {
                         continue;
                     }
-                    let k1 = TileKind::new(base + r1 as u8).expect("valid kind");
-                    let k2 = TileKind::new(base + r2 as u8).expect("valid kind");
-                    let mut c1: Vec<Tile136> = st
-                        .hand
-                        .iter()
-                        .copied()
-                        .filter(|t| t.kind() == k1)
-                        .collect();
-                    let mut c2: Vec<Tile136> = st
-                        .hand
-                        .iter()
-                        .copied()
-                        .filter(|t| t.kind() == k2)
-                        .collect();
+                    let (Some(k1), Some(k2)) = (
+                        TileKind::new(base + r1 as u8),
+                        TileKind::new(base + r2 as u8),
+                    ) else {
+                        continue;
+                    };
+                    let mut c1: Vec<Tile136> =
+                        st.hand.iter().copied().filter(|t| t.kind() == k1).collect();
+                    let mut c2: Vec<Tile136> =
+                        st.hand.iter().copied().filter(|t| t.kind() == k2).collect();
                     c1.sort();
                     c2.sort();
                     if c1.is_empty() || c2.is_empty() {
@@ -868,9 +889,11 @@ impl RiichiHand {
 
     pub fn active_prompt(&self, seat: DuelSeat) -> Option<RequestPrompt> {
         match self.phase {
-            RiichiPhase::WaitAct { seat: active } if active == seat => Some(RequestPrompt::Discrete {
-                actions: self.legal_wait_act_actions(seat),
-            }),
+            RiichiPhase::WaitAct { seat: active } if active == seat => {
+                Some(RequestPrompt::Discrete {
+                    actions: self.legal_wait_act_actions(seat),
+                })
+            }
             RiichiPhase::WaitDiscardResponse {
                 discarder,
                 tile,
@@ -885,9 +908,7 @@ impl RiichiHand {
                 }
             }
             RiichiPhase::WaitChankan {
-                kan_seat,
-                can_ron,
-                ..
+                kan_seat, can_ron, ..
             } if kan_seat.other() == seat => {
                 let mut actions = vec![DuelAction::Pass];
                 if can_ron {
@@ -971,9 +992,10 @@ impl RiichiHand {
         public_events: &mut Vec<PublicEvent>,
     ) -> Result<(), DuelError> {
         // The active seat is now emitting a public action, so any previously unannounced
-        // post-discard draw / riichi acceptance becomes public.
+        // post-discard draw / riichi acceptance / deferred kan-dora becomes public (`R4-10`).
         self.unannounced_post_discard_draw = None;
         self.unannounced_riichi_accepted = None;
+        self.emit_unannounced_kan_dora(public_events);
         match action {
             DuelAction::Tsumo => {
                 let drawn = self.seats[seat.index()]
@@ -994,8 +1016,7 @@ impl RiichiHand {
                 Ok(())
             }
             DuelAction::Ankan { kind } => {
-                // Flush any prior deferred kan dora on chained kan.
-                self.flush_pending_kan_dora(public_events);
+                // Defer flushing prior pending kan dora into `complete_ankan` (after WaitChankan).
                 let sample_tile = *self.seats[seat.index()]
                     .hand
                     .iter()
@@ -1024,14 +1045,15 @@ impl RiichiHand {
                 self.complete_ankan(seat, kind, public_events)
             }
             DuelAction::Kakan { tile } => {
-                self.flush_pending_kan_dora(public_events);
+                // Defer flushing prior pending kan dora into `complete_kakan` (after WaitChankan).
                 let opp = seat.other();
                 // Branch ONLY on public river furiten: if opp has never publicly discarded `tile.kind()`,
                 // open WaitChankan unconditionally so Kakan never leaks opp's hidden hand; if opp already
                 // discarded `tile.kind()` (always true in 2P when Pon came from opp), opp is publicly
                 // discard-furiten on `tile.kind()` so Chankan is publicly impossible.
-                let opp_publicly_discarded_kind =
-                    (self.seats[opp.index()].discarded_kinds_mask & (1u64 << tile.kind().get())) != 0;
+                let opp_publicly_discarded_kind = (self.seats[opp.index()].discarded_kinds_mask
+                    & (1u64 << tile.kind().get()))
+                    != 0;
                 if !opp_publicly_discarded_kind {
                     let can_ron = self.can_chankan(opp, tile, false);
                     let responder_waited_on_tile =
@@ -1049,9 +1071,7 @@ impl RiichiHand {
                 self.complete_kakan(seat, tile, public_events)
             }
             DuelAction::Discard { tile, riichi } => {
-                // Any deferred Daiminkan/Kakan kan dora flips on the subsequent discard (Tenhou timing).
-                self.flush_pending_kan_dora(public_events);
-
+                // Defer flushing pending kan dora until Ron / Suukaikan / exhaustive draw are ruled out.
                 let was_first_turn = self.is_first_turn_uninterrupted();
                 let idx = seat.index();
                 let tsumogiri = self.seats[idx].just_drawn == Some(tile);
@@ -1104,8 +1124,7 @@ impl RiichiHand {
                 let responder_waited_on_tile = opp_waits.contains(&tile.kind());
                 let was_last_discard = self.live_wall.is_empty();
 
-                let resp_actions =
-                    self.legal_discard_response_actions(opp, tile, was_last_discard);
+                let resp_actions = self.legal_discard_response_actions(opp, tile, was_last_discard);
                 if !resp_actions.is_empty() {
                     self.phase = RiichiPhase::WaitDiscardResponse {
                         discarder: seat,
@@ -1137,6 +1156,7 @@ impl RiichiHand {
                 if was_last_discard {
                     return self.finish_exhaustive_draw();
                 }
+                self.flush_pending_kan_dora_unannounced();
                 self.draw_normal(opp)?;
                 self.unannounced_post_discard_draw = Some(opp);
                 if riichi {
@@ -1193,6 +1213,7 @@ impl RiichiHand {
                 if was_last_discard {
                     return self.finish_exhaustive_draw();
                 }
+                self.flush_pending_kan_dora_unannounced();
                 self.draw_normal(responder)?;
                 self.unannounced_post_discard_draw = Some(responder);
                 if pending_riichi {
@@ -1222,6 +1243,7 @@ impl RiichiHand {
                     forbidden |= 1u64 << (k_pair[0] - 1);
                 }
 
+                self.flush_pending_kan_dora(public_events);
                 self.claim_discard_into_meld(
                     responder,
                     discarder,
@@ -1246,6 +1268,7 @@ impl RiichiHand {
                 self.seats[1].ippatsu = false;
 
                 let forbidden = 1u64 << tile.kind().get();
+                self.flush_pending_kan_dora(public_events);
                 self.claim_discard_into_meld(
                     responder,
                     discarder,
@@ -1271,6 +1294,7 @@ impl RiichiHand {
                 self.seats[0].ippatsu = false;
                 self.seats[1].ippatsu = false;
 
+                self.flush_pending_kan_dora(public_events);
                 self.claim_discard_into_meld(
                     responder,
                     discarder,
@@ -1430,6 +1454,8 @@ impl RiichiHand {
         public_events.push(PublicEvent::MeldDeclared { seat, meld });
 
         self.record_kan_opened(seat);
+        // Flush any prior deferred kan dora on chained kan now that Chankan passed.
+        self.flush_pending_kan_dora(public_events);
         // Tenhou timing: Ankan reveals kan dora immediately before rinshan draw!
         self.reveal_one_kan_dora_immediately(public_events);
         self.draw_rinshan(seat)
@@ -1474,6 +1500,8 @@ impl RiichiHand {
         });
 
         self.record_kan_opened(seat);
+        // Flush any prior deferred kan dora on chained kan now that Chankan passed.
+        self.flush_pending_kan_dora(public_events);
         self.pending_kan_dora += 1;
         self.draw_rinshan(seat)
     }
@@ -1569,6 +1597,13 @@ impl RiichiHand {
                 kyotaku = kyotaku.saturating_sub(1);
             }
         }
+        let mut dora_indicators = self.dora_indicators();
+        if mask_unannounced && self.unannounced_kan_dora_count > 0 {
+            let keep = dora_indicators
+                .len()
+                .saturating_sub(self.unannounced_kan_dora_count);
+            dora_indicators.truncate(keep);
+        }
         PublicView {
             preset_id: self.rules.preset_id.clone(),
             hand_index: self.hand_index,
@@ -1583,12 +1618,18 @@ impl RiichiHand {
                 live_wall_remaining,
                 dead_wall_remaining: dead_len as u8,
                 sealed_wall_count: self.sealed_wall.len() as u8,
-                dora_indicators: self.dora_indicators(),
+                dora_indicators,
                 kan_count: self.total_kans(),
                 pending_ankan: match self.phase {
                     RiichiPhase::WaitChankan {
-                        kan_seat, kind, is_ankan: true, ..
-                    } => Some(AnkanDeclaration { seat: kan_seat, kind }),
+                        kan_seat,
+                        kind,
+                        is_ankan: true,
+                        ..
+                    } => Some(AnkanDeclaration {
+                        seat: kan_seat,
+                        kind,
+                    }),
                     _ => None,
                 },
             },

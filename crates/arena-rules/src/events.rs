@@ -316,7 +316,8 @@ fn apply_event_word_tracking(
 
 /// Zero-JSON word & safe-mask tracker update for `Game::submit_binary_fast`.
 pub fn capture_words_only(game: &mut Game, start: usize) {
-    let evs: Vec<EngineEvent> = with_state!(game, s, s.events[start.min(s.events.len())..].to_vec());
+    let evs: Vec<EngineEvent> =
+        with_state!(game, s, s.events[start.min(s.events.len())..].to_vec());
     let rule = with_state!(game, s, s.rule);
     let np = game.state.num_players() as usize;
     let mut sidx = game.hand_results.len() as u8;
@@ -337,7 +338,8 @@ pub fn capture(
     _actions: &HashMap<u8, Action>,
     start: usize,
 ) -> Result<(), &'static str> {
-    let evs: Vec<EngineEvent> = with_state!(game, s, s.events[start.min(s.events.len())..].to_vec());
+    let evs: Vec<EngineEvent> =
+        with_state!(game, s, s.events[start.min(s.events.len())..].to_vec());
     let hand_key = with_state!(game, s, s.wall.hand_index.to_string());
     let rule = with_state!(game, s, s.rule);
     let np = game.state.num_players() as usize;
@@ -364,7 +366,9 @@ pub fn capture(
                     &deltas[..usize::from(*num_players)],
                     ura_markers,
                 )?;
-                let wtid = result["winningTileId"].as_u64().unwrap() as u8;
+                let wtid = result["winningTileId"]
+                    .as_u64()
+                    .ok_or("win result missing winningTileId")? as u8;
                 physical.clear();
                 physical.push(wtid);
                 game.hand_results.push(result);
@@ -375,8 +379,11 @@ pub fn capture(
                 num_players,
                 ..
             } => {
-                game.hand_results
-                    .push(draw_result(game, reason, &deltas[..usize::from(*num_players)]));
+                game.hand_results.push(draw_result(
+                    game,
+                    reason,
+                    &deltas[..usize::from(*num_players)],
+                ));
             }
             _ => {}
         }

@@ -3,7 +3,9 @@
 //! Private 34-tile build pools, concurrent 13-tile hand locking + per-seat timeout handling,
 //! 17-discard-per-seat rounds (no draws, no calls), and separated shape / mangan-threshold / furiten flags.
 
-use arena_lut::duel_value::{self, DuelPayoutKind, DuelValueContext, HandInput, HandValue, KiriagePolicy};
+use arena_lut::duel_value::{
+    self, DuelPayoutKind, DuelValueContext, HandInput, HandValue, KiriagePolicy,
+};
 use arena_lut::{Tile136, TileKind, Wind};
 
 use super::core::{DuelMode, WallSource};
@@ -492,7 +494,11 @@ impl MinefieldMatch {
                     .lock_hand(&self.rules, seat, &tiles, false, public_events)
             }
             MinefieldPhase::DiscardTurn { seat: active } if active == seat => {
-                let DuelAction::Discard { tile, riichi: false } = action else {
+                let DuelAction::Discard {
+                    tile,
+                    riichi: false,
+                } = action
+                else {
                     return Err(DuelError::IllegalAction);
                 };
                 let idx = seat.index();
@@ -505,9 +511,11 @@ impl MinefieldMatch {
                     return Err(DuelError::IllegalAction);
                 };
                 self.current_hand.seats[idx].spare_pool.remove(pos);
-                self.current_hand
-                    .inventory
-                    .move_tile(tile, TileZone::SparePool(seat), TileZone::River(seat))?;
+                self.current_hand.inventory.move_tile(
+                    tile,
+                    TileZone::SparePool(seat),
+                    TileZone::River(seat),
+                )?;
                 self.current_hand.seats[idx].discarded_kinds_mask |= 1u64 << tile.kind().get();
                 self.current_hand.seats[idx].river.push(PublicRiverTile {
                     tile,
@@ -574,7 +582,10 @@ impl MinefieldMatch {
                     deltas[discarder.index()] = -pay;
                     self.settle_hand_and_advance(
                         deltas,
-                        format!("minefield_ron:{:?}:{}h{}f", responder, final_val.han, final_val.fu),
+                        format!(
+                            "minefield_ron:{:?}:{}h{}f",
+                            responder, final_val.han, final_val.fu
+                        ),
                         wall_source,
                         public_events,
                     )

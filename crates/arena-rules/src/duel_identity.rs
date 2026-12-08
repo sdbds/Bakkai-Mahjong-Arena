@@ -52,9 +52,9 @@ mod tests {
             RiichiDuelFormat::EastOnly,
         )))
         .expect("R east hash");
-        let h_r_east_repeat = duel_rule_hash(&DuelRuleset::Riichi(RiichiDuelRules::r1_with_format(
-            RiichiDuelFormat::EastOnly,
-        )))
+        let h_r_east_repeat = duel_rule_hash(&DuelRuleset::Riichi(
+            RiichiDuelRules::r1_with_format(RiichiDuelFormat::EastOnly),
+        ))
         .expect("R east repeat hash");
         let h_r_hanchan = duel_rule_hash(&DuelRuleset::Riichi(RiichiDuelRules::r1_with_format(
             RiichiDuelFormat::Hanchan,
@@ -69,10 +69,22 @@ mod tests {
 
         assert_eq!(h_r_east.len(), 64);
         assert_eq!(h_r_endless.len(), 64);
-        assert_eq!(h_r_east, h_r_east_repeat, "same ruleset must hash identically");
-        assert_ne!(h_r_east, h_r_hanchan, "changing R match format must change rule hash");
-        assert_ne!(h_r_east, h_r_endless, "endless east must have distinct rule hash");
-        assert_ne!(h_r_hanchan, h_r_endless, "endless east must differ from hanchan hash");
+        assert_eq!(
+            h_r_east, h_r_east_repeat,
+            "same ruleset must hash identically"
+        );
+        assert_ne!(
+            h_r_east, h_r_hanchan,
+            "changing R match format must change rule hash"
+        );
+        assert_ne!(
+            h_r_east, h_r_endless,
+            "endless east must have distinct rule hash"
+        );
+        assert_ne!(
+            h_r_hanchan, h_r_endless,
+            "endless east must differ from hanchan hash"
+        );
         assert_ne!(h_r_endless, h_m);
         assert_ne!(h_r_endless, h_t);
         assert_ne!(h_r_endless, BASELINE_YONMA_RULE_HASH);

@@ -157,10 +157,19 @@ fn v5_tracker_zero_json_matches_mjai_replay_bit_exact() {
                 assert_eq!(a.b_pre, b.b_pre, "b_pre mismatch at decision {checked}");
                 assert_eq!(a.g_pre, b.g_pre, "g_pre mismatch at decision {checked}");
                 assert_eq!(a.ev_seq, b.ev_seq, "ev_seq mismatch at decision {checked}");
-                assert_eq!(a.call_feat, b.call_feat, "call_feat mismatch at decision {checked}");
-                assert_eq!(a.r_tiles, b.r_tiles, "r_tiles mismatch at decision {checked}");
+                assert_eq!(
+                    a.call_feat, b.call_feat,
+                    "call_feat mismatch at decision {checked}"
+                );
+                assert_eq!(
+                    a.r_tiles, b.r_tiles,
+                    "r_tiles mismatch at decision {checked}"
+                );
                 assert_eq!(a.r_ured, b.r_ured, "r_ured mismatch at decision {checked}");
-                assert_eq!(a.opp_stat, b.opp_stat, "opp_stat mismatch at decision {checked}");
+                assert_eq!(
+                    a.opp_stat, b.opp_stat,
+                    "opp_stat mismatch at decision {checked}"
+                );
                 assert_eq!(a.opp_is_oya, b.opp_is_oya, "opp_is_oya mismatch");
                 assert_eq!(a.reader_events, b.reader_events, "reader_events mismatch");
                 assert_eq!(a.mask_46, b.mask_46);
@@ -172,5 +181,8 @@ fn v5_tracker_zero_json_matches_mjai_replay_bit_exact() {
         }
         st.step(&acts);
     }
-    assert!(checked >= 50, "expected >= 50 decisions checked, got {checked}");
+    assert!(
+        checked >= 50,
+        "expected >= 50 decisions checked, got {checked}"
+    );
 }

@@ -862,12 +862,11 @@ fn valid(v: &Value, mode: Mode) -> bool {
     {
         return false;
     }
-    if let Some(o) = v["hand"].get("opening") {
-        if (number(&o["seatDice"][0]) + number(&o["seatDice"][1]) - 1) % n
+    if let Some(o) = v["hand"].get("opening")
+        && (number(&o["seatDice"][0]) + number(&o["seatDice"][1]) - 1) % n
             != number(&v["initialDealerSeat"])
-        {
-            return false;
-        }
+    {
+        return false;
     }
     let own_seat = &v["seats"][number(&v["viewerSeat"])];
     if number(&own_seat["handCount"])

@@ -351,9 +351,10 @@ pub fn evaluate(input: &HandInput, ctx: &DuelValueContext) -> HandValue {
     }
 
     let has_yaku = yaku_res.yakuman_count > 0
-        || yaku_res.yaku_ids.iter().any(|&id| {
-            id != ID_DORA && id != ID_AKADORA && id != ID_URADORA && id != ID_NUKIDORA
-        });
+        || yaku_res
+            .yaku_ids
+            .iter()
+            .any(|&id| id != ID_DORA && id != ID_AKADORA && id != ID_URADORA && id != ID_NUKIDORA);
 
     let (eff_dora, eff_aka, eff_ura, yaku_han) = if yaku_res.yakuman_count > 0 {
         (0, 0, 0, yaku_res.han)
@@ -421,11 +422,7 @@ pub fn structural_waits(concealed_tiles: &[Tile136], melds: &[Meld]) -> Vec<Tile
 }
 
 /// Compute base points (`基本分`) from an already-evaluated `HandValue`.
-pub fn duel_base_points(
-    value: &HandValue,
-    kiriage: KiriagePolicy,
-    kazoe_yakuman: bool,
-) -> u32 {
+pub fn duel_base_points(value: &HandValue, kiriage: KiriagePolicy, kazoe_yakuman: bool) -> u32 {
     if !value.has_shape || !value.has_yaku {
         return 0;
     }
@@ -457,11 +454,7 @@ pub fn duel_base_points(
 }
 
 /// Returns true iff the evaluated winning hand reaches at least Mangan (`base_points >= 2000`).
-pub fn is_mangan_or_higher(
-    value: &HandValue,
-    kiriage: KiriagePolicy,
-    kazoe_yakuman: bool,
-) -> bool {
+pub fn is_mangan_or_higher(value: &HandValue, kiriage: KiriagePolicy, kazoe_yakuman: bool) -> bool {
     duel_base_points(value, kiriage, kazoe_yakuman) >= 2000
 }
 
@@ -516,11 +509,19 @@ mod tests {
     fn menzen_tsumo_grants_yaku_where_ron_has_none_and_dora_alone_cannot_win() {
         // 123m 456m 123p 79s + 99p, kanchan wait 8s: truly yaku-less on Ron (not junchan/tanyao/pinfu).
         let concealed = vec![
-            t(0, 0), t(1, 0), t(2, 0), // 123m
-            t(3, 0), t(4, 1), t(5, 0), // 456m (non-aka 5m)
-            t(9, 0), t(10, 0), t(11, 0), // 123p
-            t(24, 0), t(26, 0), // 79s (kanchan wait 8s)
-            t(17, 0), t(17, 1), // 99p
+            t(0, 0),
+            t(1, 0),
+            t(2, 0), // 123m
+            t(3, 0),
+            t(4, 1),
+            t(5, 0), // 456m (non-aka 5m)
+            t(9, 0),
+            t(10, 0),
+            t(11, 0), // 123p
+            t(24, 0),
+            t(26, 0), // 79s (kanchan wait 8s)
+            t(17, 0),
+            t(17, 1), // 99p
         ];
         // Indicator 8p (16) -> 9p (17) is dora (2 dora in hand!), still NO yaku on Ron.
         let input = HandInput {
@@ -543,7 +544,13 @@ mod tests {
         assert!(!v_ron.has_yaku, "dora-only ron must have has_yaku == false");
         assert_eq!(v_ron.dora_han, 2);
         assert_eq!(
-            duel_payout(&v_ron, false, DuelPayoutKind::RonTotal, KiriagePolicy::default(), true),
+            duel_payout(
+                &v_ron,
+                false,
+                DuelPayoutKind::RonTotal,
+                KiriagePolicy::default(),
+                true
+            ),
             0
         );
 
@@ -563,10 +570,18 @@ mod tests {
     fn none_winds_do_not_panic_or_award_wind_yaku_or_break_1m_pair_pinfu() {
         let east_hand = HandInput {
             concealed_tiles: vec![
-                t(0, 0), t(1, 0), t(2, 0),
-                t(9, 0), t(10, 0), t(11, 0),
-                t(18, 0), t(19, 0), t(20, 0),
-                t(27, 0), t(27, 1), t(27, 2), // EEE
+                t(0, 0),
+                t(1, 0),
+                t(2, 0),
+                t(9, 0),
+                t(10, 0),
+                t(11, 0),
+                t(18, 0),
+                t(19, 0),
+                t(20, 0),
+                t(27, 0),
+                t(27, 1),
+                t(27, 2), // EEE
                 t(17, 0),
             ],
             melds: vec![],
@@ -602,11 +617,19 @@ mod tests {
         // 1m pair pinfu with None winds (catches sentinel 0 == 1m bug!)
         let pinfu_1m_pair = HandInput {
             concealed_tiles: vec![
-                t(0, 0), t(0, 1), // 11m pair
-                t(3, 0), t(4, 1), t(5, 0), // 456m (non-aka)
-                t(9, 0), t(10, 0), t(11, 0), // 123p
-                t(18, 0), t(19, 0), t(20, 0), // 123s
-                t(14, 0), t(15, 0), // 67p waiting 5p/8p
+                t(0, 0),
+                t(0, 1), // 11m pair
+                t(3, 0),
+                t(4, 1),
+                t(5, 0), // 456m (non-aka)
+                t(9, 0),
+                t(10, 0),
+                t(11, 0), // 123p
+                t(18, 0),
+                t(19, 0),
+                t(20, 0), // 123s
+                t(14, 0),
+                t(15, 0), // 67p waiting 5p/8p
             ],
             melds: vec![],
             win_tile: t(16, 0), // 8p
@@ -624,7 +647,10 @@ mod tests {
             },
         );
         assert!(v_pinfu.has_yaku);
-        assert!(v_pinfu.yaku_ids.contains(&ID_PINFU), "1m pair must stay pinfu when winds are None");
+        assert!(
+            v_pinfu.yaku_ids.contains(&ID_PINFU),
+            "1m pair must stay pinfu when winds are None"
+        );
         assert_eq!(v_pinfu.fu, 20);
         assert_eq!(v_pinfu.han, 2);
         assert_eq!(
@@ -653,10 +679,18 @@ mod tests {
     fn dealer_flag_is_independent_of_seat_wind_and_distinguishes_tenhou_chiihou() {
         let south_hand = HandInput {
             concealed_tiles: vec![
-                t(0, 0), t(1, 0), t(2, 0),
-                t(9, 0), t(10, 0), t(11, 0),
-                t(18, 0), t(19, 0), t(20, 0),
-                t(28, 0), t(28, 1), t(28, 2), // SSS
+                t(0, 0),
+                t(1, 0),
+                t(2, 0),
+                t(9, 0),
+                t(10, 0),
+                t(11, 0),
+                t(18, 0),
+                t(19, 0),
+                t(20, 0),
+                t(28, 0),
+                t(28, 1),
+                t(28, 2), // SSS
                 t(17, 0),
             ],
             melds: vec![],
@@ -716,8 +750,19 @@ mod tests {
     fn covers_chiitoitsu_kokushi_and_structural_waits_filters_fifth_copy_from_melds() {
         let chiitoi = HandInput {
             concealed_tiles: vec![
-                t(0, 0), t(0, 1), t(2, 0), t(2, 1), t(9, 0), t(9, 1), t(11, 0), t(11, 1),
-                t(18, 0), t(18, 1), t(27, 0), t(27, 1), t(31, 0),
+                t(0, 0),
+                t(0, 1),
+                t(2, 0),
+                t(2, 1),
+                t(9, 0),
+                t(9, 1),
+                t(11, 0),
+                t(11, 1),
+                t(18, 0),
+                t(18, 1),
+                t(27, 0),
+                t(27, 1),
+                t(31, 0),
             ],
             melds: vec![],
             win_tile: t(31, 1),
@@ -732,8 +777,19 @@ mod tests {
         // Kokushi single wait (pair 1m, missing 9m, win 9m)
         let kokushi_single = HandInput {
             concealed_tiles: vec![
-                t(0, 0), t(0, 1), t(9, 0), t(17, 0), t(18, 0), t(26, 0),
-                t(27, 0), t(28, 0), t(29, 0), t(30, 0), t(31, 0), t(32, 0), t(33, 0),
+                t(0, 0),
+                t(0, 1),
+                t(9, 0),
+                t(17, 0),
+                t(18, 0),
+                t(26, 0),
+                t(27, 0),
+                t(28, 0),
+                t(29, 0),
+                t(30, 0),
+                t(31, 0),
+                t(32, 0),
+                t(33, 0),
             ],
             melds: vec![],
             win_tile: t(8, 0), // 9m
@@ -748,8 +804,19 @@ mod tests {
         // Kokushi 13-sided wait: normalized to 1x when double_yakuman_kokushi_13 == false, 2x when true.
         let kokushi_13 = HandInput {
             concealed_tiles: vec![
-                t(0, 0), t(8, 0), t(9, 0), t(17, 0), t(18, 0), t(26, 0),
-                t(27, 0), t(28, 0), t(29, 0), t(30, 0), t(31, 0), t(32, 0), t(33, 0),
+                t(0, 0),
+                t(8, 0),
+                t(9, 0),
+                t(17, 0),
+                t(18, 0),
+                t(26, 0),
+                t(27, 0),
+                t(28, 0),
+                t(29, 0),
+                t(30, 0),
+                t(31, 0),
+                t(32, 0),
+                t(33, 0),
             ],
             melds: vec![],
             win_tile: t(0, 1),
@@ -771,10 +838,16 @@ mod tests {
         // Open Pon 111m + concealed 1m2m3m + 23m + 55p + 789s: player owns all 4 copies of 1m.
         let pon_1m = Meld::new(MeldType::Pon, vec![0, 1, 2], true, 1, Some(0));
         let concealed = vec![
-            t(0, 3), t(1, 0), t(2, 0),
-            t(1, 1), t(2, 1),
-            t(13, 1), t(13, 2),
-            t(24, 0), t(25, 0), t(26, 0),
+            t(0, 3),
+            t(1, 0),
+            t(2, 0),
+            t(1, 1),
+            t(2, 1),
+            t(13, 1),
+            t(13, 2),
+            t(24, 0),
+            t(25, 0),
+            t(26, 0),
         ];
         let waits = structural_waits(&concealed, &[pon_1m]);
         assert_eq!(waits, vec![tk(3)], "must exclude 5th-copy pseudo-wait 1m");
@@ -784,11 +857,19 @@ mod tests {
     fn cross_rule_four_han_30_fu_and_local_sanshoku_tsuukan_decomposition_priority() {
         let m2_input = HandInput {
             concealed_tiles: vec![
-                t(0, 0), t(1, 0), t(2, 0),
-                t(18, 0), t(19, 0), t(20, 0),
-                t(24, 0), t(25, 0), t(26, 0),
-                t(10, 0), t(11, 0),
-                t(4, 1), t(4, 2),
+                t(0, 0),
+                t(1, 0),
+                t(2, 0),
+                t(18, 0),
+                t(19, 0),
+                t(20, 0),
+                t(24, 0),
+                t(25, 0),
+                t(26, 0),
+                t(10, 0),
+                t(11, 0),
+                t(4, 1),
+                t(4, 2),
             ],
             melds: vec![],
             win_tile: t(9, 0),
@@ -812,14 +893,23 @@ mod tests {
             four_han_30_fu: false,
             three_han_60_fu: false,
         };
-        assert_eq!(duel_payout(&v_4_30, false, DuelPayoutKind::RonTotal, r_policy, true), 7700);
+        assert_eq!(
+            duel_payout(&v_4_30, false, DuelPayoutKind::RonTotal, r_policy, true),
+            7700
+        );
 
         let m_policy = KiriagePolicy {
             four_han_30_fu: true,
             three_han_60_fu: false,
         };
-        assert_eq!(duel_payout(&v_4_30, false, DuelPayoutKind::RonTotal, m_policy, true), 8000);
-        assert_eq!(duel_payout(&v_4_30, true, DuelPayoutKind::RonTotal, m_policy, true), 12000);
+        assert_eq!(
+            duel_payout(&v_4_30, false, DuelPayoutKind::RonTotal, m_policy, true),
+            8000
+        );
+        assert_eq!(
+            duel_payout(&v_4_30, true, DuelPayoutKind::RonTotal, m_policy, true),
+            12000
+        );
 
         let synthetic_3_60 = HandValue {
             has_shape: true,
@@ -830,19 +920,35 @@ mod tests {
             ..HandValue::default()
         };
         assert!(!is_mangan_or_higher(&synthetic_3_60, m_policy, true));
-        assert_eq!(duel_payout(&synthetic_3_60, false, DuelPayoutKind::RonTotal, m_policy, true), 7700);
+        assert_eq!(
+            duel_payout(
+                &synthetic_3_60,
+                false,
+                DuelPayoutKind::RonTotal,
+                m_policy,
+                true
+            ),
+            7700
+        );
 
         // Decomposition priority proof: `1122334m 456p 789s` winning on `4m` (Ron):
         // - Without 三色通贯: `234m 234m 11m 456p 789s` => Pinfu(1)+Iipeikou(1) = 2 han 30 fu (NO 123m!)
         // - With 三色通贯 (2): `123m 123m 44m 456p 789s` => Iipeikou(1)+三色通贯(2) = 3 han 40 fu!
         let split_hand = HandInput {
             concealed_tiles: vec![
-                t(0, 0), t(0, 1),
-                t(1, 0), t(1, 1),
-                t(2, 0), t(2, 1),
+                t(0, 0),
+                t(0, 1),
+                t(1, 0),
+                t(1, 1),
+                t(2, 0),
+                t(2, 1),
                 t(3, 0),
-                t(12, 0), t(13, 1), t(14, 0),
-                t(24, 0), t(25, 0), t(26, 0),
+                t(12, 0),
+                t(13, 1),
+                t(14, 0),
+                t(24, 0),
+                t(25, 0),
+                t(26, 0),
             ],
             melds: vec![],
             win_tile: t(3, 1),

@@ -27,7 +27,13 @@ fn val_err(msg: impl ToString) -> PyErr {
 // Enums: Wind, MeldType, Phase, ActionType
 // ---------------------------------------------------------------------------
 
-#[pyclass(name = "Wind", module = "bakkai_arena._native", eq, eq_int, from_py_object)]
+#[pyclass(
+    name = "Wind",
+    module = "bakkai_arena._native",
+    eq,
+    eq_int,
+    from_py_object
+)]
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PyWind {
@@ -87,7 +93,13 @@ impl<'a, 'py> FromPyObject<'a, 'py> for WindOrInt {
     }
 }
 
-#[pyclass(name = "MeldType", module = "bakkai_arena._native", eq, eq_int, from_py_object)]
+#[pyclass(
+    name = "MeldType",
+    module = "bakkai_arena._native",
+    eq,
+    eq_int,
+    from_py_object
+)]
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PyMeldType {
@@ -133,7 +145,13 @@ impl PyMeldType {
     }
 }
 
-#[pyclass(name = "Phase", module = "bakkai_arena._native", eq, eq_int, from_py_object)]
+#[pyclass(
+    name = "Phase",
+    module = "bakkai_arena._native",
+    eq,
+    eq_int,
+    from_py_object
+)]
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PyPhase {
@@ -236,18 +254,42 @@ impl From<PyActionType> for ActionType {
 #[pymethods]
 impl PyActionType {
     // PascalCase aliases alongside SCREAMING_SNAKE_CASE for full compatibility
-    #[classattr] #[pyo3(name = "Discard")] const PASCAL_DISCARD: Self = Self::Discard;
-    #[classattr] #[pyo3(name = "Chi")] const PASCAL_CHI: Self = Self::Chi;
-    #[classattr] #[pyo3(name = "Pon")] const PASCAL_PON: Self = Self::Pon;
-    #[classattr] #[pyo3(name = "Daiminkan")] const PASCAL_DAIMINKAN: Self = Self::Daiminkan;
-    #[classattr] #[pyo3(name = "Ron")] const PASCAL_RON: Self = Self::Ron;
-    #[classattr] #[pyo3(name = "Riichi")] const PASCAL_RIICHI: Self = Self::Riichi;
-    #[classattr] #[pyo3(name = "Tsumo")] const PASCAL_TSUMO: Self = Self::Tsumo;
-    #[classattr] #[pyo3(name = "Pass")] const PASCAL_PASS: Self = Self::Pass;
-    #[classattr] #[pyo3(name = "Ankan")] const PASCAL_ANKAN: Self = Self::Ankan;
-    #[classattr] #[pyo3(name = "Kakan")] const PASCAL_KAKAN: Self = Self::Kakan;
-    #[classattr] #[pyo3(name = "KyushuKyuhai")] const PASCAL_KYUSHU_KYUHAI: Self = Self::KyushuKyuhai;
-    #[classattr] #[pyo3(name = "Kita")] const PASCAL_KITA: Self = Self::Kita;
+    #[classattr]
+    #[pyo3(name = "Discard")]
+    const PASCAL_DISCARD: Self = Self::Discard;
+    #[classattr]
+    #[pyo3(name = "Chi")]
+    const PASCAL_CHI: Self = Self::Chi;
+    #[classattr]
+    #[pyo3(name = "Pon")]
+    const PASCAL_PON: Self = Self::Pon;
+    #[classattr]
+    #[pyo3(name = "Daiminkan")]
+    const PASCAL_DAIMINKAN: Self = Self::Daiminkan;
+    #[classattr]
+    #[pyo3(name = "Ron")]
+    const PASCAL_RON: Self = Self::Ron;
+    #[classattr]
+    #[pyo3(name = "Riichi")]
+    const PASCAL_RIICHI: Self = Self::Riichi;
+    #[classattr]
+    #[pyo3(name = "Tsumo")]
+    const PASCAL_TSUMO: Self = Self::Tsumo;
+    #[classattr]
+    #[pyo3(name = "Pass")]
+    const PASCAL_PASS: Self = Self::Pass;
+    #[classattr]
+    #[pyo3(name = "Ankan")]
+    const PASCAL_ANKAN: Self = Self::Ankan;
+    #[classattr]
+    #[pyo3(name = "Kakan")]
+    const PASCAL_KAKAN: Self = Self::Kakan;
+    #[classattr]
+    #[pyo3(name = "KyushuKyuhai")]
+    const PASCAL_KYUSHU_KYUHAI: Self = Self::KyushuKyuhai;
+    #[classattr]
+    #[pyo3(name = "Kita")]
+    const PASCAL_KITA: Self = Self::Kita;
 
     fn __hash__(&self) -> i32 {
         *self as i32
@@ -422,69 +464,133 @@ impl PyConditions {
     }
 
     #[getter]
-    fn tsumo(&self) -> bool { self.inner.tsumo }
+    fn tsumo(&self) -> bool {
+        self.inner.tsumo
+    }
     #[setter]
-    fn set_tsumo(&mut self, v: bool) { self.inner.tsumo = v; }
+    fn set_tsumo(&mut self, v: bool) {
+        self.inner.tsumo = v;
+    }
     #[getter]
-    fn riichi(&self) -> bool { self.inner.riichi }
+    fn riichi(&self) -> bool {
+        self.inner.riichi
+    }
     #[setter]
-    fn set_riichi(&mut self, v: bool) { self.inner.riichi = v; }
+    fn set_riichi(&mut self, v: bool) {
+        self.inner.riichi = v;
+    }
     #[getter]
-    fn double_riichi(&self) -> bool { self.inner.double_riichi }
+    fn double_riichi(&self) -> bool {
+        self.inner.double_riichi
+    }
     #[setter]
-    fn set_double_riichi(&mut self, v: bool) { self.inner.double_riichi = v; }
+    fn set_double_riichi(&mut self, v: bool) {
+        self.inner.double_riichi = v;
+    }
     #[getter]
-    fn ippatsu(&self) -> bool { self.inner.ippatsu }
+    fn ippatsu(&self) -> bool {
+        self.inner.ippatsu
+    }
     #[setter]
-    fn set_ippatsu(&mut self, v: bool) { self.inner.ippatsu = v; }
+    fn set_ippatsu(&mut self, v: bool) {
+        self.inner.ippatsu = v;
+    }
     #[getter]
-    fn haitei(&self) -> bool { self.inner.haitei }
+    fn haitei(&self) -> bool {
+        self.inner.haitei
+    }
     #[setter]
-    fn set_haitei(&mut self, v: bool) { self.inner.haitei = v; }
+    fn set_haitei(&mut self, v: bool) {
+        self.inner.haitei = v;
+    }
     #[getter]
-    fn houtei(&self) -> bool { self.inner.houtei }
+    fn houtei(&self) -> bool {
+        self.inner.houtei
+    }
     #[setter]
-    fn set_houtei(&mut self, v: bool) { self.inner.houtei = v; }
+    fn set_houtei(&mut self, v: bool) {
+        self.inner.houtei = v;
+    }
     #[getter]
-    fn rinshan(&self) -> bool { self.inner.rinshan }
+    fn rinshan(&self) -> bool {
+        self.inner.rinshan
+    }
     #[setter]
-    fn set_rinshan(&mut self, v: bool) { self.inner.rinshan = v; }
+    fn set_rinshan(&mut self, v: bool) {
+        self.inner.rinshan = v;
+    }
     #[getter]
-    fn chankan(&self) -> bool { self.inner.chankan }
+    fn chankan(&self) -> bool {
+        self.inner.chankan
+    }
     #[setter]
-    fn set_chankan(&mut self, v: bool) { self.inner.chankan = v; }
+    fn set_chankan(&mut self, v: bool) {
+        self.inner.chankan = v;
+    }
     #[getter]
-    fn tsumo_first_turn(&self) -> bool { self.inner.tsumo_first_turn }
+    fn tsumo_first_turn(&self) -> bool {
+        self.inner.tsumo_first_turn
+    }
     #[setter]
-    fn set_tsumo_first_turn(&mut self, v: bool) { self.inner.tsumo_first_turn = v; }
+    fn set_tsumo_first_turn(&mut self, v: bool) {
+        self.inner.tsumo_first_turn = v;
+    }
     #[getter]
-    fn player_wind(&self) -> PyWind { self.inner.player_wind.into() }
+    fn player_wind(&self) -> PyWind {
+        self.inner.player_wind.into()
+    }
     #[setter]
-    fn set_player_wind(&mut self, v: WindOrInt) { self.inner.player_wind = v.0; }
+    fn set_player_wind(&mut self, v: WindOrInt) {
+        self.inner.player_wind = v.0;
+    }
     #[getter]
-    fn round_wind(&self) -> PyWind { self.inner.round_wind.into() }
+    fn round_wind(&self) -> PyWind {
+        self.inner.round_wind.into()
+    }
     #[setter]
-    fn set_round_wind(&mut self, v: WindOrInt) { self.inner.round_wind = v.0; }
+    fn set_round_wind(&mut self, v: WindOrInt) {
+        self.inner.round_wind = v.0;
+    }
     #[getter]
-    fn riichi_sticks(&self) -> u32 { self.inner.riichi_sticks }
+    fn riichi_sticks(&self) -> u32 {
+        self.inner.riichi_sticks
+    }
     #[setter]
-    fn set_riichi_sticks(&mut self, v: u32) { self.inner.riichi_sticks = v; }
+    fn set_riichi_sticks(&mut self, v: u32) {
+        self.inner.riichi_sticks = v;
+    }
     #[getter]
-    fn honba(&self) -> u32 { self.inner.honba }
+    fn honba(&self) -> u32 {
+        self.inner.honba
+    }
     #[setter]
-    fn set_honba(&mut self, v: u32) { self.inner.honba = v; }
+    fn set_honba(&mut self, v: u32) {
+        self.inner.honba = v;
+    }
     #[getter]
-    fn kita_count(&self) -> u8 { self.inner.kita_count }
+    fn kita_count(&self) -> u8 {
+        self.inner.kita_count
+    }
     #[setter]
-    fn set_kita_count(&mut self, v: u8) { self.inner.kita_count = v; }
+    fn set_kita_count(&mut self, v: u8) {
+        self.inner.kita_count = v;
+    }
     #[getter]
-    fn is_sanma(&self) -> bool { self.inner.is_sanma }
+    fn is_sanma(&self) -> bool {
+        self.inner.is_sanma
+    }
     #[setter]
-    fn set_is_sanma(&mut self, v: bool) { self.inner.is_sanma = v; }
+    fn set_is_sanma(&mut self, v: bool) {
+        self.inner.is_sanma = v;
+    }
     #[getter]
-    fn num_players(&self) -> u8 { self.inner.num_players }
+    fn num_players(&self) -> u8 {
+        self.inner.num_players
+    }
     #[setter]
-    fn set_num_players(&mut self, v: u8) { self.inner.num_players = v; }
+    fn set_num_players(&mut self, v: u8) {
+        self.inner.num_players = v;
+    }
 
     fn __repr__(&self) -> String {
         format!("{:?}", self.inner)
@@ -506,17 +612,29 @@ impl From<Yaku> for PyYaku {
 #[pymethods]
 impl PyYaku {
     #[getter]
-    fn id(&self) -> u32 { self.inner.id }
+    fn id(&self) -> u32 {
+        self.inner.id
+    }
     #[getter]
-    fn name(&self) -> String { self.inner.name.clone() }
+    fn name(&self) -> String {
+        self.inner.name.clone()
+    }
     #[getter]
-    fn name_jp(&self) -> String { self.inner.name.clone() }
+    fn name_jp(&self) -> String {
+        self.inner.name.clone()
+    }
     #[getter]
-    fn name_en(&self) -> String { self.inner.name_en.clone() }
+    fn name_en(&self) -> String {
+        self.inner.name_en.clone()
+    }
     #[getter]
-    fn tenhou_id(&self) -> i32 { self.inner.tenhou_id }
+    fn tenhou_id(&self) -> i32 {
+        self.inner.tenhou_id
+    }
     #[getter]
-    fn mjsoul_id(&self) -> i32 { self.inner.mjsoul_id }
+    fn mjsoul_id(&self) -> i32 {
+        self.inner.mjsoul_id
+    }
 
     fn __repr__(&self) -> String {
         format!("Yaku(id={}, name={:?})", self.inner.id, self.inner.name)
@@ -584,25 +702,45 @@ impl PyWinResult {
     }
 
     #[getter]
-    fn is_win(&self) -> bool { self.inner.is_win }
+    fn is_win(&self) -> bool {
+        self.inner.is_win
+    }
     #[getter]
-    fn yakuman(&self) -> bool { self.inner.yakuman }
+    fn yakuman(&self) -> bool {
+        self.inner.yakuman
+    }
     #[getter]
-    fn ron_agari(&self) -> u32 { self.inner.ron_agari }
+    fn ron_agari(&self) -> u32 {
+        self.inner.ron_agari
+    }
     #[getter]
-    fn tsumo_agari_oya(&self) -> u32 { self.inner.tsumo_agari_oya }
+    fn tsumo_agari_oya(&self) -> u32 {
+        self.inner.tsumo_agari_oya
+    }
     #[getter]
-    fn tsumo_agari_ko(&self) -> u32 { self.inner.tsumo_agari_ko }
+    fn tsumo_agari_ko(&self) -> u32 {
+        self.inner.tsumo_agari_ko
+    }
     #[getter]
-    fn yaku(&self) -> Vec<u32> { self.inner.yaku.clone() }
+    fn yaku(&self) -> Vec<u32> {
+        self.inner.yaku.clone()
+    }
     #[getter]
-    fn han(&self) -> u32 { self.inner.han }
+    fn han(&self) -> u32 {
+        self.inner.han
+    }
     #[getter]
-    fn fu(&self) -> u32 { self.inner.fu }
+    fn fu(&self) -> u32 {
+        self.inner.fu
+    }
     #[getter]
-    fn pao_payer(&self) -> Option<u8> { self.inner.pao_payer }
+    fn pao_payer(&self) -> Option<u8> {
+        self.inner.pao_payer
+    }
     #[getter]
-    fn has_win_shape(&self) -> bool { self.inner.has_win_shape }
+    fn has_win_shape(&self) -> bool {
+        self.inner.has_win_shape
+    }
 
     pub fn yaku_list(&self) -> Vec<PyYaku> {
         self.inner
@@ -632,13 +770,21 @@ impl From<Score> for PyScore {
 #[pymethods]
 impl PyScore {
     #[getter]
-    fn pay_ron(&self) -> u32 { self.inner.pay_ron }
+    fn pay_ron(&self) -> u32 {
+        self.inner.pay_ron
+    }
     #[getter]
-    fn pay_tsumo_oya(&self) -> u32 { self.inner.pay_tsumo_oya }
+    fn pay_tsumo_oya(&self) -> u32 {
+        self.inner.pay_tsumo_oya
+    }
     #[getter]
-    fn pay_tsumo_ko(&self) -> u32 { self.inner.pay_tsumo_ko }
+    fn pay_tsumo_ko(&self) -> u32 {
+        self.inner.pay_tsumo_ko
+    }
     #[getter]
-    fn total(&self) -> u32 { self.inner.total }
+    fn total(&self) -> u32 {
+        self.inner.total
+    }
 
     fn __repr__(&self) -> String {
         format!("{:?}", self.inner)
@@ -785,30 +931,42 @@ impl PyGameRule {
     }
 
     #[staticmethod]
-    pub fn default_tenhou() -> Self { Self::from(GameRule::default_tenhou()) }
+    pub fn default_tenhou() -> Self {
+        Self::from(GameRule::default_tenhou())
+    }
     #[staticmethod]
-    pub fn default_mjsoul() -> Self { Self::from(GameRule::default_mjsoul()) }
+    pub fn default_mjsoul() -> Self {
+        Self::from(GameRule::default_mjsoul())
+    }
     #[staticmethod]
-    pub fn default_mleague() -> Self { Self::from(GameRule::default_mleague()) }
+    pub fn default_mleague() -> Self {
+        Self::from(GameRule::default_mleague())
+    }
     #[staticmethod]
-    pub fn default_wrc() -> Self { Self::from(GameRule::default_wrc()) }
+    pub fn default_wrc() -> Self {
+        Self::from(GameRule::default_wrc())
+    }
     #[staticmethod]
-    pub fn default_ema() -> Self { Self::from(GameRule::default_ema()) }
+    pub fn default_ema() -> Self {
+        Self::from(GameRule::default_ema())
+    }
     #[staticmethod]
-    pub fn default_sanma_tenhou() -> Self { Self::from(GameRule::default_sanma_tenhou()) }
+    pub fn default_sanma_tenhou() -> Self {
+        Self::from(GameRule::default_sanma_tenhou())
+    }
     #[staticmethod]
-    pub fn default_sanma_mjsoul() -> Self { Self::from(GameRule::default_sanma_mjsoul()) }
+    pub fn default_sanma_mjsoul() -> Self {
+        Self::from(GameRule::default_sanma_mjsoul())
+    }
 
     #[staticmethod]
     pub fn preset(name: &str) -> PyResult<Self> {
-        GameRule::from_preset(name)
-            .map(Self::from)
-            .ok_or_else(|| {
-                val_err(format!(
-                    "unknown rule preset {name:?}; available: {:?}",
-                    GameRule::PRESET_NAMES
-                ))
-            })
+        GameRule::from_preset(name).map(Self::from).ok_or_else(|| {
+            val_err(format!(
+                "unknown rule preset {name:?}; available: {:?}",
+                GameRule::PRESET_NAMES
+            ))
+        })
     }
 
     #[staticmethod]
@@ -862,72 +1020,270 @@ impl PyGameRule {
     }
 
     // Field getters & setters
-    #[getter] fn allows_ron_on_ankan_for_kokushi_musou(&self) -> bool { self.inner.allows_ron_on_ankan_for_kokushi_musou }
-    #[setter] fn set_allows_ron_on_ankan_for_kokushi_musou(&mut self, v: bool) { self.inner.allows_ron_on_ankan_for_kokushi_musou = v; }
-    #[getter] fn is_kokushi_musou_13machi_double(&self) -> bool { self.inner.is_kokushi_musou_13machi_double }
-    #[setter] fn set_is_kokushi_musou_13machi_double(&mut self, v: bool) { self.inner.is_kokushi_musou_13machi_double = v; }
-    #[getter] fn is_suuankou_tanki_double(&self) -> bool { self.inner.is_suuankou_tanki_double }
-    #[setter] fn set_is_suuankou_tanki_double(&mut self, v: bool) { self.inner.is_suuankou_tanki_double = v; }
-    #[getter] fn is_junsei_chuurenpoutou_double(&self) -> bool { self.inner.is_junsei_chuurenpoutou_double }
-    #[setter] fn set_is_junsei_chuurenpoutou_double(&mut self, v: bool) { self.inner.is_junsei_chuurenpoutou_double = v; }
-    #[getter] fn is_daisuushii_double(&self) -> bool { self.inner.is_daisuushii_double }
-    #[setter] fn set_is_daisuushii_double(&mut self, v: bool) { self.inner.is_daisuushii_double = v; }
-    #[getter] fn yakuman_pao_is_liability_only(&self) -> bool { self.inner.yakuman_pao_is_liability_only }
-    #[setter] fn set_yakuman_pao_is_liability_only(&mut self, v: bool) { self.inner.yakuman_pao_is_liability_only = v; }
-    #[getter] fn sanchaho_is_draw(&self) -> bool { self.inner.sanchaho_is_draw }
-    #[setter] fn set_sanchaho_is_draw(&mut self, v: bool) { self.inner.sanchaho_is_draw = v; }
-    #[getter] fn kuikae_forbidden(&self) -> bool { self.inner.kuikae_forbidden }
-    #[setter] fn set_kuikae_forbidden(&mut self, v: bool) { self.inner.kuikae_forbidden = v; }
-    #[getter] fn dealer_first_discard_is_tedashi(&self) -> bool { self.inner.dealer_first_discard_is_tedashi }
-    #[setter] fn set_dealer_first_discard_is_tedashi(&mut self, v: bool) { self.inner.dealer_first_discard_is_tedashi = v; }
-    #[getter] fn starting_score(&self) -> i32 { self.inner.starting_score }
-    #[setter] fn set_starting_score(&mut self, v: i32) { self.inner.starting_score = v; }
-    #[getter] fn min_win_score(&self) -> i32 { self.inner.min_win_score }
-    #[setter] fn set_min_win_score(&mut self, v: i32) { self.inner.min_win_score = v; }
-    #[getter] fn uma(&self) -> [i32; 4] { self.inner.uma }
-    #[setter] fn set_uma(&mut self, v: [i32; 4]) { self.inner.uma = v; }
-    #[getter] fn honba_unit(&self) -> u32 { self.inner.honba_unit }
-    #[setter] fn set_honba_unit(&mut self, v: u32) { self.inner.honba_unit = v; }
-    #[getter] fn tenpai_pool(&self) -> i32 { self.inner.tenpai_pool }
-    #[setter] fn set_tenpai_pool(&mut self, v: i32) { self.inner.tenpai_pool = v; }
-    #[getter] fn aka_man(&self) -> u8 { self.inner.aka_man }
-    #[setter] fn set_aka_man(&mut self, v: u8) { self.inner.aka_man = v; }
-    #[getter] fn aka_pin(&self) -> u8 { self.inner.aka_pin }
-    #[setter] fn set_aka_pin(&mut self, v: u8) { self.inner.aka_pin = v; }
-    #[getter] fn aka_sou(&self) -> u8 { self.inner.aka_sou }
-    #[setter] fn set_aka_sou(&mut self, v: u8) { self.inner.aka_sou = v; }
-    #[getter] fn kuitan_allowed(&self) -> bool { self.inner.kuitan_allowed }
-    #[setter] fn set_kuitan_allowed(&mut self, v: bool) { self.inner.kuitan_allowed = v; }
-    #[getter] fn kiriage_mangan(&self) -> bool { self.inner.kiriage_mangan }
-    #[setter] fn set_kiriage_mangan(&mut self, v: bool) { self.inner.kiriage_mangan = v; }
-    #[getter] fn kazoe_yakuman(&self) -> bool { self.inner.kazoe_yakuman }
-    #[setter] fn set_kazoe_yakuman(&mut self, v: bool) { self.inner.kazoe_yakuman = v; }
-    #[getter] fn ura_dora_enabled(&self) -> bool { self.inner.ura_dora_enabled }
-    #[setter] fn set_ura_dora_enabled(&mut self, v: bool) { self.inner.ura_dora_enabled = v; }
-    #[getter] fn kan_dora_enabled(&self) -> bool { self.inner.kan_dora_enabled }
-    #[setter] fn set_kan_dora_enabled(&mut self, v: bool) { self.inner.kan_dora_enabled = v; }
-    #[getter] fn double_ron_allowed(&self) -> bool { self.inner.double_ron_allowed }
-    #[setter] fn set_double_ron_allowed(&mut self, v: bool) { self.inner.double_ron_allowed = v; }
-    #[getter] fn tobi_ends_game(&self) -> bool { self.inner.tobi_ends_game }
-    #[setter] fn set_tobi_ends_game(&mut self, v: bool) { self.inner.tobi_ends_game = v; }
-    #[getter] fn agari_yame(&self) -> bool { self.inner.agari_yame }
-    #[setter] fn set_agari_yame(&mut self, v: bool) { self.inner.agari_yame = v; }
-    #[getter] fn sudden_death(&self) -> bool { self.inner.sudden_death }
-    #[setter] fn set_sudden_death(&mut self, v: bool) { self.inner.sudden_death = v; }
-    #[getter] fn kyuushu_kyuuhai(&self) -> bool { self.inner.kyuushu_kyuuhai }
-    #[setter] fn set_kyuushu_kyuuhai(&mut self, v: bool) { self.inner.kyuushu_kyuuhai = v; }
-    #[getter] fn sufuurenta(&self) -> bool { self.inner.sufuurenta }
-    #[setter] fn set_sufuurenta(&mut self, v: bool) { self.inner.sufuurenta = v; }
-    #[getter] fn suukansansen(&self) -> bool { self.inner.suukansansen }
-    #[setter] fn set_suukansansen(&mut self, v: bool) { self.inner.suukansansen = v; }
-    #[getter] fn suucha_riichi(&self) -> bool { self.inner.suucha_riichi }
-    #[setter] fn set_suucha_riichi(&mut self, v: bool) { self.inner.suucha_riichi = v; }
-    #[getter] fn nagashi_mangan(&self) -> bool { self.inner.nagashi_mangan }
-    #[setter] fn set_nagashi_mangan(&mut self, v: bool) { self.inner.nagashi_mangan = v; }
-    #[getter] fn split_tie_uma(&self) -> bool { self.inner.split_tie_uma }
-    #[setter] fn set_split_tie_uma(&mut self, v: bool) { self.inner.split_tie_uma = v; }
-    #[getter] fn allow_riichi_without_next_draw(&self) -> bool { self.inner.allow_riichi_without_next_draw }
-    #[setter] fn set_allow_riichi_without_next_draw(&mut self, v: bool) { self.inner.allow_riichi_without_next_draw = v; }
+    #[getter]
+    fn allows_ron_on_ankan_for_kokushi_musou(&self) -> bool {
+        self.inner.allows_ron_on_ankan_for_kokushi_musou
+    }
+    #[setter]
+    fn set_allows_ron_on_ankan_for_kokushi_musou(&mut self, v: bool) {
+        self.inner.allows_ron_on_ankan_for_kokushi_musou = v;
+    }
+    #[getter]
+    fn is_kokushi_musou_13machi_double(&self) -> bool {
+        self.inner.is_kokushi_musou_13machi_double
+    }
+    #[setter]
+    fn set_is_kokushi_musou_13machi_double(&mut self, v: bool) {
+        self.inner.is_kokushi_musou_13machi_double = v;
+    }
+    #[getter]
+    fn is_suuankou_tanki_double(&self) -> bool {
+        self.inner.is_suuankou_tanki_double
+    }
+    #[setter]
+    fn set_is_suuankou_tanki_double(&mut self, v: bool) {
+        self.inner.is_suuankou_tanki_double = v;
+    }
+    #[getter]
+    fn is_junsei_chuurenpoutou_double(&self) -> bool {
+        self.inner.is_junsei_chuurenpoutou_double
+    }
+    #[setter]
+    fn set_is_junsei_chuurenpoutou_double(&mut self, v: bool) {
+        self.inner.is_junsei_chuurenpoutou_double = v;
+    }
+    #[getter]
+    fn is_daisuushii_double(&self) -> bool {
+        self.inner.is_daisuushii_double
+    }
+    #[setter]
+    fn set_is_daisuushii_double(&mut self, v: bool) {
+        self.inner.is_daisuushii_double = v;
+    }
+    #[getter]
+    fn yakuman_pao_is_liability_only(&self) -> bool {
+        self.inner.yakuman_pao_is_liability_only
+    }
+    #[setter]
+    fn set_yakuman_pao_is_liability_only(&mut self, v: bool) {
+        self.inner.yakuman_pao_is_liability_only = v;
+    }
+    #[getter]
+    fn sanchaho_is_draw(&self) -> bool {
+        self.inner.sanchaho_is_draw
+    }
+    #[setter]
+    fn set_sanchaho_is_draw(&mut self, v: bool) {
+        self.inner.sanchaho_is_draw = v;
+    }
+    #[getter]
+    fn kuikae_forbidden(&self) -> bool {
+        self.inner.kuikae_forbidden
+    }
+    #[setter]
+    fn set_kuikae_forbidden(&mut self, v: bool) {
+        self.inner.kuikae_forbidden = v;
+    }
+    #[getter]
+    fn dealer_first_discard_is_tedashi(&self) -> bool {
+        self.inner.dealer_first_discard_is_tedashi
+    }
+    #[setter]
+    fn set_dealer_first_discard_is_tedashi(&mut self, v: bool) {
+        self.inner.dealer_first_discard_is_tedashi = v;
+    }
+    #[getter]
+    fn starting_score(&self) -> i32 {
+        self.inner.starting_score
+    }
+    #[setter]
+    fn set_starting_score(&mut self, v: i32) {
+        self.inner.starting_score = v;
+    }
+    #[getter]
+    fn min_win_score(&self) -> i32 {
+        self.inner.min_win_score
+    }
+    #[setter]
+    fn set_min_win_score(&mut self, v: i32) {
+        self.inner.min_win_score = v;
+    }
+    #[getter]
+    fn uma(&self) -> [i32; 4] {
+        self.inner.uma
+    }
+    #[setter]
+    fn set_uma(&mut self, v: [i32; 4]) {
+        self.inner.uma = v;
+    }
+    #[getter]
+    fn honba_unit(&self) -> u32 {
+        self.inner.honba_unit
+    }
+    #[setter]
+    fn set_honba_unit(&mut self, v: u32) {
+        self.inner.honba_unit = v;
+    }
+    #[getter]
+    fn tenpai_pool(&self) -> i32 {
+        self.inner.tenpai_pool
+    }
+    #[setter]
+    fn set_tenpai_pool(&mut self, v: i32) {
+        self.inner.tenpai_pool = v;
+    }
+    #[getter]
+    fn aka_man(&self) -> u8 {
+        self.inner.aka_man
+    }
+    #[setter]
+    fn set_aka_man(&mut self, v: u8) {
+        self.inner.aka_man = v;
+    }
+    #[getter]
+    fn aka_pin(&self) -> u8 {
+        self.inner.aka_pin
+    }
+    #[setter]
+    fn set_aka_pin(&mut self, v: u8) {
+        self.inner.aka_pin = v;
+    }
+    #[getter]
+    fn aka_sou(&self) -> u8 {
+        self.inner.aka_sou
+    }
+    #[setter]
+    fn set_aka_sou(&mut self, v: u8) {
+        self.inner.aka_sou = v;
+    }
+    #[getter]
+    fn kuitan_allowed(&self) -> bool {
+        self.inner.kuitan_allowed
+    }
+    #[setter]
+    fn set_kuitan_allowed(&mut self, v: bool) {
+        self.inner.kuitan_allowed = v;
+    }
+    #[getter]
+    fn kiriage_mangan(&self) -> bool {
+        self.inner.kiriage_mangan
+    }
+    #[setter]
+    fn set_kiriage_mangan(&mut self, v: bool) {
+        self.inner.kiriage_mangan = v;
+    }
+    #[getter]
+    fn kazoe_yakuman(&self) -> bool {
+        self.inner.kazoe_yakuman
+    }
+    #[setter]
+    fn set_kazoe_yakuman(&mut self, v: bool) {
+        self.inner.kazoe_yakuman = v;
+    }
+    #[getter]
+    fn ura_dora_enabled(&self) -> bool {
+        self.inner.ura_dora_enabled
+    }
+    #[setter]
+    fn set_ura_dora_enabled(&mut self, v: bool) {
+        self.inner.ura_dora_enabled = v;
+    }
+    #[getter]
+    fn kan_dora_enabled(&self) -> bool {
+        self.inner.kan_dora_enabled
+    }
+    #[setter]
+    fn set_kan_dora_enabled(&mut self, v: bool) {
+        self.inner.kan_dora_enabled = v;
+    }
+    #[getter]
+    fn double_ron_allowed(&self) -> bool {
+        self.inner.double_ron_allowed
+    }
+    #[setter]
+    fn set_double_ron_allowed(&mut self, v: bool) {
+        self.inner.double_ron_allowed = v;
+    }
+    #[getter]
+    fn tobi_ends_game(&self) -> bool {
+        self.inner.tobi_ends_game
+    }
+    #[setter]
+    fn set_tobi_ends_game(&mut self, v: bool) {
+        self.inner.tobi_ends_game = v;
+    }
+    #[getter]
+    fn agari_yame(&self) -> bool {
+        self.inner.agari_yame
+    }
+    #[setter]
+    fn set_agari_yame(&mut self, v: bool) {
+        self.inner.agari_yame = v;
+    }
+    #[getter]
+    fn sudden_death(&self) -> bool {
+        self.inner.sudden_death
+    }
+    #[setter]
+    fn set_sudden_death(&mut self, v: bool) {
+        self.inner.sudden_death = v;
+    }
+    #[getter]
+    fn kyuushu_kyuuhai(&self) -> bool {
+        self.inner.kyuushu_kyuuhai
+    }
+    #[setter]
+    fn set_kyuushu_kyuuhai(&mut self, v: bool) {
+        self.inner.kyuushu_kyuuhai = v;
+    }
+    #[getter]
+    fn sufuurenta(&self) -> bool {
+        self.inner.sufuurenta
+    }
+    #[setter]
+    fn set_sufuurenta(&mut self, v: bool) {
+        self.inner.sufuurenta = v;
+    }
+    #[getter]
+    fn suukansansen(&self) -> bool {
+        self.inner.suukansansen
+    }
+    #[setter]
+    fn set_suukansansen(&mut self, v: bool) {
+        self.inner.suukansansen = v;
+    }
+    #[getter]
+    fn suucha_riichi(&self) -> bool {
+        self.inner.suucha_riichi
+    }
+    #[setter]
+    fn set_suucha_riichi(&mut self, v: bool) {
+        self.inner.suucha_riichi = v;
+    }
+    #[getter]
+    fn nagashi_mangan(&self) -> bool {
+        self.inner.nagashi_mangan
+    }
+    #[setter]
+    fn set_nagashi_mangan(&mut self, v: bool) {
+        self.inner.nagashi_mangan = v;
+    }
+    #[getter]
+    fn split_tie_uma(&self) -> bool {
+        self.inner.split_tie_uma
+    }
+    #[setter]
+    fn set_split_tie_uma(&mut self, v: bool) {
+        self.inner.split_tie_uma = v;
+    }
+    #[getter]
+    fn allow_riichi_without_next_draw(&self) -> bool {
+        self.inner.allow_riichi_without_next_draw
+    }
+    #[setter]
+    fn set_allow_riichi_without_next_draw(&mut self, v: bool) {
+        self.inner.allow_riichi_without_next_draw = v;
+    }
 
     fn __repr__(&self) -> String {
         format!("{:?}", self.inner)
@@ -977,16 +1333,28 @@ impl PyAction {
     }
 
     #[getter]
-    pub fn action_type(&self) -> PyActionType { self.inner.action_type.into() }
+    pub fn action_type(&self) -> PyActionType {
+        self.inner.action_type.into()
+    }
     #[setter]
-    pub fn set_action_type(&mut self, v: PyActionType) { self.inner.action_type = v.into(); }
+    pub fn set_action_type(&mut self, v: PyActionType) {
+        self.inner.action_type = v.into();
+    }
     #[getter]
-    pub fn tile(&self) -> Option<u8> { self.inner.tile }
+    pub fn tile(&self) -> Option<u8> {
+        self.inner.tile
+    }
     #[setter]
-    pub fn set_tile(&mut self, v: Option<u8>) { self.inner.tile = v; }
+    pub fn set_tile(&mut self, v: Option<u8>) {
+        self.inner.tile = v;
+    }
     #[getter]
     pub fn consume_tiles(&self) -> Vec<u32> {
-        self.inner.consume_tiles.iter().map(|&x| u32::from(x)).collect()
+        self.inner
+            .consume_tiles
+            .iter()
+            .map(|&x| u32::from(x))
+            .collect()
     }
     #[setter]
     pub fn set_consume_tiles(&mut self, mut v: Vec<u8>) {
@@ -994,9 +1362,13 @@ impl PyAction {
         self.inner.consume_tiles = v;
     }
     #[getter]
-    pub fn actor(&self) -> Option<u8> { self.inner.actor }
+    pub fn actor(&self) -> Option<u8> {
+        self.inner.actor
+    }
     #[setter]
-    pub fn set_actor(&mut self, v: Option<u8>) { self.inner.actor = v; }
+    pub fn set_actor(&mut self, v: Option<u8>) {
+        self.inner.actor = v;
+    }
 
     pub fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         action_to_dict(py, &self.inner)
@@ -1058,16 +1430,29 @@ impl PyAction3P {
     }
 
     #[getter]
-    pub fn action_type(&self) -> PyActionType { self.inner.0.action_type.into() }
+    pub fn action_type(&self) -> PyActionType {
+        self.inner.0.action_type.into()
+    }
     #[setter]
-    pub fn set_action_type(&mut self, v: PyActionType) { self.inner.0.action_type = v.into(); }
+    pub fn set_action_type(&mut self, v: PyActionType) {
+        self.inner.0.action_type = v.into();
+    }
     #[getter]
-    pub fn tile(&self) -> Option<u8> { self.inner.0.tile }
+    pub fn tile(&self) -> Option<u8> {
+        self.inner.0.tile
+    }
     #[setter]
-    pub fn set_tile(&mut self, v: Option<u8>) { self.inner.0.tile = v; }
+    pub fn set_tile(&mut self, v: Option<u8>) {
+        self.inner.0.tile = v;
+    }
     #[getter]
     pub fn consume_tiles(&self) -> Vec<u32> {
-        self.inner.0.consume_tiles.iter().map(|&x| u32::from(x)).collect()
+        self.inner
+            .0
+            .consume_tiles
+            .iter()
+            .map(|&x| u32::from(x))
+            .collect()
     }
     #[setter]
     pub fn set_consume_tiles(&mut self, mut v: Vec<u8>) {
@@ -1075,9 +1460,13 @@ impl PyAction3P {
         self.inner.0.consume_tiles = v;
     }
     #[getter]
-    pub fn actor(&self) -> Option<u8> { self.inner.0.actor }
+    pub fn actor(&self) -> Option<u8> {
+        self.inner.0.actor
+    }
     #[setter]
-    pub fn set_actor(&mut self, v: Option<u8>) { self.inner.0.actor = v; }
+    pub fn set_actor(&mut self, v: Option<u8>) {
+        self.inner.0.actor = v;
+    }
 
     pub fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         action_to_dict(py, &self.inner.0)
@@ -1182,7 +1571,11 @@ impl PyHandEvaluator {
     }
 
     pub fn get_waits_u8(&self) -> Vec<u32> {
-        self.inner.get_waits_u8().into_iter().map(u32::from).collect()
+        self.inner
+            .get_waits_u8()
+            .into_iter()
+            .map(u32::from)
+            .collect()
     }
 
     pub fn get_waits(&self) -> Vec<u32> {
@@ -1241,7 +1634,11 @@ impl PyHandEvaluator3P {
     }
 
     pub fn get_waits_u8(&self) -> Vec<u32> {
-        self.inner.get_waits_u8().into_iter().map(u32::from).collect()
+        self.inner
+            .get_waits_u8()
+            .into_iter()
+            .map(u32::from)
+            .collect()
     }
 
     pub fn get_waits(&self) -> Vec<u32> {
@@ -1361,7 +1758,7 @@ pub fn mahjax_batch_shanten<'py>(
     counts_flat: &[u8],
     n_melds: Option<&[u8]>,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    if counts_flat.len() % 34 != 0 {
+    if !counts_flat.len().is_multiple_of(34) {
         return Err(val_err("counts_flat length must be a multiple of 34"));
     }
     validate_tile_counts_le4("counts_flat", counts_flat)?;
@@ -1388,7 +1785,7 @@ pub fn mahjax_batch_shanten_3p<'py>(
     counts_flat: &[u8],
     n_melds: Option<&[u8]>,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    if counts_flat.len() % 34 != 0 {
+    if !counts_flat.len().is_multiple_of(34) {
         return Err(val_err("counts_flat length must be a multiple of 34"));
     }
     validate_tile_counts_le4("counts_flat", counts_flat)?;
@@ -1416,7 +1813,7 @@ pub fn mahjax_batch_ukeire_4p<'py>(
     unseen_flat: Option<&[u8]>,
     n_melds: Option<&[u8]>,
 ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
-    if counts_flat.len() % 34 != 0 {
+    if !counts_flat.len().is_multiple_of(34) {
         return Err(val_err("counts_flat length must be a multiple of 34"));
     }
     validate_tile_counts_le4("counts_flat", counts_flat)?;
@@ -1536,7 +1933,9 @@ pub fn compute_deep_self_features_py<'py>(
         || dora_mult_34.len() != 34
         || legal_disc_34.len() != 34
     {
-        return Err(val_err("invalid input slice lengths for compute_deep_self_features"));
+        return Err(val_err(
+            "invalid input slice lengths for compute_deep_self_features",
+        ));
     }
     validate_tile_counts_le4("counts_34", &counts_34)?;
     validate_tile_counts_le4("unseen_34", &unseen_34)?;
@@ -1575,10 +1974,10 @@ pub fn compute_deep_self_features_py<'py>(
     };
     let (self12, g28) = py.detach(|| compute_deep_self_features(&inp));
     let mut self12_bytes = [0u8; 12 * 34 * 4];
-    for c in 0..12 {
-        for t in 0..34 {
+    for (c, row) in self12.iter().enumerate() {
+        for (t, &v) in row.iter().enumerate() {
             let idx = (c * 34 + t) * 4;
-            self12_bytes[idx..idx + 4].copy_from_slice(&self12[c][t].to_le_bytes());
+            self12_bytes[idx..idx + 4].copy_from_slice(&v.to_le_bytes());
         }
     }
     let mut g28_bytes = [0u8; 28 * 4];
@@ -1635,7 +2034,9 @@ pub fn compute_call_lookahead_py<'py>(
         || dora_mult_34.len() != 34
         || mask_46.len() != 46
     {
-        return Err(val_err("invalid input slice lengths for compute_call_lookahead"));
+        return Err(val_err(
+            "invalid input slice lengths for compute_call_lookahead",
+        ));
     }
     validate_tile_counts_le4("counts_34", &counts_34)?;
     validate_tile_counts_le4("unseen_34", &unseen_34)?;
@@ -1689,10 +2090,10 @@ pub fn compute_call_lookahead_py<'py>(
     };
     let cf = py.detach(|| compute_call_lookahead(&inp));
     let mut bytes = [0u8; 5 * 10 * 4];
-    for r in 0..5 {
-        for c in 0..10 {
+    for (r, row) in cf.iter().enumerate() {
+        for (c, &v) in row.iter().enumerate() {
             let idx = (r * 10 + c) * 4;
-            bytes[idx..idx + 4].copy_from_slice(&cf[r][c].to_le_bytes());
+            bytes[idx..idx + 4].copy_from_slice(&v.to_le_bytes());
         }
     }
     Ok(PyBytes::new(py, &bytes))

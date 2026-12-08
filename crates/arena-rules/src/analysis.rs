@@ -25,7 +25,7 @@ pub fn analyze(input: &AnalysisInput) -> Result<AnalysisResult, &'static str> {
         "yonma" => false,
         _ => return Err("invalid analysis mode"),
     };
-    if input.tiles.is_empty() || input.tiles.len() > 14 || input.tiles.len() % 3 == 0 {
+    if input.tiles.is_empty() || input.tiles.len() > 14 || input.tiles.len().is_multiple_of(3) {
         return Err("invalid analysis hand size");
     }
     let mut seen = [false; 136];
@@ -146,9 +146,8 @@ pub fn normal_distance_from_counts(
         let table = crate::mahjax_lut::luts();
         let mut codes = crate::mahjax_lut::encode34(counts);
         // Zero manzu in `codes[0]`, combine pin `codes[1]`, sou `codes[2]`, honors `codes[3]`, and {1m, 9m} as a 2-honor code:
-        codes[0] = crate::mahjax_lut::SUIT_SIZE as u32
-            + u32::from(counts[0]) * 5
-            + u32::from(counts[8]);
+        codes[0] =
+            crate::mahjax_lut::SUIT_SIZE as u32 + u32::from(counts[0]) * 5 + u32::from(counts[8]);
         Ok((table.ordinary_cost(&codes, usize::from(groups)) - 1) as i8)
     } else {
         let table = crate::mahjax_lut::luts();

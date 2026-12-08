@@ -11,7 +11,9 @@ use std::io::Cursor;
 
 use arena_engine::variant::GameStateVariant;
 use arena_lut::rule::GameRule;
-use arena_p2p::{P2P_CRYPTO_SUITE, P2pMatchSession, P384_SCALAR_BYTES, P384ScalarBytes, TileSlotProof};
+use arena_p2p::{
+    P2P_CRYPTO_SUITE, P2pMatchSession, P384_SCALAR_BYTES, P384ScalarBytes, TileSlotProof,
+};
 use arena_replay::{
     BkrDocument, BkrRecorder, BkrRecorderConfig, CommittedSeatInput, JournalWriter,
     SIDECAR_FRAME_BYTES, bkr_to_mjai, deal_fingerprint, mask_events_for_seat, mjai_to_bkr,
@@ -189,14 +191,10 @@ impl NativeArenaGame {
         };
         py.detach(move || -> Result<Self, String> {
             let game = match wall {
-                Some(order) => Game::with_fixed_wall_and_rule(
-                    &mode_s,
-                    &round_s,
-                    &seed_s,
-                    order,
-                    resolved_rule,
-                )
-                .map_err(str::to_owned)?,
+                Some(order) => {
+                    Game::with_fixed_wall_and_rule(&mode_s, &round_s, &seed_s, order, resolved_rule)
+                        .map_err(str::to_owned)?
+                }
                 None => Game::with_rule(&mode_s, &round_s, &seed_s, resolved_rule)
                     .map_err(str::to_owned)?,
             };
@@ -223,10 +221,22 @@ impl NativeArenaGame {
         .map_err(val_err)
     }
 
-    fn match_id(&self) -> &str { &self.match_id }
-    fn revision(&self) -> u32 { self.game.revision }
-    fn active_seats(&self) -> Vec<u32> { self.game.active_seats().into_iter().map(u32::from).collect() }
-    fn is_done(&self) -> bool { self.game.state.is_done() }
+    fn match_id(&self) -> &str {
+        &self.match_id
+    }
+    fn revision(&self) -> u32 {
+        self.game.revision
+    }
+    fn active_seats(&self) -> Vec<u32> {
+        self.game
+            .active_seats()
+            .into_iter()
+            .map(u32::from)
+            .collect()
+    }
+    fn is_done(&self) -> bool {
+        self.game.state.is_done()
+    }
 
     fn snapshot_json(&self, py: Python<'_>) -> PyResult<String> {
         py.detach(|| to_json_str(&arena_rules::protocol::public_snapshot(&self.game)))
@@ -392,8 +402,7 @@ impl NativeArenaGame {
                 && self.game.active_seats().contains(&pkt.seat)
             {
                 let np = self.game.state.num_players();
-                let menus: Vec<serde_json::Value> =
-                    (0..np).map(|s| self.game.choices(s)).collect();
+                let menus: Vec<serde_json::Value> = (0..np).map(|s| self.game.choices(s)).collect();
                 Some((self.game.read(), menus))
             } else {
                 None
@@ -470,8 +479,7 @@ impl NativeArenaGame {
                 && self.game.active_seats().contains(&seat)
             {
                 let np = self.game.state.num_players();
-                let menus: Vec<serde_json::Value> =
-                    (0..np).map(|s| self.game.choices(s)).collect();
+                let menus: Vec<serde_json::Value> = (0..np).map(|s| self.game.choices(s)).collect();
                 Some((self.game.read(), menus))
             } else {
                 None
@@ -541,8 +549,7 @@ impl NativeArenaGame {
                 && self.game.active_seats().contains(&seat)
             {
                 let np = self.game.state.num_players();
-                let menus: Vec<serde_json::Value> =
-                    (0..np).map(|s| self.game.choices(s)).collect();
+                let menus: Vec<serde_json::Value> = (0..np).map(|s| self.game.choices(s)).collect();
                 Some((self.game.read(), menus))
             } else {
                 None
@@ -1246,31 +1253,51 @@ impl NativeP2pSession {
                 Some(s) => StdRng::seed_from_u64(s),
                 None => StdRng::from_rng(&mut rand::rng()),
             };
-            let session = P2pMatchSession::new_table(
-                mid,
-                num_players,
-                &rm,
-                resolved_rule,
-                &humans,
-                &mut rng,
-            )
-            .map_err(|e| serde_json::to_string(&e).unwrap_or_else(|_| format!("{e:?}")))?;
+            let session =
+                P2pMatchSession::new_table(mid, num_players, &rm, resolved_rule, &humans, &mut rng)
+                    .map_err(|e| serde_json::to_string(&e).unwrap_or_else(|_| format!("{e:?}")))?;
             Ok::<_, String>(Self { session, rng })
         })
         .map_err(val_err)
     }
 
-    fn match_id(&self) -> &str { &self.session.match_id }
-    fn epoch(&self) -> u32 { self.session.epoch }
-    fn revision(&self) -> u32 { self.session.revision }
-    fn quorum_threshold(&self) -> usize { self.session.quorum_threshold() }
-    fn online_human_seats(&self) -> Vec<u32> { self.session.online_human_seats().into_iter().map(u32::from).collect() }
-    fn integrity_mode(&self) -> &'static str { self.session.integrity_mode.as_str() }
-    fn crypto_suite(&self) -> &'static str { P2P_CRYPTO_SUITE }
-    fn has_zero_plaintext_wall(&self) -> bool { self.session.has_zero_plaintext_wall_in_ram() }
-    fn current_seat(&self) -> u8 { self.session.board.current_seat }
-    fn scores(&self) -> Vec<i32> { self.session.board.scores.clone() }
-    fn is_done(&self) -> bool { self.session.is_done }
+    fn match_id(&self) -> &str {
+        &self.session.match_id
+    }
+    fn epoch(&self) -> u32 {
+        self.session.epoch
+    }
+    fn revision(&self) -> u32 {
+        self.session.revision
+    }
+    fn quorum_threshold(&self) -> usize {
+        self.session.quorum_threshold()
+    }
+    fn online_human_seats(&self) -> Vec<u32> {
+        self.session
+            .online_human_seats()
+            .into_iter()
+            .map(u32::from)
+            .collect()
+    }
+    fn integrity_mode(&self) -> &'static str {
+        self.session.integrity_mode.as_str()
+    }
+    fn crypto_suite(&self) -> &'static str {
+        P2P_CRYPTO_SUITE
+    }
+    fn has_zero_plaintext_wall(&self) -> bool {
+        self.session.has_zero_plaintext_wall_in_ram()
+    }
+    fn current_seat(&self) -> u8 {
+        self.session.board.current_seat
+    }
+    fn scores(&self) -> Vec<i32> {
+        self.session.board.scores.clone()
+    }
+    fn is_done(&self) -> bool {
+        self.session.is_done
+    }
 
     fn peer_private_slot_count(&self, seat: u8) -> Option<usize> {
         self.session
@@ -1316,6 +1343,10 @@ impl NativeP2pSession {
     }
 
     #[pyo3(signature = (seat, slot, claimed_tid, unlock_scalar_bytes, tsumogiri=true, declare_riichi=false))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method signature exposed to Python callers; preserves public API"
+    )]
     fn submit_discard_json(
         &mut self,
         py: Python<'_>,
@@ -1419,7 +1450,10 @@ fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<duel::NativeDuelMatch>()?;
     m.add_function(wrap_pyfunction!(duel::duel_frozen_presets, m)?)?;
     m.add_function(wrap_pyfunction!(duel::duel_all_presets, m)?)?;
-    m.add_function(wrap_pyfunction!(duel::duel_public_prefix_canonical_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        duel::duel_public_prefix_canonical_bytes,
+        m
+    )?)?;
 
     // Core functions
     m.add_function(wrap_pyfunction!(calculate_score_py, m)?)?;
@@ -1441,7 +1475,10 @@ fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_types::mahjax_batch_shanten_3p, m)?)?;
     m.add_function(wrap_pyfunction!(py_types::mahjax_batch_ukeire_4p, m)?)?;
     m.add_function(wrap_pyfunction!(py_types::mahjax_export_luts, m)?)?;
-    m.add_function(wrap_pyfunction!(py_types::compute_deep_self_features_py, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        py_types::compute_deep_self_features_py,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(py_types::compute_call_lookahead_py, m)?)?;
 
     // Replay, Journal, Cache & BKR functions

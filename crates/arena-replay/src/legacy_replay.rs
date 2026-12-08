@@ -38,7 +38,7 @@ impl TileConverter {
         }
         let bytes = t.as_bytes();
         let num_byte = bytes[0];
-        if !(b'0'..=b'9').contains(&num_byte) {
+        if !num_byte.is_ascii_digit() {
             return (0, false);
         }
         let raw_num = num_byte - b'0';
@@ -173,6 +173,10 @@ fn compute_ranks_descending(scores: &[i32]) -> Vec<i32> {
     ranks
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "public iterator enum; boxing FourPlayer would be a breaking API change"
+)]
 pub enum KyokuStepIter {
     FourPlayer(KyokuStepIter4P),
     ThreePlayer(KyokuStepIter3P),
@@ -423,7 +427,9 @@ impl KyokuStepIter4P {
             if claim_actions.is_empty() {
                 continue;
             }
-            let had_ron = claim_actions.iter().any(|a| a.action_type == ActionType::Ron);
+            let had_ron = claim_actions
+                .iter()
+                .any(|a| a.action_type == ActionType::Ron);
 
             let orig_phase = self.state.phase;
             let orig_active = self.state.active_players.clone();
@@ -472,10 +478,10 @@ impl KyokuStepIter4P {
         loop {
             if let Some((pid, obs)) = self.pending_pass_obs.pop() {
                 let pass_action = EnvAction::new(ActionType::Pass, None, vec![], Some(pid));
-                if let Some(target) = self.filter_seat {
-                    if pid != target || (self.skip_single_action && obs._legal_actions.len() <= 1) {
-                        continue;
-                    }
+                if let Some(target) = self.filter_seat
+                    && (pid != target || (self.skip_single_action && obs._legal_actions.len() <= 1))
+                {
+                    continue;
                 }
                 return Ok(Some((pid, obs, pass_action)));
             }
@@ -511,10 +517,10 @@ impl KyokuStepIter4P {
                     self.collect_pass_observations(pid, dtile, &claimers);
                 }
 
-                if let Some(target) = self.filter_seat {
-                    if pid != target || (self.skip_single_action && obs._legal_actions.len() <= 1) {
-                        continue;
-                    }
+                if let Some(target) = self.filter_seat
+                    && (pid != target || (self.skip_single_action && obs._legal_actions.len() <= 1))
+                {
+                    continue;
                 }
                 return Ok(Some((pid, obs, action)));
             }
@@ -574,12 +580,11 @@ impl KyokuStepIter4P {
                         self.idx += 1;
                         let claimers = self.peek_next_claimers();
                         self.collect_pass_observations(pid, *tile, &claimers);
-                        if let Some(target) = self.filter_seat {
-                            if pid != target
-                                || (self.skip_single_action && obs._legal_actions.len() <= 1)
-                            {
-                                continue;
-                            }
+                        if let Some(target) = self.filter_seat
+                            && (pid != target
+                                || (self.skip_single_action && obs._legal_actions.len() <= 1))
+                        {
+                            continue;
                         }
                         return Ok(Some((pid, obs, env_action)));
                     }
@@ -608,12 +613,11 @@ impl KyokuStepIter4P {
                     .map_err(|e| e.to_string())?;
                     self.state.apply_log_action(action);
                     self.idx += 1;
-                    if let Some(target) = self.filter_seat {
-                        if pid != target
-                            || (self.skip_single_action && obs._legal_actions.len() <= 1)
-                        {
-                            continue;
-                        }
+                    if let Some(target) = self.filter_seat
+                        && (pid != target
+                            || (self.skip_single_action && obs._legal_actions.len() <= 1))
+                    {
+                        continue;
                     }
                     return Ok(Some((pid, obs, env_action)));
                 }
@@ -669,12 +673,11 @@ impl KyokuStepIter4P {
                     .map_err(|e| e.to_string())?;
                     self.state.apply_log_action(action);
                     self.idx += 1;
-                    if let Some(target) = self.filter_seat {
-                        if pid != target
-                            || (self.skip_single_action && obs._legal_actions.len() <= 1)
-                        {
-                            continue;
-                        }
+                    if let Some(target) = self.filter_seat
+                        && (pid != target
+                            || (self.skip_single_action && obs._legal_actions.len() <= 1))
+                    {
+                        continue;
                     }
                     return Ok(Some((pid, obs, env_action)));
                 }
@@ -708,12 +711,11 @@ impl KyokuStepIter4P {
                     .map_err(|e| e.to_string())?;
                     self.state.apply_log_action(action);
                     self.idx += 1;
-                    if let Some(target) = self.filter_seat {
-                        if pid != target
-                            || (self.skip_single_action && obs._legal_actions.len() <= 1)
-                        {
-                            continue;
-                        }
+                    if let Some(target) = self.filter_seat
+                        && (pid != target
+                            || (self.skip_single_action && obs._legal_actions.len() <= 1))
+                    {
+                        continue;
                     }
                     return Ok(Some((pid, obs, env_action)));
                 }
@@ -744,7 +746,9 @@ impl KyokuStepIter3P {
             if claim_actions.is_empty() {
                 continue;
             }
-            let had_ron = claim_actions.iter().any(|a| a.action_type == ActionType::Ron);
+            let had_ron = claim_actions
+                .iter()
+                .any(|a| a.action_type == ActionType::Ron);
 
             let orig_phase = self.state.phase;
             let orig_active = self.state.active_players.clone();
@@ -792,12 +796,16 @@ impl KyokuStepIter3P {
         let actions = self.actions.clone();
         loop {
             if let Some((pid, obs)) = self.pending_pass_obs.pop() {
-                let pass_action_3p =
-                    Action3P::from_action(EnvAction::new(ActionType::Pass, None, vec![], Some(pid)));
-                if let Some(target) = self.filter_seat {
-                    if pid != target || (self.skip_single_action && obs._legal_actions.len() <= 1) {
-                        continue;
-                    }
+                let pass_action_3p = Action3P::from_action(EnvAction::new(
+                    ActionType::Pass,
+                    None,
+                    vec![],
+                    Some(pid),
+                ));
+                if let Some(target) = self.filter_seat
+                    && (pid != target || (self.skip_single_action && obs._legal_actions.len() <= 1))
+                {
+                    continue;
                 }
                 return Ok(Some((pid, obs, pass_action_3p)));
             }
@@ -834,10 +842,10 @@ impl KyokuStepIter3P {
                 }
 
                 let action_3p = Action3P::from_action(action);
-                if let Some(target) = self.filter_seat {
-                    if pid != target || (self.skip_single_action && obs._legal_actions.len() <= 1) {
-                        continue;
-                    }
+                if let Some(target) = self.filter_seat
+                    && (pid != target || (self.skip_single_action && obs._legal_actions.len() <= 1))
+                {
+                    continue;
                 }
                 return Ok(Some((pid, obs, action_3p)));
             }
@@ -871,12 +879,11 @@ impl KyokuStepIter3P {
                     self.state.apply_log_action(action);
                     self.idx += 1;
                     let action_3p = Action3P::from_action(env_action);
-                    if let Some(target) = self.filter_seat {
-                        if pid != target
-                            || (self.skip_single_action && obs._legal_actions.len() <= 1)
-                        {
-                            continue;
-                        }
+                    if let Some(target) = self.filter_seat
+                        && (pid != target
+                            || (self.skip_single_action && obs._legal_actions.len() <= 1))
+                    {
+                        continue;
                     }
                     return Ok(Some((pid, obs, action_3p)));
                 }
@@ -920,12 +927,11 @@ impl KyokuStepIter3P {
                         let claimers = self.peek_next_claimers();
                         self.collect_pass_observations(pid, *tile, &claimers);
                         let action_3p = Action3P::from_action(env_action);
-                        if let Some(target) = self.filter_seat {
-                            if pid != target
-                                || (self.skip_single_action && obs._legal_actions.len() <= 1)
-                            {
-                                continue;
-                            }
+                        if let Some(target) = self.filter_seat
+                            && (pid != target
+                                || (self.skip_single_action && obs._legal_actions.len() <= 1))
+                        {
+                            continue;
                         }
                         return Ok(Some((pid, obs, action_3p)));
                     }
@@ -959,12 +965,11 @@ impl KyokuStepIter3P {
                     self.state.apply_log_action(action);
                     self.idx += 1;
                     let action_3p = Action3P::from_action(env_action);
-                    if let Some(target) = self.filter_seat {
-                        if pid != target
-                            || (self.skip_single_action && obs._legal_actions.len() <= 1)
-                        {
-                            continue;
-                        }
+                    if let Some(target) = self.filter_seat
+                        && (pid != target
+                            || (self.skip_single_action && obs._legal_actions.len() <= 1))
+                    {
+                        continue;
                     }
                     return Ok(Some((pid, obs, action_3p)));
                 }
@@ -1021,12 +1026,11 @@ impl KyokuStepIter3P {
                     self.state.apply_log_action(action);
                     self.idx += 1;
                     let action_3p = Action3P::from_action(env_action);
-                    if let Some(target) = self.filter_seat {
-                        if pid != target
-                            || (self.skip_single_action && obs._legal_actions.len() <= 1)
-                        {
-                            continue;
-                        }
+                    if let Some(target) = self.filter_seat
+                        && (pid != target
+                            || (self.skip_single_action && obs._legal_actions.len() <= 1))
+                    {
+                        continue;
                     }
                     return Ok(Some((pid, obs, action_3p)));
                 }
@@ -1061,12 +1065,11 @@ impl KyokuStepIter3P {
                     self.state.apply_log_action(action);
                     self.idx += 1;
                     let action_3p = Action3P::from_action(env_action);
-                    if let Some(target) = self.filter_seat {
-                        if pid != target
-                            || (self.skip_single_action && obs._legal_actions.len() <= 1)
-                        {
-                            continue;
-                        }
+                    if let Some(target) = self.filter_seat
+                        && (pid != target
+                            || (self.skip_single_action && obs._legal_actions.len() <= 1))
+                    {
+                        continue;
                     }
                     return Ok(Some((pid, obs, action_3p)));
                 }
@@ -1104,7 +1107,7 @@ impl WinResultContext {
         calculator: &HandEvaluator,
         conditions: Option<Conditions>,
     ) -> WinResult {
-        let cond = conditions.unwrap_or_else(|| self.conditions.clone());
+        let cond = conditions.unwrap_or(self.conditions);
         calculator.calc(
             self.agari_tile,
             self.dora_indicators.clone(),
@@ -1511,7 +1514,7 @@ impl WinResultContextIterator {
                             win_tile,
                             dora_indicators.clone(),
                             ura_indicators.clone(),
-                            Some(conditions.clone()),
+                            Some(conditions),
                         );
                         self.pending_win_results.push(WinResultContext {
                             seat: seat as u8,
@@ -1939,7 +1942,9 @@ impl MjaiReplay {
                         LogAction::DealTile { tile, .. } | LogAction::DiscardTile { tile, .. } => {
                             *tile
                         }
-                        LogAction::AnGangAddGang { tiles, .. } => tiles.first().copied().unwrap_or(0),
+                        LogAction::AnGangAddGang { tiles, .. } => {
+                            tiles.first().copied().unwrap_or(0)
+                        }
                         _ => 0,
                     }
                 } else {
@@ -2196,8 +2201,7 @@ impl MjSoulReplay {
             } as u8;
             if is_3p {
                 let mut state = GameState3P::new(0, false, None, 0, last.rule);
-                let initial_scores: [i32; 3] =
-                    last.scores.clone().try_into().unwrap_or([35000; 3]);
+                let initial_scores: [i32; 3] = last.scores.clone().try_into().unwrap_or([35000; 3]);
                 let oya = last.ju % 3;
                 state._initialize_round(
                     oya,
@@ -2221,8 +2225,7 @@ impl MjSoulReplay {
                 Some(last.end_scores.clone())
             } else {
                 let mut state = GameState::new(0, false, None, 0, last.rule);
-                let initial_scores: [i32; 4] =
-                    last.scores.clone().try_into().unwrap_or([25000; 4]);
+                let initial_scores: [i32; 4] = last.scores.clone().try_into().unwrap_or([25000; 4]);
                 let oya = last.ju % 4;
                 state._initialize_round(
                     oya,

@@ -419,12 +419,8 @@ impl GameState3P {
                             pai: tile,
                             consumed,
                         });
-
-                        // Reveal any pending kan doras from previous kans
-                        while self.wall.pending_kan_dora_count > 0 {
-                            self.wall.pending_kan_dora_count -= 1;
-                            self._reveal_kan_dora();
-                        }
+                        // Defer draining `pending_kan_dora_count` into `_resolve_kan` so Chankan
+                        // checks/wins do not observe an unflipped prior kan-dora (Tenhou timing).
 
                         let tile = act.tile.or(act.consume_tiles.first().copied()).unwrap_or(0);
                         let tile_class = tile / 4;
@@ -522,12 +518,11 @@ impl GameState3P {
                             ..Default::default()
                         };
                         let win_tile = self.drawn_tile.unwrap_or(0);
-                        let ura_indicators =
-                            if p.riichi_declared && self.rule.ura_dora_enabled {
-                                self._get_ura_indicators()
-                            } else {
-                                vec![]
-                            };
+                        let ura_indicators = if p.riichi_declared && self.rule.ura_dora_enabled {
+                            self._get_ura_indicators()
+                        } else {
+                            vec![]
+                        };
                         let res = evaluate_from_tiles_and_codes(
                             &p.hand,
                             &p.counts34,
@@ -537,12 +532,12 @@ impl GameState3P {
                             win_tile,
                             &self.wall.dora_indicators,
                             &ura_indicators,
-                            cond.clone(),
+                            cond,
                             true,
                         );
 
                         if res.is_win {
-                            let mut deltas = vec![0i32; NP];
+                            let mut deltas = [0i32; NP];
                             let mut total_win = 0;
 
                             let mut pao_payer = None;
@@ -662,9 +657,7 @@ impl GameState3P {
                             self.win_results.insert(pid, val);
 
                             let mut d4 = [0i32; 4];
-                            for (i, &v) in deltas.iter().take(4).enumerate() {
-                                d4[i] = v;
-                            }
+                            d4[..deltas.len()].copy_from_slice(&deltas);
                             let ura_markers = if self.players[pid as usize].riichi_declared
                                 && self.rule.ura_dora_enabled
                             {
@@ -793,12 +786,11 @@ impl GameState3P {
                     };
 
                     let p = &self.players[w_pid as usize];
-                    let ura_indicators =
-                        if p.riichi_declared && self.rule.ura_dora_enabled {
-                            self._get_ura_indicators()
-                        } else {
-                            vec![]
-                        };
+                    let ura_indicators = if p.riichi_declared && self.rule.ura_dora_enabled {
+                        self._get_ura_indicators()
+                    } else {
+                        vec![]
+                    };
                     let res = evaluate_from_tiles_and_codes(
                         &p.hand,
                         &p.counts34,
@@ -845,8 +837,9 @@ impl GameState3P {
                                 //   false (Tenhou): total yakuman split 50/50
                                 let is_oya = w_pid == self.oya;
                                 let unit: i32 = if is_oya { 48000 } else { 32000 };
-                                let honba_ron =
-                                    ron_honba as i32 * (NP as i32 - 1) * self.rule.honba_unit as i32;
+                                let honba_ron = ron_honba as i32
+                                    * (NP as i32 - 1)
+                                    * self.rule.honba_unit as i32;
                                 let split_base = if self.rule.yakuman_pao_is_liability_only {
                                     pao_yakuman_val * unit
                                 } else {
@@ -856,7 +849,7 @@ impl GameState3P {
                             }
                         }
 
-                        let mut this_deltas = vec![0i32; NP];
+                        let mut this_deltas = [0i32; NP];
                         this_deltas[w_pid as usize] += score;
                         this_deltas[pao_payer as usize] -= pao_amt as i32;
                         this_deltas[target_pid as usize] -= score - pao_amt as i32;
@@ -887,9 +880,7 @@ impl GameState3P {
                         }
 
                         let mut d4 = [0i32; 4];
-                        for (i, &v) in this_deltas.iter().take(4).enumerate() {
-                            d4[i] = v;
-                        }
+                        d4[..this_deltas.len()].copy_from_slice(&this_deltas);
                         let ura_markers = if self.players[w_pid as usize].riichi_declared
                             && self.rule.ura_dora_enabled
                         {
@@ -917,6 +908,8 @@ impl GameState3P {
                 self._initialize_next_round(oya_won, false);
             } else if let Some((claimer, action)) = call_claim {
                 self._accept_riichi();
+                // Reveal deferred Daiminkan/Kakan kan-dora only after Ron response closes without Ron.
+                self._drain_pending_kan_dora();
                 self.is_rinshan_flag = false;
                 self.is_first_turn = false;
 
@@ -937,10 +930,13 @@ impl GameState3P {
                     return;
                 }
 
+                let Some((discarder, tile)) = self.last_discard else {
+                    debug_assert!(false, "last_discard must be set before claim resolution");
+                    return;
+                };
                 for &t in &action.consume_tiles {
                     self.players[claimer as usize].remove_hand_tile(t);
                 }
-                let (discarder, tile) = self.last_discard.expect("last_discard must be set");
                 let mut tiles = action.consume_tiles.clone();
                 tiles.push(tile);
                 tiles.sort();
@@ -1036,6 +1032,9 @@ impl GameState3P {
                     if self.check_abortive_draw() {
                         return;
                     }
+                    if self.wall.drawable_count > 0 {
+                        self._drain_pending_kan_dora();
+                    }
                     self.turn_count += 1;
                     self.current_player = (self.current_player + 1) % NP as u8;
                     self._deal_next();
@@ -1093,12 +1092,7 @@ impl GameState3P {
             self.riichi_pending_acceptance = Some(pid);
         }
 
-        // Reveal pending kan doras before dahai event
-        while self.wall.pending_kan_dora_count > 0 {
-            self.wall.pending_kan_dora_count -= 1;
-            self._reveal_kan_dora();
-        }
-
+        // Defer draining `pending_kan_dora_count` until WaitResponse resolves without Ron.
         self.push_event(EngineEvent::Dahai {
             actor: pid,
             pai: tile,
@@ -1139,6 +1133,9 @@ impl GameState3P {
                 self._accept_riichi();
             }
             if !self.check_abortive_draw() {
+                if self.wall.drawable_count > 0 {
+                    self._drain_pending_kan_dora();
+                }
                 self.turn_count += 1;
                 self.current_player = (pid + 1) % NP as u8;
                 self._deal_next();
@@ -1154,17 +1151,26 @@ impl GameState3P {
         if action.action_type == ActionType::Kakan {
             // Already updated in step()
         } else {
+            let claim_discard = if action.action_type == ActionType::Ankan {
+                None
+            } else {
+                let Some(discard) = self.last_discard else {
+                    debug_assert!(false, "last_discard must be set for Daiminkan");
+                    return;
+                };
+                Some(discard)
+            };
             for &t in &action.consume_tiles {
                 self.players[p_idx].remove_hand_tile(t);
             }
-            let (m_type, tiles, from_who, ct) = if action.action_type == ActionType::Ankan {
-                (MeldType::Ankan, action.consume_tiles.clone(), -1i8, None)
-            } else {
-                let (discarder, tile) = self.last_discard.expect("last_discard must be set");
-                let mut t_vec = action.consume_tiles.clone();
-                t_vec.push(tile);
-                t_vec.sort();
-                (MeldType::Daiminkan, t_vec, discarder as i8, Some(tile))
+            let (m_type, tiles, from_who, ct) = match claim_discard {
+                None => (MeldType::Ankan, action.consume_tiles.clone(), -1i8, None),
+                Some((discarder, tile)) => {
+                    let mut t_vec = action.consume_tiles.clone();
+                    t_vec.push(tile);
+                    t_vec.sort();
+                    (MeldType::Daiminkan, t_vec, discarder as i8, Some(tile))
+                }
             };
             self.players[p_idx].melds.push(Meld {
                 meld_type: m_type,
@@ -1175,8 +1181,9 @@ impl GameState3P {
             });
 
             // PAO check for Daiminkan
-            if action.action_type == ActionType::Daiminkan {
-                let (discarder, tile) = self.last_discard.expect("last_discard must be set");
+            if action.action_type == ActionType::Daiminkan
+                && let Some((discarder, tile)) = claim_discard
+            {
                 let tile_val = tile / 4;
                 if (31..=33).contains(&tile_val) {
                     let dragon_melds = self.players[p_idx]
@@ -1211,11 +1218,9 @@ impl GameState3P {
             p.ippatsu_cycle = false;
         }
 
-        if self.wall.drawable_count > 0 {
-            let t = self
-                .wall
-                .draw_rinshan_tile()
-                .expect("rinshan draw failed despite drawable_count > 0");
+        if self.wall.drawable_count > 0
+            && let Some(t) = self.wall.draw_rinshan_tile()
+        {
             self.players[p_idx].add_hand_tile(t);
             self.drawn_tile = Some(t);
             self.wall.rinshan_draw_count += 1;
@@ -1558,7 +1563,7 @@ impl GameState3P {
         let mut tenpai = [false; NP];
         let mut final_reason = reason.to_string();
         let mut nagashi_winners = Vec::new();
-        let mut ryukyoku_deltas = vec![0i32; NP];
+        let mut ryukyoku_deltas = [0i32; NP];
 
         if reason == "exhaustive_draw" {
             let lut = luts();
@@ -1634,15 +1639,25 @@ impl GameState3P {
             if is_offender_oya {
                 let penalty = 4000 * (NP as i32 - 1);
                 let each_get = penalty / (NP as i32 - 1);
-                for i in 0..NP {
+                for (i, (p, rd)) in self
+                    .players
+                    .iter_mut()
+                    .zip(ryukyoku_deltas.iter_mut())
+                    .enumerate()
+                {
                     let delta = if i == pid { -penalty } else { each_get };
-                    self.players[i].score += delta;
-                    self.players[i].score_delta += delta;
-                    ryukyoku_deltas[i] = delta;
+                    p.score += delta;
+                    p.score_delta += delta;
+                    *rd = delta;
                 }
             } else {
                 let total_penalty = 4000 + 2000 * (NP as i32 - 2);
-                for i in 0..NP {
+                for (i, (p, rd)) in self
+                    .players
+                    .iter_mut()
+                    .zip(ryukyoku_deltas.iter_mut())
+                    .enumerate()
+                {
                     let delta = if i == pid {
                         -total_penalty
                     } else if (i as u8) == self.oya {
@@ -1650,9 +1665,9 @@ impl GameState3P {
                     } else {
                         2000
                     };
-                    self.players[i].score += delta;
-                    self.players[i].score_delta += delta;
-                    ryukyoku_deltas[i] = delta;
+                    p.score += delta;
+                    p.score_delta += delta;
+                    *rd = delta;
                 }
             }
         }
@@ -1666,9 +1681,7 @@ impl GameState3P {
         };
 
         let mut d4 = [0i32; 4];
-        for (i, &v) in ryukyoku_deltas.iter().take(4).enumerate() {
-            d4[i] = v;
-        }
+        d4[..ryukyoku_deltas.len()].copy_from_slice(&ryukyoku_deltas);
         let draw_reason = match final_reason.as_str() {
             "nagashimangan" => DrawReason::NagashiMangan,
             "kyushu_kyuhai" => DrawReason::KyuushuKyuuhai,
@@ -1731,6 +1744,13 @@ impl GameState3P {
         // With only 3 players this rule does not apply (MjSoul 3P confirmed).
 
         None
+    }
+
+    pub(crate) fn _drain_pending_kan_dora(&mut self) {
+        while self.wall.pending_kan_dora_count > 0 {
+            self.wall.pending_kan_dora_count -= 1;
+            self._reveal_kan_dora();
+        }
     }
 
     pub fn _reveal_kan_dora(&mut self) {

@@ -179,7 +179,9 @@ pub fn calc_waits_with_mode(
     validate_hand_inputs(&tiles, &melds)?;
     if is_sanma {
         if tiles.iter().any(|&t| (4..32).contains(&t))
-            || melds.iter().any(|m| m.tiles.iter().any(|&t| (4..32).contains(&t)))
+            || melds
+                .iter()
+                .any(|m| m.tiles.iter().any(|&t| (4..32).contains(&t)))
         {
             return Err("Sanma hand contains excluded 2m..8m tiles".into());
         }

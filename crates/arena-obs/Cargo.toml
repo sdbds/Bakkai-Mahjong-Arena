@@ -8,12 +8,11 @@ description = "Zero-PyO3 4P/3P Mahjong observations, feature encoders, and zero-
 
 [features]
 default = ["parallel"]
-parallel = ["dep:rayon", "arena-lut/parallel"]
+parallel = ["arena-lut/parallel"]
 
 [dependencies]
 arena-lut.workspace = true
 arena-engine.workspace = true
 base64.workspace = true
-rayon = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

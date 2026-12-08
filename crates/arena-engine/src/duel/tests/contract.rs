@@ -119,7 +119,11 @@ impl DuelMode for ContractProbeMode {
         if self.finished || self.locked[seat.index()] {
             return Err(DuelError::StaleRequest);
         }
-        let DuelAction::Discard { tile, riichi: false } = action else {
+        let DuelAction::Discard {
+            tile,
+            riichi: false,
+        } = action
+        else {
             return Err(DuelError::IllegalAction);
         };
         let Some(pos) = self.hands[seat.index()].iter().position(|&t| t == tile) else {
@@ -145,11 +149,13 @@ impl DuelMode for ContractProbeMode {
                 reason: "probe_completed".to_string(),
             });
         }
-        self.inventory.verify_partition(&[
-            (TileZone::Hand(DuelSeat::Seat0), &self.hands[0]),
-            (TileZone::Hand(DuelSeat::Seat1), &self.hands[1]),
-            (TileZone::SealedWall, &self.hidden_pool),
-        ]).ok();
+        self.inventory
+            .verify_partition(&[
+                (TileZone::Hand(DuelSeat::Seat0), &self.hands[0]),
+                (TileZone::Hand(DuelSeat::Seat1), &self.hands[1]),
+                (TileZone::SealedWall, &self.hidden_pool),
+            ])
+            .ok();
         Ok(())
     }
 
@@ -245,9 +251,21 @@ pub(crate) fn assert_hidden_swap_invariance(
     observer: DuelSeat,
     illegal_probes: &[DuelAction],
 ) {
-    assert_eq!(m_a.view(observer), m_b.view(observer), "seat view leaked hidden tiles");
-    assert_eq!(m_a.public_view(), m_b.public_view(), "public view leaked hidden tiles");
-    assert_eq!(m_a.request(observer), m_b.request(observer), "seat request leaked hidden tiles");
+    assert_eq!(
+        m_a.view(observer),
+        m_b.view(observer),
+        "seat view leaked hidden tiles"
+    );
+    assert_eq!(
+        m_a.public_view(),
+        m_b.public_view(),
+        "public view leaked hidden tiles"
+    );
+    assert_eq!(
+        m_a.request(observer),
+        m_b.request(observer),
+        "seat request leaked hidden tiles"
+    );
     assert_eq!(
         m_a.public_events(),
         m_b.public_events(),
@@ -257,13 +275,24 @@ pub(crate) fn assert_hidden_swap_invariance(
         for probe in illegal_probes {
             let err_a = m_a.submit(observer, req.id, probe.clone());
             let err_b = m_b.submit(observer, req.id, probe.clone());
-            assert!(err_a.is_err(), "probe {probe:?} unexpectedly succeeded on match A");
+            assert!(
+                err_a.is_err(),
+                "probe {probe:?} unexpectedly succeeded on match A"
+            );
             assert_eq!(
                 err_a, err_b,
                 "error feedback differed across hidden-tile swap for probe {probe:?}"
             );
-            assert_eq!(m_a.request(observer), Some(req.clone()), "illegal action mutated request A");
-            assert_eq!(m_b.request(observer), Some(req.clone()), "illegal action mutated request B");
+            assert_eq!(
+                m_a.request(observer),
+                Some(req.clone()),
+                "illegal action mutated request A"
+            );
+            assert_eq!(
+                m_b.request(observer),
+                Some(req.clone()),
+                "illegal action mutated request B"
+            );
         }
     }
 }
@@ -274,8 +303,7 @@ fn unfrozen_public_presets_return_rules_not_frozen() {
     for preset in DuelPreset::ALL {
         if !preset.is_frozen() {
             let err = DuelMatch::open(preset, WallFeed::Fixed(vec![wall]))
-                .err()
-                .expect("unfrozen preset must fail");
+                .expect_err("unfrozen preset must fail");
             assert_eq!(err, DuelError::RulesNotFrozen(preset.id()));
         }
     }
@@ -376,7 +404,10 @@ fn stale_request_and_concurrent_seat_submission_or_timeout_are_isolated() {
         ),
         Err(DuelError::StaleRequest)
     );
-    assert_eq!(m.timeout(DuelSeat::Seat0, req0.id), Err(DuelError::StaleRequest));
+    assert_eq!(
+        m.timeout(DuelSeat::Seat0, req0.id),
+        Err(DuelError::StaleRequest)
+    );
     assert_eq!(m.public_view(), before_pub);
     assert_eq!(m.public_events(), before_events.as_slice());
 

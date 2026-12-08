@@ -117,7 +117,8 @@ pub fn shanten_efficiency_4p(hand: &[u32], visible: &[u32]) -> (i8, usize, usize
         }
         (cur_sh, eff_mask.count_ones() as usize, best_ukeire)
     } else {
-        let (uk, mask) = arena_lut::tactical::exact_ukeire_4p(&counts, &codes, n_meld, cur_sh, &unseen);
+        let (uk, mask) =
+            arena_lut::tactical::exact_ukeire_4p(&counts, &codes, n_meld, cur_sh, &unseen);
         (cur_sh, mask.count_ones() as usize, uk as usize)
     }
 }

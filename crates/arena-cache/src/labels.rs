@@ -2,7 +2,7 @@
 use crate::{
     features::DefenseFeatures,
     observation::{DecisionPhase, MeldKind, PublicEvent, PublicObservation, RiichiState},
-    schema::{CandidateKey, CacheError, Result, TileFace, digest},
+    schema::{CacheError, CandidateKey, Result, TileFace, digest},
 };
 use arena_rules::{
     analysis::{AnalysisInput, analyze},
@@ -174,9 +174,7 @@ pub fn cheap_labels(
         }
         let tiles = physical_ids(&p["concealedIds"])?;
         if tiles.len() != usize::from(slots[j]) || tiles.len() % 3 != 1 {
-            return Err(CacheError(
-                "private/public concealed slot mismatch".into(),
-            ));
+            return Err(CacheError("private/public concealed slot mismatch".into()));
         }
         let mut meld_tiles = Vec::new();
         for meld in p["melds"]
@@ -332,10 +330,7 @@ pub struct FuritenContext {
     pub reached: bool,
 }
 
-pub fn generate_opponents(
-    context: &ReaderContext,
-    row: &TrainingRow,
-) -> Result<Vec<ReaderLabels>> {
+pub fn generate_opponents(context: &ReaderContext, row: &TrainingRow) -> Result<Vec<ReaderLabels>> {
     let error = |text: &str| CacheError(format!("reader context: {text}"));
     if context.schema != "defense-reader-context-v1" || context.opponents.len() != 3 {
         return Err(error("unsupported schema or opponent count"));
@@ -460,16 +455,18 @@ pub fn generate_opponents(
                     )
                 })
                 .and_then(|ev| match ev {
-                    PublicEvent::Discard {
-                        actor, face: f, ..
-                    } if actor.index() != seat => Some(face(f)),
+                    PublicEvent::Discard { actor, face: f, .. } if actor.index() != seat => {
+                        Some(face(f))
+                    }
                     PublicEvent::KanDeclared { actor, meld }
                         if actor.index() != seat && meld.kind == MeldKind::AddedKan =>
                     {
                         pending_kan_new
                             .as_ref()
                             .and_then(|(ks, ef)| {
-                                (*ks == actor.index()).then(|| ef.first().map(face)).flatten()
+                                (*ks == actor.index())
+                                    .then(|| ef.first().map(face))
+                                    .flatten()
                             })
                             .or_else(|| meld.tiles.last().map(face))
                     }
@@ -577,8 +574,7 @@ pub fn tensors(context: &ReaderContext, row: &TrainingRow) -> Result<Value> {
     let all: Vec<Value> = generate_opponents(context, row)?
         .into_iter()
         .map(|labels| {
-            serde_json::to_value(labels)
-                .map_err(|e| CacheError(format!("reader context: {e}")))
+            serde_json::to_value(labels).map_err(|e| CacheError(format!("reader context: {e}")))
         })
         .collect::<Result<Vec<_>>>()?;
     let mut arrays = serde_json::Map::new();
@@ -598,10 +594,13 @@ pub fn tensors(context: &ReaderContext, row: &TrainingRow) -> Result<Value> {
         };
         for suffix in ["target", "valid"] {
             let key = format!("{task}_{suffix}");
-            let data = all
-                .iter()
-                .flat_map(|r| r[&key].as_array().unwrap())
-                .collect::<Vec<_>>();
+            let mut data = Vec::new();
+            for r in &all {
+                let arr = r[&key]
+                    .as_array()
+                    .ok_or_else(|| CacheError(format!("missing label array {key}")))?;
+                data.extend(arr.iter());
+            }
             arrays.insert(key, json!({"shape": shape, "data": data}));
         }
     }

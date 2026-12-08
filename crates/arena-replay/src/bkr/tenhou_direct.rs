@@ -360,7 +360,9 @@ fn tenhou_xml_to_bkr_inner(
             let has_hai2 = parse_attr(inner, "hai2").is_some_and(|s| !s.is_empty());
             let has_hai3 = parse_attr(inner, "hai3").is_some_and(|s| !s.is_empty());
             if !has_hai0 || !has_hai1 || !has_hai2 {
-                return Err("unsupported player count in Tenhou INIT: expected 3 or 4 players".into());
+                return Err(
+                    "unsupported player count in Tenhou INIT: expected 3 or 4 players".into(),
+                );
             }
             let np = inferred_np.unwrap_or(if has_hai3 { 4 } else { 3 });
             if inferred_np.is_none() {
@@ -421,9 +423,7 @@ fn tenhou_xml_to_bkr_inner(
 
             let mut used = [false; 136];
             if is_sanma {
-                for tid in 4..32 {
-                    used[tid] = true;
-                }
+                used[4..32].fill(true);
             }
             let mut haipai: [Vec<u8>; 4] = Default::default();
             let mut hands: [Vec<u8>; 4] = Default::default();
@@ -447,11 +447,7 @@ fn tenhou_xml_to_bkr_inner(
                     tids.push(tid);
                 }
                 if tids.len() != 13 {
-                    return Err(format!(
-                        "INIT {} length {} != 13",
-                        hai_keys[p],
-                        tids.len()
-                    ));
+                    return Err(format!("INIT {} length {} != 13", hai_keys[p], tids.len()));
                 }
                 tids.sort_unstable();
                 haipai[p] = tids.clone();
@@ -585,7 +581,8 @@ fn tenhou_xml_to_bkr_inner(
                 ];
                 let mut tids = [0u8; 3];
                 for i in 0..3 {
-                    tids[i] = checked_tid(u32::from((base + i as u8) * 4 + offsets[i]), false, "Chi")?;
+                    tids[i] =
+                        checked_tid(u32::from((base + i as u8) * 4 + offsets[i]), false, "Chi")?;
                 }
                 let called = tids[r];
                 let mut consumed = [0u8; 2];
@@ -632,11 +629,8 @@ fn tenhou_xml_to_bkr_inner(
                 let mut ui = 0usize;
                 for c in 0..4u8 {
                     if c != unused {
-                        used_tids[ui] = checked_tid(
-                            u32::from(base_kind * 4 + c),
-                            k.is_sanma,
-                            "Pon",
-                        )?;
+                        used_tids[ui] =
+                            checked_tid(u32::from(base_kind * 4 + c), k.is_sanma, "Pon")?;
                         ui += 1;
                     }
                 }
@@ -683,11 +677,8 @@ fn tenhou_xml_to_bkr_inner(
                 if t >= 34 {
                     return Err(format!("invalid Tenhou Kakan base kind: {t}"));
                 }
-                let added_tid = checked_tid(
-                    u32::from((t as u8) * 4 + added_copy),
-                    k.is_sanma,
-                    "Kakan",
-                )?;
+                let added_tid =
+                    checked_tid(u32::from((t as u8) * 4 + added_copy), k.is_sanma, "Kakan")?;
                 k.take_from_hand(s, added_tid, "Kakan")?;
                 let slot = k.melds[s]
                     .iter()
@@ -695,7 +686,8 @@ fn tenhou_xml_to_bkr_inner(
                         pm.kind() == MeldKindCompact::Pon && pm.base_tile34() == (added_tid >> 2)
                     })
                     .ok_or("Kakan without matching Pon")?;
-                let upgraded = k.melds[s][slot].upgrade_pon_to_kakan(added_tid, &k.rule, step_idx)?;
+                let upgraded =
+                    k.melds[s][slot].upgrade_pon_to_kakan(added_tid, &k.rule, step_idx)?;
                 k.melds[s][slot] = upgraded;
                 k.words.push(EventWord32::meld(who, added_tid, upgraded));
                 k.any_call_or_kita = true;
@@ -709,16 +701,15 @@ fn tenhou_xml_to_bkr_inner(
                     return Err(format!("illegal Kita meld m={m} in 4P Yonma"));
                 }
                 let hinted_tid = ((m & 0xFF00) >> 8) as u8;
-                let kita_tid = if (120..=123).contains(&hinted_tid)
-                    && k.hands[s].contains(&hinted_tid)
-                {
-                    hinted_tid
-                } else {
-                    *k.hands[s]
-                        .iter()
-                        .find(|&&id| (120..=123).contains(&id))
-                        .ok_or("Kita declared without North tile in hand")?
-                };
+                let kita_tid =
+                    if (120..=123).contains(&hinted_tid) && k.hands[s].contains(&hinted_tid) {
+                        hinted_tid
+                    } else {
+                        *k.hands[s]
+                            .iter()
+                            .find(|&&id| (120..=123).contains(&id))
+                            .ok_or("Kita declared without North tile in hand")?
+                    };
                 k.take_from_hand(s, kita_tid, "Kita")?;
                 k.kita_tids[s].push(kita_tid);
                 let word_idx = k.words.len();
@@ -853,9 +844,7 @@ fn tenhou_xml_to_bkr_inner(
 
             // Build 13-tile base hand excluding win_tid for HandEvaluator.
             let mut eval_hand = k.hands[winner as usize].clone();
-            if is_tsumo
-                && let Some(pos) = eval_hand.iter().position(|&x| x == win_tid)
-            {
+            if is_tsumo && let Some(pos) = eval_hand.iter().position(|&x| x == win_tid) {
                 eval_hand.remove(pos);
             }
             let core_melds: Vec<_> = k.melds[winner as usize]
@@ -864,8 +853,11 @@ fn tenhou_xml_to_bkr_inner(
                 .collect();
             let seat_wind = (winner + k.np - k.oya) % k.np;
             // In Tenhou Sanma, robbing a Kita does NOT award the Chankan yaku!
-            let is_chankan =
-                !is_tsumo && matches!(prev_kind, Some(PendingCallKind::Kakan | PendingCallKind::Ankan));
+            let is_chankan = !is_tsumo
+                && matches!(
+                    prev_kind,
+                    Some(PendingCallKind::Kakan | PendingCallKind::Ankan)
+                );
             let total_draws = k.normal_draws.len() + k.rinshan_draws.len();
             let max_draws = if k.is_sanma { 55 } else { 70 };
             let first_turn = !k.any_call_or_kita && k.discard_counts[winner as usize] == 0;
@@ -947,8 +939,8 @@ fn tenhou_xml_to_bkr_inner(
                 decomp,
                 deltas,
             };
-            let s_idx = u8::try_from(k.settlements.len())
-                .map_err(|_| "kyoku exceeds 255 settlements")?;
+            let s_idx =
+                u8::try_from(k.settlements.len()).map_err(|_| "kyoku exceeds 255 settlements")?;
             k.settlements.push(KyokuSettlement::Win(sw));
             k.words.push(EventWord32::hora(winner, win_tid, s_idx));
 
@@ -962,8 +954,8 @@ fn tenhou_xml_to_bkr_inner(
             let reason = parse_draw_reason(parse_attr(inner, "type"));
             let mut tenpai_mask = 0u8;
             let hai_keys = ["hai0", "hai1", "hai2", "hai3"];
-            for s in 0..(k.np as usize) {
-                if parse_attr(inner, hai_keys[s]).is_some_and(|h| !h.is_empty()) {
+            for (s, &key) in hai_keys.iter().enumerate().take(k.np as usize) {
+                if parse_attr(inner, key).is_some_and(|h| !h.is_empty()) {
                     tenpai_mask |= 1u8 << s;
                 }
             }
@@ -987,8 +979,8 @@ fn tenhou_xml_to_bkr_inner(
                 nagashi_mask,
                 deltas,
             };
-            let s_idx = u8::try_from(k.settlements.len())
-                .map_err(|_| "kyoku exceeds 255 settlements")?;
+            let s_idx =
+                u8::try_from(k.settlements.len()).map_err(|_| "kyoku exceeds 255 settlements")?;
             k.settlements.push(KyokuSettlement::Draw(sd));
             k.words.push(EventWord32::ryukyoku(s_idx, reason));
 
@@ -999,9 +991,7 @@ fn tenhou_xml_to_bkr_inner(
         }
 
         // Draw (<T/U/V/W{tid}/>) and Discard (<D/E/F/G{tid}/>)
-        if name.is_ascii()
-            && name.len() >= 2
-            && name.as_bytes()[1..].iter().all(u8::is_ascii_digit)
+        if name.is_ascii() && name.len() >= 2 && name.as_bytes()[1..].iter().all(u8::is_ascii_digit)
         {
             let first = name.as_bytes()[0];
             if let Ok(raw_tid) = name[1..].parse::<u32>() {
@@ -1175,7 +1165,8 @@ mod tests {
                 // Immediately after Kita (before RinshanTsumo), seat 1's ippatsu is still preserved for KitaRobbed check!
                 assert_eq!(st.riichi_state[1], 3);
                 assert!(st.pending_kita_break_ippatsu);
-            } else if saw_kita && !saw_rinshan_after_kita && w.opcode() == EventOpcode::RinshanTsumo {
+            } else if saw_kita && !saw_rinshan_after_kita && w.opcode() == EventOpcode::RinshanTsumo
+            {
                 saw_rinshan_after_kita = true;
                 // Once RinshanTsumo lands, Kita succeeded -> ippatsu MUST be broken (`3 -> 2`) and post-kita discard flagged!
                 assert_eq!(st.riichi_state[1], 2);

@@ -1,12 +1,10 @@
 //! Lossless / conserved-wall converters between `.bkr` (`BKR1`), MJAI JSONL, and Tenhou XML.
 
-use arena_rules::bitpack::{
-    MeldKindCompact, MeldPack32, YakuMask64, pack_winning_decomp,
-};
 use arena_lut::evaluator::{HandEvaluator, HandEvaluator3P};
 use arena_lut::parser::tid_to_mjai_with_rule;
 use arena_lut::rule::GameRule;
 use arena_lut::types::{Conditions, Wind};
+use arena_rules::bitpack::{MeldKindCompact, MeldPack32, YakuMask64, pack_winning_decomp};
 use serde_json::{Value, json};
 
 use super::codec::{BkrDocument, BkrKyoku};
@@ -60,9 +58,7 @@ impl PhysicalTilePool {
     fn new(rule: GameRule, is_sanma: bool) -> Self {
         let mut used = [false; 136];
         if is_sanma {
-            for tid in 4..32 {
-                used[tid] = true;
-            }
+            used[4..32].fill(true);
         }
         Self {
             used,
@@ -136,6 +132,10 @@ fn parse_mjai_seat(val: &Value, np: u8, err_msg: &str) -> Result<u8, String> {
     Ok(s as u8)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "wall reconstruction helper takes independent kyoku tile streams shared across bkr converters"
+)]
 pub(super) fn build_reconstructed_wall(
     num_players: u8,
     dealer: u8,
@@ -151,14 +151,13 @@ pub(super) fn build_reconstructed_wall(
         return Err(format!("invalid num_players: {num_players}"));
     }
     if dealer >= num_players {
-        return Err(format!("dealer {dealer} out of range for {num_players} players"));
+        return Err(format!(
+            "dealer {dealer} out of range for {num_players} players"
+        ));
     }
-    for p in 0..np {
-        if haipai[p].len() != 13 {
-            return Err(format!(
-                "seat {p} haipai length {} != 13",
-                haipai[p].len()
-            ));
+    for (p, hand) in haipai.iter().enumerate().take(np) {
+        if hand.len() != 13 {
+            return Err(format!("seat {p} haipai length {} != 13", hand.len()));
         }
     }
     let wall_len = if num_players == 3 { 108usize } else { 136usize };
@@ -269,17 +268,17 @@ pub fn mjai_to_bkr(
         for sk_slice in crate::mjai::split_kyokus(events) {
             let mut kyoku_aka = [0u8; 3];
             for ev in &sk_slice {
-                if ev["type"] == "start_kyoku" {
-                    if let Some(th) = ev["tehais"].as_array() {
-                        for h in th {
-                            if let Some(arr) = h.as_array() {
-                                for p in arr {
-                                    if let Some(s) = p.as_str()
-                                        && let Ok((t34, true)) = parse_mjai_tile_spec(s)
-                                        && (t34 / 9) < 3
-                                    {
-                                        kyoku_aka[(t34 / 9) as usize] += 1;
-                                    }
+                if ev["type"] == "start_kyoku"
+                    && let Some(th) = ev["tehais"].as_array()
+                {
+                    for h in th {
+                        if let Some(arr) = h.as_array() {
+                            for p in arr {
+                                if let Some(s) = p.as_str()
+                                    && let Ok((t34, true)) = parse_mjai_tile_spec(s)
+                                    && (t34 / 9) < 3
+                                {
+                                    kyoku_aka[(t34 / 9) as usize] += 1;
                                 }
                             }
                         }
@@ -326,7 +325,9 @@ pub fn mjai_to_bkr(
             .or_else(|| sk["kyoku"].as_u64().map(|k| k.saturating_sub(1)))
             .unwrap_or(0);
         if oya_u64 >= np as u64 {
-            return Err(format!("start_kyoku oya {oya_u64} out of range for {np} players"));
+            return Err(format!(
+                "start_kyoku oya {oya_u64} out of range for {np} players"
+            ));
         }
         let oya = oya_u64 as u8;
         let hand_number = sk["kyoku"]
@@ -343,9 +344,7 @@ pub fn mjai_to_bkr(
                 start_scores[i] = v.as_i64().unwrap_or(0) as i32;
             }
         } else {
-            for i in 0..(np as usize) {
-                start_scores[i] = eff_rule.effective_starting_score(np);
-            }
+            start_scores[..(np as usize)].fill(eff_rule.effective_starting_score(np));
         }
         last_scores = start_scores;
 
@@ -354,7 +353,7 @@ pub fn mjai_to_bkr(
         let tehais = sk["tehais"]
             .as_array()
             .ok_or("start_kyoku missing tehais")?;
-        for s in 0..(np as usize) {
+        for (s, seat_haipai) in haipai.iter_mut().enumerate().take(np as usize) {
             let arr = tehais
                 .get(s)
                 .and_then(Value::as_array)
@@ -367,9 +366,9 @@ pub fn mjai_to_bkr(
             }
             for p in arr {
                 let ps = p.as_str().ok_or("non-string tile in tehai")?;
-                haipai[s].push(pool.alloc(ps)?);
+                seat_haipai.push(pool.alloc(ps)?);
             }
-            haipai[s].sort_unstable();
+            seat_haipai.sort_unstable();
         }
 
         let mut dora_indicators = Vec::with_capacity(5);
@@ -448,8 +447,7 @@ pub fn mjai_to_bkr(
                     }
                 }
                 "reach_accepted" => {
-                    let actor =
-                        parse_mjai_seat(&ev["actor"], np, "reach_accepted missing actor")?;
+                    let actor = parse_mjai_seat(&ev["actor"], np, "reach_accepted missing actor")?;
                     riichi_declared[actor as usize] = true;
                     ippatsu[actor as usize] = true;
                     last_scores[actor as usize] = last_scores[actor as usize].saturating_sub(1000);
@@ -457,7 +455,9 @@ pub fn mjai_to_bkr(
                     words.push(EventWord32::riichi_accepted(actor));
                 }
                 "dora" => {
-                    let dm = ev["dora_marker"].as_str().ok_or("dora missing dora_marker")?;
+                    let dm = ev["dora_marker"]
+                        .as_str()
+                        .ok_or("dora missing dora_marker")?;
                     let dtid = pool.alloc(dm)?;
                     dora_indicators.push(dtid);
                     words.push(EventWord32::dora(dtid));
@@ -468,9 +468,7 @@ pub fn mjai_to_bkr(
                     let actor = parse_mjai_seat(&ev["actor"], np, "meld missing actor")?;
                     let target = parse_mjai_seat(&ev["target"], np, "meld missing target")?;
                     let (_, called_tid) = last_discard_tid.ok_or("call without prior discard")?;
-                    let cons_arr = ev["consumed"]
-                        .as_array()
-                        .ok_or("meld missing consumed")?;
+                    let cons_arr = ev["consumed"].as_array().ok_or("meld missing consumed")?;
                     let mut consumed = Vec::with_capacity(cons_arr.len());
                     for c in cons_arr {
                         let cs = c.as_str().ok_or("non-string consumed tile")?;
@@ -505,9 +503,7 @@ pub fn mjai_to_bkr(
                     ippatsu = [false; 4];
                     next_draw_is_rinshan = true;
                     let actor = parse_mjai_seat(&ev["actor"], np, "ankan missing actor")?;
-                    let cons_arr = ev["consumed"]
-                        .as_array()
-                        .ok_or("ankan missing consumed")?;
+                    let cons_arr = ev["consumed"].as_array().ok_or("ankan missing consumed")?;
                     let mut consumed = Vec::with_capacity(4);
                     for c in cons_arr {
                         let cs = c.as_str().ok_or("non-string ankan tile")?;
@@ -541,8 +537,7 @@ pub fn mjai_to_bkr(
                     let pos = melds[actor as usize]
                         .iter()
                         .position(|m| {
-                            m.kind() == MeldKindCompact::Pon
-                                && m.base_tile34() == (added_tid >> 2)
+                            m.kind() == MeldKindCompact::Pon && m.base_tile34() == (added_tid >> 2)
                         })
                         .ok_or("kakan without matching Pon")?;
                     let upgraded = melds[actor as usize][pos].upgrade_pon_to_kakan(
@@ -563,9 +558,9 @@ pub fn mjai_to_bkr(
                     let (ktid, _) =
                         take_from_hand_matching(&mut hands[actor as usize], pai, &eff_rule)?;
                     kita_tids[actor as usize].push(ktid);
-                    let robbed = ks
-                        .get(ev_i + 1)
-                        .is_some_and(|nx| nx["type"] == "hora" && nx["target"].as_u64() == Some(actor as u64));
+                    let robbed = ks.get(ev_i + 1).is_some_and(|nx| {
+                        nx["type"] == "hora" && nx["target"].as_u64() == Some(actor as u64)
+                    });
                     words.push(EventWord32::kita(actor, ktid, robbed, 0));
                     last_discard_tid = Some((actor, ktid));
                 }
@@ -583,7 +578,9 @@ pub fn mjai_to_bkr(
                         *hands[winner as usize]
                             .iter()
                             .rfind(|&&id| (id >> 2) == t34 && eff_rule.is_aka_tile(id) == want_aka)
-                            .or_else(|| hands[winner as usize].iter().rfind(|&&id| (id >> 2) == t34))
+                            .or_else(|| {
+                                hands[winner as usize].iter().rfind(|&&id| (id >> 2) == t34)
+                            })
                             .ok_or("tsumo winning tile not in winner hand")?
                     } else {
                         last_discard_tid
@@ -611,9 +608,7 @@ pub fn mjai_to_bkr(
 
                     // Build 13-tile base hand (excluding win_tid) for HandEvaluator
                     let mut eval_hand = hands[winner as usize].clone();
-                    if is_tsumo
-                        && let Some(p) = eval_hand.iter().position(|&x| x == win_tid)
-                    {
+                    if is_tsumo && let Some(p) = eval_hand.iter().position(|&x| x == win_tid) {
                         eval_hand.remove(p);
                     }
                     let core_melds: Vec<_> = melds[winner as usize]
@@ -621,8 +616,11 @@ pub fn mjai_to_bkr(
                         .filter_map(|m| m.to_core_meld(winner, np))
                         .collect();
                     let seat_wind = (winner + np - oya) % np;
-                    let prev_et = ks.get(ev_i.saturating_sub(1)).and_then(|x| x["type"].as_str());
-                    let is_chankan = !is_tsumo && matches!(prev_et, Some("kakan" | "ankan" | "kita"));
+                    let prev_et = ks
+                        .get(ev_i.saturating_sub(1))
+                        .and_then(|x| x["type"].as_str());
+                    let is_chankan =
+                        !is_tsumo && matches!(prev_et, Some("kakan" | "ankan" | "kita"));
                     let cond = Conditions {
                         tsumo: is_tsumo,
                         riichi: riichi_declared[winner as usize],
@@ -631,13 +629,19 @@ pub fn mjai_to_bkr(
                         player_wind: Wind::from(seat_wind),
                         round_wind: Wind::from(round_wind),
                         chankan: is_chankan,
-                        haitei: is_tsumo && normal_draws.len() + rinshan_draws.len() >= (if is_sanma { 55 } else { 70 }),
-                        houtei: !is_tsumo && normal_draws.len() + rinshan_draws.len() >= (if is_sanma { 55 } else { 70 }),
+                        haitei: is_tsumo
+                            && normal_draws.len() + rinshan_draws.len()
+                                >= (if is_sanma { 55 } else { 70 }),
+                        houtei: !is_tsumo
+                            && normal_draws.len() + rinshan_draws.len()
+                                >= (if is_sanma { 55 } else { 70 }),
                         rinshan: is_tsumo
                             && ks
                                 .get(ev_i.saturating_sub(2))
                                 .and_then(|x| x["type"].as_str())
-                                .is_some_and(|t| matches!(t, "ankan" | "daiminkan" | "kakan" | "kita")),
+                                .is_some_and(|t| {
+                                    matches!(t, "ankan" | "daiminkan" | "kakan" | "kita")
+                                }),
                         tsumo_first_turn: is_tsumo && first_turn,
                         riichi_sticks: cur_sticks,
                         honba: honba as u32,
@@ -672,7 +676,11 @@ pub fn mjai_to_bkr(
                     let mut deltas = [0i32; 4];
                     if let Some(d_arr) = ev["deltas"].as_array() {
                         for (i, d) in d_arr.iter().take(np as usize).enumerate() {
-                            deltas[i] = d.as_i64().unwrap_or(0).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                            deltas[i] = d
+                                .as_i64()
+                                .unwrap_or(0)
+                                .clamp(i32::MIN as i64, i32::MAX as i64)
+                                as i32;
                             last_scores[i] = last_scores[i].saturating_add(deltas[i]);
                         }
                     }
@@ -682,16 +690,15 @@ pub fn mjai_to_bkr(
                         .iter()
                         .copied()
                         .chain(std::iter::once(win_tid))
-                        .chain(
-                            melds[winner as usize]
-                                .iter()
-                                .flat_map(|m| {
-                                    let (tids, len, _) = m.unpack_tids();
-                                    tids[..len].to_vec()
-                                }),
-                        )
+                        .chain(melds[winner as usize].iter().flat_map(|m| {
+                            let (tids, len, _) = m.unpack_tids();
+                            tids[..len].to_vec()
+                        }))
                         .collect();
-                    let aka_cnt = all_held.iter().filter(|&&id| eff_rule.is_aka_tile(id)).count() as u8;
+                    let aka_cnt = all_held
+                        .iter()
+                        .filter(|&&id| eff_rule.is_aka_tile(id))
+                        .count() as u8;
 
                     let sw = SettlementWin {
                         winner,
@@ -751,7 +758,11 @@ pub fn mjai_to_bkr(
                     let mut deltas = [0i32; 4];
                     if let Some(d_arr) = ev["deltas"].as_array() {
                         for (i, d) in d_arr.iter().take(np as usize).enumerate() {
-                            deltas[i] = d.as_i64().unwrap_or(0).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                            deltas[i] = d
+                                .as_i64()
+                                .unwrap_or(0)
+                                .clamp(i32::MIN as i64, i32::MAX as i64)
+                                as i32;
                             last_scores[i] = last_scores[i].saturating_add(deltas[i]);
                         }
                     }
@@ -994,7 +1005,12 @@ pub fn bkr_to_mjai(doc: &BkrDocument) -> Result<Vec<Value>, String> {
                     }));
                 }
                 EventOpcode::Ankan => {
-                    let mp = MeldPack32::from_payload18(MeldKindCompact::Ankan, word.payload18(), rule, 0);
+                    let mp = MeldPack32::from_payload18(
+                        MeldKindCompact::Ankan,
+                        word.payload18(),
+                        rule,
+                        0,
+                    );
                     let (tids, len, _) = mp.unpack_tids();
                     if len == 0 {
                         return Err("invalid Ankan payload in BKR".into());
@@ -1011,7 +1027,12 @@ pub fn bkr_to_mjai(doc: &BkrDocument) -> Result<Vec<Value>, String> {
                     }));
                 }
                 EventOpcode::Kakan => {
-                    let mp = MeldPack32::from_payload18(MeldKindCompact::Kakan, word.payload18(), rule, 0);
+                    let mp = MeldPack32::from_payload18(
+                        MeldKindCompact::Kakan,
+                        word.payload18(),
+                        rule,
+                        0,
+                    );
                     let (tids, len, added_opt) = mp.unpack_tids();
                     if len < 4 {
                         return Err("invalid Kakan payload in BKR".into());

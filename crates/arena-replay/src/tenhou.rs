@@ -16,11 +16,9 @@ pub struct TenhouArchiveGame {
 
 /// Parse one Tenhou MJAI JSONL archive row (`{"game_id": "...", "log": "..."}`).
 pub fn parse_tenhou_archive_line(line: &str) -> Result<TenhouArchiveGame, String> {
-    let row: Value = serde_json::from_str(line).map_err(|e| format!("invalid archive JSON: {e}"))?;
-    let game_id = row["game_id"]
-        .as_str()
-        .ok_or("missing game_id")?
-        .to_owned();
+    let row: Value =
+        serde_json::from_str(line).map_err(|e| format!("invalid archive JSON: {e}"))?;
+    let game_id = row["game_id"].as_str().ok_or("missing game_id")?.to_owned();
     let log = row["log"].as_str().ok_or("missing log")?;
     let events = parse_mjai_jsonl(log)?;
     Ok(TenhouArchiveGame { game_id, events })
@@ -227,9 +225,10 @@ pub fn tenhou_xml_to_mjai(xml: &str) -> Result<Vec<Value>, String> {
                 .ok_or("INIT missing ten")?
                 .split(',')
                 .map(|s| {
-                    s.parse::<i32>()
-                        .map_err(|e| e.to_string())
-                        .and_then(|v| v.checked_mul(100).ok_or_else(|| "INIT score overflow".to_owned()))
+                    s.parse::<i32>().map_err(|e| e.to_string()).and_then(|v| {
+                        v.checked_mul(100)
+                            .ok_or_else(|| "INIT score overflow".to_owned())
+                    })
                 })
                 .collect::<Result<_, _>>()?;
             let mut tehais = Vec::new();
@@ -410,9 +409,7 @@ pub fn tenhou_xml_to_mjai(xml: &str) -> Result<Vec<Value>, String> {
         }
 
         // Tenhou draw (<T0/>, <U0/>, <V0/>, <W0/>) & discard (<D0/>, <E0/>, <F0/>, <G0/>) tags
-        if name.is_ascii()
-            && name.len() >= 2
-            && name.as_bytes()[1..].iter().all(u8::is_ascii_digit)
+        if name.is_ascii() && name.len() >= 2 && name.as_bytes()[1..].iter().all(u8::is_ascii_digit)
         {
             let first = name.as_bytes()[0];
             if let Ok(tid_u32) = name[1..].parse::<u32>() {
@@ -455,7 +452,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tenhou_sanma_xml_with_trailing_zero_placeholder_converts_cleanly_while_invalid_counts_fail() {
+    fn tenhou_sanma_xml_with_trailing_zero_placeholder_converts_cleanly_while_invalid_counts_fail()
+    {
         let sanma_xml = concat!(
             r#"<mjloggm ver="2.3">"#,
             r#"<GO type="184" lobby="0"/>"#,

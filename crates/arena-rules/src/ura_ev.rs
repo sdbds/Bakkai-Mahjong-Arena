@@ -6,9 +6,7 @@ use std::collections::HashMap;
 use arena_lut::lut::dora_next_kind;
 use arena_lut::score::calculate_score;
 
-use crate::rank_cert::{
-    MatchPolicy, match_ends_on_win, seat_place_tiebreak, starting_east_seat,
-};
+use crate::rank_cert::{MatchPolicy, match_ends_on_win, seat_place_tiebreak, starting_east_seat};
 
 /// Maximum number of dora / ura-dora indicator pairs in a standard hand (1 initial + 4 kans).
 pub const MAX_INDICATOR_PAIRS: usize = 5;
@@ -361,9 +359,7 @@ fn compute_payout(
         let repeat_tsumo = 100i32.saturating_mul(r);
         if is_dealer {
             Payout {
-                pay_ron: 48_000i32
-                    .saturating_mul(factor)
-                    .saturating_add(repeat_ron),
+                pay_ron: 48_000i32.saturating_mul(factor).saturating_add(repeat_ron),
                 pay_tsumo_oya: 0,
                 pay_tsumo_ko: 16_000i32
                     .saturating_mul(factor)
@@ -371,15 +367,11 @@ fn compute_payout(
             }
         } else {
             Payout {
-                pay_ron: 32_000i32
-                    .saturating_mul(factor)
-                    .saturating_add(repeat_ron),
+                pay_ron: 32_000i32.saturating_mul(factor).saturating_add(repeat_ron),
                 pay_tsumo_oya: 16_000i32
                     .saturating_mul(factor)
                     .saturating_add(repeat_tsumo),
-                pay_tsumo_ko: 8_000i32
-                    .saturating_mul(factor)
-                    .saturating_add(repeat_tsumo),
+                pay_tsumo_ko: 8_000i32.saturating_mul(factor).saturating_add(repeat_tsumo),
             }
         }
     } else {
@@ -854,7 +846,13 @@ mod tests {
         // Five-bin multivariate hypergeometric including terminal wrap-around (kind 8).
         let mut mv_unseen = [0u8; 34];
         let mut mv_held = [0u8; 34];
-        let indicators = [(0usize, 0u8, 4u8), (1, 1, 3), (2, 2, 2), (3, 3, 4), (8, 4, 2)];
+        let indicators = [
+            (0usize, 0u8, 4u8),
+            (1, 1, 3),
+            (2, 2, 2),
+            (3, 3, 4),
+            (8, 4, 2),
+        ];
         for (ind, copies, cnt) in indicators {
             mv_unseen[ind] = cnt;
             mv_held[dora_next_kind(ind as u8)] = copies;
@@ -1019,14 +1017,18 @@ mod tests {
             let mut e_k12 = 0.0f64;
             let sw_cols = swapped.max_second + 1;
 
-            for k1 in 0..=joint.max_first {
-                for k2 in 0..=joint.max_second {
-                    let p = joint.weights[k1 * cols + k2];
+            for (k1, (row, m1_slot)) in joint
+                .weights
+                .chunks_exact(cols)
+                .zip(m1.iter_mut())
+                .enumerate()
+            {
+                for (k2, (&p, m2_slot)) in row.iter().zip(m2.iter_mut()).enumerate() {
                     assert!(p >= 0.0);
                     assert_eq!(p, swapped.weights[k2 * sw_cols + k1]);
                     total_prob += p;
-                    m1[k1] += p;
-                    m2[k2] += p;
+                    *m1_slot += p;
+                    *m2_slot += p;
                     e_k1 += (k1 as f64) * p;
                     e_k2 += (k2 as f64) * p;
                     e_k12 += (k1 as f64) * (k2 as f64) * p;
@@ -1054,11 +1056,13 @@ mod tests {
         assert_eq!(diag.max_first, diag.max_second);
         assert_eq!(diag.max_first + 1, single.len());
         let d_cols = diag.max_second + 1;
-        for k1 in 0..=diag.max_first {
-            for k2 in 0..=diag.max_second {
-                let p = diag.weights[k1 * d_cols + k2];
+        for (k1, &single_p) in single.iter().enumerate() {
+            for (k2, &p) in diag.weights[k1 * d_cols..(k1 + 1) * d_cols]
+                .iter()
+                .enumerate()
+            {
                 if k1 == k2 {
-                    assert_eq!(p, single[k1]);
+                    assert_eq!(p, single_p);
                 } else {
                     assert_eq!(p, 0.0);
                 }
@@ -1197,7 +1201,10 @@ mod tests {
             }
         );
         for (s, &place) in mangan.post_places.iter().enumerate() {
-            assert_eq!(place, seat_place_tiebreak(&mangan.post_points, s, init_east) as u8);
+            assert_eq!(
+                place,
+                seat_place_tiebreak(&mangan.post_points, s, init_east) as u8
+            );
         }
 
         let haneman = find_branch(&branches, [25_000, 38_300, 25_000, 11_700]);
@@ -1435,8 +1442,7 @@ mod tests {
         let mut pao_on_other_winner = input;
         pao_on_other_winner.winners[1].liability_seat = Some(0);
         pao_on_other_winner.observer_seat = 0;
-        let pow_branches =
-            integrate_hand_close(&pao_on_other_winner).expect("expected branches");
+        let pow_branches = integrate_hand_close(&pao_on_other_winner).expect("expected branches");
         let pow_low = find_branch(&pow_branches, [40_400, 50_000, 26_000, 85_600]);
         assert_eq!(pow_low.observer_paid_ron, 16_600);
         assert_eq!(pow_low.observer_net_change, -9_600);
@@ -1600,10 +1606,7 @@ mod tests {
         dealer_ron.self_draw = false;
         dealer_ron.discard_seat = 1;
         let settled_ron = settle_outcome(&dealer_ron, &[&dealer_yakuman], &[0], 1.0, &policy);
-        assert_eq!(
-            settled_ron.post_points,
-            [196_300, 52_000, 100_000, 51_700]
-        );
+        assert_eq!(settled_ron.post_points, [196_300, 52_000, 100_000, 51_700]);
         assert_eq!(settled_ron.observer_paid_ron, 48_300);
 
         // End-to-end public API coverage for self-draw yakuman liability paired with a varying hand.

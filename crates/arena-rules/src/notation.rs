@@ -157,7 +157,7 @@ pub fn parse_meld(value: &str) -> Result<MeldNotation, &'static str> {
             _ => MeldKind::KanOpen,
         }
     } else {
-        if tokens.len() != 3 || suit == 3 || !called.is_some_and(|i| tokens[i].1 == Some(b'-')) {
+        if tokens.len() != 3 || suit == 3 || called.is_none_or(|i| tokens[i].1 != Some(b'-')) {
             return Err("invalid meld shape");
         }
         tokens.sort_by_key(|t| rank(t.0));
@@ -538,10 +538,10 @@ impl TileHand {
     }
     pub fn split(&self) -> (Vec<Face>, Option<Face>) {
         let mut concealed = self.tiles.clone();
-        if let Some(drawn) = self.drawn {
-            if let Some(index) = concealed.iter().position(|t| *t == drawn) {
-                concealed.remove(index);
-            }
+        if let Some(drawn) = self.drawn
+            && let Some(index) = concealed.iter().position(|t| *t == drawn)
+        {
+            concealed.remove(index);
         }
         (concealed, self.drawn)
     }

@@ -63,14 +63,24 @@ impl GameStateLegalActions for GameState {
                     false,
                 );
                 if res.is_win && (res.yakuman || res.han >= 1) {
-                    legals.push(Action::new(ActionType::Tsumo, Some(tile), vec![], Some(pid)));
+                    legals.push(Action::new(
+                        ActionType::Tsumo,
+                        Some(tile),
+                        vec![],
+                        Some(pid),
+                    ));
                 }
             }
 
             // 2. Discard / Riichi — O(1) incremental Base-5 subtraction (zero heap clones!)
             if p.riichi_declared {
                 if let Some(dt) = self.drawn_tile {
-                    legals.push(Action::new(ActionType::Discard, Some(dt), vec![], Some(pid)));
+                    legals.push(Action::new(
+                        ActionType::Discard,
+                        Some(dt),
+                        vec![],
+                        Some(pid),
+                    ));
                 }
             } else if p.riichi_stage {
                 let mut tenpai_kind = [false; 34];
@@ -226,8 +236,9 @@ impl GameStateLegalActions for GameState {
         if !in_discards && !in_missed {
             let wmask = lut.wait_mask_34(&p.counts34, &p.base5_codes, melds.len(), &p.counts34);
             if (wmask & (1u64 << tile_class)) != 0 {
-                let is_furiten =
-                    (wmask & p.discard_mask34) != 0 || p.missed_agari_riichi || p.missed_agari_doujun;
+                let is_furiten = (wmask & p.discard_mask34) != 0
+                    || p.missed_agari_riichi
+                    || p.missed_agari_doujun;
                 if !is_furiten {
                     let cond = Conditions {
                         tsumo: false,
@@ -396,37 +407,61 @@ impl GameStateLegalActions for GameState {
             };
 
             // Pattern 1: t-2, t-1, t
-            if t_val % 9 >= 2 && p.counts34[usize::from(t_val - 2)] > 0 && p.counts34[usize::from(t_val - 1)] > 0 {
+            if t_val % 9 >= 2
+                && p.counts34[usize::from(t_val - 2)] > 0
+                && p.counts34[usize::from(t_val - 1)] > 0
+            {
                 let (c1s, n1) = collect_kind(t_val - 2);
                 let (c2s, n2) = collect_kind(t_val - 1);
                 for &c1 in &c1s[..n1] {
                     for &c2 in &c2s[..n2] {
                         if check_chi_kuikae(c1, c2) {
-                            legals.push(Action::new(ActionType::Chi, Some(tile), vec![c1, c2], Some(i)));
+                            legals.push(Action::new(
+                                ActionType::Chi,
+                                Some(tile),
+                                vec![c1, c2],
+                                Some(i),
+                            ));
                         }
                     }
                 }
             }
             // Pattern 2: t-1, t, t+1
-            if (1..=7).contains(&(t_val % 9)) && p.counts34[usize::from(t_val - 1)] > 0 && p.counts34[usize::from(t_val + 1)] > 0 {
+            if (1..=7).contains(&(t_val % 9))
+                && p.counts34[usize::from(t_val - 1)] > 0
+                && p.counts34[usize::from(t_val + 1)] > 0
+            {
                 let (c1s, n1) = collect_kind(t_val - 1);
                 let (c2s, n2) = collect_kind(t_val + 1);
                 for &c1 in &c1s[..n1] {
                     for &c2 in &c2s[..n2] {
                         if check_chi_kuikae(c1, c2) {
-                            legals.push(Action::new(ActionType::Chi, Some(tile), vec![c1, c2], Some(i)));
+                            legals.push(Action::new(
+                                ActionType::Chi,
+                                Some(tile),
+                                vec![c1, c2],
+                                Some(i),
+                            ));
                         }
                     }
                 }
             }
             // Pattern 3: t, t+1, t+2
-            if t_val % 9 <= 6 && p.counts34[usize::from(t_val + 1)] > 0 && p.counts34[usize::from(t_val + 2)] > 0 {
+            if t_val % 9 <= 6
+                && p.counts34[usize::from(t_val + 1)] > 0
+                && p.counts34[usize::from(t_val + 2)] > 0
+            {
                 let (c1s, n1) = collect_kind(t_val + 1);
                 let (c2s, n2) = collect_kind(t_val + 2);
                 for &c1 in &c1s[..n1] {
                     for &c2 in &c2s[..n2] {
                         if check_chi_kuikae(c1, c2) {
-                            legals.push(Action::new(ActionType::Chi, Some(tile), vec![c1, c2], Some(i)));
+                            legals.push(Action::new(
+                                ActionType::Chi,
+                                Some(tile),
+                                vec![c1, c2],
+                                Some(i),
+                            ));
                         }
                     }
                 }

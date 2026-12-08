@@ -34,31 +34,81 @@ pub const SANMA27_TO_TILE34: [u8; SANMA27_COUNT] = [
 
 pub const TILE34_TO_SANMA27: [Option<u8>; 34] = [
     Some(18), // 0: 1m
-    None, None, None, None, None, None, None, // 1..8: 2m..8m absent
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,     // 1..8: 2m..8m absent
     Some(19), // 8: 9m
-    Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), Some(6), Some(7), Some(8), // 9..18: 1p..9p
-    Some(9), Some(10), Some(11), Some(12), Some(13), Some(14), Some(15), Some(16), Some(17), // 18..27: 1s..9s
-    Some(20), Some(21), Some(22), Some(23), // 27..31: E, S, W, N
-    Some(24), Some(25), Some(26), // 31..34: P, F, C
+    Some(0),
+    Some(1),
+    Some(2),
+    Some(3),
+    Some(4),
+    Some(5),
+    Some(6),
+    Some(7),
+    Some(8), // 9..18: 1p..9p
+    Some(9),
+    Some(10),
+    Some(11),
+    Some(12),
+    Some(13),
+    Some(14),
+    Some(15),
+    Some(16),
+    Some(17), // 18..27: 1s..9s
+    Some(20),
+    Some(21),
+    Some(22),
+    Some(23), // 27..31: E, S, W, N
+    Some(24),
+    Some(25),
+    Some(26), // 31..34: P, F, C
 ];
 
 pub const SANMA29_TO_FACE37: [u8; SANMA29_COUNT] = [
-    9, 10, 11, 12, 13, 14, 15, 16, 17,
-    18, 19, 20, 21, 22, 23, 24, 25, 26,
-    0, 8,
-    27, 28, 29, 30,
-    31, 32, 33,
-    35, 36, // 27: 0p (5pr), 28: 0s (5sr)
+    9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 0, 8, 27, 28, 29, 30,
+    31, 32, 33, 35, 36, // 27: 0p (5pr), 28: 0s (5sr)
 ];
 
 pub const FACE37_TO_SANMA29: [Option<u8>; 37] = [
     Some(18),
-    None, None, None, None, None, None, None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
     Some(19),
-    Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), Some(6), Some(7), Some(8),
-    Some(9), Some(10), Some(11), Some(12), Some(13), Some(14), Some(15), Some(16), Some(17),
-    Some(20), Some(21), Some(22), Some(23),
-    Some(24), Some(25), Some(26),
+    Some(0),
+    Some(1),
+    Some(2),
+    Some(3),
+    Some(4),
+    Some(5),
+    Some(6),
+    Some(7),
+    Some(8),
+    Some(9),
+    Some(10),
+    Some(11),
+    Some(12),
+    Some(13),
+    Some(14),
+    Some(15),
+    Some(16),
+    Some(17),
+    Some(20),
+    Some(21),
+    Some(22),
+    Some(23),
+    Some(24),
+    Some(25),
+    Some(26),
     None,     // 34: 0m absent
     Some(27), // 35: 0p
     Some(28), // 36: 0s
@@ -527,10 +577,7 @@ pub fn pack_winning_decomp(
     win_tile34: u8,
 ) -> [DecompPack32; 4] {
     let lut = luts();
-    let active_melds = melds
-        .iter()
-        .filter(|m| m.is_standard_meld())
-        .count();
+    let active_melds = melds.iter().filter(|m| m.is_standard_meld()).count();
 
     // Check Kokushi / Chiitoitsu first when `active_melds == 0`
     if active_melds == 0 {
@@ -579,17 +626,7 @@ pub fn pack_winning_decomp(
         let code = encode_suit9(slice);
         let pats = lut.patterns_of(code);
         if slice.iter().all(|&x| x == 0) && open_chow[s] == 0 && open_pung[s] == 0 {
-            out[s] = DecompPack32::pack(
-                0xF,
-                0,
-                0,
-                0,
-                0,
-                true,
-                true,
-                0,
-                WaitShapeKind::NoneInSuit,
-            );
+            out[s] = DecompPack32::pack(0xF, 0, 0, 0, 0, true, true, 0, WaitShapeKind::NoneInSuit);
             continue;
         }
         if let Some(&pat) = pats.first() {
@@ -600,19 +637,19 @@ pub fn pack_winning_decomp(
 
             // Check Chuuren when menzen and all 14 tiles are in suit `s`
             let mut chuuren = 0u8;
-            if active_melds == 0 && slice.iter().sum::<u8>() == 14 {
-                if slice[0] >= 3
-                    && slice[8] >= 3
-                    && (1..8).all(|r| slice[r] >= 1)
-                {
-                    let mut pre = [0u8; 9];
-                    pre.copy_from_slice(slice);
-                    if win_group == s && pre[win_rank as usize] > 0 {
-                        pre[win_rank as usize] -= 1;
-                    }
-                    let is_junsei = pre == [3, 1, 1, 1, 1, 1, 1, 1, 3];
-                    chuuren = if is_junsei { 2 } else { 1 };
+            if active_melds == 0
+                && slice.iter().sum::<u8>() == 14
+                && slice[0] >= 3
+                && slice[8] >= 3
+                && (1..8).all(|r| slice[r] >= 1)
+            {
+                let mut pre = [0u8; 9];
+                pre.copy_from_slice(slice);
+                if win_group == s && pre[win_rank as usize] > 0 {
+                    pre[win_rank as usize] -= 1;
                 }
+                let is_junsei = pre == [3, 1, 1, 1, 1, 1, 1, 1, 3];
+                chuuren = if is_junsei { 2 } else { 1 };
             }
 
             let all_simples = slice[0] == 0
@@ -675,17 +712,7 @@ pub fn pack_winning_decomp(
                 WaitShapeKind::NoneInSuit
             };
             let any_honor = h_head != 0xF || h_pung != 0;
-            out[3] = DecompPack32::pack(
-                h_head,
-                0,
-                h_pung,
-                h_npung,
-                0,
-                true,
-                !any_honor,
-                0,
-                ws,
-            );
+            out[3] = DecompPack32::pack(h_head, 0, h_pung, h_npung, 0, true, !any_honor, 0, ws);
             return out;
         }
     }
@@ -837,7 +864,15 @@ impl MeldPack32 {
         let base_tile34 = ((payload18 >> 2) & 0x3F) as u8;
         let called_pos = ((payload18 >> 8) & 0x3) as u8;
         let copy_perm = ((payload18 >> 10) & 0xFF) as u8;
-        let temp = Self::raw_pack(kind, from_rel, base_tile34, called_pos, 0, copy_perm, step_idx);
+        let temp = Self::raw_pack(
+            kind,
+            from_rel,
+            base_tile34,
+            called_pos,
+            0,
+            copy_perm,
+            step_idx,
+        );
         let (tids, len, _) = temp.unpack_tids();
         let mut aka_flags = 0u8;
         for (i, &tid) in tids[..len].iter().enumerate() {
@@ -877,6 +912,10 @@ impl MeldPack32 {
     }
 
     /// Pack a physical call / kan / kita into `MeldPack32` with 100% lossless physical `tid (0..135)` preservation.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public bitpack API; preserving existing signature"
+    )]
     pub fn pack_physical(
         kind: MeldKindCompact,
         actor: u8,
@@ -927,13 +966,7 @@ impl MeldPack32 {
                     }
                 }
                 Ok(Self::raw_pack(
-                    kind,
-                    from_rel,
-                    b0,
-                    called_pos,
-                    aka,
-                    copy_perm,
-                    step_idx,
+                    kind, from_rel, b0, called_pos, aka, copy_perm, step_idx,
                 ))
             }
             MeldKindCompact::Pon => {
@@ -962,13 +995,7 @@ impl MeldPack32 {
                     }
                 }
                 Ok(Self::raw_pack(
-                    kind,
-                    from_rel,
-                    b,
-                    called_pos,
-                    aka,
-                    copy_perm,
-                    step_idx,
+                    kind, from_rel, b, called_pos, aka, copy_perm, step_idx,
                 ))
             }
             MeldKindCompact::Daiminkan => {
@@ -983,10 +1010,8 @@ impl MeldPack32 {
                     return Err("Daiminkan tiles do not match base type");
                 }
                 let all = [called, cons[0], cons[1], cons[2]];
-                let copy_perm = (all[0] & 3)
-                    | ((all[1] & 3) << 2)
-                    | ((all[2] & 3) << 4)
-                    | ((all[3] & 3) << 6);
+                let copy_perm =
+                    (all[0] & 3) | ((all[1] & 3) << 2) | ((all[2] & 3) << 4) | ((all[3] & 3) << 6);
                 let called_pos = match from_rel {
                     3 => 0,
                     2 => 1,
@@ -1000,13 +1025,7 @@ impl MeldPack32 {
                     }
                 }
                 Ok(Self::raw_pack(
-                    kind,
-                    from_rel,
-                    b,
-                    called_pos,
-                    aka,
-                    copy_perm,
-                    step_idx,
+                    kind, from_rel, b, called_pos, aka, copy_perm, step_idx,
                 ))
             }
             MeldKindCompact::Ankan => {
@@ -1046,10 +1065,8 @@ impl MeldPack32 {
                 if all.iter().any(|&id| (id >> 2) != b) {
                     return Err("Kakan tiles do not match base type");
                 }
-                let copy_perm = (all[0] & 3)
-                    | ((all[1] & 3) << 2)
-                    | ((all[2] & 3) << 4)
-                    | ((all[3] & 3) << 6);
+                let copy_perm =
+                    (all[0] & 3) | ((all[1] & 3) << 2) | ((all[2] & 3) << 4) | ((all[3] & 3) << 6);
                 let called_pos = match from_rel {
                     3 => 0,
                     2 => 1,
@@ -1063,13 +1080,7 @@ impl MeldPack32 {
                     }
                 }
                 Ok(Self::raw_pack(
-                    kind,
-                    from_rel,
-                    b,
-                    called_pos,
-                    aka,
-                    copy_perm,
-                    step_idx,
+                    kind, from_rel, b, called_pos, aka, copy_perm, step_idx,
                 ))
             }
         }
@@ -1314,8 +1325,10 @@ pub fn unpack_game_rule(bytes: &[u8; 40]) -> Result<GameRule, &'static str> {
         return Err("invalid GameRule aka count (> 4)");
     }
     let bit = |i: u32| ((flags >> i) & 1) != 0;
-    let i32_at = |o: usize| i32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
-    let u32_at = |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+    let i32_at =
+        |o: usize| i32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+    let u32_at =
+        |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
 
     Ok(GameRule {
         allows_ron_on_ankan_for_kokushi_musou: bit(0),
@@ -1519,7 +1532,11 @@ impl EventWord32 {
                 Self::kita(self.actor(), self.tid(), (self.payload18() & 1) != 0, 0)
             }
             EventOpcode::CallPassMeta => {
-                let bit = if viewer_seat < 4 { 1u8 << viewer_seat } else { 0 };
+                let bit = if viewer_seat < 4 {
+                    1u8 << viewer_seat
+                } else {
+                    0
+                };
                 let own_ron = self.pass_ron_mask() & bit;
                 let own_meld = self.pass_meld_mask() & bit;
                 let dt = if own_ron != 0 || own_meld != 0 {
@@ -1544,7 +1561,11 @@ impl EventWord32 {
         riichi_sticks: u16,
     ) -> Self {
         let hb = if honba > 127 { 127 } else { honba as u32 };
-        let rs = if riichi_sticks > 127 { 127 } else { riichi_sticks as u32 };
+        let rs = if riichi_sticks > 127 {
+            127
+        } else {
+            riichi_sticks as u32
+        };
         let p = ((round_wind as u32) & 0x3)
             | (((hand_number as u32) & 0x3) << 2)
             | (hb << 4)
@@ -1659,7 +1680,11 @@ impl EventWord32 {
         passed_meld_seats_mask: u8,
         max_dt_10ms: u16,
     ) -> Self {
-        let clamped_dt = if max_dt_10ms > 1023 { 1023 } else { max_dt_10ms };
+        let clamped_dt = if max_dt_10ms > 1023 {
+            1023
+        } else {
+            max_dt_10ms
+        };
         let p = ((passed_ron_seats_mask & 0xF) as u32)
             | (((passed_meld_seats_mask & 0xF) as u32) << 4)
             | ((clamped_dt as u32) << 8);
@@ -1716,7 +1741,8 @@ mod tests {
         assert!(bm_forbidden.chi.contains_tile34(4));
 
         // When kuikae_forbidden = false, both 1m and 4m become legal Chi targets!
-        let bm_allowed = compute_hand_bitmasks(&counts, [true, false, false], 2, false, false, false);
+        let bm_allowed =
+            compute_hand_bitmasks(&counts, [true, false, false], 2, false, false, false);
         assert!(bm_allowed.chi.contains_tile34(0));
         assert!(bm_allowed.chi.contains_tile34(3));
         assert!(bm_allowed.present.has_aka(0));
@@ -1775,7 +1801,8 @@ mod tests {
         assert_eq!(ktids, [52, 54, 55, 53]);
 
         // Payload18 roundtrip
-        let rebuilt = MeldPack32::from_payload18(MeldKindCompact::Kakan, kakan.payload18(), &rule, 41);
+        let rebuilt =
+            MeldPack32::from_payload18(MeldKindCompact::Kakan, kakan.payload18(), &rule, 41);
         assert_eq!(rebuilt, kakan);
     }
 
@@ -1798,9 +1825,7 @@ mod tests {
         let mut counts = [0u8; 34];
         // 1112345678999m + 5m (`tile34 = 4`) -> Junsei Chuuren (`chuuren == 2`)
         counts[0] = 3;
-        for r in 1..8 {
-            counts[r] = 1;
-        }
+        counts[1..8].fill(1);
         counts[4] += 1;
         counts[8] = 3;
         let dec = pack_winning_decomp(&counts, &[], 4);
@@ -1844,12 +1869,25 @@ mod tests {
         assert!(!GameRule::default_tenhou().allow_riichi_without_next_draw);
         assert!(!GameRule::default_wrc().allow_riichi_without_next_draw);
 
-        assert_eq!(ml.distribute_end_game_deposit(&[29_500, 29_500, 20_000, 20_000], 1), [500, 500, 0, 0]);
-        assert_eq!(ml.distribute_end_game_deposit(&[29_000, 29_000, 20_000, 20_000], 2), [1000, 1000, 0, 0]);
-        assert_eq!(ml.distribute_end_game_deposit(&[29_000, 29_000, 29_000, 12_000], 1), [400, 300, 300, 0]);
-        assert_eq!(ml.distribute_end_game_deposit(&[29_000, 29_000, 29_000, 11_000], 2), [800, 600, 600, 0]);
         assert_eq!(
-            GameRule::default_tenhou().distribute_end_game_deposit(&[29_000, 29_000, 20_000, 20_000], 2),
+            ml.distribute_end_game_deposit(&[29_500, 29_500, 20_000, 20_000], 1),
+            [500, 500, 0, 0]
+        );
+        assert_eq!(
+            ml.distribute_end_game_deposit(&[29_000, 29_000, 20_000, 20_000], 2),
+            [1000, 1000, 0, 0]
+        );
+        assert_eq!(
+            ml.distribute_end_game_deposit(&[29_000, 29_000, 29_000, 12_000], 1),
+            [400, 300, 300, 0]
+        );
+        assert_eq!(
+            ml.distribute_end_game_deposit(&[29_000, 29_000, 29_000, 11_000], 2),
+            [800, 600, 600, 0]
+        );
+        assert_eq!(
+            GameRule::default_tenhou()
+                .distribute_end_game_deposit(&[29_000, 29_000, 20_000, 20_000], 2),
             [2000, 0, 0, 0]
         );
     }

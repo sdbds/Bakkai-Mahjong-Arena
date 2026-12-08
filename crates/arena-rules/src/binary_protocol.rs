@@ -115,12 +115,8 @@ pub fn encode_binary_decision(
     }
 
     let menu: &[Candidate] = &game.menus[seat as usize];
-    let default_id =
-        default_timeout_candidate_id(game, seat).ok_or("missing default candidate")?;
-    let default_idx = menu
-        .iter()
-        .position(|c| c.id == default_id)
-        .unwrap_or(0) as u16;
+    let default_id = default_timeout_candidate_id(game, seat).ok_or("missing default candidate")?;
+    let default_idx = menu.iter().position(|c| c.id == default_id).unwrap_or(0) as u16;
 
     let ev_total = game.match_event_words.len();
     let win_len = max_event_window.min(ev_total).min(u16::MAX as usize);
@@ -257,7 +253,8 @@ pub fn encode_binary_decision(
             | (u8::from(overall_furiten) << 2);
 
         // 64..80: scores [i32; 4]
-        for (si, pl) in s.players.iter().take(4).enumerate() {
+        let score_slots = s.players.len().min(4);
+        for (si, pl) in s.players[..score_slots].iter().enumerate() {
             let o = 64 + si * 4;
             hdr[o..o + 4].copy_from_slice(&pl.score.to_le_bytes());
         }
@@ -648,8 +645,7 @@ mod tests {
         let default_idx = u16::from_le_bytes([pkt_bytes[24], pkt_bytes[25]]);
 
         let act = BapActionPacket::new("room-bap", 0, 0, default_idx, 85);
-        let (rcpt, ckind, _) =
-            submit_binary_with_frames(&mut game, "room-bap", &act).unwrap();
+        let (rcpt, ckind, _) = submit_binary_with_frames(&mut game, "room-bap", &act).unwrap();
         assert!(rcpt.accepted);
         assert_eq!(ckind, "Discard");
         let rcpt_rt = BapReceiptPacket::from_bytes(&rcpt.to_bytes()).unwrap();
@@ -657,8 +653,7 @@ mod tests {
 
         // Stale revision rejected cleanly
         let stale = BapActionPacket::new("room-bap", 0, 0, 0, 10);
-        let (rcpt_stale, _, _) =
-            submit_binary_with_frames(&mut game, "room-bap", &stale).unwrap();
+        let (rcpt_stale, _, _) = submit_binary_with_frames(&mut game, "room-bap", &stale).unwrap();
         assert!(!rcpt_stale.accepted);
         assert_eq!(rcpt_stale.reason_code, 2);
     }
@@ -767,10 +762,7 @@ mod tests {
         let mut game = three_way_ron_response_game();
         let rev = game.revision;
 
-        let seat2_pass_idx = game.menus[2]
-            .iter()
-            .position(|c| c.kind == "Pass")
-            .unwrap() as u16;
+        let seat2_pass_idx = game.menus[2].iter().position(|c| c.kind == "Pass").unwrap() as u16;
 
         // Seat 1's connection tries to forge a BAPA packet claiming seat=2
         let forged = BapActionPacket::new("room-ron", rev, 2, seat2_pass_idx, 12);
@@ -820,20 +812,11 @@ mod tests {
         assert_eq!(game.active_seats(), vec![1, 2, 3]);
 
         // Seat 2 can still legitimately submit Ron!
-        let seat2_ron_idx = game.menus[2]
-            .iter()
-            .position(|c| c.kind == "Ron")
-            .unwrap() as u16;
+        let seat2_ron_idx = game.menus[2].iter().position(|c| c.kind == "Ron").unwrap() as u16;
         let leg = BapActionPacket::new("room-ron", rev, 2, seat2_ron_idx, 15);
-        let (rcpt_ok, ckind, _) = submit_binary_bound_with_frames(
-            &mut game,
-            "room-ron",
-            Some(2),
-            Some(rev),
-            true,
-            &leg,
-        )
-        .unwrap();
+        let (rcpt_ok, ckind, _) =
+            submit_binary_bound_with_frames(&mut game, "room-ron", Some(2), Some(rev), true, &leg)
+                .unwrap();
         assert!(rcpt_ok.accepted);
         assert_eq!(ckind, "Ron");
         assert_eq!(game.active_seats(), vec![1, 3]);
@@ -904,20 +887,11 @@ mod tests {
 
         // Seat 2 submits Pass while seats 1 & 3 are still pending: receipt must NOT leak [1, 3]!
         let rev = game.revision;
-        let pass_idx_2 = game.menus[2]
-            .iter()
-            .position(|c| c.kind == "Pass")
-            .unwrap() as u16;
+        let pass_idx_2 = game.menus[2].iter().position(|c| c.kind == "Pass").unwrap() as u16;
         let act2 = BapActionPacket::new("room-ron", rev, 2, pass_idx_2, 10);
-        let (rcpt2, _, _) = submit_binary_bound_with_frames(
-            &mut game,
-            "room-ron",
-            Some(2),
-            Some(rev),
-            true,
-            &act2,
-        )
-        .unwrap();
+        let (rcpt2, _, _) =
+            submit_binary_bound_with_frames(&mut game, "room-ron", Some(2), Some(rev), true, &act2)
+                .unwrap();
         assert!(rcpt2.accepted);
         assert_eq!(rcpt2.status_code, 2); // accepted_pending
         assert_eq!(rcpt2.active_seats_mask, 0);

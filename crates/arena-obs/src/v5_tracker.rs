@@ -16,6 +16,9 @@ pub const EV_SEQ_LEN_V5: usize = 64;
 pub const EV_SEQ_DIM_V5: usize = 18;
 pub const READER_EVENT_DIM: usize = 99;
 
+type OppTileTensor75 = [[[f32; 75]; 34]; 3];
+type OppTileFeatures = (Box<OppTileTensor75>, [f32; 3], [u8; 34]);
+
 const DORA_NEXT: [usize; 34] = [
     1, 2, 3, 4, 5, 6, 7, 8, 0, // man
     10, 11, 12, 13, 14, 15, 16, 17, 9, // pin
@@ -25,10 +28,9 @@ const DORA_NEXT: [usize; 34] = [
 ];
 
 const IS_SIMPLE_34: [bool; 34] = [
-    false, true, true, true, true, true, true, true, false,
-    false, true, true, true, true, true, true, true, false,
-    false, true, true, true, true, true, true, true, false,
-    false, false, false, false, false, false, false,
+    false, true, true, true, true, true, true, true, false, false, true, true, true, true, true,
+    true, true, false, false, true, true, true, true, true, true, true, false, false, false, false,
+    false, false, false, false,
 ];
 
 const FAM_DRAW_FULL: usize = 0;
@@ -444,7 +446,9 @@ impl OnlineV5Tracker {
                     self.pub_events.push(PubEvent::Dora { f37 });
                 }
                 if let Some(tehais) = ev["tehais"].as_array()
-                    && let Some(my_hand) = tehais.get(usize::from(self.seat)).and_then(|x| x.as_array())
+                    && let Some(my_hand) = tehais
+                        .get(usize::from(self.seat))
+                        .and_then(|x| x.as_array())
                 {
                     for item in my_hand {
                         if let Some(s) = item.as_str()
@@ -1074,8 +1078,7 @@ impl OnlineV5Tracker {
         let kyoku = self.kyoku.clamp(1, 4);
 
         // 0..3: Own concealed count thermometer
-        for t in 0..34 {
-            let c = self.counts34[t];
+        for (t, &c) in self.counts34.iter().enumerate() {
             if c >= 1 {
                 board[0][t] = 1.0;
             }
@@ -1264,9 +1267,7 @@ impl OnlineV5Tracker {
             mask[37],
             own_river_mask,
         );
-        for c in 0..8 {
-            board[28 + c] = eff[c];
-        }
+        board[28..36].copy_from_slice(&eff);
 
         // 36..83: 4 relative seats x 12 river/meld/defense channels
         for rel in 0..4 {
@@ -1343,7 +1344,11 @@ impl OnlineV5Tracker {
             let b = 20 + rel * 7;
             glob[b] = ((self.scores[s_abs] as f32 - 25000.0) / 30000.0).clamp(-2.0, 2.0);
             glob[b + 1] = ((self.scores[s_abs] - my_score) as f32 / 25000.0).clamp(-2.0, 2.0);
-            glob[b + 2] = if s_abs == usize::from(self.oya) { 1.0 } else { 0.0 };
+            glob[b + 2] = if s_abs == usize::from(self.oya) {
+                1.0
+            } else {
+                0.0
+            };
             glob[b + 3] = if self.riichi_abs[s_abs] { 1.0 } else { 0.0 };
             glob[b + 4] = if self.riichi_abs[s_abs] {
                 (f32::from(self.riichi_turn_abs[s_abs]) / 18.0).min(1.0)
@@ -1356,13 +1361,17 @@ impl OnlineV5Tracker {
 
         let mut dora_in_hand = 0u32;
         for t in 0..34 {
-            dora_in_hand +=
-                (u32::from(self.counts34[t]) + u32::from(own_meld_cnt[t])) * u32::from(dora_mult[t]);
+            dora_in_hand += (u32::from(self.counts34[t]) + u32::from(own_meld_cnt[t]))
+                * u32::from(dora_mult[t]);
         }
         let aka_total: u32 = self.aka_hand.iter().filter(|&&b| b).count() as u32
             + self.own_meld_aka.iter().filter(|&&b| b).count() as u32;
         glob[48] = if self.own_open_melds == 0 { 1.0 } else { 0.0 };
-        glob[49] = if fam == FAM_POST_CALL_DISCARD { 1.0 } else { 0.0 };
+        glob[49] = if fam == FAM_POST_CALL_DISCARD {
+            1.0
+        } else {
+            0.0
+        };
         glob[50] = (f32::from(cur_sh.max(0)) / 6.0).min(1.0);
         glob[51] = ((dora_in_hand + aka_total) as f32 / 8.0).min(1.0);
         glob[52] = if mask[37] { 1.0 } else { 0.0 };
@@ -1384,7 +1393,7 @@ impl OnlineV5Tracker {
         (board_u8, glob, cur_sh)
     }
 
-    fn build_opponent_tile_features(&self) -> (Box<[[[f32; 75]; 34]; 3]>, [f32; 3], [u8; 34]) {
+    fn build_opponent_tile_features(&self) -> OppTileFeatures {
         let mut vis = self.counts34;
         let mut seen_red = self.aka_hand;
         for &f37 in &self.indicators37 {
@@ -1545,8 +1554,7 @@ impl OnlineV5Tracker {
             let seat_wind = 27 + ((s_abs + 4 - usize::from(self.oya)) % 4);
             let br = &before_riichi[s];
             let recent_start = br.len().saturating_sub(6);
-            let recent_tsumogiri =
-                br[recent_start..].iter().filter(|&&b| b).count() as f32 / 6.0;
+            let recent_tsumogiri = br[recent_start..].iter().filter(|&&b| b).count() as f32 / 6.0;
             let n_melds = self.melds_abs[s_abs].len();
             let concealed_slots = 13i32 - 3 * n_melds as i32;
             let riichi_idx = self.riichi_status[s_abs] as usize;
@@ -1621,9 +1629,9 @@ impl OnlineV5Tracker {
                     v[32] = 1.0;
                 }
                 let mut other_cnt = 0u8;
-                for o in 0..4 {
+                for (o, seat_count) in count.iter().enumerate() {
                     if o != s {
-                        other_cnt += count[o][t];
+                        other_cnt += seat_count[t];
                     }
                 }
                 v[33] = f32::from(other_cnt) / 4.0;
@@ -1717,7 +1725,10 @@ impl OnlineV5Tracker {
         (out, unknown_red, unseen)
     }
 
-    fn compute_extra_defense_tile_channels(&self, tiles75: &[[[f32; 75]; 34]; 3]) -> [[f32; 34]; 8] {
+    fn compute_extra_defense_tile_channels(
+        &self,
+        tiles75: &[[[f32; 75]; 34]; 3],
+    ) -> [[f32; 34]; 8] {
         let mut extra = [[0.0f32; 34]; 8];
         let mut last_change = [-1isize; 3];
         for (idx, &ev) in self.pub_events.iter().enumerate() {
@@ -1752,11 +1763,11 @@ impl OnlineV5Tracker {
         for t in 0..34 {
             let mut r_near = false;
             let mut l_near = false;
-            for oi in 0..3 {
-                if tiles75[oi][t][43..48].iter().sum::<f32>() > 0.0 {
+            for opp_tiles in tiles75 {
+                if opp_tiles[t][43..48].iter().sum::<f32>() > 0.0 {
                     r_near = true;
                 }
-                if tiles75[oi][t][50..55].iter().sum::<f32>() > 0.0 {
+                if opp_tiles[t][50..55].iter().sum::<f32>() > 0.0 {
                     l_near = true;
                 }
             }
@@ -1812,9 +1823,7 @@ impl OnlineV5Tracker {
                 }
                 PubEvent::Dora { f37 } => {
                     dora_mask |= 1u64 << DORA_NEXT[face37_to_t34(f37)];
-                    packed_rows.push([
-                        1, 4, 8, f37, 0, 0, 0, 0, 0, 18, 0, 18, 0, 0, 0, 0, 4, 37,
-                    ]);
+                    packed_rows.push([1, 4, 8, f37, 0, 0, 0, 0, 0, 18, 0, 18, 0, 0, 0, 0, 4, 37]);
                 }
                 PubEvent::RiichiEstablished { actor } => {
                     let a = usize::from(actor);
@@ -1888,7 +1897,11 @@ impl OnlineV5Tracker {
                         let cur_r = (t34 % 9) as i8;
                         let ps_a = prev_suit[a];
                         let (sa, d_a, run_a) = if ps_a == cur_s {
-                            (1u8, (cur_r - prev_rank[a] + 8) as u8, (suit_run[a] + 1).min(8))
+                            (
+                                1u8,
+                                (cur_r - prev_rank[a] + 8) as u8,
+                                (suit_run[a] + 1).min(8),
+                            )
                         } else if ps_a >= 0 {
                             (0u8, 17u8, 1u8)
                         } else {
@@ -1902,7 +1915,8 @@ impl OnlineV5Tracker {
                         } else {
                             (0u8, 18u8)
                         };
-                        suit_cnts[a][cur_s as usize] = suit_cnts[a][cur_s as usize].saturating_add(1);
+                        suit_cnts[a][cur_s as usize] =
+                            suit_cnts[a][cur_s as usize].saturating_add(1);
                         prev_suit[a] = cur_s;
                         prev_rank[a] = cur_r;
                         suit_run[a] = run_a;
@@ -2290,7 +2304,13 @@ mod tests {
                     // Sanity checks: finite values & legal mask matches
                     assert!(feat.g_pre.iter().all(|v| v.is_finite()));
                     assert!(feat.call_feat.iter().flatten().all(|v| v.is_finite()));
-                    assert!(feat.r_tiles.iter().flatten().flatten().all(|v| v.is_finite()));
+                    assert!(
+                        feat.r_tiles
+                            .iter()
+                            .flatten()
+                            .flatten()
+                            .all(|v| v.is_finite())
+                    );
                     assert!(feat.mask_46.iter().any(|&b| b));
                 }
                 if let Some(a) = legals.first() {

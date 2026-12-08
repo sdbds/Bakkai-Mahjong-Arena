@@ -5,9 +5,7 @@
 //! - Batch tactical lookahead & deep self-feature sanity checks
 
 use arena_lut::evaluator::{HandEvaluator, HandEvaluator3P};
-use arena_lut::lut::{
-    calc_shanten_from_counts, calc_shanten_from_counts_3p, encode34, luts,
-};
+use arena_lut::lut::{calc_shanten_from_counts, calc_shanten_from_counts_3p, encode34, luts};
 use arena_lut::rule::GameRule;
 use arena_lut::tactical::{
     CallLookaheadInput, DeepSelfInput, batch_shanten_3p, batch_shanten_4p, batch_ukeire_4p,
@@ -290,9 +288,12 @@ fn p0_yakuman_precedence_double_yakuman_and_invalid_inputs_never_panic() {
     };
 
     let he_double = HandEvaluator::with_rule(hand_13.clone(), vec![], GameRule::default_mjsoul());
-    let res_double = he_double.calc(win_tile, vec![], vec![], Some(cond.clone()));
+    let res_double = he_double.calc(win_tile, vec![], vec![], Some(cond));
     assert!(res_double.is_win && res_double.yakuman);
-    assert_eq!(res_double.han, 26, "Majsoul double-yakuman Suuankou Tanki must score 26 han");
+    assert_eq!(
+        res_double.han, 26,
+        "Majsoul double-yakuman Suuankou Tanki must score 26 han"
+    );
     assert_eq!(
         res_double.yaku.len(),
         1,
@@ -303,7 +304,10 @@ fn p0_yakuman_precedence_double_yakuman_and_invalid_inputs_never_panic() {
     let he_single = HandEvaluator::with_rule(hand_13, vec![], GameRule::default_tenhou());
     let res_single = he_single.calc(win_tile, vec![], vec![], Some(cond));
     assert!(res_single.is_win && res_single.yakuman);
-    assert_eq!(res_single.han, 13, "Tenhou single-yakuman Suuankou Tanki must score 13 han");
+    assert_eq!(
+        res_single.han, 13,
+        "Tenhou single-yakuman Suuankou Tanki must score 13 han"
+    );
     assert_eq!(res_single.yaku.len(), 1);
 
     // 2. Invalid / out-of-range inputs must NEVER panic
@@ -320,7 +324,10 @@ fn p0_yakuman_precedence_double_yakuman_and_invalid_inputs_never_panic() {
     );
     assert!(arena_lut::parser::parse_tile("8z").is_err());
     assert!(arena_lut::parser::parse_tile("9z").is_err());
-    assert_eq!(arena_lut::bitpack::MeldPack32(0xFFFF_FFFF).unpack_tids().1, 0);
+    assert_eq!(
+        arena_lut::bitpack::MeldPack32(0xFFFF_FFFF).unpack_tids().1,
+        0
+    );
 }
 
 #[test]

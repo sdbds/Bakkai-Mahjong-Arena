@@ -26,7 +26,10 @@ fn p0_style_tally_handles_i64_min_and_extreme_counts_without_overflow() {
         score_delta_sum: -500_000_000,
     };
     let row = opp_hist_row(&tally);
-    assert!(row.iter().all(|v| v.is_finite()), "opp_hist_row must stay finite on huge counts");
+    assert!(
+        row.iter().all(|v| v.is_finite()),
+        "opp_hist_row must stay finite on huge counts"
+    );
 
     // i64::MIN target_delta must NOT panic on negation in on_hora
     let mut tracker = StyleTallyTracker::new();

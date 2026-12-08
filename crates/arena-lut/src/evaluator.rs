@@ -192,26 +192,44 @@ impl HandEvaluator {
         if !is_valid_hand_counts(&self.hand.counts, self.melds.len()) {
             return false;
         }
-        let current_total: usize =
-            self.hand.counts.iter().map(|&c| usize::from(c)).sum::<usize>() + self.melds.len() * 3;
+        let current_total: usize = self
+            .hand
+            .counts
+            .iter()
+            .map(|&c| usize::from(c))
+            .sum::<usize>()
+            + self.melds.len() * 3;
         if current_total != 13 {
             return false;
         }
-        luts().wait_mask_34(&self.hand.counts, &self.codes, self.melds.len(), &self.hand.counts)
-            != 0
+        luts().wait_mask_34(
+            &self.hand.counts,
+            &self.codes,
+            self.melds.len(),
+            &self.hand.counts,
+        ) != 0
     }
 
     pub fn get_waits_u8(&self) -> Vec<u8> {
         if !is_valid_hand_counts(&self.hand.counts, self.melds.len()) {
             return Vec::new();
         }
-        let current_total: usize =
-            self.hand.counts.iter().map(|&c| usize::from(c)).sum::<usize>() + self.melds.len() * 3;
+        let current_total: usize = self
+            .hand
+            .counts
+            .iter()
+            .map(|&c| usize::from(c))
+            .sum::<usize>()
+            + self.melds.len() * 3;
         if current_total != 13 {
             return Vec::new();
         }
-        let mut mask =
-            luts().wait_mask_34(&self.hand.counts, &self.codes, self.melds.len(), &self.hand.counts);
+        let mut mask = luts().wait_mask_34(
+            &self.hand.counts,
+            &self.codes,
+            self.melds.len(),
+            &self.hand.counts,
+        );
         let mut waits = Vec::with_capacity(mask.count_ones() as usize);
         while mask != 0 {
             let k = mask.trailing_zeros() as u8;
@@ -303,21 +321,35 @@ impl HandEvaluator3P {
         if !is_valid_hand_counts(&self.hand.counts, self.melds.len()) {
             return false;
         }
-        let current_total: usize =
-            self.hand.counts.iter().map(|&c| usize::from(c)).sum::<usize>() + self.melds.len() * 3;
+        let current_total: usize = self
+            .hand
+            .counts
+            .iter()
+            .map(|&c| usize::from(c))
+            .sum::<usize>()
+            + self.melds.len() * 3;
         if current_total != 13 {
             return false;
         }
-        luts().wait_mask_34_3p(&self.hand.counts, &self.codes, self.melds.len(), &self.hand.counts)
-            != 0
+        luts().wait_mask_34_3p(
+            &self.hand.counts,
+            &self.codes,
+            self.melds.len(),
+            &self.hand.counts,
+        ) != 0
     }
 
     pub fn get_waits_u8(&self) -> Vec<u8> {
         if !is_valid_hand_counts(&self.hand.counts, self.melds.len()) {
             return Vec::new();
         }
-        let current_total: usize =
-            self.hand.counts.iter().map(|&c| usize::from(c)).sum::<usize>() + self.melds.len() * 3;
+        let current_total: usize = self
+            .hand
+            .counts
+            .iter()
+            .map(|&c| usize::from(c))
+            .sum::<usize>()
+            + self.melds.len() * 3;
         if current_total != 13 {
             return Vec::new();
         }
@@ -447,8 +479,11 @@ fn evaluate_hand_core(
     if !is_valid_hand_counts(concealed_counts, n_meld) {
         return WinResult::default();
     }
-    let current_total: usize =
-        concealed_counts.iter().map(|&c| usize::from(c)).sum::<usize>() + n_meld * 3;
+    let current_total: usize = concealed_counts
+        .iter()
+        .map(|&c| usize::from(c))
+        .sum::<usize>()
+        + n_meld * 3;
 
     let mut c14 = *concealed_counts;
     let mut full14 = *full_counts;
@@ -604,9 +639,10 @@ fn evaluate_hand_core(
         rule.honba_unit,
     );
 
-    let has_yaku = yaku_res.yaku_ids.iter().any(|&id| {
-        id != ID_DORA && id != ID_AKADORA && id != ID_URADORA && id != ID_NUKIDORA
-    });
+    let has_yaku = yaku_res
+        .yaku_ids
+        .iter()
+        .any(|&id| id != ID_DORA && id != ID_AKADORA && id != ID_URADORA && id != ID_NUKIDORA);
 
     WinResult {
         is_win: (has_yaku || yaku_res.yakuman_count > 0) && yaku_res.han >= 1,
@@ -637,7 +673,9 @@ impl ExtendedYakuOptions {
     #[inline]
     fn from_legacy_ctx(ctx: &YakuContext) -> Self {
         Self {
-            round_wind: (27..=30).contains(&ctx.round_wind).then_some(ctx.round_wind),
+            round_wind: (27..=30)
+                .contains(&ctx.round_wind)
+                .then_some(ctx.round_wind),
             seat_wind: (27..=30).contains(&ctx.seat_wind).then_some(ctx.seat_wind),
             is_dealer: ctx.seat_wind == 27,
             sanshoku_tsuukan_han: 0,
@@ -1110,20 +1148,19 @@ pub(crate) fn calculate_yaku_lut_extended(
                         } else {
                             0
                         };
-                        let mut raw_fu = 20
-                            + if ctx.is_tsumo {
+                        let mut raw_fu =
+                            20 + if ctx.is_tsumo {
                                 2
                             } else if ctx.is_menzen {
                                 10
                             } else {
                                 0
-                            }
-                            + meld_base_fu
-                            + honor_closed_fu
-                            + suited_closed_pung_fu
-                            - ron_pung_deduct
-                            + pair_fu
-                            + wait_fu;
+                            } + meld_base_fu
+                                + honor_closed_fu
+                                + suited_closed_pung_fu
+                                - ron_pung_deduct
+                                + pair_fu
+                                + wait_fu;
                         if raw_fu == 20 && !ctx.is_tsumo {
                             raw_fu = 30;
                         }
@@ -1251,7 +1288,8 @@ pub(crate) fn calculate_yaku_lut_extended(
                             };
                             if han_add > 0 {
                                 res.han += han_add;
-                                res.yaku_ids.push(crate::duel_value::ID_LOCAL_SANSHOKU_TSUUKAN);
+                                res.yaku_ids
+                                    .push(crate::duel_value::ID_LOCAL_SANSHOKU_TSUUKAN);
                             }
                         }
                     }

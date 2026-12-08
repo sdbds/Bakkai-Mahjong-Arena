@@ -289,7 +289,9 @@ impl ActionEncoder {
                     let compact = TILE34_TO_COMPACT[tile_type];
                     if compact == 255 {
                         return Err(ArenaError::InvalidAction {
-                            message: format!("Tile type {tile_type} (manzu 2-8) is not valid in 3P mode"),
+                            message: format!(
+                                "Tile type {tile_type} (manzu 2-8) is not valid in 3P mode"
+                            ),
                         });
                     }
                     Ok(compact as i32)
@@ -315,7 +317,9 @@ impl ActionEncoder {
                     let compact = TILE34_TO_COMPACT[tile_type];
                     if compact == 255 {
                         return Err(ArenaError::InvalidAction {
-                            message: format!("Tile type {tile_type} (manzu 2-8) is not valid in 3P mode"),
+                            message: format!(
+                                "Tile type {tile_type} (manzu 2-8) is not valid in 3P mode"
+                            ),
                         });
                     }
                     Ok(29 + compact as i32)
@@ -336,7 +340,9 @@ impl ActionEncoder {
                     let compact = TILE34_TO_COMPACT[tile_type];
                     if compact == 255 {
                         return Err(ArenaError::InvalidAction {
-                            message: format!("Tile type {tile_type} (manzu 2-8) is not valid in 3P mode"),
+                            message: format!(
+                                "Tile type {tile_type} (manzu 2-8) is not valid in 3P mode"
+                            ),
                         });
                     }
                     Ok(29 + compact as i32)

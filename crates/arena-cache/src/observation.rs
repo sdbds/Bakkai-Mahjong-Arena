@@ -279,7 +279,10 @@ impl PublicObservation {
             require((1..=4).contains(&k), "kyoku outside 1..=4")?;
         }
         if let Some(ch) = self.completed_hands {
-            require(ch < 255, "completed_hands=255 is reserved for unknown sentinel")?;
+            require(
+                ch < 255,
+                "completed_hands=255 is reserved for unknown sentinel",
+            )?;
         }
         if let Some(ts) = &self.opp_tallies {
             for t in ts {
@@ -385,7 +388,10 @@ impl PublicObservation {
             "unsupported dead wall phase accounting",
         )?;
         require(self.live_wall_remaining <= 70, "invalid live wall count")?;
-        require(self.events.len() <= 2048, "public event log exceeds maximum length")?;
+        require(
+            self.events.len() <= 2048,
+            "public event log exceeds maximum length",
+        )?;
         for event in &self.events {
             if let PublicEvent::Meld { actor, meld } | PublicEvent::KanDeclared { actor, meld } =
                 event

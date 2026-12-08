@@ -13,6 +13,6 @@ pub mod vec_env;
 
 pub use rollout_pool::{ArenaRolloutPool, BranchOutcome, RolloutSpec};
 pub use vec_env::{
-    ArenaBatch, ArenaEnvConfig, ArenaVecEnv, FinishedMatch, MatchKyokuStats, PendingSeat,
-    V5Batch, V5RowPayload,
+    ArenaBatch, ArenaEnvConfig, ArenaVecEnv, FinishedMatch, MatchKyokuStats, PendingSeat, V5Batch,
+    V5RowPayload,
 };

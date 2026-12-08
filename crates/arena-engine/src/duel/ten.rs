@@ -455,7 +455,7 @@ impl TenHand {
         let mut any_yaku = false;
         for &wk in &waits {
             // Construct a non-conflicting tile of kind `wk` for evaluation (prefer non-aka copy 3).
-            let probe = Tile136::new(wk.get() * 4 + 3).expect("valid tile");
+            let probe = wk.tile_copy(3);
             let v = self.evaluate_tsumo(rules, seat, probe, Some(&rem), Some(riichi), false);
             if v.has_shape && v.has_yaku {
                 any_yaku = true;
@@ -528,7 +528,12 @@ impl TenHand {
         !post_waits.is_empty() && post_waits == self.attacker_waits
     }
 
-    fn legal_phase_a_act(&self, rules: &TenDuelRules, scores: [i32; 2], seat: DuelSeat) -> Vec<DuelAction> {
+    fn legal_phase_a_act(
+        &self,
+        rules: &TenDuelRules,
+        scores: [i32; 2],
+        seat: DuelSeat,
+    ) -> Vec<DuelAction> {
         let st = &self.seats[seat.index()];
         let mut actions = Vec::new();
         let mut sorted = st.hand.clone();
@@ -567,10 +572,10 @@ impl TenHand {
                 kc[t.kind().as_usize()] += 1;
             }
             for (k, &cnt) in kc.iter().enumerate() {
-                if cnt == 4 {
-                    actions.push(DuelAction::Ankan {
-                        kind: TileKind::new(k as u8).unwrap(),
-                    });
+                if cnt == 4
+                    && let Some(kind) = TileKind::new(k as u8)
+                {
+                    actions.push(DuelAction::Ankan { kind });
                 }
             }
             for m in &st.melds {
@@ -589,7 +594,12 @@ impl TenHand {
         actions
     }
 
-    fn has_legal_discard_after(&self, hand: &[Tile136], removed: &[Tile136], forbidden: u64) -> bool {
+    fn has_legal_discard_after(
+        &self,
+        hand: &[Tile136],
+        removed: &[Tile136],
+        forbidden: u64,
+    ) -> bool {
         hand.iter()
             .any(|t| !removed.contains(t) && (forbidden & (1u64 << t.kind().get())) == 0)
     }
@@ -651,10 +661,16 @@ impl TenHand {
                 if !(0..9).contains(&r1) || !(0..9).contains(&r2) {
                     continue;
                 }
-                let k1 = TileKind::new(base + r1 as u8).unwrap();
-                let k2 = TileKind::new(base + r2 as u8).unwrap();
-                let mut c1: Vec<Tile136> = st.hand.iter().copied().filter(|t| t.kind() == k1).collect();
-                let mut c2: Vec<Tile136> = st.hand.iter().copied().filter(|t| t.kind() == k2).collect();
+                let (Some(k1), Some(k2)) = (
+                    TileKind::new(base + r1 as u8),
+                    TileKind::new(base + r2 as u8),
+                ) else {
+                    continue;
+                };
+                let mut c1: Vec<Tile136> =
+                    st.hand.iter().copied().filter(|t| t.kind() == k1).collect();
+                let mut c2: Vec<Tile136> =
+                    st.hand.iter().copied().filter(|t| t.kind() == k2).collect();
                 c1.sort();
                 c2.sort();
                 if c1.is_empty() || c2.is_empty() {
@@ -683,7 +699,11 @@ impl TenHand {
         actions
     }
 
-    fn legal_phase_b_attacker_actions(&self, rules: &TenDuelRules, attacker: DuelSeat) -> Vec<DuelAction> {
+    fn legal_phase_b_attacker_actions(
+        &self,
+        rules: &TenDuelRules,
+        attacker: DuelSeat,
+    ) -> Vec<DuelAction> {
         let st = &self.seats[attacker.index()];
         let mut actions = Vec::new();
         if let Some(drawn) = st.just_drawn {
@@ -700,11 +720,11 @@ impl TenHand {
                 kc[t.kind().as_usize()] += 1;
             }
             for (k, &cnt) in kc.iter().enumerate() {
-                if cnt == 4 {
-                    let kind = TileKind::new(k as u8).unwrap();
-                    if self.can_phase_b_ankan(rules, attacker, kind) {
-                        actions.push(DuelAction::Ankan { kind });
-                    }
+                if cnt == 4
+                    && let Some(kind) = TileKind::new(k as u8)
+                    && self.can_phase_b_ankan(rules, attacker, kind)
+                {
+                    actions.push(DuelAction::Ankan { kind });
                 }
             }
         }
@@ -798,7 +818,11 @@ impl TenMatch {
                 // Off-table reward: ONLY defender increases, attacker delta == 0!
                 deltas[defender.index()] = base + honba_bonus + pot_bonus;
                 self.kyotaku = 0;
-                (format!("ten_defender_hit:{:?}", defender), 0, Some(defender))
+                (
+                    format!("ten_defender_hit:{:?}", defender),
+                    0,
+                    Some(defender),
+                )
             }
             TenHandOutcome::AttackerTsumo { attacker, value } => {
                 let payout_kind = if self.rules.tsumo_uses_four_player_total {
@@ -816,7 +840,10 @@ impl TenMatch {
                 deltas[attacker.index()] = base + honba_bonus + pot_bonus;
                 self.kyotaku = 0;
                 (
-                    format!("ten_attacker_tsumo:{:?}:{}h{}f", attacker, value.han, value.fu),
+                    format!(
+                        "ten_attacker_tsumo:{:?}:{}h{}f",
+                        attacker, value.han, value.fu
+                    ),
                     0,
                     Some(attacker),
                 )
@@ -838,7 +865,10 @@ impl TenMatch {
         if let Some(w) = winner_seat
             && self.scores[w.index()] >= self.rules.target_score
         {
-            self.finish_match(MatchEndReason::TargetScoreReached { seat: w }, public_events);
+            self.finish_match(
+                MatchEndReason::TargetScoreReached { seat: w },
+                public_events,
+            );
             return Ok(());
         }
 
@@ -903,9 +933,7 @@ impl DuelMode for TenMatch {
                 }
             }
             TenPhase::PhaseBDefenderGuess { defender, .. } if defender == seat => {
-                let valid_kinds = (0u8..34)
-                    .map(|k| TileKind::new(k).expect("valid kind"))
-                    .collect();
+                let valid_kinds = TileKind::ALL.to_vec();
                 Some(RequestPrompt::GuessTwoKinds { valid_kinds })
             }
             TenPhase::PhaseBAttackerDraw { attacker, .. } if attacker == seat => {
@@ -934,346 +962,386 @@ impl DuelMode for TenMatch {
         }
         let snapshot = self.clone();
         let res = (|| -> Result<(), DuelError> {
-        match self.current_hand.phase.clone() {
-            TenPhase::PhaseAWaitAct { seat: active } if active == seat => {
-                let legal = self
-                    .current_hand
-                    .legal_phase_a_act(&self.rules, self.scores, seat);
-                if !legal.contains(&action) {
-                    return Err(DuelError::IllegalAction);
-                }
-                self.current_hand.unannounced_phase_a_draw = None;
-                match action {
-                    DuelAction::Discard { tile, riichi: false } => {
-                        let idx = seat.index();
-                        let tsumogiri = self.current_hand.seats[idx].just_drawn == Some(tile);
-                        let pos = self.current_hand.seats[idx]
-                            .hand
-                            .iter()
-                            .position(|&t| t == tile)
-                            .ok_or(DuelError::IllegalAction)?;
-                        self.current_hand.seats[idx].hand.remove(pos);
-                        self.current_hand.seats[idx].just_drawn = None;
-                        self.current_hand.seats[idx].forbidden_kuikae_mask = 0;
-                        self.current_hand.seats[idx].discarded_kinds_mask |=
-                            1u64 << tile.kind().get();
-                        self.current_hand.seats[idx].discards_in_phase_a += 1;
-                        self.current_hand
-                            .inventory
-                            .move_tile(tile, TileZone::Hand(seat), TileZone::River(seat))?;
-                        self.current_hand.seats[idx].river.push(PublicRiverTile {
+            match self.current_hand.phase.clone() {
+                TenPhase::PhaseAWaitAct { seat: active } if active == seat => {
+                    let legal = self
+                        .current_hand
+                        .legal_phase_a_act(&self.rules, self.scores, seat);
+                    if !legal.contains(&action) {
+                        return Err(DuelError::IllegalAction);
+                    }
+                    self.current_hand.unannounced_phase_a_draw = None;
+                    match action {
+                        DuelAction::Discard {
                             tile,
-                            tsumogiri,
-                            riichi_declared: false,
-                            called: false,
-                        });
-                        public_events.push(PublicEvent::Discard {
-                            seat,
-                            tile,
-                            tsumogiri,
                             riichi: false,
-                        });
-
-                        // 18-turn no-declaration limit check
-                        if self.current_hand.seats[0].discards_in_phase_a
-                            >= self.rules.phase_a_max_turns
-                            && self.current_hand.seats[1].discards_in_phase_a
-                                >= self.rules.phase_a_max_turns
-                        {
-                            self.current_hand.outcome = Some(TenHandOutcome::Draw {
-                                reason: "phase_a_18_turns",
+                        } => {
+                            let idx = seat.index();
+                            let tsumogiri = self.current_hand.seats[idx].just_drawn == Some(tile);
+                            let pos = self.current_hand.seats[idx]
+                                .hand
+                                .iter()
+                                .position(|&t| t == tile)
+                                .ok_or(DuelError::IllegalAction)?;
+                            self.current_hand.seats[idx].hand.remove(pos);
+                            self.current_hand.seats[idx].just_drawn = None;
+                            self.current_hand.seats[idx].forbidden_kuikae_mask = 0;
+                            self.current_hand.seats[idx].discarded_kinds_mask |=
+                                1u64 << tile.kind().get();
+                            self.current_hand.seats[idx].discards_in_phase_a += 1;
+                            self.current_hand.inventory.move_tile(
+                                tile,
+                                TileZone::Hand(seat),
+                                TileZone::River(seat),
+                            )?;
+                            self.current_hand.seats[idx].river.push(PublicRiverTile {
+                                tile,
+                                tsumogiri,
+                                riichi_declared: false,
+                                called: false,
                             });
-                            self.current_hand.phase = TenPhase::Finished;
-                        } else {
-                            let opp = seat.other();
-                            let calls =
-                                self.current_hand
-                                    .legal_phase_a_calls(&self.rules, opp, tile);
-                            if !calls.is_empty() {
-                                self.current_hand.phase = TenPhase::PhaseAWaitCallResponse {
-                                    discarder: seat,
-                                    tile,
-                                };
+                            public_events.push(PublicEvent::Discard {
+                                seat,
+                                tile,
+                                tsumogiri,
+                                riichi: false,
+                            });
+
+                            // 18-turn no-declaration limit check
+                            if self.current_hand.seats[0].discards_in_phase_a
+                                >= self.rules.phase_a_max_turns
+                                && self.current_hand.seats[1].discards_in_phase_a
+                                    >= self.rules.phase_a_max_turns
+                            {
+                                self.current_hand.outcome = Some(TenHandOutcome::Draw {
+                                    reason: "phase_a_18_turns",
+                                });
+                                self.current_hand.phase = TenPhase::Finished;
                             } else {
-                                self.current_hand.draw_phase_a(opp)?;
-                                if matches!(
-                                    self.current_hand.phase,
-                                    TenPhase::PhaseAWaitAct { seat: s } if s == opp
-                                ) {
-                                    self.current_hand.unannounced_phase_a_draw = Some(opp);
+                                let opp = seat.other();
+                                let calls =
+                                    self.current_hand
+                                        .legal_phase_a_calls(&self.rules, opp, tile);
+                                if !calls.is_empty() {
+                                    self.current_hand.phase = TenPhase::PhaseAWaitCallResponse {
+                                        discarder: seat,
+                                        tile,
+                                    };
+                                } else {
+                                    self.current_hand.draw_phase_a(opp)?;
+                                    if matches!(
+                                        self.current_hand.phase,
+                                        TenPhase::PhaseAWaitAct { seat: s } if s == opp
+                                    ) {
+                                        self.current_hand.unannounced_phase_a_draw = Some(opp);
+                                    }
                                 }
                             }
                         }
-                    }
-                    DuelAction::Declare { discard, riichi } => {
-                        let waits = self.current_hand.declare_valid_waits(
-                            &self.rules,
-                            self.scores,
-                            seat,
-                            discard,
-                            riichi,
-                        );
-                        if waits.is_empty() {
-                            return Err(DuelError::IllegalAction);
+                        DuelAction::Declare { discard, riichi } => {
+                            let waits = self.current_hand.declare_valid_waits(
+                                &self.rules,
+                                self.scores,
+                                seat,
+                                discard,
+                                riichi,
+                            );
+                            if waits.is_empty() {
+                                return Err(DuelError::IllegalAction);
+                            }
+                            let idx = seat.index();
+                            let tsumogiri =
+                                self.current_hand.seats[idx].just_drawn == Some(discard);
+                            let pos = self.current_hand.seats[idx]
+                                .hand
+                                .iter()
+                                .position(|&t| t == discard)
+                                .ok_or(DuelError::IllegalAction)?;
+                            self.current_hand.seats[idx].hand.remove(pos);
+                            self.current_hand.seats[idx].just_drawn = None;
+                            self.current_hand.seats[idx].forbidden_kuikae_mask = 0;
+                            self.current_hand.seats[idx].discarded_kinds_mask |=
+                                1u64 << discard.kind().get();
+                            self.current_hand.inventory.move_tile(
+                                discard,
+                                TileZone::Hand(seat),
+                                TileZone::River(seat),
+                            )?;
+                            self.current_hand.seats[idx].river.push(PublicRiverTile {
+                                tile: discard,
+                                tsumogiri,
+                                riichi_declared: riichi,
+                                called: false,
+                            });
+                            if riichi {
+                                self.scores[idx] -= self.rules.riichi_deposit;
+                                self.kyotaku += 1;
+                                self.current_hand.seats[idx].riichi = true;
+                            }
+                            self.current_hand.attacker = Some(seat);
+                            self.current_hand.attacker_waits = waits;
+                            public_events.push(PublicEvent::TenDeclared {
+                                attacker: seat,
+                                discard,
+                                riichi,
+                            });
+                            // Atomic transition: NO call/ron window on declaration discard! Defender acts first!
+                            self.current_hand.phase = TenPhase::PhaseBDefenderGuess {
+                                attacker: seat,
+                                defender: seat.other(),
+                            };
                         }
-                        let idx = seat.index();
-                        let tsumogiri = self.current_hand.seats[idx].just_drawn == Some(discard);
-                        let pos = self.current_hand.seats[idx]
-                            .hand
-                            .iter()
-                            .position(|&t| t == discard)
-                            .ok_or(DuelError::IllegalAction)?;
-                        self.current_hand.seats[idx].hand.remove(pos);
-                        self.current_hand.seats[idx].just_drawn = None;
-                        self.current_hand.seats[idx].forbidden_kuikae_mask = 0;
-                        self.current_hand.seats[idx].discarded_kinds_mask |=
-                            1u64 << discard.kind().get();
-                        self.current_hand
-                            .inventory
-                            .move_tile(discard, TileZone::Hand(seat), TileZone::River(seat))?;
-                        self.current_hand.seats[idx].river.push(PublicRiverTile {
-                            tile: discard,
-                            tsumogiri,
-                            riichi_declared: riichi,
-                            called: false,
-                        });
-                        if riichi {
-                            self.scores[idx] -= self.rules.riichi_deposit;
-                            self.kyotaku += 1;
-                            self.current_hand.seats[idx].riichi = true;
+                        DuelAction::Ankan { kind } => {
+                            let idx = seat.index();
+                            let mut quad = Vec::with_capacity(4);
+                            let mut rem =
+                                Vec::with_capacity(self.current_hand.seats[idx].hand.len());
+                            for &t in &self.current_hand.seats[idx].hand {
+                                if t.kind() == kind && quad.len() < 4 {
+                                    quad.push(t);
+                                } else {
+                                    rem.push(t);
+                                }
+                            }
+                            if quad.len() != 4 {
+                                return Err(DuelError::IllegalAction);
+                            }
+                            quad.sort();
+                            for &t in &quad {
+                                self.current_hand.inventory.move_tile(
+                                    t,
+                                    TileZone::Hand(seat),
+                                    TileZone::Meld(seat),
+                                )?;
+                            }
+                            let meld = PublicMeld {
+                                meld_type: MeldType::Ankan,
+                                tiles: quad,
+                                called_tile: None,
+                                from_seat: None,
+                            };
+                            self.current_hand.seats[idx].hand = rem;
+                            self.current_hand.seats[idx].melds.push(meld.clone());
+                            self.current_hand.total_kans += 1;
+                            public_events.push(PublicEvent::MeldDeclared { seat, meld });
+                            if self.current_hand.dora_revealed < 5 {
+                                let ind = self.current_hand.omote_dora_pool
+                                    [self.current_hand.dora_revealed];
+                                self.current_hand.dora_revealed += 1;
+                                public_events.push(PublicEvent::DoraRevealed { indicator: ind });
+                            }
+                            let rin = self
+                                .current_hand
+                                .rinshan_wall
+                                .pop_front()
+                                .ok_or(DuelError::IllegalAction)?;
+                            let repl = self
+                                .current_hand
+                                .live_wall
+                                .pop_back()
+                                .ok_or(DuelError::IllegalAction)?;
+                            self.current_hand.inventory.move_tile(
+                                repl,
+                                TileZone::LiveWall,
+                                TileZone::DeadWall,
+                            )?;
+                            self.current_hand.dead_replacements.push(repl);
+                            self.current_hand.inventory.move_tile(
+                                rin,
+                                TileZone::DeadWall,
+                                TileZone::Hand(seat),
+                            )?;
+                            self.current_hand.seats[idx].hand.push(rin);
+                            self.current_hand.seats[idx].just_drawn = Some(rin);
+                            self.current_hand.is_rinshan_turn = true;
                         }
-                        self.current_hand.attacker = Some(seat);
-                        self.current_hand.attacker_waits = waits;
-                        public_events.push(PublicEvent::TenDeclared {
-                            attacker: seat,
-                            discard,
-                            riichi,
-                        });
-                        // Atomic transition: NO call/ron window on declaration discard! Defender acts first!
-                        self.current_hand.phase = TenPhase::PhaseBDefenderGuess {
-                            attacker: seat,
-                            defender: seat.other(),
-                        };
+                        DuelAction::Kakan { tile } => {
+                            let idx = seat.index();
+                            let pos = self.current_hand.seats[idx]
+                                .hand
+                                .iter()
+                                .position(|&t| t == tile)
+                                .ok_or(DuelError::IllegalAction)?;
+                            self.current_hand.seats[idx].hand.remove(pos);
+                            self.current_hand.inventory.move_tile(
+                                tile,
+                                TileZone::Hand(seat),
+                                TileZone::Meld(seat),
+                            )?;
+                            let pon = self.current_hand.seats[idx]
+                                .melds
+                                .iter_mut()
+                                .find(|m| {
+                                    m.meld_type == MeldType::Pon
+                                        && m.tiles.first().is_some_and(|t| t.kind() == tile.kind())
+                                })
+                                .ok_or(DuelError::IllegalAction)?;
+                            pon.meld_type = MeldType::Kakan;
+                            pon.tiles.push(tile);
+                            pon.tiles.sort();
+                            let updated = pon.clone();
+                            self.current_hand.total_kans += 1;
+                            public_events.push(PublicEvent::MeldDeclared {
+                                seat,
+                                meld: updated,
+                            });
+                            let rin = self
+                                .current_hand
+                                .rinshan_wall
+                                .pop_front()
+                                .ok_or(DuelError::IllegalAction)?;
+                            let repl = self
+                                .current_hand
+                                .live_wall
+                                .pop_back()
+                                .ok_or(DuelError::IllegalAction)?;
+                            self.current_hand.inventory.move_tile(
+                                repl,
+                                TileZone::LiveWall,
+                                TileZone::DeadWall,
+                            )?;
+                            self.current_hand.dead_replacements.push(repl);
+                            self.current_hand.inventory.move_tile(
+                                rin,
+                                TileZone::DeadWall,
+                                TileZone::Hand(seat),
+                            )?;
+                            self.current_hand.seats[idx].hand.push(rin);
+                            self.current_hand.seats[idx].just_drawn = Some(rin);
+                            self.current_hand.is_rinshan_turn = true;
+                        }
+                        _ => return Err(DuelError::IllegalAction),
                     }
-                    DuelAction::Ankan { kind } => {
-                        let idx = seat.index();
-                        let mut quad = Vec::with_capacity(4);
-                        let mut rem = Vec::with_capacity(self.current_hand.seats[idx].hand.len());
-                        for &t in &self.current_hand.seats[idx].hand {
-                            if t.kind() == kind && quad.len() < 4 {
-                                quad.push(t);
-                            } else {
-                                rem.push(t);
+                }
+                TenPhase::PhaseAWaitCallResponse { discarder, tile }
+                    if discarder.other() == seat =>
+                {
+                    let legal = self
+                        .current_hand
+                        .legal_phase_a_calls(&self.rules, seat, tile);
+                    if !legal.contains(&action) {
+                        return Err(DuelError::IllegalAction);
+                    }
+                    match action {
+                        DuelAction::Pass => {
+                            self.current_hand.draw_phase_a(seat)?;
+                            if matches!(
+                                self.current_hand.phase,
+                                TenPhase::PhaseAWaitAct { seat: s } if s == seat
+                            ) {
+                                self.current_hand.unannounced_phase_a_draw = Some(seat);
                             }
                         }
-                        if quad.len() != 4 {
-                            return Err(DuelError::IllegalAction);
+                        DuelAction::Chi { consumed } => {
+                            let k = tile.kind();
+                            let mut kp = [consumed[0].kind().get(), consumed[1].kind().get()];
+                            kp.sort();
+                            let mut forbidden = 1u64 << k.get();
+                            if k.get() < kp[0] && kp[1] % 9 < 8 {
+                                forbidden |= 1u64 << (kp[1] + 1);
+                            } else if k.get() > kp[1] && kp[0] % 9 > 0 {
+                                forbidden |= 1u64 << (kp[0] - 1);
+                            }
+                            self.claim_phase_a_meld(
+                                seat,
+                                discarder,
+                                tile,
+                                MeldType::Chi,
+                                &consumed,
+                                forbidden,
+                                public_events,
+                            )?;
+                            self.current_hand.phase = TenPhase::PhaseAWaitAct { seat };
                         }
-                        quad.sort();
-                        for &t in &quad {
-                            self.current_hand
-                                .inventory
-                                .move_tile(t, TileZone::Hand(seat), TileZone::Meld(seat))?;
+                        DuelAction::Pon { consumed } => {
+                            let forbidden = 1u64 << tile.kind().get();
+                            self.claim_phase_a_meld(
+                                seat,
+                                discarder,
+                                tile,
+                                MeldType::Pon,
+                                &consumed,
+                                forbidden,
+                                public_events,
+                            )?;
+                            self.current_hand.phase = TenPhase::PhaseAWaitAct { seat };
                         }
-                        let meld = PublicMeld {
-                            meld_type: MeldType::Ankan,
-                            tiles: quad,
-                            called_tile: None,
-                            from_seat: None,
-                        };
-                        self.current_hand.seats[idx].hand = rem;
-                        self.current_hand.seats[idx].melds.push(meld.clone());
-                        self.current_hand.total_kans += 1;
-                        public_events.push(PublicEvent::MeldDeclared { seat, meld });
-                        if self.current_hand.dora_revealed < 5 {
-                            let ind =
-                                self.current_hand.omote_dora_pool[self.current_hand.dora_revealed];
-                            self.current_hand.dora_revealed += 1;
-                            public_events.push(PublicEvent::DoraRevealed { indicator: ind });
+                        DuelAction::Daiminkan { consumed } => {
+                            self.claim_phase_a_meld(
+                                seat,
+                                discarder,
+                                tile,
+                                MeldType::Daiminkan,
+                                &consumed,
+                                0,
+                                public_events,
+                            )?;
+                            self.current_hand.total_kans += 1;
+                            let rin = self
+                                .current_hand
+                                .rinshan_wall
+                                .pop_front()
+                                .ok_or(DuelError::IllegalAction)?;
+                            let repl = self
+                                .current_hand
+                                .live_wall
+                                .pop_back()
+                                .ok_or(DuelError::IllegalAction)?;
+                            self.current_hand.inventory.move_tile(
+                                repl,
+                                TileZone::LiveWall,
+                                TileZone::DeadWall,
+                            )?;
+                            self.current_hand.dead_replacements.push(repl);
+                            self.current_hand.inventory.move_tile(
+                                rin,
+                                TileZone::DeadWall,
+                                TileZone::Hand(seat),
+                            )?;
+                            self.current_hand.seats[seat.index()].hand.push(rin);
+                            self.current_hand.seats[seat.index()].just_drawn = Some(rin);
+                            self.current_hand.is_rinshan_turn = true;
+                            self.current_hand.phase = TenPhase::PhaseAWaitAct { seat };
                         }
-                        let rin = self
-                            .current_hand
-                            .rinshan_wall
-                            .pop_front()
-                            .ok_or(DuelError::IllegalAction)?;
-                        let repl = self
-                            .current_hand
-                            .live_wall
-                            .pop_back()
-                            .ok_or(DuelError::IllegalAction)?;
-                        self.current_hand
-                            .inventory
-                            .move_tile(repl, TileZone::LiveWall, TileZone::DeadWall)?;
-                        self.current_hand.dead_replacements.push(repl);
-                        self.current_hand
-                            .inventory
-                            .move_tile(rin, TileZone::DeadWall, TileZone::Hand(seat))?;
-                        self.current_hand.seats[idx].hand.push(rin);
-                        self.current_hand.seats[idx].just_drawn = Some(rin);
-                        self.current_hand.is_rinshan_turn = true;
+                        _ => return Err(DuelError::IllegalAction),
                     }
-                    DuelAction::Kakan { tile } => {
-                        let idx = seat.index();
-                        let pos = self.current_hand.seats[idx]
-                            .hand
-                            .iter()
-                            .position(|&t| t == tile)
-                            .ok_or(DuelError::IllegalAction)?;
-                        self.current_hand.seats[idx].hand.remove(pos);
-                        self.current_hand
-                            .inventory
-                            .move_tile(tile, TileZone::Hand(seat), TileZone::Meld(seat))?;
-                        let pon = self.current_hand.seats[idx]
-                            .melds
-                            .iter_mut()
-                            .find(|m| {
-                                m.meld_type == MeldType::Pon
-                                    && m.tiles.first().is_some_and(|t| t.kind() == tile.kind())
-                            })
-                            .ok_or(DuelError::IllegalAction)?;
-                        pon.meld_type = MeldType::Kakan;
-                        pon.tiles.push(tile);
-                        pon.tiles.sort();
-                        let updated = pon.clone();
-                        self.current_hand.total_kans += 1;
-                        public_events.push(PublicEvent::MeldDeclared {
-                            seat,
-                            meld: updated,
-                        });
-                        let rin = self
-                            .current_hand
-                            .rinshan_wall
-                            .pop_front()
-                            .ok_or(DuelError::IllegalAction)?;
-                        let repl = self
-                            .current_hand
-                            .live_wall
-                            .pop_back()
-                            .ok_or(DuelError::IllegalAction)?;
-                        self.current_hand
-                            .inventory
-                            .move_tile(repl, TileZone::LiveWall, TileZone::DeadWall)?;
-                        self.current_hand.dead_replacements.push(repl);
-                        self.current_hand
-                            .inventory
-                            .move_tile(rin, TileZone::DeadWall, TileZone::Hand(seat))?;
-                        self.current_hand.seats[idx].hand.push(rin);
-                        self.current_hand.seats[idx].just_drawn = Some(rin);
-                        self.current_hand.is_rinshan_turn = true;
+                }
+                TenPhase::PhaseBDefenderGuess { attacker, defender } if defender == seat => {
+                    let DuelAction::Guess { kinds: [g0, g1] } = action else {
+                        return Err(DuelError::IllegalAction);
+                    };
+                    if !self.rules.allow_duplicate_guess && g0 == g1 {
+                        return Err(DuelError::IllegalAction);
                     }
-                    _ => return Err(DuelError::IllegalAction),
-                }
-            }
-            TenPhase::PhaseAWaitCallResponse { discarder, tile } if discarder.other() == seat => {
-                let legal = self
-                    .current_hand
-                    .legal_phase_a_calls(&self.rules, seat, tile);
-                if !legal.contains(&action) {
-                    return Err(DuelError::IllegalAction);
-                }
-                match action {
-                    DuelAction::Pass => {
-                        self.current_hand.draw_phase_a(seat)?;
-                        if matches!(
-                            self.current_hand.phase,
-                            TenPhase::PhaseAWaitAct { seat: s } if s == seat
-                        ) {
-                            self.current_hand.unannounced_phase_a_draw = Some(seat);
+                    if !self.rules.allow_repeat_prior_wrong_guess
+                        && (((self.current_hand.prior_wrong_guess_mask & (1u64 << g0.get())) != 0)
+                            || ((self.current_hand.prior_wrong_guess_mask & (1u64 << g1.get()))
+                                != 0))
+                    {
+                        return Err(DuelError::IllegalAction);
+                    }
+                    // Sequential reveal of atomic two-guess submission.
+                    let hit0 = self.current_hand.attacker_waits.contains(&g0);
+                    self.current_hand.defender_guesses_history.push((g0, hit0));
+                    public_events.push(PublicEvent::TenGuessRevealed {
+                        defender,
+                        kind: g0,
+                        hit: hit0,
+                    });
+                    if hit0 {
+                        if !self.rules.hide_second_guess_on_first_hit {
+                            let hit1 = self.current_hand.attacker_waits.contains(&g1);
+                            self.current_hand.defender_guesses_history.push((g1, hit1));
+                            public_events.push(PublicEvent::TenGuessRevealed {
+                                defender,
+                                kind: g1,
+                                hit: hit1,
+                            });
                         }
-                    }
-                    DuelAction::Chi { consumed } => {
-                        let k = tile.kind();
-                        let mut kp = [consumed[0].kind().get(), consumed[1].kind().get()];
-                        kp.sort();
-                        let mut forbidden = 1u64 << k.get();
-                        if k.get() < kp[0] && kp[1] % 9 < 8 {
-                            forbidden |= 1u64 << (kp[1] + 1);
-                        } else if k.get() > kp[1] && kp[0] % 9 > 0 {
-                            forbidden |= 1u64 << (kp[0] - 1);
-                        }
-                        self.claim_phase_a_meld(
-                            seat,
-                            discarder,
-                            tile,
-                            MeldType::Chi,
-                            &consumed,
-                            forbidden,
-                            public_events,
-                        )?;
-                        self.current_hand.phase = TenPhase::PhaseAWaitAct { seat };
-                    }
-                    DuelAction::Pon { consumed } => {
-                        let forbidden = 1u64 << tile.kind().get();
-                        self.claim_phase_a_meld(
-                            seat,
-                            discarder,
-                            tile,
-                            MeldType::Pon,
-                            &consumed,
-                            forbidden,
-                            public_events,
-                        )?;
-                        self.current_hand.phase = TenPhase::PhaseAWaitAct { seat };
-                    }
-                    DuelAction::Daiminkan { consumed } => {
-                        self.claim_phase_a_meld(
-                            seat,
-                            discarder,
-                            tile,
-                            MeldType::Daiminkan,
-                            &consumed,
-                            0,
-                            public_events,
-                        )?;
-                        self.current_hand.total_kans += 1;
-                        let rin = self
-                            .current_hand
-                            .rinshan_wall
-                            .pop_front()
-                            .ok_or(DuelError::IllegalAction)?;
-                        let repl = self
-                            .current_hand
-                            .live_wall
-                            .pop_back()
-                            .ok_or(DuelError::IllegalAction)?;
-                        self.current_hand
-                            .inventory
-                            .move_tile(repl, TileZone::LiveWall, TileZone::DeadWall)?;
-                        self.current_hand.dead_replacements.push(repl);
-                        self.current_hand
-                            .inventory
-                            .move_tile(rin, TileZone::DeadWall, TileZone::Hand(seat))?;
-                        self.current_hand.seats[seat.index()].hand.push(rin);
-                        self.current_hand.seats[seat.index()].just_drawn = Some(rin);
-                        self.current_hand.is_rinshan_turn = true;
-                        self.current_hand.phase = TenPhase::PhaseAWaitAct { seat };
-                    }
-                    _ => return Err(DuelError::IllegalAction),
-                }
-            }
-            TenPhase::PhaseBDefenderGuess { attacker, defender } if defender == seat => {
-                let DuelAction::Guess { kinds: [g0, g1] } = action else {
-                    return Err(DuelError::IllegalAction);
-                };
-                if !self.rules.allow_duplicate_guess && g0 == g1 {
-                    return Err(DuelError::IllegalAction);
-                }
-                if !self.rules.allow_repeat_prior_wrong_guess
-                    && (((self.current_hand.prior_wrong_guess_mask & (1u64 << g0.get())) != 0)
-                        || ((self.current_hand.prior_wrong_guess_mask & (1u64 << g1.get())) != 0))
-                {
-                    return Err(DuelError::IllegalAction);
-                }
-                // Sequential reveal of atomic two-guess submission.
-                let hit0 = self.current_hand.attacker_waits.contains(&g0);
-                self.current_hand.defender_guesses_history.push((g0, hit0));
-                public_events.push(PublicEvent::TenGuessRevealed {
-                    defender,
-                    kind: g0,
-                    hit: hit0,
-                });
-                if hit0 {
-                    if !self.rules.hide_second_guess_on_first_hit {
+                        self.current_hand.outcome = Some(TenHandOutcome::DefenderHit { defender });
+                        self.current_hand.phase = TenPhase::Finished;
+                    } else {
+                        self.current_hand.prior_wrong_guess_mask |= 1u64 << g0.get();
                         let hit1 = self.current_hand.attacker_waits.contains(&g1);
                         self.current_hand.defender_guesses_history.push((g1, hit1));
                         public_events.push(PublicEvent::TenGuessRevealed {
@@ -1281,190 +1349,186 @@ impl DuelMode for TenMatch {
                             kind: g1,
                             hit: hit1,
                         });
-                    }
-                    self.current_hand.outcome = Some(TenHandOutcome::DefenderHit { defender });
-                    self.current_hand.phase = TenPhase::Finished;
-                } else {
-                    self.current_hand.prior_wrong_guess_mask |= 1u64 << g0.get();
-                    let hit1 = self.current_hand.attacker_waits.contains(&g1);
-                    self.current_hand.defender_guesses_history.push((g1, hit1));
-                    public_events.push(PublicEvent::TenGuessRevealed {
-                        defender,
-                        kind: g1,
-                        hit: hit1,
-                    });
-                    if hit1 {
-                        self.current_hand.outcome = Some(TenHandOutcome::DefenderHit { defender });
-                        self.current_hand.phase = TenPhase::Finished;
-                    } else {
-                        self.current_hand.prior_wrong_guess_mask |= 1u64 << g1.get();
-                        // Both guesses missed: if 0 live tiles remain, attacker gets 0 draws -> immediate draw!
-                        if self.current_hand.live_wall.is_empty() {
-                            self.current_hand.outcome = Some(TenHandOutcome::Draw {
-                                reason: "phase_b_zero_live_wall",
-                            });
+                        if hit1 {
+                            self.current_hand.outcome =
+                                Some(TenHandOutcome::DefenderHit { defender });
                             self.current_hand.phase = TenPhase::Finished;
                         } else {
-                            self.current_hand.draw_phase_b_attacker(attacker, defender, 1)?;
-                        }
-                    }
-                }
-            }
-            TenPhase::PhaseBAttackerDraw {
-                attacker,
-                defender,
-                draws_used_in_cycle,
-            } if attacker == seat => {
-                let legal = self
-                    .current_hand
-                    .legal_phase_b_attacker_actions(&self.rules, attacker);
-                if !legal.contains(&action) {
-                    return Err(DuelError::IllegalAction);
-                }
-                match action {
-                    DuelAction::Tsumo => {
-                        let drawn = self.current_hand.seats[attacker.index()]
-                            .just_drawn
-                            .ok_or(DuelError::IllegalAction)?;
-                        let value = self.current_hand.evaluate_tsumo(
-                            &self.rules,
-                            attacker,
-                            drawn,
-                            None,
-                            None,
-                            true,
-                        );
-                        self.current_hand.outcome =
-                            Some(TenHandOutcome::AttackerTsumo { attacker, value });
-                        self.current_hand.phase = TenPhase::Finished;
-                    }
-                    DuelAction::Ankan { kind } => {
-                        let idx = attacker.index();
-                        let mut quad = Vec::with_capacity(4);
-                        let mut rem = Vec::with_capacity(self.current_hand.seats[idx].hand.len());
-                        for &t in &self.current_hand.seats[idx].hand {
-                            if t.kind() == kind && quad.len() < 4 {
-                                quad.push(t);
+                            self.current_hand.prior_wrong_guess_mask |= 1u64 << g1.get();
+                            // Both guesses missed: if 0 live tiles remain, attacker gets 0 draws -> immediate draw!
+                            if self.current_hand.live_wall.is_empty() {
+                                self.current_hand.outcome = Some(TenHandOutcome::Draw {
+                                    reason: "phase_b_zero_live_wall",
+                                });
+                                self.current_hand.phase = TenPhase::Finished;
                             } else {
-                                rem.push(t);
+                                self.current_hand
+                                    .draw_phase_b_attacker(attacker, defender, 1)?;
                             }
                         }
-                        quad.sort();
-                        for &t in &quad {
-                            self.current_hand.inventory.move_tile(
-                                t,
-                                TileZone::Hand(attacker),
-                                TileZone::Meld(attacker),
-                            )?;
-                        }
-                        let meld = PublicMeld {
-                            meld_type: MeldType::Ankan,
-                            tiles: quad,
-                            called_tile: None,
-                            from_seat: None,
-                        };
-                        self.current_hand.seats[idx].hand = rem;
-                        self.current_hand.seats[idx].melds.push(meld.clone());
-                        self.current_hand.total_kans += 1;
-                        public_events.push(PublicEvent::MeldDeclared {
-                            seat: attacker,
-                            meld,
-                        });
-                        if self.current_hand.dora_revealed < 5 {
-                            let ind =
-                                self.current_hand.omote_dora_pool[self.current_hand.dora_revealed];
-                            self.current_hand.dora_revealed += 1;
-                            public_events.push(PublicEvent::DoraRevealed { indicator: ind });
-                        }
-                        let rin = self
-                            .current_hand
-                            .rinshan_wall
-                            .pop_front()
-                            .ok_or(DuelError::IllegalAction)?;
-                        let repl = self
-                            .current_hand
-                            .live_wall
-                            .pop_back()
-                            .ok_or(DuelError::IllegalAction)?;
-                        self.current_hand
-                            .inventory
-                            .move_tile(repl, TileZone::LiveWall, TileZone::DeadWall)?;
-                        self.current_hand.dead_replacements.push(repl);
-                        self.current_hand.inventory.move_tile(
-                            rin,
-                            TileZone::DeadWall,
-                            TileZone::Hand(attacker),
-                        )?;
-                        self.current_hand.seats[idx].hand.push(rin);
-                        self.current_hand.seats[idx].just_drawn = Some(rin);
-                        self.current_hand.is_rinshan_turn = true;
-                        let next_count = if self.rules.phase_b_fifth_draw_ankan_extra_draw {
-                            draws_used_in_cycle
-                        } else {
-                            draws_used_in_cycle.saturating_add(1).min(self.rules.attacker_draws_per_round)
-                        };
-                        self.current_hand.phase = TenPhase::PhaseBAttackerDraw {
-                            attacker,
-                            defender,
-                            draws_used_in_cycle: next_count,
-                        };
                     }
-                    DuelAction::Discard { tile, riichi: false } => {
-                        let idx = attacker.index();
-                        let pos = self.current_hand.seats[idx]
-                            .hand
-                            .iter()
-                            .position(|&t| t == tile)
-                            .ok_or(DuelError::IllegalAction)?;
-                        self.current_hand.seats[idx].hand.remove(pos);
-                        self.current_hand.seats[idx].just_drawn = None;
-                        self.current_hand.inventory.move_tile(
-                            tile,
-                            TileZone::Hand(attacker),
-                            TileZone::River(attacker),
-                        )?;
-                        self.current_hand.seats[idx].river.push(PublicRiverTile {
-                            tile,
-                            tsumogiri: true,
-                            riichi_declared: false,
-                            called: false,
-                        });
-                        public_events.push(PublicEvent::Discard {
-                            seat: attacker,
-                            tile,
-                            tsumogiri: true,
-                            riichi: false,
-                        });
-                        if self.current_hand.live_wall.is_empty() {
-                            self.current_hand.outcome = Some(TenHandOutcome::Draw {
-                                reason: "phase_b_wall_exhausted",
-                            });
-                            self.current_hand.phase = TenPhase::Finished;
-                        } else if draws_used_in_cycle >= self.rules.attacker_draws_per_round {
-                            // 5 draws exhausted without winning: MUST return to Defender Guess!
-                            self.current_hand.phase = TenPhase::PhaseBDefenderGuess {
-                                attacker,
-                                defender,
-                            };
-                        } else {
-                            self.current_hand.draw_phase_b_attacker(
-                                attacker,
-                                defender,
-                                draws_used_in_cycle + 1,
-                            )?;
-                        }
-                    }
-                    _ => return Err(DuelError::IllegalAction),
                 }
+                TenPhase::PhaseBAttackerDraw {
+                    attacker,
+                    defender,
+                    draws_used_in_cycle,
+                } if attacker == seat => {
+                    let legal = self
+                        .current_hand
+                        .legal_phase_b_attacker_actions(&self.rules, attacker);
+                    if !legal.contains(&action) {
+                        return Err(DuelError::IllegalAction);
+                    }
+                    match action {
+                        DuelAction::Tsumo => {
+                            let drawn = self.current_hand.seats[attacker.index()]
+                                .just_drawn
+                                .ok_or(DuelError::IllegalAction)?;
+                            let value = self.current_hand.evaluate_tsumo(
+                                &self.rules,
+                                attacker,
+                                drawn,
+                                None,
+                                None,
+                                true,
+                            );
+                            self.current_hand.outcome =
+                                Some(TenHandOutcome::AttackerTsumo { attacker, value });
+                            self.current_hand.phase = TenPhase::Finished;
+                        }
+                        DuelAction::Ankan { kind } => {
+                            let idx = attacker.index();
+                            let mut quad = Vec::with_capacity(4);
+                            let mut rem =
+                                Vec::with_capacity(self.current_hand.seats[idx].hand.len());
+                            for &t in &self.current_hand.seats[idx].hand {
+                                if t.kind() == kind && quad.len() < 4 {
+                                    quad.push(t);
+                                } else {
+                                    rem.push(t);
+                                }
+                            }
+                            quad.sort();
+                            for &t in &quad {
+                                self.current_hand.inventory.move_tile(
+                                    t,
+                                    TileZone::Hand(attacker),
+                                    TileZone::Meld(attacker),
+                                )?;
+                            }
+                            let meld = PublicMeld {
+                                meld_type: MeldType::Ankan,
+                                tiles: quad,
+                                called_tile: None,
+                                from_seat: None,
+                            };
+                            self.current_hand.seats[idx].hand = rem;
+                            self.current_hand.seats[idx].melds.push(meld.clone());
+                            self.current_hand.total_kans += 1;
+                            public_events.push(PublicEvent::MeldDeclared {
+                                seat: attacker,
+                                meld,
+                            });
+                            if self.current_hand.dora_revealed < 5 {
+                                let ind = self.current_hand.omote_dora_pool
+                                    [self.current_hand.dora_revealed];
+                                self.current_hand.dora_revealed += 1;
+                                public_events.push(PublicEvent::DoraRevealed { indicator: ind });
+                            }
+                            let rin = self
+                                .current_hand
+                                .rinshan_wall
+                                .pop_front()
+                                .ok_or(DuelError::IllegalAction)?;
+                            let repl = self
+                                .current_hand
+                                .live_wall
+                                .pop_back()
+                                .ok_or(DuelError::IllegalAction)?;
+                            self.current_hand.inventory.move_tile(
+                                repl,
+                                TileZone::LiveWall,
+                                TileZone::DeadWall,
+                            )?;
+                            self.current_hand.dead_replacements.push(repl);
+                            self.current_hand.inventory.move_tile(
+                                rin,
+                                TileZone::DeadWall,
+                                TileZone::Hand(attacker),
+                            )?;
+                            self.current_hand.seats[idx].hand.push(rin);
+                            self.current_hand.seats[idx].just_drawn = Some(rin);
+                            self.current_hand.is_rinshan_turn = true;
+                            let next_count = if self.rules.phase_b_fifth_draw_ankan_extra_draw {
+                                draws_used_in_cycle
+                            } else {
+                                draws_used_in_cycle
+                                    .saturating_add(1)
+                                    .min(self.rules.attacker_draws_per_round)
+                            };
+                            self.current_hand.phase = TenPhase::PhaseBAttackerDraw {
+                                attacker,
+                                defender,
+                                draws_used_in_cycle: next_count,
+                            };
+                        }
+                        DuelAction::Discard {
+                            tile,
+                            riichi: false,
+                        } => {
+                            let idx = attacker.index();
+                            let pos = self.current_hand.seats[idx]
+                                .hand
+                                .iter()
+                                .position(|&t| t == tile)
+                                .ok_or(DuelError::IllegalAction)?;
+                            self.current_hand.seats[idx].hand.remove(pos);
+                            self.current_hand.seats[idx].just_drawn = None;
+                            self.current_hand.inventory.move_tile(
+                                tile,
+                                TileZone::Hand(attacker),
+                                TileZone::River(attacker),
+                            )?;
+                            self.current_hand.seats[idx].river.push(PublicRiverTile {
+                                tile,
+                                tsumogiri: true,
+                                riichi_declared: false,
+                                called: false,
+                            });
+                            public_events.push(PublicEvent::Discard {
+                                seat: attacker,
+                                tile,
+                                tsumogiri: true,
+                                riichi: false,
+                            });
+                            if self.current_hand.live_wall.is_empty() {
+                                self.current_hand.outcome = Some(TenHandOutcome::Draw {
+                                    reason: "phase_b_wall_exhausted",
+                                });
+                                self.current_hand.phase = TenPhase::Finished;
+                            } else if draws_used_in_cycle >= self.rules.attacker_draws_per_round {
+                                // 5 draws exhausted without winning: MUST return to Defender Guess!
+                                self.current_hand.phase =
+                                    TenPhase::PhaseBDefenderGuess { attacker, defender };
+                            } else {
+                                self.current_hand.draw_phase_b_attacker(
+                                    attacker,
+                                    defender,
+                                    draws_used_in_cycle + 1,
+                                )?;
+                            }
+                        }
+                        _ => return Err(DuelError::IllegalAction),
+                    }
+                }
+                _ => return Err(DuelError::StaleRequest),
             }
-            _ => return Err(DuelError::StaleRequest),
-        }
 
-        self.current_hand.verify_inventory()?;
-        if self.current_hand.outcome.is_some() {
-            self.settle_hand(public_events)?;
-        }
-        Ok(())
+            self.current_hand.verify_inventory()?;
+            if self.current_hand.outcome.is_some() {
+                self.settle_hand(public_events)?;
+            }
+            Ok(())
         })();
         if res.is_err() {
             *self = snapshot;
@@ -1624,9 +1688,11 @@ impl TenMatch {
             return Err(DuelError::IllegalAction);
         }
         last.called = true;
-        self.current_hand
-            .inventory
-            .move_tile(tile, TileZone::River(discarder), TileZone::Meld(claimer))?;
+        self.current_hand.inventory.move_tile(
+            tile,
+            TileZone::River(discarder),
+            TileZone::Meld(claimer),
+        )?;
         let mut meld_tiles = vec![tile];
         for &ct in consumed {
             let pos = self.current_hand.seats[claimer.index()]

@@ -5,8 +5,8 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
 
-use flate2::read::MultiGzDecoder;
 use arena_lut::rule::GameRule;
+use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -44,7 +44,11 @@ pub struct BkrKyoku {
 }
 
 impl BkrKyoku {
-    pub fn build_keyframe(&self, num_players: u8, rule: &GameRule) -> Result<KyokuKeyframe, String> {
+    pub fn build_keyframe(
+        &self,
+        num_players: u8,
+        rule: &GameRule,
+    ) -> Result<KyokuKeyframe, String> {
         let expected_wall = if num_players == 3 { 108 } else { 136 };
         if self.wall_tids.len() != expected_wall {
             return Err(format!(
@@ -57,7 +61,9 @@ impl BkrKyoku {
         let mut seen = [false; 136];
         for &tid in &self.wall_tids {
             if tid >= 136 || (num_players == 3 && (4..32).contains(&tid)) || seen[tid as usize] {
-                return Err(format!("BkrKyoku wall_tids tile {tid} violates conservation"));
+                return Err(format!(
+                    "BkrKyoku wall_tids tile {tid} violates conservation"
+                ));
             }
             seen[tid as usize] = true;
         }
@@ -163,7 +169,10 @@ impl BkrDocument {
     /// Generate all decision-point `SidecarFrame`s across the replay (uses inline `self.sidecar` if present
     /// and its `preserve_aka_actions` encoding matches the requested mode, or reconstructs them
     /// deterministically from `KyokuKeyframe` + `EventWord32`).
-    pub fn materialize_sidecar_frames(&self, preserve_aka_actions: bool) -> Result<Vec<SidecarFrame>, String> {
+    pub fn materialize_sidecar_frames(
+        &self,
+        preserve_aka_actions: bool,
+    ) -> Result<Vec<SidecarFrame>, String> {
         if !self.sidecar.is_empty() && self.config.sidecar_preserves_aka == preserve_aka_actions {
             return Ok(self.sidecar.clone());
         }
@@ -244,18 +253,15 @@ impl BkrDocument {
                     EventOpcode::CallPassMeta => {
                         let pass_mask = word.pass_ron_mask() | word.pass_meld_mask();
                         // Only emit standalone pass frame if the next word is NOT a call/hora (i.e. all eligible players passed)
-                        let next_is_call = kyoku
-                            .events
-                            .get(ev_i + 1)
-                            .is_some_and(|nw| {
-                                matches!(
-                                    nw.opcode(),
-                                    EventOpcode::Chi
-                                        | EventOpcode::Pon
-                                        | EventOpcode::Daiminkan
-                                        | EventOpcode::Hora
-                                )
-                            });
+                        let next_is_call = kyoku.events.get(ev_i + 1).is_some_and(|nw| {
+                            matches!(
+                                nw.opcode(),
+                                EventOpcode::Chi
+                                    | EventOpcode::Pon
+                                    | EventOpcode::Daiminkan
+                                    | EventOpcode::Hora
+                            )
+                        });
                         if !next_is_call && pass_mask != 0 {
                             let first_passer = pass_mask.trailing_zeros() as u8;
                             frames.push(tracker.snapshot_sidecar(
@@ -343,10 +349,7 @@ impl BkrDocument {
             keyframes.push(kyoku.build_keyframe(np, &self.rule)?);
         }
         // Reserve N × 256 B keyframe table
-        buf.resize(
-            buf.len() + keyframes.len() * KYOKU_KEYFRAME_BYTES,
-            0,
-        );
+        buf.resize(buf.len() + keyframes.len() * KYOKU_KEYFRAME_BYTES, 0);
 
         // Write contiguous EventWord32 streams (8-byte aligned after all events)
         for (i, kyoku) in self.kyokus.iter().enumerate() {
@@ -419,7 +422,8 @@ impl BkrDocument {
         };
         buf[0..BKR_HEADER_BYTES].copy_from_slice(&header.to_bytes());
 
-        let total_events = u32::try_from(self.total_events()).map_err(|_| "event count overflow")?;
+        let total_events =
+            u32::try_from(self.total_events()).map_err(|_| "event count overflow")?;
         let mut footer = BkrFooterSeal {
             final_scores: self.final_scores,
             final_ranks: self.final_ranks,
@@ -465,7 +469,11 @@ impl BkrDocument {
             if m_end > footer_start {
                 return Err("BKR metadata range out of bounds".into());
             }
-            Some(arena_json::parse(&bytes[m_start..m_end], 4 * 1024 * 1024, 32)?)
+            Some(arena_json::parse(
+                &bytes[m_start..m_end],
+                4 * 1024 * 1024,
+                32,
+            )?)
         } else {
             None
         };
@@ -481,7 +489,11 @@ impl BkrDocument {
             return Err("BKR kyoku table out of bounds".into());
         }
 
-        let expected_wall = if header.num_players() == 3 { 108u8 } else { 136u8 };
+        let expected_wall = if header.num_players() == 3 {
+            108u8
+        } else {
+            136u8
+        };
         let mut kyokus = Vec::with_capacity(header.kyoku_count as usize);
         let mut sum_events = 0u32;
         let mut prev_ev_end = kt_end;
@@ -600,9 +612,7 @@ impl BkrDocument {
             let sc_len = (header.sidecar_frame_count as usize)
                 .checked_mul(SIDECAR_FRAME_BYTES)
                 .ok_or("sidecar byte length overflow")?;
-            let sc_end = sc_start
-                .checked_add(sc_len)
-                .ok_or("sidecar end overflow")?;
+            let sc_end = sc_start.checked_add(sc_len).ok_or("sidecar end overflow")?;
             if sc_end > footer_start {
                 return Err("BKR sidecar section out of bounds".into());
             }

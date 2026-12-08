@@ -86,8 +86,14 @@ impl GameState {
         round_wind: u8,
         rule: GameRule,
     ) -> Self {
-        Self::new_with_walls(game_mode, skip_mjai_logging, seed, round_wind, rule, Vec::new())
-            .expect("empty preset_walls is always valid")
+        Self::build_with_wall(
+            game_mode,
+            skip_mjai_logging,
+            seed,
+            round_wind,
+            rule,
+            WallState::new(seed),
+        )
     }
 
     pub fn new_with_walls(
@@ -98,12 +104,30 @@ impl GameState {
         rule: GameRule,
         preset_walls: Vec<Vec<u8>>,
     ) -> Result<Self, String> {
-        let mode = GameModeConfig::from_game_mode(game_mode, rule);
-        let players = [(); 4].map(|_| PlayerState::new(mode.starting_score()));
         let mut wall = WallState::new(seed);
         if !preset_walls.is_empty() {
             wall.set_preset_walls(preset_walls)?;
         }
+        Ok(Self::build_with_wall(
+            game_mode,
+            skip_mjai_logging,
+            seed,
+            round_wind,
+            rule,
+            wall,
+        ))
+    }
+
+    fn build_with_wall(
+        game_mode: u8,
+        skip_mjai_logging: bool,
+        seed: Option<u64>,
+        round_wind: u8,
+        rule: GameRule,
+        wall: WallState,
+    ) -> Self {
+        let mode = GameModeConfig::from_game_mode(game_mode, rule);
+        let players = [(); 4].map(|_| PlayerState::new(mode.starting_score()));
 
         let mut state = Self {
             wall,
@@ -149,7 +173,7 @@ impl GameState {
 
         state.push_event(EngineEvent::StartGame);
         state._initialize_round(0, round_wind, 0, 0, None, None);
-        Ok(state)
+        state
     }
 
     /// Clear logs and event counters in preparation for a new game.
@@ -384,7 +408,8 @@ impl GameState {
                                     cond,
                                     false,
                                 );
-                                if res.is_win && (res.yaku.contains(&42) || res.yaku.contains(&49)) {
+                                if res.is_win && (res.yaku.contains(&42) || res.yaku.contains(&49))
+                                {
                                     chankan_ronners.push(i);
                                     self.current_claims.entry(i).or_default().push(Action::new(
                                         ActionType::Ron,
@@ -449,7 +474,8 @@ impl GameState {
                                 p.melds.len(),
                                 &p.counts34,
                             );
-                            if (wmask & (1u64 << tile_class)) == 0 || (wmask & p.discard_mask34) != 0
+                            if (wmask & (1u64 << tile_class)) == 0
+                                || (wmask & p.discard_mask34) != 0
                             {
                                 continue;
                             }
@@ -521,12 +547,11 @@ impl GameState {
                             ..Default::default()
                         };
                         let win_tile = self.drawn_tile.unwrap_or(0);
-                        let ura_indicators =
-                            if p.riichi_declared && self.rule.ura_dora_enabled {
-                                self._get_ura_indicators()
-                            } else {
-                                vec![]
-                            };
+                        let ura_indicators = if p.riichi_declared && self.rule.ura_dora_enabled {
+                            self._get_ura_indicators()
+                        } else {
+                            vec![]
+                        };
                         let res = evaluate_from_tiles_and_codes(
                             &p.hand,
                             &p.counts34,
@@ -570,8 +595,9 @@ impl GameState {
 
                             if pao_yakuman_val > 0 {
                                 let unit = if pid == self.oya { 48000 } else { 32000 };
-                                let honba_total =
-                                    self.honba as i32 * (np as i32 - 1) * self.rule.honba_unit as i32;
+                                let honba_total = self.honba as i32
+                                    * (np as i32 - 1)
+                                    * self.rule.honba_unit as i32;
 
                                 if let Some(pp) = pao_payer {
                                     if self.rule.yakuman_pao_is_liability_only {
@@ -791,12 +817,11 @@ impl GameState {
                     };
 
                     let wp = &self.players[w_pid as usize];
-                    let ura_indicators =
-                        if wp.riichi_declared && self.rule.ura_dora_enabled {
-                            self._get_ura_indicators()
-                        } else {
-                            vec![]
-                        };
+                    let ura_indicators = if wp.riichi_declared && self.rule.ura_dora_enabled {
+                        self._get_ura_indicators()
+                    } else {
+                        vec![]
+                    };
                     let res = evaluate_from_tiles_and_codes(
                         &wp.hand,
                         &wp.counts34,
@@ -842,8 +867,9 @@ impl GameState {
                             if has_pao {
                                 let is_oya = w_pid == self.oya;
                                 let unit: i32 = if is_oya { 48000 } else { 32000 };
-                                let honba_ron =
-                                    ron_honba as i32 * (np as i32 - 1) * self.rule.honba_unit as i32;
+                                let honba_ron = ron_honba as i32
+                                    * (np as i32 - 1)
+                                    * self.rule.honba_unit as i32;
 
                                 // Ron with PAO: split between PAO player and deal-in player.
                                 // yakuman_pao_is_liability_only controls the split base:
@@ -941,10 +967,13 @@ impl GameState {
                     return;
                 }
 
+                let Some((discarder, tile)) = self.last_discard else {
+                    debug_assert!(false, "last_discard must be set before claim resolution");
+                    return;
+                };
                 for &t in &action.consume_tiles {
                     self.players[claimer as usize].remove_hand_tile(t);
                 }
-                let (discarder, tile) = self.last_discard.expect("last_discard must be set");
                 let mut tiles = action.consume_tiles.clone();
                 tiles.push(tile);
                 tiles.sort();
@@ -1181,17 +1210,26 @@ impl GameState {
             // Hand and melds were already updated in step() to keep observations in sync
         } else {
             // Ankan / Daiminkan
+            let claim_discard = if action.action_type == ActionType::Ankan {
+                None
+            } else {
+                let Some(discard) = self.last_discard else {
+                    debug_assert!(false, "last_discard must be set for Daiminkan");
+                    return;
+                };
+                Some(discard)
+            };
             for &t in &action.consume_tiles {
                 self.players[p_idx].remove_hand_tile(t);
             }
-            let (m_type, tiles, from_who, ct) = if action.action_type == ActionType::Ankan {
-                (MeldType::Ankan, action.consume_tiles.clone(), -1i8, None)
-            } else {
-                let (discarder, tile) = self.last_discard.expect("last_discard must be set");
-                let mut t_vec = action.consume_tiles.clone();
-                t_vec.push(tile);
-                t_vec.sort();
-                (MeldType::Daiminkan, t_vec, discarder as i8, Some(tile))
+            let (m_type, tiles, from_who, ct) = match claim_discard {
+                None => (MeldType::Ankan, action.consume_tiles.clone(), -1i8, None),
+                Some((discarder, tile)) => {
+                    let mut t_vec = action.consume_tiles.clone();
+                    t_vec.push(tile);
+                    t_vec.sort();
+                    (MeldType::Daiminkan, t_vec, discarder as i8, Some(tile))
+                }
             };
             self.players[p_idx].melds.push(Meld {
                 meld_type: m_type,
@@ -1202,8 +1240,9 @@ impl GameState {
             });
 
             // PAO check for Daiminkan
-            if action.action_type == ActionType::Daiminkan {
-                let (discarder, tile) = self.last_discard.expect("last_discard must be set");
+            if action.action_type == ActionType::Daiminkan
+                && let Some((discarder, tile)) = claim_discard
+            {
                 let tile_val = tile / 4;
                 if (31..=33).contains(&tile_val) {
                     let dragon_melds = self.players[p_idx]
@@ -1597,7 +1636,8 @@ impl GameState {
                 final_reason = "nagashimangan".to_string();
                 for &w in &nagashi_winners {
                     let is_oya = w == self.oya;
-                    let score_res = arena_lut::score::calculate_score(5, 30, is_oya, true, 0, np as u8);
+                    let score_res =
+                        arena_lut::score::calculate_score(5, 30, is_oya, true, 0, np as u8);
                     if is_oya {
                         for i in 0..np {
                             if i as u8 != w {
@@ -1650,15 +1690,25 @@ impl GameState {
             if is_offender_oya {
                 let penalty = 4000 * (np as i32 - 1);
                 let each_get = penalty / (np as i32 - 1);
-                for i in 0..np {
+                for (i, (p, rd)) in self
+                    .players
+                    .iter_mut()
+                    .zip(ryukyoku_deltas.iter_mut())
+                    .enumerate()
+                {
                     let delta = if i == pid { -penalty } else { each_get };
-                    self.players[i].score += delta;
-                    self.players[i].score_delta += delta;
-                    ryukyoku_deltas[i] = delta;
+                    p.score += delta;
+                    p.score_delta += delta;
+                    *rd = delta;
                 }
             } else {
                 let total_penalty = 4000 + 2000 * (np as i32 - 2);
-                for i in 0..np {
+                for (i, (p, rd)) in self
+                    .players
+                    .iter_mut()
+                    .zip(ryukyoku_deltas.iter_mut())
+                    .enumerate()
+                {
                     let delta = if i == pid {
                         -total_penalty
                     } else if (i as u8) == self.oya {
@@ -1666,9 +1716,9 @@ impl GameState {
                     } else {
                         2000
                     };
-                    self.players[i].score += delta;
-                    self.players[i].score_delta += delta;
-                    ryukyoku_deltas[i] = delta;
+                    p.score += delta;
+                    p.score_delta += delta;
+                    *rd = delta;
                 }
             }
         }

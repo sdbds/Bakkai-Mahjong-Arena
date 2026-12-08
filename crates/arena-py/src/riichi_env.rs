@@ -154,7 +154,12 @@ impl RiichiEnv {
 
     #[getter]
     pub fn get_wall(&self) -> Vec<u32> {
-        with_variant!(self, |s| s.wall.tiles.iter().map(|&x| u32::from(x)).collect())
+        with_variant!(self, |s| s
+            .wall
+            .tiles
+            .iter()
+            .map(|&x| u32::from(x))
+            .collect())
     }
     #[setter]
     pub fn set_wall(&mut self, v: Vec<u32>) {

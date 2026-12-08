@@ -38,7 +38,7 @@ impl Wall136 {
         if raw.len() != 136 {
             return Err(DuelError::InvalidWall);
         }
-        let mut tiles = [Tile136::new(0).expect("0 is valid"); 136];
+        let mut tiles = [Tile136::ZERO; 136];
         for (slot, &v) in tiles.iter_mut().zip(raw.iter()) {
             *slot = Tile136::new(v).ok_or(DuelError::InvalidWall)?;
         }
@@ -47,13 +47,7 @@ impl Wall136 {
 
     /// Construct the trivial ordered wall `0..136` (useful for fixtures).
     pub fn ordered() -> Self {
-        let mut tiles = [Tile136::new(0).expect("0 is valid"); 136];
-        let mut i = 0usize;
-        while i < 136 {
-            tiles[i] = Tile136::new(i as u8).expect("i < 136");
-            i += 1;
-        }
-        Self(tiles)
+        Self(Tile136::ALL)
     }
 
     #[inline]
@@ -77,7 +71,7 @@ impl<'de> Deserialize<'de> for Wall136 {
                 vec.len()
             )));
         }
-        let mut arr = [Tile136::new(0).expect("0 is valid"); 136];
+        let mut arr = [Tile136::ZERO; 136];
         arr.copy_from_slice(&vec);
         Self::try_from_array(arr)
             .map_err(|_| serde::de::Error::custom("wall must be a permutation of 0..=135"))

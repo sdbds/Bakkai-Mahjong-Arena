@@ -278,7 +278,14 @@ impl Observation3P {
             for (turn, &tile) in discs.iter().enumerate() {
                 if let Some(idx) = tile34_to_compact((tile as usize) / 4) {
                     let age = (max_len - 1 - turn) as f32;
-                    add_val(&mut buf, TILE_DIM_3P, 0, ch_idx, idx, (-decay_rate * age).exp());
+                    add_val(
+                        &mut buf,
+                        TILE_DIM_3P,
+                        0,
+                        ch_idx,
+                        idx,
+                        (-decay_rate * age).exp(),
+                    );
                 }
             }
         }
@@ -317,13 +324,19 @@ impl Observation3P {
             let melds = &self.melds[player_idx];
             let discards = &self.discards[player_idx];
 
-            set_pair(&mut out, player_idx, 0, yaku_checker::check_tanyao(melds).to_f32());
+            set_pair(
+                &mut out,
+                player_idx,
+                0,
+                yaku_checker::check_tanyao(melds).to_f32(),
+            );
             for (yi, &tt) in [31, 32, 33].iter().enumerate() {
                 set_pair(
                     &mut out,
                     player_idx,
                     1 + yi,
-                    yaku_checker::check_yakuhai(tt, melds, discards, &self.dora_indicators).to_f32(),
+                    yaku_checker::check_yakuhai(tt, melds, discards, &self.dora_indicators)
+                        .to_f32(),
                 );
             }
             let rw = 27 + self.round_wind as usize;
@@ -344,8 +357,18 @@ impl Observation3P {
             let (honitsu, chinitsu) = yaku_checker::check_flush(melds);
             set_pair(&mut out, player_idx, 6, honitsu.to_f32());
             set_pair(&mut out, player_idx, 7, chinitsu.to_f32());
-            set_pair(&mut out, player_idx, 8, yaku_checker::check_toitoi(melds).to_f32());
-            set_pair(&mut out, player_idx, 9, yaku_checker::check_chiitoitsu(melds).to_f32());
+            set_pair(
+                &mut out,
+                player_idx,
+                8,
+                yaku_checker::check_toitoi(melds).to_f32(),
+            );
+            set_pair(
+                &mut out,
+                player_idx,
+                9,
+                yaku_checker::check_chiitoitsu(melds).to_f32(),
+            );
             set_pair(
                 &mut out,
                 player_idx,
@@ -358,20 +381,60 @@ impl Observation3P {
                 11,
                 yaku_checker::check_daisangen(melds, discards, &self.dora_indicators).to_f32(),
             );
-            set_pair(&mut out, player_idx, 12, yaku_checker::check_tsuuiisou(melds).to_f32());
-            set_pair(&mut out, player_idx, 13, yaku_checker::check_chinroutou(melds).to_f32());
-            set_pair(&mut out, player_idx, 14, yaku_checker::check_honroutou(melds).to_f32());
+            set_pair(
+                &mut out,
+                player_idx,
+                12,
+                yaku_checker::check_tsuuiisou(melds).to_f32(),
+            );
+            set_pair(
+                &mut out,
+                player_idx,
+                13,
+                yaku_checker::check_chinroutou(melds).to_f32(),
+            );
+            set_pair(
+                &mut out,
+                player_idx,
+                14,
+                yaku_checker::check_honroutou(melds).to_f32(),
+            );
             set_pair(
                 &mut out,
                 player_idx,
                 15,
                 yaku_checker::check_kokushi(melds, discards, &self.dora_indicators).to_f32(),
             );
-            set_pair(&mut out, player_idx, 16, yaku_checker::check_chanta(melds).to_f32());
-            set_pair(&mut out, player_idx, 17, yaku_checker::check_junchan(melds).to_f32());
-            set_pair(&mut out, player_idx, 18, yaku_checker::check_sanshoku_doujun(melds).to_f32());
-            set_pair(&mut out, player_idx, 19, yaku_checker::check_iipeikou(melds).to_f32());
-            set_pair(&mut out, player_idx, 20, yaku_checker::check_ittsu(melds).to_f32());
+            set_pair(
+                &mut out,
+                player_idx,
+                16,
+                yaku_checker::check_chanta(melds).to_f32(),
+            );
+            set_pair(
+                &mut out,
+                player_idx,
+                17,
+                yaku_checker::check_junchan(melds).to_f32(),
+            );
+            set_pair(
+                &mut out,
+                player_idx,
+                18,
+                yaku_checker::check_sanshoku_doujun(melds).to_f32(),
+            );
+            set_pair(
+                &mut out,
+                player_idx,
+                19,
+                yaku_checker::check_iipeikou(melds).to_f32(),
+            );
+            set_pair(
+                &mut out,
+                player_idx,
+                20,
+                yaku_checker::check_ittsu(melds).to_f32(),
+            );
         }
         out
     }
@@ -506,8 +569,16 @@ impl Observation3P {
                 if let Some(compact) = tile34_to_compact((tile / 4) as usize) {
                     out[opp_idx * 3] = compact as f32 / 26.0;
                 }
-                out[opp_idx * 3 + 1] = if self.rule.is_aka_tile(tile) { 1.0 } else { 0.0 };
-                out[opp_idx * 3 + 2] = if dora_types.contains(&(tile / 4)) { 1.0 } else { 0.0 };
+                out[opp_idx * 3 + 1] = if self.rule.is_aka_tile(tile) {
+                    1.0
+                } else {
+                    0.0
+                };
+                out[opp_idx * 3 + 2] = if dora_types.contains(&(tile / 4)) {
+                    1.0
+                } else {
+                    0.0
+                };
             }
             opp_idx += 1;
         }
@@ -531,8 +602,16 @@ impl Observation3P {
                 if let Some(compact) = tile34_to_compact((tile / 4) as usize) {
                     out[opp_idx * 3] = compact as f32 / 26.0;
                 }
-                out[opp_idx * 3 + 1] = if self.rule.is_aka_tile(tile) { 1.0 } else { 0.0 };
-                out[opp_idx * 3 + 2] = if dora_types.contains(&(tile / 4)) { 1.0 } else { 0.0 };
+                out[opp_idx * 3 + 1] = if self.rule.is_aka_tile(tile) {
+                    1.0
+                } else {
+                    0.0
+                };
+                out[opp_idx * 3 + 2] = if dora_types.contains(&(tile / 4)) {
+                    1.0
+                } else {
+                    0.0
+                };
             }
             opp_idx += 1;
         }
@@ -545,7 +624,11 @@ impl Observation3P {
             if let Some(compact) = tile34_to_compact((tile / 4) as usize) {
                 arr[0] = compact as f32 / 26.0;
             }
-            arr[1] = if is_aka_u32(tile, &self.rule) { 1.0 } else { 0.0 };
+            arr[1] = if is_aka_u32(tile, &self.rule) {
+                1.0
+            } else {
+                0.0
+            };
             let is_dora = self
                 .dora_indicators
                 .iter()
@@ -624,7 +707,11 @@ impl Observation3P {
             }
         }
 
-        for (m_idx, meld) in self.melds[self.player_id as usize].iter().take(4).enumerate() {
+        for (m_idx, meld) in self.melds[self.player_id as usize]
+            .iter()
+            .take(4)
+            .enumerate()
+        {
             for &t in &meld.tiles {
                 if let Some(idx) = tile34_to_compact((t as usize) / 4) {
                     set_val(buf, TILE_DIM_3P, ch_offset, 5 + m_idx, idx, 1.0);
@@ -703,8 +790,20 @@ impl Observation3P {
             set_val(buf, TILE_DIM_3P, ch_offset, 36, cw, 1.0);
         }
 
-        broadcast_scalar(buf, TILE_DIM_3P, ch_offset, 37, f32::from(self.honba) / 10.0);
-        broadcast_scalar(buf, TILE_DIM_3P, ch_offset, 38, self.riichi_sticks as f32 / 5.0);
+        broadcast_scalar(
+            buf,
+            TILE_DIM_3P,
+            ch_offset,
+            37,
+            f32::from(self.honba) / 10.0,
+        );
+        broadcast_scalar(
+            buf,
+            TILE_DIM_3P,
+            ch_offset,
+            38,
+            self.riichi_sticks as f32 / 5.0,
+        );
 
         for (ch_idx, &abs_idx) in self.rel_order().iter().enumerate() {
             broadcast_scalar(
@@ -742,7 +841,13 @@ impl Observation3P {
             broadcast_scalar(buf, TILE_DIM_3P, ch_offset, 49 + rank, 1.0);
         }
 
-        broadcast_scalar(buf, TILE_DIM_3P, ch_offset, 53, f32::from(self.kyoku_index) / 8.0);
+        broadcast_scalar(
+            buf,
+            TILE_DIM_3P,
+            ch_offset,
+            53,
+            f32::from(self.kyoku_index) / 8.0,
+        );
         let round_progress = f32::from(self.round_wind) * 4.0 + f32::from(self.kyoku_index);
         broadcast_scalar(buf, TILE_DIM_3P, ch_offset, 54, round_progress / 7.0);
 
@@ -836,7 +941,13 @@ impl Observation3P {
         }
 
         let opp1_id = (self.player_id as usize + 1) % NP;
-        for (i, &t) in self.discards[opp1_id].iter().rev().skip(4).take(2).enumerate() {
+        for (i, &t) in self.discards[opp1_id]
+            .iter()
+            .rev()
+            .skip(4)
+            .take(2)
+            .enumerate()
+        {
             if let Some(idx) = tile34_to_compact((t as usize) / 4) {
                 set_val(buf, TILE_DIM_3P, ch_offset, 68 + i, idx, 1.0);
             }
@@ -866,7 +977,13 @@ impl Observation3P {
         for ch_idx in 0..NP {
             let base_ch = ch_idx * 4;
             for f in 0..4 {
-                broadcast_scalar(buf, TILE_DIM_3P, ch_offset, base_ch + f, eff[ch_idx * 4 + f]);
+                broadcast_scalar(
+                    buf,
+                    TILE_DIM_3P,
+                    ch_offset,
+                    base_ch + f,
+                    eff[ch_idx * 4 + f],
+                );
             }
         }
     }

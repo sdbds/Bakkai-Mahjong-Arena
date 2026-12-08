@@ -356,8 +356,10 @@ pub fn wait_shape(
         counts.add(t.kind());
     }
     let kind = win.kind();
-    let mut shape = WaitShape::default();
-    shape.tanki = drawn.melds().is_empty() && is_chiitoitsu(&counts);
+    let mut shape = WaitShape {
+        tanki: drawn.melds().is_empty() && is_chiitoitsu(&counts),
+        ..Default::default()
+    };
     for division in find_divisions(&counts) {
         shape.tanki |= division.head == kind;
         for group in division.body {

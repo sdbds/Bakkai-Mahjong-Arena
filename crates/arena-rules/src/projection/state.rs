@@ -115,10 +115,10 @@ impl Projector {
                 .transpose()?;
             let seat = actor.map(|s| self.seat(s));
             let kind = raw["type"].as_str().ok_or("missing engine event type")?;
-            if !matches!(kind, "reach_accepted" | "hora" | "end_kyoku" | "end_game") {
-                if let Some((disc_actor, disc_tile)) = self.pending_dahai.take() {
-                    self.mark_missed_discard(frame, disc_actor, disc_tile, &vec![false; self.n])?;
-                }
+            if !matches!(kind, "reach_accepted" | "hora" | "end_kyoku" | "end_game")
+                && let Some((disc_actor, disc_tile)) = self.pending_dahai.take()
+            {
+                self.mark_missed_discard(frame, disc_actor, disc_tile, &vec![false; self.n])?;
             }
             match kind {
                 "start_game" | "reach" | "end_kyoku" => (),

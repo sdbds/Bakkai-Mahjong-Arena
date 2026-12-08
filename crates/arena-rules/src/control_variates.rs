@@ -400,12 +400,18 @@ mod tests {
                 sq_others += weight * do_ * do_;
 
                 assert_eq!(totals[VariateSlot::TsumoSelf.index()].to_bits(), zero_bits);
-                assert_eq!(totals[VariateSlot::TsumoOthers.index()].to_bits(), zero_bits);
+                assert_eq!(
+                    totals[VariateSlot::TsumoOthers.index()].to_bits(),
+                    zero_bits
+                );
                 assert_eq!(
                     totals[VariateSlot::HandAdvanceSelf.index()].to_bits(),
                     zero_bits
                 );
-                assert_eq!(totals[VariateSlot::UraResidual.index()].to_bits(), zero_bits);
+                assert_eq!(
+                    totals[VariateSlot::UraResidual.index()].to_bits(),
+                    zero_bits
+                );
             }
 
             let mean_self = sum_self / (total_unseen as f64);

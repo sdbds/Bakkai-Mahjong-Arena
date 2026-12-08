@@ -1,8 +1,6 @@
 //! Offline ground-truth Mahjong hand/wait/yaku/fu label evaluator built on MahJax LUTs.
 use crate::{
-    bitpack::{
-        SANMA27_COUNT, SANMA27_TO_TILE34, SANMA29_COUNT, SANMA29_TO_FACE37,
-    },
+    bitpack::{SANMA27_COUNT, SANMA27_TO_TILE34, SANMA29_COUNT, SANMA29_TO_FACE37},
     mahjax_lut::{
         CompactMeld, dora_next_kind_sanma, encode34, fast_score_14_with_double_wind,
         fast_wait_shapes, luts,
@@ -462,7 +460,7 @@ pub fn generate(input: &ReaderInput) -> Result<ReaderLabels, &'static str> {
         labels.shape_target[start..start + 7].copy_from_slice(&shape);
         labels.shape_valid[start..start + 7].fill(true);
 
-        let win_is_red = matches!(face, 34 | 35 | 36);
+        let win_is_red = matches!(face, 34..=36);
         for method in 0..2 {
             if (method == 0 && !can_ron_face) || (method == 1 && !can_draw_face) {
                 continue;

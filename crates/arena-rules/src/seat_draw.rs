@@ -435,10 +435,22 @@ mod tests {
         assert_eq!(deck.next_tile_for(&short_wall, 2), Some(14));
         assert_eq!(deck.next_tile_for(&short_wall, 3), Some(13));
         assert_eq!(deck.next_tile_for(&short_wall, 0), Some(12));
-        assert_eq!(deck.next_two_tiles_for(&short_wall, 1), [Some(15), Some(11)]);
-        assert_eq!(deck.next_two_tiles_for(&short_wall, 2), [Some(14), Some(10)]);
-        assert_eq!(deck.next_two_tiles_for(&short_wall, 3), [Some(13), Some(15)]);
-        assert_eq!(deck.next_two_tiles_for(&short_wall, 0), [Some(12), Some(15)]);
+        assert_eq!(
+            deck.next_two_tiles_for(&short_wall, 1),
+            [Some(15), Some(11)]
+        );
+        assert_eq!(
+            deck.next_two_tiles_for(&short_wall, 2),
+            [Some(14), Some(10)]
+        );
+        assert_eq!(
+            deck.next_two_tiles_for(&short_wall, 3),
+            [Some(13), Some(15)]
+        );
+        assert_eq!(
+            deck.next_two_tiles_for(&short_wall, 0),
+            [Some(12), Some(15)]
+        );
     }
 
     #[test]
@@ -456,9 +468,18 @@ mod tests {
         assert!(deck.lengths.iter().all(|&len| len <= MAX_QUEUE_LEN));
 
         assert_eq!(deck.next_tile_for(&wall, start), Some(255));
-        assert_eq!(deck.next_tile_for(&wall, (start + 1) % SEAT_COUNT), Some(254));
-        assert_eq!(deck.next_tile_for(&wall, (start + 2) % SEAT_COUNT), Some(253));
-        assert_eq!(deck.next_tile_for(&wall, (start + 3) % SEAT_COUNT), Some(252));
+        assert_eq!(
+            deck.next_tile_for(&wall, (start + 1) % SEAT_COUNT),
+            Some(254)
+        );
+        assert_eq!(
+            deck.next_tile_for(&wall, (start + 2) % SEAT_COUNT),
+            Some(253)
+        );
+        assert_eq!(
+            deck.next_tile_for(&wall, (start + 3) % SEAT_COUNT),
+            Some(252)
+        );
     }
 
     #[test]

@@ -25,8 +25,8 @@ pub use self::inventory::{
     validate_wall_136,
 };
 pub use self::view::{
-    AnkanDeclaration, ModePublicView, ModeSeatPrivateView, PublicEvent, PublicMeld, PublicRiverTile,
-    PublicSeatState, PublicView, RequestPrompt, SeatRequest, SeatView,
+    AnkanDeclaration, ModePublicView, ModeSeatPrivateView, PublicEvent, PublicMeld,
+    PublicRiverTile, PublicSeatState, PublicView, RequestPrompt, SeatRequest, SeatView,
 };
 
 /// Two-seat player identity (fixed across hands; dealer rotates independently).
@@ -346,22 +346,42 @@ pub enum WallFeed {
 /// Typed player actions across all three two-player duel modes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum DuelAction {
-    Discard { tile: Tile136, riichi: bool },
+    Discard {
+        tile: Tile136,
+        riichi: bool,
+    },
     Pass,
     Ron,
     Tsumo,
-    Chi { consumed: [Tile136; 2] },
-    Pon { consumed: [Tile136; 2] },
-    Daiminkan { consumed: [Tile136; 3] },
-    Ankan { kind: TileKind },
-    Kakan { tile: Tile136 },
+    Chi {
+        consumed: [Tile136; 2],
+    },
+    Pon {
+        consumed: [Tile136; 2],
+    },
+    Daiminkan {
+        consumed: [Tile136; 3],
+    },
+    Ankan {
+        kind: TileKind,
+    },
+    Kakan {
+        tile: Tile136,
+    },
     KyuushuKyuuhai,
     /// Mode M private 13-tile lock; length validation happens before converting to `[Tile136; 13]`.
-    LockHand13 { tiles: Vec<Tile136> },
+    LockHand13 {
+        tiles: Vec<Tile136>,
+    },
     /// Mode T atomic declare-tenpai + discard.
-    Declare { discard: Tile136, riichi: bool },
+    Declare {
+        discard: Tile136,
+        riichi: bool,
+    },
     /// Mode T atomic two-kind guess.
-    Guess { kinds: [TileKind; 2] },
+    Guess {
+        kinds: [TileKind; 2],
+    },
 }
 
 /// Uniform non-leaking error type for duel referee operations.

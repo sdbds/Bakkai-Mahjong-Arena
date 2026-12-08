@@ -1,0 +1,11 @@
+# Clippy configuration (inspired by BeautifulRust / ohmyrust)
+# Place at workspace root alongside Cargo.toml.
+
+# Ban raw boolean parameters when `clippy::fn_params_excessive_bools` is enabled.
+max-fn-params-bools = 0
+
+# Allow test-only helpers inside #[cfg(test)] while keeping production strict.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-print-in-tests = true

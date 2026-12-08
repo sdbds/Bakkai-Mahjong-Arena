@@ -148,6 +148,11 @@ impl RelativeSeat3 {
     }
 
     #[inline]
+    pub const fn from_seats(abs: usize, viewer: usize) -> Self {
+        Self(((abs % SEAT_COUNT_3P + SEAT_COUNT_3P - viewer % SEAT_COUNT_3P) % SEAT_COUNT_3P) as u8)
+    }
+
+    #[inline]
     pub const fn index(self) -> usize {
         self.0 as usize
     }
@@ -188,10 +193,10 @@ impl CandidateKeySanma {
 #[inline]
 pub const fn dora_next_sanma27(t: usize) -> usize {
     match t {
-        0..=8 => (t + 1) % 9,              // 1p..9p
-        9..=17 => 9 + ((t - 9 + 1) % 9),   // 1s..9s
-        18 => 19,                          // 1m -> 9m
-        19 => 18,                          // 9m -> 1m
+        0..=8 => (t + 1) % 9,               // 1p..9p
+        9..=17 => 9 + ((t - 9 + 1) % 9),    // 1s..9s
+        18 => 19,                           // 1m -> 9m
+        19 => 18,                           // 9m -> 1m
         20..=23 => 20 + ((t - 20 + 1) % 4), // E->S->W->N->E
         24..=26 => 24 + ((t - 24 + 1) % 3), // P->F->C->P
         _ => t,

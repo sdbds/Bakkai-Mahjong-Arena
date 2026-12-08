@@ -1,0 +1,37 @@
+{
+  "workspace": true,
+  "lints": "beautiful-rust-progressive",
+  "linker": null,
+  "ci": "github",
+  "cache": {
+    "local": "cargo-gc",
+    "rustc_wrapper": null,
+    "ci": "Swatinem/rust-cache@v2"
+  },
+  "exclude_from_workspace_test": [
+    "arena-py"
+  ],
+  "waivers": [
+    {
+      "rule": "PROD_UNWRAP",
+      "file": "crates/arena-p2p/src/crypto.rs",
+      "reason": "Fixed-context FIPS 204 ML-DSA-87 deterministic signing (ctx <= 255 bytes) and RFC 9380 P-384 OnceLock static basis table initialization are compile-time-constant invariants."
+    },
+    {
+      "rule": "PROD_UNWRAP",
+      "file": "crates/arena-env/src/vec_env.rs",
+      "reason": "Public infallible convenience constructors (new_with_stride, new_with_seeds) and pre-validated preset_walls slot creation preserve existing public API; fallible *_and_walls constructors are exposed alongside."
+    },
+    {
+      "rule": "RAW_BOOL_PARAM",
+      "file": "crates/arena-py/src/py_types.rs",
+      "reason": "PyO3 Python FFI boundary intentionally exposes idiomatic Python bool keyword arguments."
+    },
+    {
+      "rule": "RAW_BOOL_PARAM",
+      "file": "crates/arena-py/src/riichi_env.rs",
+      "reason": "PyO3 Python FFI boundary intentionally exposes idiomatic Python bool parameters."
+    }
+  ],
+  "updated_at": "2026-12-08T05:30:00Z"
+}

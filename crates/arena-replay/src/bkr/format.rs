@@ -6,12 +6,12 @@
 //! - `SidecarFrame` (`384 B` = `6 × 64 B` aligned training/seek snapshot)
 //! - `BkrFooterSeal` (`64 B` SHA-256 tamper-evident seal)
 
-pub use arena_rules::bitpack::{DrawReason, EventOpcode, EventWord32};
+use arena_lut::rule::GameRule;
 use arena_rules::bitpack::{
     DecompPack32, MeldPack32, YakuMask64, pack_game_rule, unpack_game_rule,
 };
+pub use arena_rules::bitpack::{DrawReason, EventOpcode, EventWord32};
 use arena_rules::mahjax_lut::{SUIT_SIZE, encode34};
-use arena_lut::rule::GameRule;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -255,9 +255,8 @@ impl BkrHeader {
             b.copy_from_slice(&buf[o..o + 8]);
             u64::from_le_bytes(b)
         };
-        let u32_at = |o: usize| -> u32 {
-            u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]])
-        };
+        let u32_at =
+            |o: usize| -> u32 { u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]) };
 
         let mut rule_bytes = [0u8; 40];
         rule_bytes.copy_from_slice(&buf[32..72]);
@@ -294,11 +293,7 @@ impl BkrHeader {
 
 /// Deal initial 13-tile hands from `wall_tids` (`initial_order`) using `riichienv-core`'s exact
 /// `3 × 4 + 1` deal rotation starting at `dealer`.
-pub fn deal_haipai_from_wall(
-    wall_tids: &[u8; 136],
-    num_players: u8,
-    dealer: u8,
-) -> [Vec<u8>; 4] {
+pub fn deal_haipai_from_wall(wall_tids: &[u8; 136], num_players: u8, dealer: u8) -> [Vec<u8>; 4] {
     let np = num_players as usize;
     let mut hands: [Vec<u8>; 4] = std::array::from_fn(|_| Vec::with_capacity(13));
     let mut cursor = 0usize;
@@ -316,8 +311,8 @@ pub fn deal_haipai_from_wall(
         hands[p].push(wall_tids[cursor]);
         cursor += 1;
     }
-    for p in 0..np {
-        hands[p].sort_unstable();
+    for hand in hands.iter_mut().take(np) {
+        hand.sort_unstable();
     }
     hands
 }
@@ -444,9 +439,9 @@ impl KyokuKeyframe {
         let i32_at = |o: usize| i32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
         let u32_at = |o: usize| u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
         let mut init_hands_base5 = [[0u32; 4]; 4];
-        for seat in 0..4 {
-            for g in 0..4 {
-                init_hands_base5[seat][g] = u32_at(32 + (seat * 4 + g) * 4);
+        for (seat, row) in init_hands_base5.iter_mut().enumerate() {
+            for (g, cell) in row.iter_mut().enumerate() {
+                *cell = u32_at(32 + (seat * 4 + g) * 4);
             }
         }
         let mut aka_b = [0u8; 8];
@@ -688,9 +683,9 @@ impl SidecarFrame {
             }
         }
         let write_u64x4 = |buf: &mut [u8; SIDECAR_FRAME_BYTES], base: usize, arr: &[u64; 4]| {
-            for i in 0..4 {
+            for (i, &val) in arr.iter().enumerate() {
                 let o = base + i * 8;
-                buf[o..o + 8].copy_from_slice(&arr[i].to_le_bytes());
+                buf[o..o + 8].copy_from_slice(&val.to_le_bytes());
             }
         };
         write_u64x4(&mut b, 168, &self.present_masks64);

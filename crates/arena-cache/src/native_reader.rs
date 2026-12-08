@@ -9,7 +9,7 @@ use crate::{
         DecisionPhase, MeldKind, PublicEvent, PublicMeld, PublicObservation, RiichiState,
     },
     schema::{
-        CandidateKey, DEFAULT_WINDOW, CacheError, RISK_CONTRACT, Result, RuleBinding,
+        CacheError, CandidateKey, DEFAULT_WINDOW, RISK_CONTRACT, Result, RuleBinding,
         TILE_FEATURE_DIM, TILE_V6_DIM, require,
     },
 };
@@ -56,9 +56,15 @@ impl PublicTimeline {
     pub fn observe(&mut self, event: &Value) -> Result<()> {
         validate_event(event, Mode::Yonma, self.viewer).map_err(|e| CacheError(e.into()))?;
         let (kind, hand, id) = (
-            event["type"].as_str().unwrap(),
-            event["handId"].as_str().unwrap(),
-            event["eventId"].as_str().unwrap(),
+            event["type"]
+                .as_str()
+                .ok_or_else(|| CacheError("missing native event type".into()))?,
+            event["handId"]
+                .as_str()
+                .ok_or_else(|| CacheError("missing native event handId".into()))?,
+            event["eventId"]
+                .as_str()
+                .ok_or_else(|| CacheError("missing native event eventId".into()))?,
         );
         if kind == "HandStarted" {
             require(
@@ -93,9 +99,7 @@ impl PublicTimeline {
                 });
                 Ok(())
             }
-            _ => Err(CacheError(format!(
-                "unsupported four-player event {kind}"
-            ))),
+            _ => Err(CacheError(format!("unsupported four-player event {kind}"))),
         }
     }
 
@@ -124,7 +128,10 @@ impl PublicTimeline {
 
         let mut offers: BTreeMap<CandidateKey, Vec<String>> = BTreeMap::new();
         let mut ids = BTreeSet::new();
-        for a in observation["legalActions"].as_array().unwrap() {
+        for a in observation["legalActions"]
+            .as_array()
+            .ok_or_else(|| CacheError("missing authoritative legalActions array".into()))?
+        {
             if a["kind"] == "Discard" || a["kind"] == "RiichiDiscard" {
                 let key = CandidateKey {
                     face: face(&a["tile"])?,
@@ -133,9 +140,7 @@ impl PublicTimeline {
                 let id = a["actionId"]
                     .as_str()
                     .filter(|id| !id.is_empty())
-                    .ok_or_else(|| {
-                        CacheError("missing authoritative discard action ID".into())
-                    })?;
+                    .ok_or_else(|| CacheError("missing authoritative discard action ID".into()))?;
                 require(ids.insert(id), "duplicate authoritative discard action ID")?;
                 offers.entry(key).or_default().push(id.to_owned());
             }
@@ -200,7 +205,10 @@ impl PublicTimeline {
 
         let mut offers: BTreeMap<CandidateKey, Vec<String>> = BTreeMap::new();
         let mut ids = BTreeSet::new();
-        for a in observation["legalActions"].as_array().unwrap() {
+        for a in observation["legalActions"]
+            .as_array()
+            .ok_or_else(|| CacheError("missing authoritative legalActions array".into()))?
+        {
             if a["kind"] == "Discard" || a["kind"] == "RiichiDiscard" {
                 let key = CandidateKey {
                     face: face(&a["tile"])?,
@@ -209,9 +217,7 @@ impl PublicTimeline {
                 let id = a["actionId"]
                     .as_str()
                     .filter(|id| !id.is_empty())
-                    .ok_or_else(|| {
-                        CacheError("missing authoritative discard action ID".into())
-                    })?;
+                    .ok_or_else(|| CacheError("missing authoritative discard action ID".into()))?;
                 require(ids.insert(id), "duplicate authoritative discard action ID")?;
                 offers.entry(key).or_default().push(id.to_owned());
             }
@@ -299,9 +305,7 @@ fn verify_boundary(p: &PublicObservation, state: &Value, viewer: usize) -> Resul
                             m.kind == MeldKind::Pon
                                 && m.tiles[0].tile_type() == meld.tiles[0].tile_type()
                         })
-                        .ok_or_else(|| {
-                            CacheError("missing native pon before added kan".into())
-                        })?;
+                        .ok_or_else(|| CacheError("missing native pon before added kan".into()))?;
                     *pon = meld;
                 } else {
                     melds[s].push(meld);

@@ -1,20 +1,26 @@
 use arena_lut::rule::GameRule;
-use arena_replay::{
-    BkrDocument, BkrRecorder, BkrRecorderConfig, BkrStatus, tenhou_xml_to_mjai,
-};
+use arena_replay::{BkrDocument, BkrRecorder, BkrRecorderConfig, BkrStatus, tenhou_xml_to_mjai};
 use arena_rules::game::Game;
 
 #[test]
 fn p0_tenhou_utf8_tag_does_not_panic() {
     let malicious = "<mjloggm><你好/><t123/><D999/><UN n0=\"a\"/></mjloggm>";
     let res = tenhou_xml_to_mjai(malicious);
-    assert!(res.is_err(), "malformed UTF-8/out-of-range Tenhou XML must return Err, not panic");
+    assert!(
+        res.is_err(),
+        "malformed UTF-8/out-of-range Tenhou XML must return Err, not panic"
+    );
 }
 
 #[test]
 fn p0_bkr_sidecar_aka_flag_roundtrip_and_structural_corruption_rejected() {
-    let game = Game::with_rule("yonma", "single", "0000000000000077", GameRule::default_tenhou())
-        .unwrap();
+    let game = Game::with_rule(
+        "yonma",
+        "single",
+        "0000000000000077",
+        GameRule::default_tenhou(),
+    )
+    .unwrap();
     let cfg = BkrRecorderConfig {
         record_pass_meta: false,
         include_sidecar: false,
@@ -29,7 +35,11 @@ fn p0_bkr_sidecar_aka_flag_roundtrip_and_structural_corruption_rejected() {
     assert!(doc_aka.config.sidecar_preserves_aka);
     assert_eq!(doc_aka.status, BkrStatus::Aborted);
     let raw_aka = doc_aka.to_bytes().unwrap();
-    assert_ne!(raw_aka[7] & 0x40, 0, "FLAG_SIDECAR_PRESERVE_AKA must sit in bit 6 (0x40)");
+    assert_ne!(
+        raw_aka[7] & 0x40,
+        0,
+        "FLAG_SIDECAR_PRESERVE_AKA must sit in bit 6 (0x40)"
+    );
     let parsed_aka = BkrDocument::from_bytes(&raw_aka).unwrap();
     assert!(parsed_aka.config.sidecar_preserves_aka);
     assert_eq!(parsed_aka.status, BkrStatus::Aborted);
@@ -74,7 +84,10 @@ fn tenhou_sanma_trailing_zero_score_placeholder_parses_while_invalid_counts_reje
         .iter()
         .find(|e| e["type"] == "start_kyoku")
         .expect("start_kyoku present");
-    assert_eq!(start_kyoku["scores"], serde_json::json!([35000, 35000, 35000]));
+    assert_eq!(
+        start_kyoku["scores"],
+        serde_json::json!([35000, 35000, 35000])
+    );
     assert_eq!(start_kyoku["tehais"].as_array().unwrap().len(), 3);
 
     // Non-zero 4th score with 3 hands must still be rejected.

@@ -38,13 +38,13 @@ const YAOCHU_MASK_34: u64 = TERMINAL_MASK_34 | HONOR_MASK_34;
 #[inline]
 pub fn encode34(counts: &[u8; 34]) -> [u32; 4] {
     let mut c = [0u32, 0u32, 0u32, SUIT_SIZE as u32];
-    for s in 0..3 {
+    for (s, slot) in c[..3].iter_mut().enumerate() {
         let base = s * 9;
         let mut acc = 0u32;
         for r in 0..9 {
             acc = acc * 5 + u32::from(counts[base + r].min(4));
         }
-        c[s] = acc;
+        *slot = acc;
     }
     let mut h_acc = 0u32;
     for r in 0..7 {
@@ -193,8 +193,7 @@ fn enumerate_suit_melds(
         // Pure meld decomposition (no pair)
         out_raw.push((
             code,
-            n_pung
-                + chow_cnt.iter().sum::<u8>(),
+            n_pung + chow_cnt.iter().sum::<u8>(),
             SuitPattern {
                 head: 0xFF,
                 chow_counts_packed: packed_chows,
@@ -508,7 +507,8 @@ impl MahjaxLuts {
             return &[];
         }
         let lower_mask = (1u32 << b) - 1;
-        let rank = usize::from(self.hand_rank_blocks[w]) + (word & lower_mask).count_ones() as usize;
+        let rank =
+            usize::from(self.hand_rank_blocks[w]) + (word & lower_mask).count_ones() as usize;
         let start = usize::from(self.pattern_offsets[rank]);
         let end = usize::from(self.pattern_offsets[rank + 1]);
         &self.suit_patterns[start..end]
@@ -661,8 +661,8 @@ impl MahjaxLuts {
                     h_pairs += 1;
                 }
             }
-            base_suit_ok[3] =
-                !h_bad && ((suit_rem[3] == 0 && h_pairs == 0) || (suit_rem[3] == 2 && h_pairs == 1));
+            base_suit_ok[3] = !h_bad
+                && ((suit_rem[3] == 0 && h_pairs == 0) || (suit_rem[3] == 2 && h_pairs == 1));
         }
 
         for target_s in 0..4 {
@@ -688,12 +688,12 @@ impl MahjaxLuts {
             }
             if target_s < 3 {
                 let start = target_s * 9;
-                for r in 0..9 {
+                for (r, &pow) in POW9.iter().enumerate() {
                     let k = start + r;
                     if owned[k] >= 4 || counts[k] >= 4 {
                         continue;
                     }
-                    if self.is_valid_suit(codes[target_s] + POW9[r]) {
+                    if self.is_valid_suit(codes[target_s] + pow) {
                         mask |= 1u64 << k;
                     }
                 }
@@ -954,28 +954,14 @@ impl SingleSuitShantenCache {
     #[inline]
     fn rebuild_wo(&mut self) {
         let need = usize::from(self.need);
-        let (p01_no, p01_yes) = convolve_suit_dp(
-            &self.no[0],
-            &self.yes[0],
-            &self.no[1],
-            &self.yes[1],
-            need,
-        );
-        let (p23_no, p23_yes) = convolve_suit_dp(
-            &self.no[2],
-            &self.yes[2],
-            &self.no[3],
-            &self.yes[3],
-            need,
-        );
-        let (w0_no, w0_yes) =
-            convolve_suit_dp(&self.no[1], &self.yes[1], &p23_no, &p23_yes, need);
-        let (w1_no, w1_yes) =
-            convolve_suit_dp(&self.no[0], &self.yes[0], &p23_no, &p23_yes, need);
-        let (w2_no, w2_yes) =
-            convolve_suit_dp(&p01_no, &p01_yes, &self.no[3], &self.yes[3], need);
-        let (w3_no, w3_yes) =
-            convolve_suit_dp(&p01_no, &p01_yes, &self.no[2], &self.yes[2], need);
+        let (p01_no, p01_yes) =
+            convolve_suit_dp(&self.no[0], &self.yes[0], &self.no[1], &self.yes[1], need);
+        let (p23_no, p23_yes) =
+            convolve_suit_dp(&self.no[2], &self.yes[2], &self.no[3], &self.yes[3], need);
+        let (w0_no, w0_yes) = convolve_suit_dp(&self.no[1], &self.yes[1], &p23_no, &p23_yes, need);
+        let (w1_no, w1_yes) = convolve_suit_dp(&self.no[0], &self.yes[0], &p23_no, &p23_yes, need);
+        let (w2_no, w2_yes) = convolve_suit_dp(&p01_no, &p01_yes, &self.no[3], &self.yes[3], need);
+        let (w3_no, w3_yes) = convolve_suit_dp(&p01_no, &p01_yes, &self.no[2], &self.yes[2], need);
         self.p01_no = p01_no;
         self.p01_yes = p01_yes;
         self.p23_no = p23_no;
@@ -990,23 +976,13 @@ impl SingleSuitShantenCache {
     fn rebuild_wo_for_suit(&mut self, s: usize) {
         let need = usize::from(self.need);
         if s < 2 {
-            let (p01_no, p01_yes) = convolve_suit_dp(
-                &self.no[0],
-                &self.yes[0],
-                &self.no[1],
-                &self.yes[1],
-                need,
-            );
+            let (p01_no, p01_yes) =
+                convolve_suit_dp(&self.no[0], &self.yes[0], &self.no[1], &self.yes[1], need);
             self.p01_no = p01_no;
             self.p01_yes = p01_yes;
             let other = 1 - s;
-            let (wo_o_no, wo_o_yes) = convolve_suit_dp(
-                &self.no[s],
-                &self.yes[s],
-                &self.p23_no,
-                &self.p23_yes,
-                need,
-            );
+            let (wo_o_no, wo_o_yes) =
+                convolve_suit_dp(&self.no[s], &self.yes[s], &self.p23_no, &self.p23_yes, need);
             self.wo_no[other] = wo_o_no;
             self.wo_yes[other] = wo_o_yes;
             let (w2_no, w2_yes) =
@@ -1018,23 +994,13 @@ impl SingleSuitShantenCache {
             self.wo_no[3] = w3_no;
             self.wo_yes[3] = w3_yes;
         } else {
-            let (p23_no, p23_yes) = convolve_suit_dp(
-                &self.no[2],
-                &self.yes[2],
-                &self.no[3],
-                &self.yes[3],
-                need,
-            );
+            let (p23_no, p23_yes) =
+                convolve_suit_dp(&self.no[2], &self.yes[2], &self.no[3], &self.yes[3], need);
             self.p23_no = p23_no;
             self.p23_yes = p23_yes;
             let other = 5 - s;
-            let (wo_o_no, wo_o_yes) = convolve_suit_dp(
-                &self.p01_no,
-                &self.p01_yes,
-                &self.no[s],
-                &self.yes[s],
-                need,
-            );
+            let (wo_o_no, wo_o_yes) =
+                convolve_suit_dp(&self.p01_no, &self.p01_yes, &self.no[s], &self.yes[s], need);
             self.wo_no[other] = wo_o_no;
             self.wo_yes[other] = wo_o_yes;
             let (w0_no, w0_yes) =
@@ -1243,7 +1209,13 @@ impl SingleSuitShantenCache {
                 while u2 == sa || u2 == sb {
                     u2 += 1;
                 }
-                convolve_suit_dp(&self.no[u1], &self.yes[u1], &self.no[u2], &self.yes[u2], need)
+                convolve_suit_dp(
+                    &self.no[u1],
+                    &self.yes[u1],
+                    &self.no[u2],
+                    &self.yes[u2],
+                    need,
+                )
             };
             let mut m_best = 1_000i16;
             for k in 0..=need {
@@ -1312,8 +1284,7 @@ impl SingleSuitShantenCache {
             let ya = (YAOCHU_MASK_34 & (1u64 << ta)) != 0;
             let yb = (YAOCHU_MASK_34 & (1u64 << tb)) != 0;
             next.o_kinds = self.o_kinds - i8::from(ya && ca == 1) + i8::from(yb && cb == 0);
-            next.o_pair_cnt =
-                self.o_pair_cnt - i8::from(ya && ca == 2) + i8::from(yb && cb == 1);
+            next.o_pair_cnt = self.o_pair_cnt - i8::from(ya && ca == 2) + i8::from(yb && cb == 1);
         }
         next
     }
@@ -1716,9 +1687,9 @@ pub fn fast_score_14_with_bonus(
                 .map(|k| u8::from(c14[k] >= 3 && (is_tsumo || k != w)))
                 .sum();
             let mut max_ankou = n_closed_kan + honor_ankou;
-            for s in 0..3 {
+            for (s, &code) in codes14[..3].iter().enumerate() {
                 let mut best_s = 0u8;
-                for pat in luts.patterns_of(codes14[s]) {
+                for pat in luts.patterns_of(code) {
                     if pat.chow_counts_packed == 0 {
                         let ron_loss = u8::from(
                             !is_tsumo
@@ -1817,15 +1788,8 @@ pub fn fast_score_14_with_bonus(
         let y_mask = common_yaku | (1u64 << 14);
         let y_han = common_han + 2;
         let total_han = y_han + dora_han;
-        let pts = crate::score::calculate_score(
-            total_han.min(13),
-            25,
-            is_dealer,
-            is_tsumo,
-            0,
-            4,
-        )
-        .total;
+        let pts =
+            crate::score::calculate_score(total_han.min(13), 25, is_dealer, is_tsumo, 0, 4).total;
         best_pts = pts;
         best_han = total_han;
         best_fu = 25;
@@ -2014,8 +1978,7 @@ pub fn fast_score_14_with_bonus(
                         }
                         let _ = si;
                     }
-                    let base_ankou =
-                        n_closed_kan + honor_ankou + s0.n_pung + s1.n_pung + s2.n_pung;
+                    let base_ankou = n_closed_kan + honor_ankou + s0.n_pung + s1.n_pung + s2.n_pung;
 
                     let hk = usize::from(head_kind);
                     let pair_fu = if hk >= 31 {
@@ -2050,10 +2013,7 @@ pub fn fast_score_14_with_bonus(
                         }
                         for st in 0..7u8 {
                             if wp.chow_count(usize::from(st)) > 0 && (st..=st + 2).contains(&wr) {
-                                if wr == st + 1
-                                    || (st == 0 && wr == 2)
-                                    || (st == 6 && wr == 6)
-                                {
+                                if wr == st + 1 || (st == 0 && wr == 2) || (st == 6 && wr == 6) {
                                     role_flags[3] = true;
                                 } else {
                                     role_flags[2] = true;
@@ -2102,20 +2062,19 @@ pub fn fast_score_14_with_bonus(
                             } else {
                                 0
                             };
-                            let mut raw_fu = 20
-                                + if is_tsumo {
+                            let mut raw_fu =
+                                20 + if is_tsumo {
                                     2
                                 } else if is_menzen {
                                     10
                                 } else {
                                     0
-                                }
-                                + meld_base_fu
-                                + honor_closed_fu
-                                + suited_closed_pung_fu
-                                - ron_pung_deduct
-                                + pair_fu
-                                + wait_fu;
+                                } + meld_base_fu
+                                    + honor_closed_fu
+                                    + suited_closed_pung_fu
+                                    - ron_pung_deduct
+                                    + pair_fu
+                                    + wait_fu;
                             if raw_fu == 20 && !is_tsumo {
                                 raw_fu = 30; // Open pinfu-like Ron minimum 30 fu
                             }
@@ -2414,8 +2373,8 @@ pub fn fast_score_14_tsumo_ron_pair(
         if is_menzen && !any_meld_chi {
             let mut honor_ankou_t = 0u8;
             let mut honor_ankou_r = 0u8;
-            for k in 27..34 {
-                if c14[k] >= 3 {
+            for (k, &cnt) in c14.iter().enumerate().skip(27) {
+                if cnt >= 3 {
                     honor_ankou_t += 1;
                     if k != w {
                         honor_ankou_r += 1;
@@ -2424,10 +2383,10 @@ pub fn fast_score_14_tsumo_ron_pair(
             }
             let mut max_ankou_t = n_closed_kan + honor_ankou_t;
             let mut max_ankou_r = n_closed_kan + honor_ankou_r;
-            for s in 0..3 {
+            for (s, &code) in codes14[..3].iter().enumerate() {
                 let mut best_st = 0u8;
                 let mut best_sr = 0u8;
-                for pat in luts.patterns_of(codes14[s]) {
+                for pat in luts.patterns_of(code) {
                     if pat.chow_counts_packed == 0 {
                         best_st = best_st.max(pat.n_pung);
                         if eval_ron {
@@ -2767,10 +2726,7 @@ pub fn fast_score_14_tsumo_ron_pair(
                         }
                         for st in 0..7u8 {
                             if wp.chow_count(usize::from(st)) > 0 && (st..=st + 2).contains(&wr) {
-                                if wr == st + 1
-                                    || (st == 0 && wr == 2)
-                                    || (st == 6 && wr == 6)
-                                {
+                                if wr == st + 1 || (st == 0 && wr == 2) || (st == 6 && wr == 6) {
                                     role_flags[3] = true;
                                 } else {
                                     role_flags[2] = true;
@@ -2840,11 +2796,10 @@ pub fn fast_score_14_tsumo_ron_pair(
                                     } else {
                                         0
                                     };
-                                    let mut raw_fu = common_body_fu
-                                        + menzen_ron_fu
-                                        + honor_closed_fu_r
-                                        - ron_deduct
-                                        + wait_fu;
+                                    let mut raw_fu =
+                                        common_body_fu + menzen_ron_fu + honor_closed_fu_r
+                                            - ron_deduct
+                                            + wait_fu;
                                     if raw_fu == 20 {
                                         raw_fu = 30;
                                     }
@@ -2894,7 +2849,6 @@ pub fn fast_score_14_tsumo_ron_pair(
     };
     (out_t, out_r, out_t_m1, out_r_m1)
 }
-
 
 impl MahjaxLuts {
     /// Exact 3-player Sanma ordinary-hand raw cost (`shanten + 1`), where `1m` (`counts[0]`)
@@ -3190,7 +3144,10 @@ pub fn calculate_shanten_3p(hand_tiles: &[u32]) -> i32 {
             total += 1;
         }
     }
-    i32::from(calc_shanten_from_counts_3p(&counts, (total / 3).min(4) as u8))
+    i32::from(calc_shanten_from_counts_3p(
+        &counts,
+        (total / 3).min(4) as u8,
+    ))
 }
 
 /// O(1)-LUT riichi candidate discards from a 14-tile (`3k+2`) hand in 136-tile IDs.
@@ -3347,7 +3304,10 @@ mod shanten_cache_and_pair_tests {
                             let codes_sub = encode34(&c_sub);
                             let ref_sub = lut.shanten(&c_sub, &codes_sub, n_meld);
                             let fast_sub = cache_add.shanten_after_sub(lut, &c_add, &codes_add, d);
-                            assert_eq!(fast_sub, ref_sub, "add->sub mismatch n_meld={n_meld} t={t} d={d}");
+                            assert_eq!(
+                                fast_sub, ref_sub,
+                                "add->sub mismatch n_meld={n_meld} t={t} d={d}"
+                            );
                         }
                     }
                 }
@@ -3479,12 +3439,44 @@ mod shanten_cache_and_pair_tests {
         assert_eq!(fast_wait_shapes(lut, &c4, &codes4, 0, 34), [false; 7]);
         let dora0 = [0u8; 34];
         assert!(
-            !fast_score_14_with_double_wind(lut, &c4, &codes4, 0, false, &[], 0, false, &dora0, true, false, false, 0, 0, true)
-                .is_win
+            !fast_score_14_with_double_wind(
+                lut,
+                &c4,
+                &codes4,
+                0,
+                false,
+                &[],
+                0,
+                false,
+                &dora0,
+                true,
+                false,
+                false,
+                0,
+                0,
+                true
+            )
+            .is_win
         );
         assert!(
-            !fast_score_14_with_double_wind(lut, &c4, &codes4, 0, false, &[], 34, false, &dora0, true, false, false, 0, 0, true)
-                .is_win
+            !fast_score_14_with_double_wind(
+                lut,
+                &c4,
+                &codes4,
+                0,
+                false,
+                &[],
+                34,
+                false,
+                &dora0,
+                true,
+                false,
+                false,
+                0,
+                0,
+                true
+            )
+            .is_win
         );
 
         // Opt-R5-6: Suuankou shanpon Tsumo (Yakuman) vs Sanankou+Toitoi Ron (non-yakuman) must match bit-exact!
@@ -3496,12 +3488,93 @@ mod shanten_cache_and_pair_tests {
         suu[31] = 2;
         let suu_codes = encode34(&suu);
         let (pt, pr, ptm1, prm1) = fast_score_14_tsumo_ron_pair(
-            lut, &suu, &suu_codes, 1, true, &[], 27, false, &dora0, true, false, 0, 0, true, 0, 0, true, true,
+            lut,
+            &suu,
+            &suu_codes,
+            1,
+            true,
+            &[],
+            27,
+            false,
+            &dora0,
+            true,
+            false,
+            0,
+            0,
+            true,
+            0,
+            0,
+            true,
+            true,
         );
-        let ref_t = fast_score_14_with_double_wind(lut, &suu, &suu_codes, 1, true, &[], 27, false, &dora0, true, true, false, 0, 0, true);
-        let ref_r = fast_score_14_with_double_wind(lut, &suu, &suu_codes, 1, true, &[], 27, false, &dora0, false, true, false, 0, 0, true);
-        let ref_tm1 = fast_score_14_with_double_wind(lut, &suu, &suu_codes, 0, true, &[], 27, false, &dora0, true, true, false, 0, 0, true);
-        let ref_rm1 = fast_score_14_with_double_wind(lut, &suu, &suu_codes, 0, true, &[], 27, false, &dora0, false, true, false, 0, 0, true);
+        let ref_t = fast_score_14_with_double_wind(
+            lut,
+            &suu,
+            &suu_codes,
+            1,
+            true,
+            &[],
+            27,
+            false,
+            &dora0,
+            true,
+            true,
+            false,
+            0,
+            0,
+            true,
+        );
+        let ref_r = fast_score_14_with_double_wind(
+            lut,
+            &suu,
+            &suu_codes,
+            1,
+            true,
+            &[],
+            27,
+            false,
+            &dora0,
+            false,
+            true,
+            false,
+            0,
+            0,
+            true,
+        );
+        let ref_tm1 = fast_score_14_with_double_wind(
+            lut,
+            &suu,
+            &suu_codes,
+            0,
+            true,
+            &[],
+            27,
+            false,
+            &dora0,
+            true,
+            true,
+            false,
+            0,
+            0,
+            true,
+        );
+        let ref_rm1 = fast_score_14_with_double_wind(
+            lut,
+            &suu,
+            &suu_codes,
+            0,
+            true,
+            &[],
+            27,
+            false,
+            &dora0,
+            false,
+            true,
+            false,
+            0,
+            0,
+            true,
+        );
         assert_eq!(pt, ref_t);
         assert_eq!(pr, ref_r);
         assert_eq!(ptm1, ref_tm1);
@@ -3522,7 +3595,7 @@ mod shanten_cache_and_pair_tests {
         while checked < 400 {
             let mut c = [0u8; 34];
             let n_sets = (next_u32() % 5) as usize;
-            let open_cnt = if n_sets < 4 { 4 - n_sets } else { 0 };
+            let open_cnt = 4usize.saturating_sub(n_sets);
             let mut melds = Vec::new();
             let mut ok = true;
             for _ in 0..open_cnt {
@@ -3582,12 +3655,63 @@ mod shanten_cache_and_pair_tests {
             let rw = (next_u32() % 2) as u8;
             let dw4 = (next_u32() & 1) == 0;
             let (pt, pr, ptm1, prm1) = fast_score_14_tsumo_ron_pair(
-                lut, &c, &codes, reds, true, &melds, w as u8, false, &dora, riichi, false, pw, rw, dw4, 0, 0, true, true,
+                lut, &c, &codes, reds, true, &melds, w as u8, false, &dora, riichi, false, pw, rw,
+                dw4, 0, 0, true, true,
             );
-            assert_eq!(pt, fast_score_14_with_double_wind(lut, &c, &codes, reds, true, &melds, w as u8, false, &dora, true, riichi, false, pw, rw, dw4));
-            assert_eq!(pr, fast_score_14_with_double_wind(lut, &c, &codes, reds, true, &melds, w as u8, false, &dora, false, riichi, false, pw, rw, dw4));
-            assert_eq!(ptm1, fast_score_14_with_double_wind(lut, &c, &codes, reds - 1, true, &melds, w as u8, false, &dora, true, riichi, false, pw, rw, dw4));
-            assert_eq!(prm1, fast_score_14_with_double_wind(lut, &c, &codes, reds - 1, true, &melds, w as u8, false, &dora, false, riichi, false, pw, rw, dw4));
+            assert_eq!(
+                pt,
+                fast_score_14_with_double_wind(
+                    lut, &c, &codes, reds, true, &melds, w as u8, false, &dora, true, riichi,
+                    false, pw, rw, dw4
+                )
+            );
+            assert_eq!(
+                pr,
+                fast_score_14_with_double_wind(
+                    lut, &c, &codes, reds, true, &melds, w as u8, false, &dora, false, riichi,
+                    false, pw, rw, dw4
+                )
+            );
+            assert_eq!(
+                ptm1,
+                fast_score_14_with_double_wind(
+                    lut,
+                    &c,
+                    &codes,
+                    reds - 1,
+                    true,
+                    &melds,
+                    w as u8,
+                    false,
+                    &dora,
+                    true,
+                    riichi,
+                    false,
+                    pw,
+                    rw,
+                    dw4
+                )
+            );
+            assert_eq!(
+                prm1,
+                fast_score_14_with_double_wind(
+                    lut,
+                    &c,
+                    &codes,
+                    reds - 1,
+                    true,
+                    &melds,
+                    w as u8,
+                    false,
+                    &dora,
+                    false,
+                    riichi,
+                    false,
+                    pw,
+                    rw,
+                    dw4
+                )
+            );
             checked += 1;
         }
     }

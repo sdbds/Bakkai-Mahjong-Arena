@@ -9,7 +9,6 @@ license.workspace = true
 arena-engine.workspace = true
 arena-json.workspace = true
 arena-lut.workspace = true
-arena-obs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

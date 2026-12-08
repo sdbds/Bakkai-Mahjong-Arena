@@ -27,23 +27,58 @@ pub struct PyWinResultContext {
 
 #[pymethods]
 impl PyWinResultContext {
-    #[getter] pub fn seat(&self) -> u8 { self.inner.seat }
-    #[getter] pub fn tiles(&self) -> Vec<u32> { self.inner.tiles.iter().map(|&t| u32::from(t)).collect() }
-    #[getter] pub fn melds(&self) -> Vec<PyMeld> {
+    #[getter]
+    pub fn seat(&self) -> u8 {
+        self.inner.seat
+    }
+    #[getter]
+    pub fn tiles(&self) -> Vec<u32> {
+        self.inner.tiles.iter().map(|&t| u32::from(t)).collect()
+    }
+    #[getter]
+    pub fn melds(&self) -> Vec<PyMeld> {
         self.inner.melds.iter().cloned().map(PyMeld::from).collect()
     }
-    #[getter] pub fn agari_tile(&self) -> u32 { u32::from(self.inner.agari_tile) }
-    #[getter] pub fn dora_indicators(&self) -> Vec<u32> {
-        self.inner.dora_indicators.iter().map(|&t| u32::from(t)).collect()
+    #[getter]
+    pub fn agari_tile(&self) -> u32 {
+        u32::from(self.inner.agari_tile)
     }
-    #[getter] pub fn ura_indicators(&self) -> Vec<u32> {
-        self.inner.ura_indicators.iter().map(|&t| u32::from(t)).collect()
+    #[getter]
+    pub fn dora_indicators(&self) -> Vec<u32> {
+        self.inner
+            .dora_indicators
+            .iter()
+            .map(|&t| u32::from(t))
+            .collect()
     }
-    #[getter] pub fn conditions(&self) -> PyConditions { self.inner.conditions.clone().into() }
-    #[getter] pub fn expected_yaku(&self) -> Vec<u32> { self.inner.expected_yaku.clone() }
-    #[getter] pub fn expected_han(&self) -> u32 { self.inner.expected_han }
-    #[getter] pub fn expected_fu(&self) -> u32 { self.inner.expected_fu }
-    #[getter] pub fn actual(&self) -> PyWinResult { self.inner.actual.clone().into() }
+    #[getter]
+    pub fn ura_indicators(&self) -> Vec<u32> {
+        self.inner
+            .ura_indicators
+            .iter()
+            .map(|&t| u32::from(t))
+            .collect()
+    }
+    #[getter]
+    pub fn conditions(&self) -> PyConditions {
+        self.inner.conditions.into()
+    }
+    #[getter]
+    pub fn expected_yaku(&self) -> Vec<u32> {
+        self.inner.expected_yaku.clone()
+    }
+    #[getter]
+    pub fn expected_han(&self) -> u32 {
+        self.inner.expected_han
+    }
+    #[getter]
+    pub fn expected_fu(&self) -> u32 {
+        self.inner.expected_fu
+    }
+    #[getter]
+    pub fn actual(&self) -> PyWinResult {
+        self.inner.actual.clone().into()
+    }
 
     pub fn create_calculator(&self) -> PyHandEvaluator {
         PyHandEvaluator {
@@ -147,26 +182,66 @@ pub struct PyLogKyoku {
 
 #[pymethods]
 impl PyLogKyoku {
-    #[getter] fn scores(&self) -> Vec<i32> { self.inner.scores.clone() }
-    #[getter] fn doras(&self) -> Vec<u32> { self.inner.doras.iter().map(|&x| u32::from(x)).collect() }
-    #[getter] fn ura_doras(&self) -> Vec<u32> { self.inner.ura_doras.iter().map(|&x| u32::from(x)).collect() }
-    #[getter] fn hands(&self) -> Vec<Vec<u32>> {
+    #[getter]
+    fn scores(&self) -> Vec<i32> {
+        self.inner.scores.clone()
+    }
+    #[getter]
+    fn doras(&self) -> Vec<u32> {
+        self.inner.doras.iter().map(|&x| u32::from(x)).collect()
+    }
+    #[getter]
+    fn ura_doras(&self) -> Vec<u32> {
+        self.inner.ura_doras.iter().map(|&x| u32::from(x)).collect()
+    }
+    #[getter]
+    fn hands(&self) -> Vec<Vec<u32>> {
         self.inner
             .hands
             .iter()
             .map(|h| h.iter().map(|&x| u32::from(x)).collect())
             .collect()
     }
-    #[getter] fn chang(&self) -> u8 { self.inner.chang }
-    #[getter] fn ju(&self) -> u8 { self.inner.ju }
-    #[getter] fn ben(&self) -> u8 { self.inner.ben }
-    #[getter] fn liqibang(&self) -> u8 { self.inner.liqibang }
-    #[getter] fn left_tile_count(&self) -> u8 { self.inner.left_tile_count }
-    #[getter] fn end_scores(&self) -> Vec<i32> { self.inner.end_scores.clone() }
-    #[getter] fn wliqi(&self) -> Vec<bool> { self.inner.wliqi.clone() }
-    #[getter] fn paishan(&self) -> Option<String> { self.inner.paishan.clone() }
-    #[getter] fn rule(&self) -> PyGameRule { self.inner.rule.into() }
-    #[getter] fn game_end_scores(&self) -> Option<Vec<i32>> { self.inner.game_end_scores.clone() }
+    #[getter]
+    fn chang(&self) -> u8 {
+        self.inner.chang
+    }
+    #[getter]
+    fn ju(&self) -> u8 {
+        self.inner.ju
+    }
+    #[getter]
+    fn ben(&self) -> u8 {
+        self.inner.ben
+    }
+    #[getter]
+    fn liqibang(&self) -> u8 {
+        self.inner.liqibang
+    }
+    #[getter]
+    fn left_tile_count(&self) -> u8 {
+        self.inner.left_tile_count
+    }
+    #[getter]
+    fn end_scores(&self) -> Vec<i32> {
+        self.inner.end_scores.clone()
+    }
+    #[getter]
+    fn wliqi(&self) -> Vec<bool> {
+        self.inner.wliqi.clone()
+    }
+    #[getter]
+    fn paishan(&self) -> Option<String> {
+        self.inner.paishan.clone()
+    }
+    #[getter]
+    fn rule(&self) -> PyGameRule {
+        self.inner.rule.into()
+    }
+    #[getter]
+    fn game_end_scores(&self) -> Option<Vec<i32>> {
+        self.inner.game_end_scores.clone()
+    }
 
     fn take_win_result_contexts(&self) -> PyWinResultContextIterator {
         PyWinResultContextIterator {
@@ -201,7 +276,10 @@ impl PyLogKyoku {
         nr_data.set_item("scores", self.inner.scores.clone())?;
         let d_list = PyList::new(
             py,
-            self.inner.doras.iter().map(|t| TileConverter::to_string(*t)),
+            self.inner
+                .doras
+                .iter()
+                .map(|t| TileConverter::to_string(*t)),
         )?;
         nr_data.set_item("doras", d_list)?;
         if let Some(first) = self.inner.doras.first() {

@@ -259,7 +259,9 @@ impl PyObservation {
         let discards: [Vec<u8>; 4] = discards
             .try_into()
             .map_err(|_| val_err("expected 4 discards"))?;
-        let scores: [i32; 4] = scores.try_into().map_err(|_| val_err("expected 4 scores"))?;
+        let scores: [i32; 4] = scores
+            .try_into()
+            .map_err(|_| val_err("expected 4 scores"))?;
         let riichi_declared: [bool; 4] = riichi_declared
             .try_into()
             .map_err(|_| val_err("expected 4 riichi_declared"))?;
@@ -297,31 +299,86 @@ impl PyObservation {
         Ok(Self { inner: obs })
     }
 
-    #[getter] fn player_id(&self) -> u8 { self.inner.player_id }
-    #[getter] fn hands(&self) -> Vec<Vec<u32>> { self.inner.hands.to_vec() }
-    #[getter] fn hand(&self) -> Vec<u32> { self.inner.hand().to_vec() }
-    #[getter] fn melds(&self) -> Vec<Vec<PyMeld>> {
+    #[getter]
+    fn player_id(&self) -> u8 {
+        self.inner.player_id
+    }
+    #[getter]
+    fn hands(&self) -> Vec<Vec<u32>> {
+        self.inner.hands.to_vec()
+    }
+    #[getter]
+    fn hand(&self) -> Vec<u32> {
+        self.inner.hand().to_vec()
+    }
+    #[getter]
+    fn melds(&self) -> Vec<Vec<PyMeld>> {
         self.inner
             .melds
             .iter()
             .map(|ms| ms.iter().cloned().map(PyMeld::from).collect())
             .collect()
     }
-    #[getter] fn discards(&self) -> Vec<Vec<u32>> { self.inner.discards.to_vec() }
-    #[getter] fn dora_indicators(&self) -> Vec<u32> { self.inner.dora_indicators.clone() }
-    #[getter] fn scores(&self) -> Vec<i32> { self.inner.scores.to_vec() }
-    #[getter] fn riichi_declared(&self) -> Vec<bool> { self.inner.riichi_declared.to_vec() }
-    #[getter] fn honba(&self) -> u8 { self.inner.honba }
-    #[getter] fn riichi_sticks(&self) -> u32 { self.inner.riichi_sticks }
-    #[getter] fn round_wind(&self) -> u8 { self.inner.round_wind }
-    #[getter] fn oya(&self) -> u8 { self.inner.oya }
-    #[getter] fn kyoku_index(&self) -> u8 { self.inner.kyoku_index }
-    #[getter] fn waits(&self) -> Vec<u32> { self.inner.waits.iter().map(|&x| u32::from(x)).collect() }
-    #[getter] fn is_tenpai(&self) -> bool { self.inner.is_tenpai }
-    #[getter] fn action_space_size(&self) -> usize { self.inner.action_space_size() }
-    #[getter] fn drawn_tile(&self) -> Option<u8> { self.inner.drawn_tile }
-    #[getter] fn last_discard(&self) -> Option<u32> { self.inner.last_discard }
-    #[getter] fn forced_tedashi(&self) -> bool { self.inner.forced_tedashi }
+    #[getter]
+    fn discards(&self) -> Vec<Vec<u32>> {
+        self.inner.discards.to_vec()
+    }
+    #[getter]
+    fn dora_indicators(&self) -> Vec<u32> {
+        self.inner.dora_indicators.clone()
+    }
+    #[getter]
+    fn scores(&self) -> Vec<i32> {
+        self.inner.scores.to_vec()
+    }
+    #[getter]
+    fn riichi_declared(&self) -> Vec<bool> {
+        self.inner.riichi_declared.to_vec()
+    }
+    #[getter]
+    fn honba(&self) -> u8 {
+        self.inner.honba
+    }
+    #[getter]
+    fn riichi_sticks(&self) -> u32 {
+        self.inner.riichi_sticks
+    }
+    #[getter]
+    fn round_wind(&self) -> u8 {
+        self.inner.round_wind
+    }
+    #[getter]
+    fn oya(&self) -> u8 {
+        self.inner.oya
+    }
+    #[getter]
+    fn kyoku_index(&self) -> u8 {
+        self.inner.kyoku_index
+    }
+    #[getter]
+    fn waits(&self) -> Vec<u32> {
+        self.inner.waits.iter().map(|&x| u32::from(x)).collect()
+    }
+    #[getter]
+    fn is_tenpai(&self) -> bool {
+        self.inner.is_tenpai
+    }
+    #[getter]
+    fn action_space_size(&self) -> usize {
+        self.inner.action_space_size()
+    }
+    #[getter]
+    fn drawn_tile(&self) -> Option<u8> {
+        self.inner.drawn_tile
+    }
+    #[getter]
+    fn last_discard(&self) -> Option<u32> {
+        self.inner.last_discard
+    }
+    #[getter]
+    fn forced_tedashi(&self) -> bool {
+        self.inner.forced_tedashi
+    }
 
     #[getter]
     pub fn events<'py>(&self, py: Python<'py>) -> PyResult<Vec<Py<PyAny>>> {
@@ -367,12 +424,11 @@ impl PyObservation {
         dict.set_item("hands", self.inner.hands.to_vec())?;
         let melds_py = PyList::empty(py);
         for p_melds in &self.inner.melds {
-            let p_list = PyList::new(
-                py,
-                p_melds
-                    .iter()
-                    .map(|m| PyMeld::from(m.clone()).into_pyobject(py).unwrap()),
-            )?;
+            let items: PyResult<Vec<_>> = p_melds
+                .iter()
+                .map(|m| PyMeld::from(m.clone()).into_pyobject(py))
+                .collect();
+            let p_list = PyList::new(py, items?)?;
             melds_py.append(p_list)?;
         }
         dict.set_item("melds", melds_py)?;
@@ -420,11 +476,16 @@ impl PyObservation {
         py: Python<'py>,
         decay_rate: Option<f32>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let data = self.inner.encode_discard_history_decay(decay_rate.unwrap_or(0.2));
+        let data = self
+            .inner
+            .encode_discard_history_decay(decay_rate.unwrap_or(0.2));
         f32_slice_to_bytes(py, &data)
     }
 
-    pub fn encode_furiten_ron_possibility<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+    pub fn encode_furiten_ron_possibility<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
         f32_slice_to_bytes(py, &self.inner.encode_furiten_ron_possibility())
     }
 
@@ -448,7 +509,10 @@ impl PyObservation {
         f32_slice_to_bytes(py, &self.inner.encode_ankan_overview())
     }
 
-    pub fn encode_action_availability<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+    pub fn encode_action_availability<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
         f32_slice_to_bytes(py, &self.inner.encode_action_availability())
     }
 
@@ -498,7 +562,11 @@ impl PyObservation {
 // Observation3P
 // ---------------------------------------------------------------------------
 
-#[pyclass(name = "Observation3P", module = "bakkai_arena._native", from_py_object)]
+#[pyclass(
+    name = "Observation3P",
+    module = "bakkai_arena._native",
+    from_py_object
+)]
 #[derive(Debug, Clone)]
 pub struct PyObservation3P {
     pub inner: Observation3P,
@@ -512,31 +580,86 @@ impl From<Observation3P> for PyObservation3P {
 
 #[pymethods]
 impl PyObservation3P {
-    #[getter] fn player_id(&self) -> u8 { self.inner.player_id }
-    #[getter] fn hands(&self) -> Vec<Vec<u32>> { self.inner.hands.to_vec() }
-    #[getter] fn hand(&self) -> Vec<u32> { self.inner.hand().to_vec() }
-    #[getter] fn melds(&self) -> Vec<Vec<PyMeld>> {
+    #[getter]
+    fn player_id(&self) -> u8 {
+        self.inner.player_id
+    }
+    #[getter]
+    fn hands(&self) -> Vec<Vec<u32>> {
+        self.inner.hands.to_vec()
+    }
+    #[getter]
+    fn hand(&self) -> Vec<u32> {
+        self.inner.hand().to_vec()
+    }
+    #[getter]
+    fn melds(&self) -> Vec<Vec<PyMeld>> {
         self.inner
             .melds
             .iter()
             .map(|ms| ms.iter().cloned().map(PyMeld::from).collect())
             .collect()
     }
-    #[getter] fn discards(&self) -> Vec<Vec<u32>> { self.inner.discards.to_vec() }
-    #[getter] fn dora_indicators(&self) -> Vec<u32> { self.inner.dora_indicators.clone() }
-    #[getter] fn scores(&self) -> Vec<i32> { self.inner.scores.to_vec() }
-    #[getter] fn riichi_declared(&self) -> Vec<bool> { self.inner.riichi_declared.to_vec() }
-    #[getter] fn honba(&self) -> u8 { self.inner.honba }
-    #[getter] fn riichi_sticks(&self) -> u32 { self.inner.riichi_sticks }
-    #[getter] fn round_wind(&self) -> u8 { self.inner.round_wind }
-    #[getter] fn oya(&self) -> u8 { self.inner.oya }
-    #[getter] fn kyoku_index(&self) -> u8 { self.inner.kyoku_index }
-    #[getter] fn waits(&self) -> Vec<u32> { self.inner.waits.iter().map(|&x| u32::from(x)).collect() }
-    #[getter] fn is_tenpai(&self) -> bool { self.inner.is_tenpai }
-    #[getter] fn action_space_size(&self) -> usize { self.inner.action_space_size() }
-    #[getter] fn drawn_tile(&self) -> Option<u8> { self.inner.drawn_tile }
-    #[getter] fn last_discard(&self) -> Option<u32> { self.inner.last_discard }
-    #[getter] fn forced_tedashi(&self) -> bool { self.inner.forced_tedashi }
+    #[getter]
+    fn discards(&self) -> Vec<Vec<u32>> {
+        self.inner.discards.to_vec()
+    }
+    #[getter]
+    fn dora_indicators(&self) -> Vec<u32> {
+        self.inner.dora_indicators.clone()
+    }
+    #[getter]
+    fn scores(&self) -> Vec<i32> {
+        self.inner.scores.to_vec()
+    }
+    #[getter]
+    fn riichi_declared(&self) -> Vec<bool> {
+        self.inner.riichi_declared.to_vec()
+    }
+    #[getter]
+    fn honba(&self) -> u8 {
+        self.inner.honba
+    }
+    #[getter]
+    fn riichi_sticks(&self) -> u32 {
+        self.inner.riichi_sticks
+    }
+    #[getter]
+    fn round_wind(&self) -> u8 {
+        self.inner.round_wind
+    }
+    #[getter]
+    fn oya(&self) -> u8 {
+        self.inner.oya
+    }
+    #[getter]
+    fn kyoku_index(&self) -> u8 {
+        self.inner.kyoku_index
+    }
+    #[getter]
+    fn waits(&self) -> Vec<u32> {
+        self.inner.waits.iter().map(|&x| u32::from(x)).collect()
+    }
+    #[getter]
+    fn is_tenpai(&self) -> bool {
+        self.inner.is_tenpai
+    }
+    #[getter]
+    fn action_space_size(&self) -> usize {
+        self.inner.action_space_size()
+    }
+    #[getter]
+    fn drawn_tile(&self) -> Option<u8> {
+        self.inner.drawn_tile
+    }
+    #[getter]
+    fn last_discard(&self) -> Option<u32> {
+        self.inner.last_discard
+    }
+    #[getter]
+    fn forced_tedashi(&self) -> bool {
+        self.inner.forced_tedashi
+    }
 
     #[getter]
     pub fn events<'py>(&self, py: Python<'py>) -> PyResult<Vec<Py<PyAny>>> {
@@ -603,10 +726,18 @@ impl PyObservation3P {
         py: Python<'py>,
         decay_rate: Option<f32>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        f32_slice_to_bytes(py, &self.inner.encode_discard_history_decay(decay_rate.unwrap_or(0.2)))
+        f32_slice_to_bytes(
+            py,
+            &self
+                .inner
+                .encode_discard_history_decay(decay_rate.unwrap_or(0.2)),
+        )
     }
 
-    pub fn encode_furiten_ron_possibility<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+    pub fn encode_furiten_ron_possibility<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
         f32_slice_to_bytes(py, &self.inner.encode_furiten_ron_possibility())
     }
 
@@ -630,7 +761,10 @@ impl PyObservation3P {
         f32_slice_to_bytes(py, &self.inner.encode_ankan_overview())
     }
 
-    pub fn encode_action_availability<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+    pub fn encode_action_availability<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
         f32_slice_to_bytes(py, &self.inner.encode_action_availability())
     }
 
@@ -733,13 +867,40 @@ impl PyOnlineV5Tracker {
         v5_features_to_py(py, &feat)
     }
 
-    #[getter] fn seat(&self) -> u8 { self.inner.seat }
-    #[getter] fn oya(&self) -> u8 { self.inner.oya }
-    #[getter] fn bakaze_idx(&self) -> u8 { self.inner.bakaze_idx }
-    #[getter] fn kyoku(&self) -> u8 { self.inner.kyoku }
-    #[getter] fn honba(&self) -> u8 { self.inner.honba }
-    #[getter] fn kyotaku(&self) -> u32 { self.inner.kyotaku }
-    #[getter] fn scores(&self) -> [i32; 4] { self.inner.scores }
-    #[getter] fn wall_rem(&self) -> i32 { self.inner.wall_rem }
-    #[getter] fn counts34(&self) -> Vec<u32> { self.inner.counts34.iter().map(|&x| u32::from(x)).collect() }
+    #[getter]
+    fn seat(&self) -> u8 {
+        self.inner.seat
+    }
+    #[getter]
+    fn oya(&self) -> u8 {
+        self.inner.oya
+    }
+    #[getter]
+    fn bakaze_idx(&self) -> u8 {
+        self.inner.bakaze_idx
+    }
+    #[getter]
+    fn kyoku(&self) -> u8 {
+        self.inner.kyoku
+    }
+    #[getter]
+    fn honba(&self) -> u8 {
+        self.inner.honba
+    }
+    #[getter]
+    fn kyotaku(&self) -> u32 {
+        self.inner.kyotaku
+    }
+    #[getter]
+    fn scores(&self) -> [i32; 4] {
+        self.inner.scores
+    }
+    #[getter]
+    fn wall_rem(&self) -> i32 {
+        self.inner.wall_rem
+    }
+    #[getter]
+    fn counts34(&self) -> Vec<u32> {
+        self.inner.counts34.iter().map(|&x| u32::from(x)).collect()
+    }
 }

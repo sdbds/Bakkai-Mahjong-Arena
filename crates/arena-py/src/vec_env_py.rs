@@ -69,48 +69,188 @@ fn batch_to_py<'py>(py: Python<'py>, b: &ArenaBatch) -> PyResult<Bound<'py, PyDi
     let np = b.num_players;
     let a = b.action_space;
     let d = PyDict::new(py);
-    put_le(py, &d, "env", &b.rows, |r| r.env.to_le_bytes(), "<u4", vec![n])?;
+    put_le(
+        py,
+        &d,
+        "env",
+        &b.rows,
+        |r| r.env.to_le_bytes(),
+        "<u4",
+        vec![n],
+    )?;
     put_le(py, &d, "seat", &b.rows, |r| [r.seat], "u1", vec![n])?;
-    put_le(py, &d, "game_id", &b.game_id, |v| v.to_le_bytes(), "<u8", vec![n])?;
+    put_le(
+        py,
+        &d,
+        "game_id",
+        &b.game_id,
+        |v| v.to_le_bytes(),
+        "<u8",
+        vec![n],
+    )?;
     put_bytes(py, &d, "phase", &b.phase, "u1", vec![n])?;
     put_bytes(py, &d, "round_wind", &b.round_wind, "u1", vec![n])?;
     put_bytes(py, &d, "kyoku", &b.kyoku, "u1", vec![n])?;
     put_bytes(py, &d, "honba", &b.honba, "u1", vec![n])?;
-    put_le(py, &d, "riichi_sticks", &b.riichi_sticks, |v| v.to_le_bytes(), "<u4", vec![n])?;
+    put_le(
+        py,
+        &d,
+        "riichi_sticks",
+        &b.riichi_sticks,
+        |v| v.to_le_bytes(),
+        "<u4",
+        vec![n],
+    )?;
     put_bytes(py, &d, "oya", &b.oya, "u1", vec![n])?;
     put_bytes(py, &d, "wall_remaining", &b.wall_remaining, "u1", vec![n])?;
-    put_le(py, &d, "drawn_tile", &b.drawn_tile, |v| v.to_le_bytes(), "<i2", vec![n])?;
-    put_le(py, &d, "last_discard", &b.last_discard, |v| v.to_le_bytes(), "<i2", vec![n])?;
-    put_le(py, &d, "last_discard_seat", &b.last_discard_seat, |v| [*v as u8], "i1", vec![n])?;
+    put_le(
+        py,
+        &d,
+        "drawn_tile",
+        &b.drawn_tile,
+        |v| v.to_le_bytes(),
+        "<i2",
+        vec![n],
+    )?;
+    put_le(
+        py,
+        &d,
+        "last_discard",
+        &b.last_discard,
+        |v| v.to_le_bytes(),
+        "<i2",
+        vec![n],
+    )?;
+    put_le(
+        py,
+        &d,
+        "last_discard_seat",
+        &b.last_discard_seat,
+        |v| [*v as u8],
+        "i1",
+        vec![n],
+    )?;
     put_bytes(py, &d, "hand_counts", &b.hand_counts, "u1", vec![n, 34])?;
     put_bytes(py, &d, "hand_aka", &b.hand_aka, "u1", vec![n, 3])?;
-    put_le(py, &d, "concealed_tids", &b.concealed_tids, |v| v.to_le_bytes(), "<i2", vec![n, MAX_CONCEALED])?;
+    put_le(
+        py,
+        &d,
+        "concealed_tids",
+        &b.concealed_tids,
+        |v| v.to_le_bytes(),
+        "<i2",
+        vec![n, MAX_CONCEALED],
+    )?;
     put_le(py, &d, "shanten", &b.shanten, |v| [*v as u8], "i1", vec![n])?;
     put_bools(py, &d, "wait_mask", &b.wait_mask, vec![n, 34])?;
-    put_le(py, &d, "scores", &b.scores, |v| v.to_le_bytes(), "<i4", vec![n, np])?;
+    put_le(
+        py,
+        &d,
+        "scores",
+        &b.scores,
+        |v| v.to_le_bytes(),
+        "<i4",
+        vec![n, np],
+    )?;
     put_bools(py, &d, "riichi_declared", &b.riichi_declared, vec![n, np])?;
     put_bools(py, &d, "double_riichi", &b.double_riichi, vec![n, np])?;
     put_bools(py, &d, "ippatsu", &b.ippatsu, vec![n, np])?;
     put_bools(py, &d, "riichi_stage", &b.riichi_stage, vec![n])?;
     put_bools(py, &d, "furiten_doujun", &b.furiten_doujun, vec![n])?;
     put_bools(py, &d, "furiten_riichi", &b.furiten_riichi, vec![n])?;
-    put_bools(py, &d, "forbidden_discards", &b.forbidden_discards, vec![n, 34])?;
+    put_bools(
+        py,
+        &d,
+        "forbidden_discards",
+        &b.forbidden_discards,
+        vec![n, 34],
+    )?;
     put_bools(py, &d, "kan_mask", &b.kan_mask, vec![n, 34])?;
     put_bytes(py, &d, "meld_counts", &b.meld_counts, "u1", vec![n, np])?;
-    put_le(py, &d, "melds", &b.melds, |v| v.to_le_bytes(), "<i2", vec![n, np, MAX_MELDS, MELD_STRIDE])?;
-    put_le(py, &d, "meld_from_who", &b.meld_from_who, |v| [*v as u8], "i1", vec![n, np, MAX_MELDS])?;
-    put_bools(py, &d, "meld_opened", &b.meld_opened, vec![n, np, MAX_MELDS])?;
-    put_le(py, &d, "meld_called_tile", &b.meld_called_tile, |v| v.to_le_bytes(), "<i2", vec![n, np, MAX_MELDS])?;
-    put_le(py, &d, "kita_tiles", &b.kita_tiles, |v| v.to_le_bytes(), "<i2", vec![n, np, MAX_KITA])?;
-    put_le(py, &d, "discards", &b.discards, |v| v.to_le_bytes(), "<i2", vec![n, np, MAX_DISCARDS])?;
-    put_bools(py, &d, "discard_tsumogiri", &b.discard_tsumogiri, vec![n, np, MAX_DISCARDS])?;
-    put_bools(py, &d, "discard_riichi", &b.discard_riichi, vec![n, np, MAX_DISCARDS])?;
-    put_le(py, &d, "dora_indicators", &b.dora_indicators, |v| v.to_le_bytes(), "<i2", vec![n, MAX_DORA])?;
+    put_le(
+        py,
+        &d,
+        "melds",
+        &b.melds,
+        |v| v.to_le_bytes(),
+        "<i2",
+        vec![n, np, MAX_MELDS, MELD_STRIDE],
+    )?;
+    put_le(
+        py,
+        &d,
+        "meld_from_who",
+        &b.meld_from_who,
+        |v| [*v as u8],
+        "i1",
+        vec![n, np, MAX_MELDS],
+    )?;
+    put_bools(
+        py,
+        &d,
+        "meld_opened",
+        &b.meld_opened,
+        vec![n, np, MAX_MELDS],
+    )?;
+    put_le(
+        py,
+        &d,
+        "meld_called_tile",
+        &b.meld_called_tile,
+        |v| v.to_le_bytes(),
+        "<i2",
+        vec![n, np, MAX_MELDS],
+    )?;
+    put_le(
+        py,
+        &d,
+        "kita_tiles",
+        &b.kita_tiles,
+        |v| v.to_le_bytes(),
+        "<i2",
+        vec![n, np, MAX_KITA],
+    )?;
+    put_le(
+        py,
+        &d,
+        "discards",
+        &b.discards,
+        |v| v.to_le_bytes(),
+        "<i2",
+        vec![n, np, MAX_DISCARDS],
+    )?;
+    put_bools(
+        py,
+        &d,
+        "discard_tsumogiri",
+        &b.discard_tsumogiri,
+        vec![n, np, MAX_DISCARDS],
+    )?;
+    put_bools(
+        py,
+        &d,
+        "discard_riichi",
+        &b.discard_riichi,
+        vec![n, np, MAX_DISCARDS],
+    )?;
+    put_le(
+        py,
+        &d,
+        "dora_indicators",
+        &b.dora_indicators,
+        |v| v.to_le_bytes(),
+        "<i2",
+        vec![n, MAX_DORA],
+    )?;
     put_bools(py, &d, "legal_mask", &b.legal_mask, vec![n, a])?;
     Ok(d)
 }
 
-fn stats_to_py<'py>(py: Python<'py>, s: &MatchKyokuStats, np: usize) -> PyResult<Bound<'py, PyDict>> {
+fn stats_to_py<'py>(
+    py: Python<'py>,
+    s: &MatchKyokuStats,
+    np: usize,
+) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("kyokus", s.kyokus[..np].to_vec())?;
     d.set_item("riichi", s.riichi[..np].to_vec())?;
@@ -311,14 +451,30 @@ impl NativeVecEnv {
         Ok(Self { inner, pool })
     }
 
-    pub fn num_envs(&self) -> usize { self.inner.num_envs() }
-    pub fn action_space(&self) -> usize { self.inner.config().action_space() }
-    pub fn num_players(&self) -> usize { self.inner.config().num_players() }
-    pub fn games_finished(&self) -> u64 { self.inner.games_finished() }
-    pub fn illegal_action_count(&self) -> u64 { self.inner.illegal_action_count() }
-    pub fn all_done(&self) -> bool { self.inner.all_done() }
-    pub fn rule(&self) -> PyGameRule { self.inner.config().rule.into() }
-    pub fn preserve_aka_actions(&self) -> bool { self.inner.config().preserve_aka_actions }
+    pub fn num_envs(&self) -> usize {
+        self.inner.num_envs()
+    }
+    pub fn action_space(&self) -> usize {
+        self.inner.config().action_space()
+    }
+    pub fn num_players(&self) -> usize {
+        self.inner.config().num_players()
+    }
+    pub fn games_finished(&self) -> u64 {
+        self.inner.games_finished()
+    }
+    pub fn illegal_action_count(&self) -> u64 {
+        self.inner.illegal_action_count()
+    }
+    pub fn all_done(&self) -> bool {
+        self.inner.all_done()
+    }
+    pub fn rule(&self) -> PyGameRule {
+        self.inner.config().rule.into()
+    }
+    pub fn preserve_aka_actions(&self) -> bool {
+        self.inner.config().preserve_aka_actions
+    }
 
     pub fn pending_rows(&self) -> Vec<(u32, u8)> {
         self.inner
@@ -426,6 +582,10 @@ impl NativeVecEnv {
     }
 
     #[pyo3(signature = (env_idx, viewer_seats, root_action_ids, seeds, stop_at_kyoku_end=true, threads=0))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method signature exposed to Python callers; preserves public API"
+    )]
     pub fn spawn_rollouts(
         &self,
         py: Python<'_>,
@@ -532,8 +692,12 @@ impl NativeRolloutPool {
         Ok(Self { inner, pool })
     }
 
-    pub fn num_branches(&self) -> usize { self.inner.num_branches() }
-    pub fn all_done(&self) -> bool { self.inner.all_done() }
+    pub fn num_branches(&self) -> usize {
+        self.inner.num_branches()
+    }
+    pub fn all_done(&self) -> bool {
+        self.inner.all_done()
+    }
 
     pub fn observe<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let batch = py.detach(|| self.pool.install(|| self.inner.observe()));

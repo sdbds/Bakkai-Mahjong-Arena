@@ -478,8 +478,11 @@ pub fn evaluate_win_dominance(query: &WinQuery, policy: &MatchPolicy) -> RankCer
         return RankCertificate::UNCERTIFIED;
     }
 
-    let mut ura_mask =
-        feasible_ura_bitset(&query.unseen_kinds, &query.winner_kinds, query.indicator_count);
+    let mut ura_mask = feasible_ura_bitset(
+        &query.unseen_kinds,
+        &query.winner_kinds,
+        query.indicator_count,
+    );
     if ura_mask == 0 {
         return RankCertificate::UNCERTIFIED;
     }
@@ -602,11 +605,7 @@ pub fn project_star_isotonic(targets: &mut [f32], pivot_idx: usize, pivot_is_max
     let mut count = 1usize;
     let mut mean = sum;
     for &val in &violating {
-        let should_pool = if pivot_is_max {
-            val > mean
-        } else {
-            val < mean
-        };
+        let should_pool = if pivot_is_max { val > mean } else { val < mean };
         if should_pool {
             sum += val;
             count += 1;
@@ -957,7 +956,10 @@ mod tests {
             for draws in 0..=6 {
                 let got = feasible_ura_bitset(&u, &w, draws);
                 let expected = brute_force_ura_mask(&u, &w, draws);
-                assert_eq!(got, expected, "mismatch for draws={draws}, pool={pool_size}");
+                assert_eq!(
+                    got, expected,
+                    "mismatch for draws={draws}, pool={pool_size}"
+                );
             }
         }
     }
@@ -1251,7 +1253,10 @@ mod tests {
         ura_q.winner_kinds[dora_next_kind(2)] = 2;
 
         // Insufficient unseen tiles -> UNCERTIFIED.
-        assert_eq!(evaluate_win_dominance(&ura_q, &ord), RankCertificate::UNCERTIFIED);
+        assert_eq!(
+            evaluate_win_dominance(&ura_q, &ord),
+            RankCertificate::UNCERTIFIED
+        );
 
         // Feasible ura in {0, 1}: both give place 3 -> GuaranteedLast.
         ura_q.unseen_kinds[0] = 1;
@@ -1294,7 +1299,10 @@ mod tests {
         term_q.winner_kinds[dora_next_kind(1)] = 1;
         term_q.unseen_kinds[0] = 1;
         term_q.unseen_kinds[1] = 1;
-        assert_eq!(evaluate_win_dominance(&term_q, &ord), RankCertificate::UNCERTIFIED);
+        assert_eq!(
+            evaluate_win_dominance(&term_q, &ord),
+            RankCertificate::UNCERTIFIED
+        );
 
         // When every unseen indicator guarantees 1 ura hit, termination and 1st are certified.
         term_q.unseen_kinds[0] = 0;
@@ -1340,7 +1348,10 @@ mod tests {
             }
         );
         // Standard caps at 13 -> 12 han still inspects unseen pool (empty -> UNCERTIFIED).
-        assert_eq!(evaluate_win_dominance(&cap_q, &ord), RankCertificate::UNCERTIFIED);
+        assert_eq!(
+            evaluate_win_dominance(&cap_q, &ord),
+            RankCertificate::UNCERTIFIED
+        );
         // At 13 han, standard bypasses unseen pool.
         cap_q.base_han = 13;
         assert_eq!(
@@ -1377,7 +1388,12 @@ mod tests {
         let mut mismatch = [1.0, 2.0];
         assert!(!enforce_logit_margin(&mut mismatch, &[true], 0, true));
         assert!(!enforce_logit_margin(&mut mismatch, &[true, true], 2, true));
-        assert!(!enforce_logit_margin(&mut mismatch, &[false, true], 0, true));
+        assert!(!enforce_logit_margin(
+            &mut mismatch,
+            &[false, true],
+            0,
+            true
+        ));
 
         // No other finite allowed logits.
         let mut only_pivot = [f32::NAN, f32::INFINITY, 10.0, f32::NEG_INFINITY];
@@ -1466,7 +1482,12 @@ mod tests {
         let a = 1.0_f32;
         let b = a.next_up();
         let c = b.next_up();
-        for (pair, is_max) in [([a, b], true), ([b, c], true), ([b, a], false), ([c, b], false)] {
+        for (pair, is_max) in [
+            ([a, b], true),
+            ([b, c], true),
+            ([b, a], false),
+            ([c, b], false),
+        ] {
             let mut v = pair;
             assert!(project_star_isotonic(&mut v, 0, is_max));
             assert_star_kkt(&pair, &v, 0, is_max);

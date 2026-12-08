@@ -457,7 +457,7 @@ pub fn build_v6_features(
     let mut tiles = Vec::with_capacity(3 * 34 * TILE_V6_DIM);
     let round_wind_tile = 27 + round_wind;
 
-    for oi in 0..3 {
+    for (oi, oc) in opp_ctx.iter_mut().enumerate() {
         let s = oi + 1;
         let seat = &p.seats[s];
 
@@ -555,7 +555,6 @@ pub fn build_v6_features(
         let gap_1st = (i64::from(ordered_scores[0]) - i64::from(scores[s])).max(0);
         let gap_4th = (i64::from(scores[s]) - i64::from(ordered_scores[3])).max(0);
 
-        let oc = &mut opp_ctx[oi];
         oc[seat.riichi.index()] = 1.0;
         oc[3] = seat.melds.len() as f32 / 4.0;
         oc[4] = open_melds as f32 / 4.0;
@@ -634,7 +633,10 @@ pub fn build_v6_features(
             tiles.push(flag(before_first_meld[s][t]));
             tiles.push(flag(after_first_meld[s][t]));
             tiles.push(flag(after_last_meld[s][t]));
-            let others: u16 = (0..4).filter(|&o| o != s).map(|o| u16::from(count[o][t])).sum();
+            let others: u16 = (0..4)
+                .filter(|&o| o != s)
+                .map(|o| u16::from(count[o][t]))
+                .sum();
             tiles.push(f32::from(others) / 4.0);
             let partners = [near(t, -3), near(t, 3)];
             for n in partners {
@@ -654,8 +656,8 @@ pub fn build_v6_features(
             fill_offset(&mut tiles, t, last_meld_discard[s]);
 
             tiles.push(f32::from(melded_total[t]) / 4.0);
-            for k_idx in 0..5 {
-                tiles.push(f32::from(melded_kind[k_idx][t]) / 4.0);
+            for kind_counts in &melded_kind {
+                tiles.push(f32::from(kind_counts[t]) / 4.0);
             }
             tiles.push(if meld_tiles_sum > 0.0 {
                 meld_suits[suit] / meld_tiles_sum
@@ -670,8 +672,8 @@ pub fn build_v6_features(
             tiles.push(f32::from(visible_melds[t]) / 4.0);
             tiles.push(f32::from(called_in_meld[t]) / 4.0);
             tiles.push(f32::from(consumed_in_meld[t]) / 4.0);
-            for role in 0..3 {
-                tiles.push(flag(called_chi_pos[role][t]));
+            for pos_flags in &called_chi_pos {
+                tiles.push(flag(pos_flags[t]));
             }
             tiles.push(flag(kuikae_blocked[t]));
 
@@ -702,10 +704,7 @@ pub fn build_v6_features(
     )?;
     let boundary = p.events.len().saturating_sub(window);
     let prefix_summary = summarize_prefix(&p.events[..boundary], p.history_complete);
-    let events = p.events[boundary..]
-        .iter()
-        .map(event_payload_v6)
-        .collect();
+    let events = p.events[boundary..].iter().map(event_payload_v6).collect();
     Ok(DefenseFeaturesV6 {
         tiles,
         global_ctx,

@@ -363,7 +363,10 @@ pub fn opponent_tile_features(observation: &ValidatedObservation) -> Result<Vec<
             x.push(flag(after_own_riichi[s][t]));
             x.push(flag(passed[s][t]));
             x.push(flag(since_last[s][t]));
-            let others: u16 = (0..4).filter(|&o| o != s).map(|o| u16::from(count[o][t])).sum();
+            let others: u16 = (0..4)
+                .filter(|&o| o != s)
+                .map(|o| u16::from(count[o][t]))
+                .sum();
             x.push(f32::from(others) / 4.);
             let partners = [near(t, -3), near(t, 3)];
             for n in partners {
@@ -412,10 +415,7 @@ pub fn opponent_tile_features(observation: &ValidatedObservation) -> Result<Vec<
     Ok(x)
 }
 
-pub fn tile_features_with_dim(
-    observation: &ValidatedObservation,
-    dim: usize,
-) -> Result<Vec<f32>> {
+pub fn tile_features_with_dim(observation: &ValidatedObservation, dim: usize) -> Result<Vec<f32>> {
     require(
         dim > 0 && dim <= TILE_FEATURE_DIM,
         "invalid tile feature prefix dim",

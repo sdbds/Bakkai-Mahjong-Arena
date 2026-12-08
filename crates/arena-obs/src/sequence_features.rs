@@ -162,16 +162,21 @@ pub fn progression_from_engine_events(events: &[EngineEvent], rule: &GameRule) -
                 Some([u16::from(*actor), type_idx, 2, 2, u16::from(rel)])
             }
             EngineEvent::Daiminkan {
-                actor,
-                target,
-                pai,
-                ..
+                actor, target, pai, ..
             } => {
                 let k37 = tile_id_to_kan37_with_rule(u32::from(*pai), rule);
                 let rel = relative_from(*actor, *target);
-                Some([u16::from(*actor), 168 + u16::from(k37), 2, 2, u16::from(rel)])
+                Some([
+                    u16::from(*actor),
+                    168 + u16::from(k37),
+                    2,
+                    2,
+                    u16::from(rel),
+                ])
             }
-            EngineEvent::Ankan { actor, consumed, .. } => {
+            EngineEvent::Ankan {
+                actor, consumed, ..
+            } => {
                 let tile34 = consumed[0] / 4;
                 Some([u16::from(*actor), 205 + u16::from(tile34), 2, 2, 4])
             }
@@ -212,7 +217,10 @@ impl Observation {
             }
         }
 
-        if let Some(drawn) = self.drawn_tile.or_else(|| self.get_drawn_tile_from_events()) {
+        if let Some(drawn) = self
+            .drawn_tile
+            .or_else(|| self.get_drawn_tile_from_events())
+        {
             let k37 = tile_id_to_kan37_with_rule(u32::from(drawn), &self.rule);
             tokens.push(404 + u16::from(k37));
         }
@@ -480,7 +488,12 @@ impl Observation {
                 let tile = action.tile?;
                 let k37 = tile_id_to_kan37_with_rule(u32::from(tile), &self.rule);
                 let target = self.find_last_discard_actor()?;
-                Some([241 + u16::from(k37), 2, 2, u16::from(relative_from(pid, target))])
+                Some([
+                    241 + u16::from(k37),
+                    2,
+                    2,
+                    u16::from(relative_from(pid, target)),
+                ])
             }
             ActionType::Ron => {
                 let target = self.find_last_discard_actor()?;

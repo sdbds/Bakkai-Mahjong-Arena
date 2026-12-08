@@ -825,12 +825,11 @@ pub(crate) fn pack_single_row(
         if matches!(
             act.action_type,
             ActionType::Ankan | ActionType::Kakan | ActionType::Daiminkan
-        ) {
-            if let Some(t) = act.tile.or_else(|| act.consume_tiles.first().copied()) {
-                let k = usize::from(t / 4);
-                if k < 34 {
-                    kan_mask[k] = true;
-                }
+        ) && let Some(t) = act.tile.or_else(|| act.consume_tiles.first().copied())
+        {
+            let k = usize::from(t / 4);
+            if k < 34 {
+                kan_mask[k] = true;
             }
         }
     }
@@ -851,10 +850,7 @@ pub(crate) fn pack_single_row(
                 -1
             };
             let (last_discard, last_discard_seat) = match s.last_discard {
-                Some((actor, tid)) => (
-                    i16::from(tid),
-                    ((actor as usize + np - viewer) % np) as i8,
-                ),
+                Some((actor, tid)) => (i16::from(tid), ((actor as usize + np - viewer) % np) as i8),
                 None => (-1, -1),
             };
 
@@ -1040,11 +1036,7 @@ pub(crate) fn pack_single_row(
     }
 }
 
-pub(crate) fn assemble_batch(
-    packed: Vec<PackedRow>,
-    np: usize,
-    action_space: usize,
-) -> ArenaBatch {
+pub(crate) fn assemble_batch(packed: Vec<PackedRow>, np: usize, action_space: usize) -> ArenaBatch {
     let n = packed.len();
     let mut batch = ArenaBatch {
         num_players: np,
@@ -1108,7 +1100,9 @@ pub(crate) fn assemble_batch(
         batch.shanten.push(row.shanten);
         batch.wait_mask.extend_from_slice(&row.wait_mask);
         batch.scores.extend_from_slice(&row.scores);
-        batch.riichi_declared.extend_from_slice(&row.riichi_declared);
+        batch
+            .riichi_declared
+            .extend_from_slice(&row.riichi_declared);
         batch.double_riichi.extend_from_slice(&row.double_riichi);
         batch.ippatsu.extend_from_slice(&row.ippatsu);
         batch.riichi_stage.push(row.riichi_stage);
@@ -1217,16 +1211,16 @@ pub fn resolve_v5_raw_action(
     if cands.is_empty() {
         return None;
     }
-    if act46 == 42 && cands.len() > 1 {
-        if let Some(target_t34) = kan_t34 {
-            if let Some(matched) = cands.iter().find(|a| {
-                a.tile
-                    .or_else(|| a.consume_tiles.first().copied())
-                    .is_some_and(|t| t / 4 == target_t34)
-            }) {
-                return Some((*matched).clone());
-            }
-        }
+    if act46 == 42
+        && cands.len() > 1
+        && let Some(target_t34) = kan_t34
+        && let Some(matched) = cands.iter().find(|a| {
+            a.tile
+                .or_else(|| a.consume_tiles.first().copied())
+                .is_some_and(|t| t / 4 == target_t34)
+        })
+    {
+        return Some((*matched).clone());
     }
     if cands.len() > 1 {
         // Prefer consuming red-5 into Chi/Pon melds so 5r isn't stranded in hand.
@@ -1411,7 +1405,10 @@ impl ArenaVecEnv {
         }
         for &idx in env_indices {
             if idx >= self.slots.len() {
-                return Err(format!("env index {idx} out of range ({})", self.slots.len()));
+                return Err(format!(
+                    "env index {idx} out of range ({})",
+                    self.slots.len()
+                ));
             }
         }
         let mut plan: Vec<(usize, u64, u64)> = Vec::with_capacity(env_indices.len());
@@ -1557,13 +1554,27 @@ impl ArenaVecEnv {
         let packed: Vec<PackedRow> = if refs.len() >= 8 {
             refs.par_iter()
                 .map(|&(env_id, slot, decision)| {
-                    pack_single_row(env_id, slot.game_id, &slot.variant, decision, np, action_space)
+                    pack_single_row(
+                        env_id,
+                        slot.game_id,
+                        &slot.variant,
+                        decision,
+                        np,
+                        action_space,
+                    )
                 })
                 .collect()
         } else {
             refs.iter()
                 .map(|&(env_id, slot, decision)| {
-                    pack_single_row(env_id, slot.game_id, &slot.variant, decision, np, action_space)
+                    pack_single_row(
+                        env_id,
+                        slot.game_id,
+                        &slot.variant,
+                        decision,
+                        np,
+                        action_space,
+                    )
                 })
                 .collect()
         };
@@ -1606,32 +1617,34 @@ impl ArenaVecEnv {
 
         let rows: Vec<V5RowPayload> = selected
             .par_iter()
-            .map(|&(row_idx, env_id, slot, decision)| {
-                let seat = decision.seat;
-                let trackers = slot
-                    .v5_trackers
-                    .as_ref()
-                    .expect("v5_trackers initialized when enable_v5_tracker=true");
-                let V5DecisionPayload {
-                    immediate_action,
-                    features,
-                } = trackers[usize::from(seat)].prepare_decision(&decision.raw_legals, &rule);
+            .map(
+                |&(row_idx, env_id, slot, decision)| -> Result<V5RowPayload, String> {
+                    let seat = decision.seat;
+                    let trackers = slot
+                        .v5_trackers
+                        .as_ref()
+                        .ok_or_else(|| "v5_trackers not initialized".to_owned())?;
+                    let V5DecisionPayload {
+                        immediate_action,
+                        features,
+                    } = trackers[usize::from(seat)].prepare_decision(&decision.raw_legals, &rule);
 
-                let immediate_action_id = immediate_action.and_then(|act| {
-                    encoder
-                        .encode_with_rule(&act, &rule, preserve_aka)
-                        .ok()
-                        .map(|c| c as u16)
-                });
-                V5RowPayload {
-                    row_idx,
-                    env: env_id,
-                    seat,
-                    immediate_action_id,
-                    features,
-                }
-            })
-            .collect();
+                    let immediate_action_id = immediate_action.and_then(|act| {
+                        encoder
+                            .encode_with_rule(&act, &rule, preserve_aka)
+                            .ok()
+                            .map(|c| c as u16)
+                    });
+                    Ok(V5RowPayload {
+                        row_idx,
+                        env: env_id,
+                        seat,
+                        immediate_action_id,
+                        features,
+                    })
+                },
+            )
+            .collect::<Result<Vec<_>, String>>()?;
 
         Ok(V5Batch { rows })
     }
@@ -1694,8 +1707,8 @@ impl ArenaVecEnv {
 
         let config = self.config;
         // Phase 1: Validate all pending action IDs atomically before mutating any environment.
-        let mut validated: Vec<(HashMap<u8, Action>, Vec<(u8, Action)>)> =
-            Vec::with_capacity(self.slots.len());
+        type ValidatedEnvActions = (HashMap<u8, Action>, Vec<(u8, Action)>);
+        let mut validated: Vec<ValidatedEnvActions> = Vec::with_capacity(self.slots.len());
         for (slot, &(env_idx, acts)) in self.slots.iter().zip(env_slices.iter()) {
             let mut action_map: HashMap<u8, Action> = HashMap::with_capacity(acts.len());
             let mut follow_up_discards: Vec<(u8, Action)> = Vec::new();
@@ -1705,10 +1718,7 @@ impl ArenaVecEnv {
                     .get(aid as usize)
                     .and_then(Option::as_ref)
                     .ok_or_else(|| {
-                        format!(
-                            "env {env_idx} seat {}: illegal action id {aid}",
-                            d.seat
-                        )
+                        format!("env {env_idx} seat {}: illegal action id {aid}", d.seat)
                     })?;
                 match chosen {
                     EncodedChoice::Single(act) => {
@@ -2008,8 +2018,14 @@ mod tests {
         }
         env.slots[0].pending = build_seat_decisions(&env.slots[0].variant, &cfg);
         let b = env.observe();
-        assert!(b.forbidden_discards[9], "1p (tid=36) must set forbidden_discards[9]");
-        assert!(b.forbidden_discards[12], "4p (tid=48) must set forbidden_discards[12]");
+        assert!(
+            b.forbidden_discards[9],
+            "1p (tid=36) must set forbidden_discards[9]"
+        );
+        assert!(
+            b.forbidden_discards[12],
+            "4p (tid=48) must set forbidden_discards[12]"
+        );
         assert!(!b.forbidden_discards[0], "must not mark unrelated tile34");
 
         // 2. Duplicate tile kind in hand + drawn_tile: picking that slot must discard drawn_tile (tsumogiri=true)
@@ -2030,7 +2046,11 @@ mod tests {
         assert!(b2.legal_mask[0], "discard 1m (slot 0) must be legal");
         env2.step(&[0]).unwrap();
         if let GameStateVariant::FourPlayer(s) = &env2.slots[0].variant {
-            assert_eq!(s.players[0].discards.last().copied(), Some(1), "must discard drawn_tile tid=1");
+            assert_eq!(
+                s.players[0].discards.last().copied(),
+                Some(1),
+                "must discard drawn_tile tid=1"
+            );
             assert_eq!(
                 s.players[0].discard_from_hand.last().copied(),
                 Some(false),
@@ -2057,15 +2077,15 @@ mod tests {
 
         // Validation checks
         let bad_len = vec![vec![0u8; 135]];
-        assert!(ArenaVecEnv::new_with_seeds_and_walls(&[1], cfg.clone(), bad_len).is_err());
+        assert!(ArenaVecEnv::new_with_seeds_and_walls(&[1], cfg, bad_len).is_err());
 
         let mut dup = (0..136u8).collect::<Vec<_>>();
         dup[135] = 0;
-        assert!(ArenaVecEnv::new_with_seeds_and_walls(&[1], cfg.clone(), vec![dup]).is_err());
+        assert!(ArenaVecEnv::new_with_seeds_and_walls(&[1], cfg, vec![dup]).is_err());
 
         let mut oor = (0..136u8).collect::<Vec<_>>();
         oor[0] = 136;
-        assert!(ArenaVecEnv::new_with_seeds_and_walls(&[1], cfg.clone(), vec![oor]).is_err());
+        assert!(ArenaVecEnv::new_with_seeds_and_walls(&[1], cfg, vec![oor]).is_err());
 
         let cfg_3p = ArenaEnvConfig {
             game_mode: 5,
@@ -2073,9 +2093,7 @@ mod tests {
             stop_on_done: true,
             ..Default::default()
         };
-        assert!(
-            ArenaVecEnv::new_with_seeds_and_walls(&[1], cfg_3p, vec![wall0.clone()]).is_err()
-        );
+        assert!(ArenaVecEnv::new_with_seeds_and_walls(&[1], cfg_3p, vec![wall0.clone()]).is_err());
 
         // Two tables with identical preset walls [wall0, wall1] + fallback to seeded RNG on kyoku >= 2
         let mut env = ArenaVecEnv::new_with_seeds_and_walls(
@@ -2171,7 +2189,10 @@ mod tests {
         let mut env_stop =
             ArenaVecEnv::new_with_seeds_and_walls(&[7], cfg_stop, vec![tenhou_wall.clone()])
                 .expect("tenhou wall must be valid");
-        assert!(!env_stop.all_done(), "must remain not-all-done until FinishedMatch is delivered");
+        assert!(
+            !env_stop.all_done(),
+            "must remain not-all-done until FinishedMatch is delivered"
+        );
         assert!(env_stop.observe().is_empty());
         assert_eq!(env_stop.games_finished(), 0);
 
@@ -2185,7 +2206,12 @@ mod tests {
         assert_eq!(finished[0].stats.wins[0], 1);
         assert!(finished[0].scores[0] > 25_000);
         assert!(finished[0].mjai_log.iter().any(|l| l.contains("\"hora\"")));
-        assert!(finished[0].mjai_log.iter().any(|l| l.contains("\"end_game\"")));
+        assert!(
+            finished[0]
+                .mjai_log
+                .iter()
+                .any(|l| l.contains("\"end_game\""))
+        );
 
         // Subsequent step(&[]) must not double-deliver.
         assert!(env_stop.step(&[]).unwrap().is_empty());

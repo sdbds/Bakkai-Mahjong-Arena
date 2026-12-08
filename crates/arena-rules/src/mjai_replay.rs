@@ -83,10 +83,10 @@ impl MjaiReplay {
         match &parsed {
             MjaiEvent::Hora { actor, target, .. } => {
                 self.seat(*actor)?;
-                if let Some(window) = &mut self.response {
-                    if window.target == *target {
-                        window.eligible[*actor] = false;
-                    }
+                if let Some(window) = &mut self.response
+                    && window.target == *target
+                {
+                    window.eligible[*actor] = false;
                 }
             }
             MjaiEvent::Dora { .. }
@@ -118,22 +118,7 @@ impl MjaiReplay {
             }),
             _ => None,
         };
-        match &parsed {
-            MjaiEvent::Tsumo { actor, .. } => {
-                self.state.is_rinshan_flag =
-                    self.state.is_after_kan && self.state.current_player as usize == *actor;
-                self.state.is_after_kan = false;
-            }
-            MjaiEvent::Kan { .. } | MjaiEvent::Ankan { .. } | MjaiEvent::Kakan { .. } => {
-                self.state.is_after_kan = true;
-            }
-            MjaiEvent::Chi { .. } | MjaiEvent::Pon { .. } => {
-                self.state.is_after_kan = false;
-                self.state.is_rinshan_flag = false;
-            }
-            MjaiEvent::Dahai { .. } => self.state.is_after_kan = false,
-            _ => (),
-        }
+        // `GameState::apply_mjai_event` owns `is_after_kan` -> `is_rinshan_flag` transitions.
         self.state.apply_mjai_event(parsed);
         if let Some(window) = kan_response {
             self.response = Some(window);
@@ -142,10 +127,10 @@ impl MjaiReplay {
             let mut eligible = [false; 4];
             let disc_bit = 1u64 << (discarded / 4);
             for seat in (0..4).filter(|&s| s != actor) {
-                if let Some(mask) = self.fast_wait_mask(seat)? {
-                    if (mask & disc_bit) == 0 {
-                        continue;
-                    }
+                if let Some(mask) = self.fast_wait_mask(seat)?
+                    && (mask & disc_bit) == 0
+                {
+                    continue;
                 }
                 let (legals, missed) = self.discard_claims(seat, actor, discarded);
                 if missed {
@@ -307,10 +292,10 @@ impl MjaiReplay {
             if seat == actor {
                 continue;
             }
-            if let Some(mask) = self.fast_wait_mask(seat)? {
-                if (mask & kan_bit) == 0 {
-                    continue;
-                }
+            if let Some(mask) = self.fast_wait_mask(seat)?
+                && (mask & kan_bit) == 0
+            {
+                continue;
             }
             if self.furiten(seat)?.furiten {
                 continue;
@@ -391,10 +376,10 @@ impl MjaiReplay {
             return Err("mjai-self-ron");
         }
         let t = tile(pai)?;
-        if let Some(mask) = self.fast_wait_mask(seat)? {
-            if (mask & (1u64 << (t / 4))) == 0 {
-                return Ok(false);
-            }
+        if let Some(mask) = self.fast_wait_mask(seat)?
+            && (mask & (1u64 << (t / 4))) == 0
+        {
+            return Ok(false);
         }
         let (legals, _) = self.discard_claims(seat, discarder, t);
         Ok(legals.iter().any(|a| a.action_type == ActionType::Ron))
@@ -910,7 +895,7 @@ mod response_tests {
             "p112233445599z6",
             "s223344667788z7",
         ]);
-        let mut replay = replay(&[initial.clone()]);
+        let mut replay = replay(std::slice::from_ref(&initial));
         let before = format!("{:?}", replay.state);
         for event in [
             draw(0, "unknown"),

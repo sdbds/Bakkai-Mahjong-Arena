@@ -188,8 +188,8 @@ pub fn exact_ukeire_4p(
     // Build candidate draw bitmask (radius-2 neighbors in suits, self in honors, plus all yaochu if >=10 yaochu kinds)
     let mut cand_mask = 0u64;
     let mut yaochuu_kinds = 0u8;
-    for t in 0..34 {
-        if counts34[t] == 0 {
+    for (t, &cnt) in counts34.iter().enumerate() {
+        if cnt == 0 {
             continue;
         }
         if t < 27 {
@@ -247,7 +247,9 @@ pub fn batch_shanten_4p(counts_b34: &[u8], n_melds: Option<&[u8]>) -> Vec<i8> {
         let nm = n_melds
             .and_then(|m| m.get(i).copied())
             .map(|v| usize::from(v.min(4)))
-            .unwrap_or_else(|| 4usize.saturating_sub(c.iter().map(|&x| usize::from(x)).sum::<usize>() / 3));
+            .unwrap_or_else(|| {
+                4usize.saturating_sub(c.iter().map(|&x| usize::from(x)).sum::<usize>() / 3)
+            });
         lut.shanten(&c, &codes, nm)
     };
     #[cfg(feature = "parallel")]
@@ -270,7 +272,9 @@ pub fn batch_shanten_3p(counts_b34: &[u8], n_melds: Option<&[u8]>) -> Vec<i8> {
         let nm = n_melds
             .and_then(|m| m.get(i).copied())
             .map(|v| usize::from(v.min(4)))
-            .unwrap_or_else(|| 4usize.saturating_sub(c.iter().map(|&x| usize::from(x)).sum::<usize>() / 3));
+            .unwrap_or_else(|| {
+                4usize.saturating_sub(c.iter().map(|&x| usize::from(x)).sum::<usize>() / 3)
+            });
         lut.shanten_3p(&c, &codes, nm)
     };
     #[cfg(feature = "parallel")]
@@ -301,7 +305,9 @@ pub fn batch_ukeire_4p(
         let nm = n_melds
             .and_then(|m| m.get(i).copied())
             .map(|v| usize::from(v.min(4)))
-            .unwrap_or_else(|| 4usize.saturating_sub(c.iter().map(|&x| usize::from(x)).sum::<usize>() / 3));
+            .unwrap_or_else(|| {
+                4usize.saturating_sub(c.iter().map(|&x| usize::from(x)).sum::<usize>() / 3)
+            });
         let sh = lut.shanten(&c, &codes, nm);
         let (uk, _) = exact_ukeire_4p(&c, &codes, nm, sh, &u);
         (sh, uk.min(u32::from(u16::MAX)) as u16)
@@ -432,21 +438,21 @@ pub fn compute_deep_self_features(inp: &DeepSelfInput) -> ([[f32; 34]; 12], [f32
     }
 
     let mut dora_near = [0.0f32; 34];
-    for t in 0..34 {
+    for (t, dn) in dora_near.iter_mut().enumerate() {
         let is_d = inp.dora_mult[t] > 0
             || (t == 4 && inp.aka_hand[0])
             || (t == 13 && inp.aka_hand[1])
             || (t == 22 && inp.aka_hand[2]);
         if is_d {
-            dora_near[t] = 1.0;
+            *dn = 1.0;
         } else if t < 27 {
             let r = t % 9;
             let b = t - r;
-            if (r >= 1 && inp.dora_mult[b + r - 1] > 0) || (r <= 7 && inp.dora_mult[b + r + 1] > 0)
+            if (r >= 1 && inp.dora_mult[b + r - 1] > 0)
+                || (r <= 7 && inp.dora_mult[b + r + 1] > 0)
+                || ((r == 3 || r == 5) && inp.aka_hand[t / 9])
             {
-                dora_near[t] = 0.65;
-            } else if (r == 3 || r == 5) && inp.aka_hand[t / 9] {
-                dora_near[t] = 0.65;
+                *dn = 0.65;
             }
         }
     }
@@ -496,7 +502,8 @@ pub fn compute_deep_self_features(inp: &DeepSelfInput) -> ([[f32; 34]; 12], [f32
             let s_t = (t / 9).min(3);
             suit_cnt[s_t] -= 1;
             let dom_suit = suit_cnt[0].max(suit_cnt[1]).max(suit_cnt[2]);
-            tile_f[9][t] = ((dom_suit + suit_cnt[3]) as f32) / (total_hand.saturating_sub(1).max(1) as f32);
+            tile_f[9][t] =
+                ((dom_suit + suit_cnt[3]) as f32) / (total_hand.saturating_sub(1).max(1) as f32);
             suit_cnt[s_t] += 1;
             let p_after = pair_cnt - usize::from(c_work[t] == 2);
             tile_f[10][t] = ((p_after as f32) / 6.0).min(1.0);
@@ -733,14 +740,42 @@ pub fn compute_deep_self_features(inp: &DeepSelfInput) -> ([[f32; 34]; 12], [f32
     glob_f[3] = ((gap_to_3rd as f32) / 20000.0).min(2.0);
     glob_f[4] = is_late_game;
     glob_f[5] = is_all_last;
-    glob_f[6] = if my_rank > 0 && gap_to_above <= 2000 { 1.0 } else { 0.0 };
-    glob_f[7] = if my_rank > 0 && gap_to_above <= 3900 { 1.0 } else { 0.0 };
-    glob_f[8] = if my_rank > 0 && gap_to_above <= 5200 { 1.0 } else { 0.0 };
-    glob_f[9] = if my_rank > 0 && gap_to_above <= 8000 { 1.0 } else { 0.0 };
-    glob_f[10] = if my_rank > 0 && gap_to_above <= 12000 { 1.0 } else { 0.0 };
-    glob_f[11] = if my_rank == 3 && gap_to_3rd <= 8000 { 1.0 } else { 0.0 };
+    glob_f[6] = if my_rank > 0 && gap_to_above <= 2000 {
+        1.0
+    } else {
+        0.0
+    };
+    glob_f[7] = if my_rank > 0 && gap_to_above <= 3900 {
+        1.0
+    } else {
+        0.0
+    };
+    glob_f[8] = if my_rank > 0 && gap_to_above <= 5200 {
+        1.0
+    } else {
+        0.0
+    };
+    glob_f[9] = if my_rank > 0 && gap_to_above <= 8000 {
+        1.0
+    } else {
+        0.0
+    };
+    glob_f[10] = if my_rank > 0 && gap_to_above <= 12000 {
+        1.0
+    } else {
+        0.0
+    };
+    glob_f[11] = if my_rank == 3 && gap_to_3rd <= 8000 {
+        1.0
+    } else {
+        0.0
+    };
 
-    let eff_sh = if best_post_sh < 99 { best_post_sh } else { inp.cur_sh };
+    let eff_sh = if best_post_sh < 99 {
+        best_post_sh
+    } else {
+        inp.cur_sh
+    };
     glob_f[12] = ((f32::from(eff_sh.max(0))) / 6.0).min(1.0);
     glob_f[13] = ((best_live_waits as f32) / 16.0).min(1.0);
     glob_f[14] = ((best_dama_score as f32) / 16000.0).min(1.0);
@@ -841,7 +876,12 @@ fn open_yaku_score(
     0.0
 }
 
-fn total_dora(counts34: &[u8; 34], aka_hand: [bool; 3], melds_all: &[TacticalMeld], dora_mult: &[u8; 34]) -> u32 {
+fn total_dora(
+    counts34: &[u8; 34],
+    aka_hand: [bool; 3],
+    melds_all: &[TacticalMeld],
+    dora_mult: &[u8; 34],
+) -> u32 {
     let mut tot = 0u32;
     for t in 0..34 {
         tot += u32::from(counts34[t]) * u32::from(dora_mult[t]);
@@ -1042,7 +1082,14 @@ pub fn compute_call_lookahead(inp: &CallLookaheadInput) -> [[f32; 10]; 5] {
         .iter()
         .map(|&f| {
             let t34 = face37_to_t34(f) as u8;
-            t34 * 4 + if f >= 34 { 0 } else if t34 == 4 || t34 == 13 || t34 == 22 { 1 } else { 0 }
+            t34 * 4
+                + if f >= 34 {
+                    0
+                } else if t34 == 4 || t34 == 13 || t34 == 22 {
+                    1
+                } else {
+                    0
+                }
         })
         .collect();
     let p_wind = (inp.seat + 4 - inp.oya) % 4;
@@ -1077,12 +1124,16 @@ pub fn compute_call_lookahead(inp: &CallLookaheadInput) -> [[f32; 10]; 5] {
         exact_ukeire_4p(&inp.counts34, &codes, n_meld, cur_sh.max(0), &inp.unseen34).0
     } else {
         let mut legal_disc = [false; 34];
-        for d in 0..34 {
-            legal_disc[d] = inp.mask46[d];
+        legal_disc.copy_from_slice(&inp.mask46[..34]);
+        if inp.mask46[34] {
+            legal_disc[4] = true;
         }
-        if inp.mask46[34] { legal_disc[4] = true; }
-        if inp.mask46[35] { legal_disc[13] = true; }
-        if inp.mask46[36] { legal_disc[22] = true; }
+        if inp.mask46[35] {
+            legal_disc[13] = true;
+        }
+        if inp.mask46[36] {
+            legal_disc[22] = true;
+        }
         let has_legal = (0..34).any(|d| legal_disc[d] && inp.counts34[d] > 0);
 
         let mut c_work = inp.counts34;
@@ -1107,7 +1158,13 @@ pub fn compute_call_lookahead(inp: &CallLookaheadInput) -> [[f32; 10]; 5] {
                 c_work[d] -= 1;
                 let sd = (d / 9).min(3);
                 codes_work[sd] -= POW34[d];
-                let (uk_d, _) = exact_ukeire_4p(&c_work, &codes_work, n_meld, best_d_sh.max(0), &inp.unseen34);
+                let (uk_d, _) = exact_ukeire_4p(
+                    &c_work,
+                    &codes_work,
+                    n_meld,
+                    best_d_sh.max(0),
+                    &inp.unseen34,
+                );
                 best_uk = best_uk.max(uk_d);
                 c_work[d] += 1;
                 codes_work[sd] += POW34[d];
@@ -1120,7 +1177,14 @@ pub fn compute_call_lookahead(inp: &CallLookaheadInput) -> [[f32; 10]; 5] {
     };
     let denom_uk = cur_uk.max(1) as f32;
 
-    let mut fill_row = |row_idx: usize, post_sh: i8, uk: u32, oy: f32, lw: u32, mpts: u32, uses_red: bool, dtot: u32| {
+    let mut fill_row = |row_idx: usize,
+                        post_sh: i8,
+                        uk: u32,
+                        oy: f32,
+                        lw: u32,
+                        mpts: u32,
+                        uses_red: bool,
+                        dtot: u32| {
         let sh_drop = (f32::from(cur_sh - post_sh) / 2.0).clamp(-0.5, 1.0);
         out[row_idx][0] = 1.0;
         out[row_idx][1] = sh_drop;
@@ -1128,8 +1192,16 @@ pub fn compute_call_lookahead(inp: &CallLookaheadInput) -> [[f32; 10]; 5] {
         out[row_idx][3] = ((uk as f32) / 40.0).clamp(0.0, 1.0);
         out[row_idx][4] = ((uk as f32) / denom_uk).clamp(0.0, 2.0) / 2.0;
         out[row_idx][5] = oy;
-        out[row_idx][6] = if post_sh <= 0 { ((lw as f32) / 16.0).clamp(0.0, 1.0) } else { 0.0 };
-        out[row_idx][7] = if post_sh <= 0 { ((mpts as f32) / 16000.0).clamp(0.0, 1.0) } else { 0.0 };
+        out[row_idx][6] = if post_sh <= 0 {
+            ((lw as f32) / 16.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        out[row_idx][7] = if post_sh <= 0 {
+            ((mpts as f32) / 16000.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         out[row_idx][8] = if uses_red { 1.0 } else { 0.0 };
         out[row_idx][9] = ((dtot as f32) / 8.0).clamp(0.0, 1.0);
     };
@@ -1141,23 +1213,36 @@ pub fn compute_call_lookahead(inp: &CallLookaheadInput) -> [[f32; 10]; 5] {
         let off = usize::from(off_u8);
         let r = off % 9;
         let b = off - r;
-        let chi_specs: [(usize, usize, Option<(usize, usize)>, u64); 3] = [
+        type ChiSpec = (usize, usize, Option<(usize, usize)>, u64);
+        let chi_specs: [ChiSpec; 3] = [
             (
                 0,
                 38,
-                if r <= 6 { Some((b + r + 1, b + r + 2)) } else { None },
+                if r <= 6 {
+                    Some((b + r + 1, b + r + 2))
+                } else {
+                    None
+                },
                 (1u64 << off) | if r <= 5 { 1u64 << (b + r + 3) } else { 0 },
             ),
             (
                 1,
                 39,
-                if (1..=7).contains(&r) { Some((b + r - 1, b + r + 1)) } else { None },
+                if (1..=7).contains(&r) {
+                    Some((b + r - 1, b + r + 1))
+                } else {
+                    None
+                },
                 1u64 << off,
             ),
             (
                 2,
                 40,
-                if r >= 2 { Some((b + r - 2, b + r - 1)) } else { None },
+                if r >= 2 {
+                    Some((b + r - 2, b + r - 1))
+                } else {
+                    None
+                },
                 (1u64 << off) | if r >= 3 { 1u64 << (b + r - 3) } else { 0 },
             ),
         ];
@@ -1169,12 +1254,29 @@ pub fn compute_call_lookahead(inp: &CallLookaheadInput) -> [[f32; 10]; 5] {
             if inp.counts34[p0] == 0 || inp.counts34[p1] == 0 {
                 continue;
             }
-            let (c_a, aka_a, faces, len, ur5) =
-                consume_tiles(&inp.counts34, inp.aka_hand, &[p0, p1], off, inp.offered_is_red);
+            let (c_a, aka_a, faces, len, ur5) = consume_tiles(
+                &inp.counts34,
+                inp.aka_hand,
+                &[p0, p1],
+                off,
+                inp.offered_is_red,
+            );
             let mut m_after = inp.own_melds.clone();
-            m_after.push(TacticalMeld { kind: 0, len, faces37: faces });
+            m_after.push(TacticalMeld {
+                kind: 0,
+                len,
+                faces37: faces,
+            });
             let (post_sh, uk, oy, lw, mpts, dtot) = eval_call_with_discard(
-                &c_a, aka_a, &m_after, kuikae, &inp.unseen34, &dora_ind_136, &inp.dora_mult, cond_open, yakuhai_mask,
+                &c_a,
+                aka_a,
+                &m_after,
+                kuikae,
+                &inp.unseen34,
+                &dora_ind_136,
+                &inp.dora_mult,
+                cond_open,
+                yakuhai_mask,
             );
             fill_row(row_idx, post_sh, uk, oy, lw, mpts, ur5, dtot);
         }
@@ -1186,12 +1288,29 @@ pub fn compute_call_lookahead(inp: &CallLookaheadInput) -> [[f32; 10]; 5] {
     {
         let off = usize::from(off_u8);
         if off < 34 && inp.counts34[off] >= 2 {
-            let (c_a, aka_a, faces, len, ur5) =
-                consume_tiles(&inp.counts34, inp.aka_hand, &[off, off], off, inp.offered_is_red);
+            let (c_a, aka_a, faces, len, ur5) = consume_tiles(
+                &inp.counts34,
+                inp.aka_hand,
+                &[off, off],
+                off,
+                inp.offered_is_red,
+            );
             let mut m_after = inp.own_melds.clone();
-            m_after.push(TacticalMeld { kind: 1, len, faces37: faces });
+            m_after.push(TacticalMeld {
+                kind: 1,
+                len,
+                faces37: faces,
+            });
             let (post_sh, uk, oy, lw, mpts, dtot) = eval_call_with_discard(
-                &c_a, aka_a, &m_after, 1u64 << off, &inp.unseen34, &dora_ind_136, &inp.dora_mult, cond_open, yakuhai_mask,
+                &c_a,
+                aka_a,
+                &m_after,
+                1u64 << off,
+                &inp.unseen34,
+                &dora_ind_136,
+                &inp.dora_mult,
+                cond_open,
+                yakuhai_mask,
             );
             fill_row(3, post_sh, uk, oy, lw, mpts, ur5, dtot);
         }
@@ -1211,9 +1330,21 @@ pub fn compute_call_lookahead(inp: &CallLookaheadInput) -> [[f32; 10]; 5] {
                         inp.offered_is_red,
                     );
                     let mut m_after = inp.own_melds.clone();
-                    m_after.push(TacticalMeld { kind: 2, len, faces37: faces });
+                    m_after.push(TacticalMeld {
+                        kind: 2,
+                        len,
+                        faces37: faces,
+                    });
                     let (post_sh, uk, oy, lw, mpts, dtot) = eval_standing_hand(
-                        &c_a, aka_a, &m_after, true, &inp.unseen34, &dora_ind_136, &inp.dora_mult, cond_open, yakuhai_mask,
+                        &c_a,
+                        aka_a,
+                        &m_after,
+                        true,
+                        &inp.unseen34,
+                        &dora_ind_136,
+                        &inp.dora_mult,
+                        cond_open,
+                        yakuhai_mask,
                     );
                     fill_row(4, post_sh, uk, oy, lw, mpts, ur5, dtot);
                 }
@@ -1263,9 +1394,21 @@ pub fn compute_call_lookahead(inp: &CallLookaheadInput) -> [[f32; 10]; 5] {
                         }
                     }
                     let mut m_after = inp.own_melds.clone();
-                    m_after.push(TacticalMeld { kind: 3, len: 4, faces37: faces });
+                    m_after.push(TacticalMeld {
+                        kind: 3,
+                        len: 4,
+                        faces37: faces,
+                    });
                     let r = eval_standing_hand(
-                        &c_a, aka_a, &m_after, own_open_melds > 0, &inp.unseen34, &dora_ind_136, &inp.dora_mult, cond_ankan, yakuhai_mask,
+                        &c_a,
+                        aka_a,
+                        &m_after,
+                        own_open_melds > 0,
+                        &inp.unseen34,
+                        &dora_ind_136,
+                        &inp.dora_mult,
+                        cond_ankan,
+                        yakuhai_mask,
                     );
                     (r, ur5)
                 } else if inp.counts34[kt] > 0 {
@@ -1288,14 +1431,26 @@ pub fn compute_call_lookahead(inp: &CallLookaheadInput) -> [[f32; 10]; 5] {
                         if !upgraded && m.kind == 1 && face37_to_t34(m.faces37[0]) == kt {
                             let mut faces = m.faces37;
                             faces[3] = add_f;
-                            m_after.push(TacticalMeld { kind: 4, len: 4, faces37: faces });
+                            m_after.push(TacticalMeld {
+                                kind: 4,
+                                len: 4,
+                                faces37: faces,
+                            });
                             upgraded = true;
                         } else {
                             m_after.push(*m);
                         }
                     }
                     let r = eval_standing_hand(
-                        &c_a, aka_a, &m_after, true, &inp.unseen34, &dora_ind_136, &inp.dora_mult, cond_open, yakuhai_mask,
+                        &c_a,
+                        aka_a,
+                        &m_after,
+                        true,
+                        &inp.unseen34,
+                        &dora_ind_136,
+                        &inp.dora_mult,
+                        cond_open,
+                        yakuhai_mask,
                     );
                     (r, ur5)
                 } else {
@@ -1323,7 +1478,9 @@ pub fn compute_call_lookahead(inp: &CallLookaheadInput) -> [[f32; 10]; 5] {
 }
 
 /// Rayon-parallel batch `compute_deep_self_features`.
-pub fn compute_deep_self_features_batch(inputs: &[DeepSelfInput]) -> Vec<([[f32; 34]; 12], [f32; 28])> {
+pub fn compute_deep_self_features_batch(
+    inputs: &[DeepSelfInput],
+) -> Vec<([[f32; 34]; 12], [f32; 28])> {
     #[cfg(feature = "parallel")]
     if inputs.len() >= 4 {
         return inputs.par_iter().map(compute_deep_self_features).collect();

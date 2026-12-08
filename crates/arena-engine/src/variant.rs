@@ -55,7 +55,9 @@ impl GameStateVariant {
         }
         if game_mode >= 3 {
             if !preset_walls.is_empty() {
-                return Err("custom preset_walls are currently supported for 4P modes only".to_owned());
+                return Err(
+                    "custom preset_walls are currently supported for 4P modes only".to_owned(),
+                );
             }
             Ok(GameStateVariant::ThreePlayer(Box::new(GameState3P::new(
                 game_mode,

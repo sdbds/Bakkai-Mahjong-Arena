@@ -44,10 +44,16 @@ impl fmt::Display for ReplayError {
             }
             ReplayError::TrailingEvents => write!(f, "trailing audit events after match finished"),
             ReplayError::SettlementMismatch => {
-                write!(f, "stored settlement does not match replayed referee result")
+                write!(
+                    f,
+                    "stored settlement does not match replayed referee result"
+                )
             }
             ReplayError::PrefixOutOfBounds { requested, len } => {
-                write!(f, "prefix count {requested} exceeds public event length {len}")
+                write!(
+                    f,
+                    "prefix count {requested} exceeds public event length {len}"
+                )
             }
             ReplayError::Engine(e) => write!(f, "referee replay error: {e}"),
             ReplayError::Codec(s) => write!(f, "codec error: {s}"),

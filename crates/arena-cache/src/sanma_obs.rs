@@ -157,7 +157,10 @@ impl InventorySanma {
         let mut wind_seen = [false; 3];
         for seat in &obs.seats {
             require(seat.wind <= 2, "Sanma seat wind must be in 0..=2")?;
-            require(!wind_seen[usize::from(seat.wind)], "duplicate Sanma seat wind")?;
+            require(
+                !wind_seen[usize::from(seat.wind)],
+                "duplicate Sanma seat wind",
+            )?;
             wind_seen[usize::from(seat.wind)] = true;
             require(seat.melds.len() <= 4, "seat meld count > 4")?;
             require(seat.kita_count <= 4, "seat kita_count > 4")?;
@@ -252,8 +255,9 @@ impl InventorySanma {
             .iter()
             .map(|s| usize::from(s.concealed_slots))
             .sum();
-        let expected_hidden =
-            opp_slots + usize::from(obs.live_wall_remaining) + usize::from(obs.unseen_dead_wall_slots);
+        let expected_hidden = opp_slots
+            + usize::from(obs.live_wall_remaining)
+            + usize::from(obs.unseen_dead_wall_slots);
         if unknown_total != expected_hidden {
             return Err(CacheError(format!(
                 "Sanma 108-tile conservation mismatch: unknown_total={unknown_total} != opp_slots({opp_slots}) + live_wall({}) + unseen_dead({}) = {expected_hidden}",

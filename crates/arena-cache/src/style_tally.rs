@@ -224,7 +224,11 @@ pub fn opp_hist_row(t: &StyleTally) -> [f32; OPP_HIST_DIM] {
     row[10] =
         (t.deal_in_pt_sum.max(0) as f64 / (deal_ins.max(1) as f64 * 8000.0)).clamp(0.0, 1.0) as f32;
     row[11] = rate(u64::from(t.win_turn_sum), wins.max(1).saturating_mul(18)).clamp(0.0, 1.0);
-    row[12] = rate(u64::from(t.riichi_turn_sum), riichi.max(1).saturating_mul(18)).clamp(0.0, 1.0);
+    row[12] = rate(
+        u64::from(t.riichi_turn_sum),
+        riichi.max(1).saturating_mul(18),
+    )
+    .clamp(0.0, 1.0);
     row[13] = rate(discards, hands.max(1).saturating_mul(18)).clamp(0.0, 1.0);
     row[14] = rate(u64::from(t.tedashi), discards);
     row[15] = rate(u64::from(t.tsumogiri), discards);
@@ -314,7 +318,8 @@ impl StyleTallyTracker {
     }
 
     pub fn opp_hist(&self, viewer: usize) -> Option<[[f32; OPP_HIST_DIM]; 3]> {
-        self.opp_tallies(viewer).map(|ts| ts.map(|t| opp_hist_row(&t)))
+        self.opp_tallies(viewer)
+            .map(|ts| ts.map(|t| opp_hist_row(&t)))
     }
 
     pub fn opp_hist_prior(&self, viewer: usize) -> Option<[[f32; OPP_HIST_DIM]; 3]> {
@@ -325,9 +330,8 @@ impl StyleTallyTracker {
     pub fn on_start_kyoku(&mut self, round_wind: u8, kyoku: u8, honba: u32, scores: [i32; 4]) {
         if self.started && self.complete {
             self.completed_hands = self.completed_hands.saturating_add(1);
-            for seat in 0..4 {
-                self.tallies[seat].score_delta_sum +=
-                    i64::from(scores[seat]) - i64::from(self.hand_start[seat]);
+            for (seat, tally) in self.tallies.iter_mut().enumerate() {
+                tally.score_delta_sum += i64::from(scores[seat]) - i64::from(self.hand_start[seat]);
             }
         }
         if round_wind == 0 && kyoku == 1 && honba == 0 {
@@ -374,7 +378,9 @@ impl StyleTallyTracker {
         }
         let t34 = face.tile_type().index();
         let rdecl = self.pending_reach_decl[actor];
-        let other_r = (0..4).filter(|&o| o != actor && self.riichi_active[o]).count();
+        let other_r = (0..4)
+            .filter(|&o| o != actor && self.riichi_active[o])
+            .count();
         let safe_cnt = (0..4)
             .filter(|&o| {
                 o != actor
@@ -440,8 +446,8 @@ impl StyleTallyTracker {
 
     pub fn on_end_game(&mut self, final_scores: [i32; 4]) {
         if self.started && self.complete {
-            for seat in 0..4 {
-                self.tallies[seat].score_delta_sum +=
+            for (seat, tally) in self.tallies.iter_mut().enumerate() {
+                tally.score_delta_sum +=
                     i64::from(final_scores[seat]) - i64::from(self.hand_start[seat]);
             }
         }
@@ -509,7 +515,10 @@ impl StyleTallyTracker {
                         .and_then(Value::as_str)
                         .ok_or_else(|| CacheError("missing dahai.pai".into()))?;
                     let face = parse_mjai_face(pai)?;
-                    let tsumogiri = ev.get("tsumogiri").and_then(Value::as_bool).unwrap_or(false);
+                    let tsumogiri = ev
+                        .get("tsumogiri")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     self.on_discard(a, face, tsumogiri);
                 }
             }
@@ -701,8 +710,8 @@ impl StyleTallyTrackerSanma {
             self.complete = true;
         }
         self.prior_tallies = self.tallies;
-        for s in 0..3 {
-            self.tallies[s].base.hands = self.tallies[s].base.hands.saturating_add(1);
+        for (s, tally) in self.tallies.iter_mut().enumerate() {
+            tally.base.hands = tally.base.hands.saturating_add(1);
             self.hand_start[s] = start_scores[s];
         }
         self.river_len = [0; 3];
@@ -725,8 +734,11 @@ impl StyleTallyTrackerSanma {
         match word.opcode() {
             EventOpcode::Dahai if actor < 3 && t34 < 34 => {
                 let any_opp_riichi = (0..3).any(|o| o != actor && self.riichi_active[o]);
-                let any_opp_high_kita = (0..3)
-                    .any(|o| o != actor && (self.kita_counts[o] >= 2 || (self.riichi_active[o] && self.kita_counts[o] >= 1)));
+                let any_opp_high_kita = (0..3).any(|o| {
+                    o != actor
+                        && (self.kita_counts[o] >= 2
+                            || (self.riichi_active[o] && self.kita_counts[o] >= 1))
+                });
                 let safe_vs_all_r = (0..3).all(|o| {
                     o == actor
                         || !self.riichi_active[o]
@@ -744,7 +756,8 @@ impl StyleTallyTrackerSanma {
                     tb.north_discards = tb.north_discards.saturating_add(1);
                 }
                 if any_opp_riichi {
-                    tb.base.facing_riichi_discards = tb.base.facing_riichi_discards.saturating_add(1);
+                    tb.base.facing_riichi_discards =
+                        tb.base.facing_riichi_discards.saturating_add(1);
                     if safe_vs_all_r {
                         tb.base.folds = tb.base.folds.saturating_add(1);
                     } else {
@@ -759,8 +772,10 @@ impl StyleTallyTrackerSanma {
                 }
                 if word.dahai_riichi() {
                     tb.base.riichi = tb.base.riichi.saturating_add(1);
-                    tb.base.riichi_turn_sum =
-                        tb.base.riichi_turn_sum.saturating_add(self.river_len[actor] + 1);
+                    tb.base.riichi_turn_sum = tb
+                        .base
+                        .riichi_turn_sum
+                        .saturating_add(self.river_len[actor] + 1);
                     self.riichi_active[actor] = true;
                 }
                 self.river_len[actor] = self.river_len[actor].saturating_add(1);
@@ -826,8 +841,8 @@ impl StyleTallyTrackerSanma {
     }
 
     pub fn on_kyoku_end(&mut self, end_scores: &[i32; 4]) {
-        for s in 0..3 {
-            self.tallies[s].base.score_delta_sum +=
+        for (s, tally) in self.tallies.iter_mut().enumerate() {
+            tally.base.score_delta_sum +=
                 i64::from(end_scores[s].saturating_sub(self.hand_start[s]));
         }
         self.completed_hands = self.completed_hands.saturating_add(1);

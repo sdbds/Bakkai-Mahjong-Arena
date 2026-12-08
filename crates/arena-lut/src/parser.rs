@@ -53,17 +53,13 @@ pub fn parse_hand_internal(text: &str) -> ArenaResult<(Vec<u8>, Vec<Meld>)> {
         } else if c.is_ascii_digit() {
             chars.next();
             pending_digits.push(c);
-        } else if is_suit(c) {
+        } else if let Some(suit_offset) = suit_offset(c) {
             chars.next();
-            let suit_offset = match c {
-                'm' => 0,
-                'p' => 9,
-                's' => 18,
-                'z' => 27,
-                _ => unreachable!(),
-            };
             for d in &pending_digits {
-                let val = d.to_digit(10).unwrap() as usize;
+                let val = d.to_digit(10).ok_or_else(|| ArenaError::Parse {
+                    input: text.to_string(),
+                    message: format!("Invalid tile digit '{d}'"),
+                })? as usize;
                 let (tile_34, is_red) = if val == 0 {
                     (suit_offset + 4, true)
                 } else {
@@ -125,8 +121,14 @@ pub fn parse_tile(text: &str) -> ArenaResult<u8> {
 }
 
 #[inline]
-fn is_suit(c: char) -> bool {
-    matches!(c, 'm' | 'p' | 's' | 'z')
+fn suit_offset(c: char) -> Option<usize> {
+    match c {
+        'm' => Some(0),
+        'p' => Some(9),
+        's' => Some(18),
+        'z' => Some(27),
+        _ => None,
+    }
 }
 
 fn parse_meld(chars: &mut Peekable<Chars>, tm: &mut TileManager) -> ArenaResult<Meld> {
@@ -185,35 +187,36 @@ fn parse_meld(chars: &mut Peekable<Chars>, tm: &mut TileManager) -> ArenaResult<
 
     let mut tiles_136 = Vec::new();
 
+    let parse_err = |message: String| ArenaError::Parse {
+        input: content.clone(),
+        message,
+    };
     if prefix == ' ' {
         if digits.len() != 3 {
-            return Err(ArenaError::Parse {
-                input: content.clone(),
-                message: "Chi meld requires 3 digits".to_string(),
-            });
+            return Err(parse_err("Chi meld requires 3 digits".to_string()));
         }
         for d in digits {
-            let val = d.to_digit(10).unwrap() as usize;
+            let val = d
+                .to_digit(10)
+                .ok_or_else(|| parse_err(format!("Invalid tile digit '{d}'")))?
+                as usize;
             let (tile_34, is_red) = if val == 0 {
                 (suit_offset + 4, true)
             } else {
                 (suit_offset + val - 1, false)
             };
-            tiles_136.push(tm.get_tile(tile_34, is_red).map_err(|e| ArenaError::Parse {
-                input: content.clone(),
-                message: e,
-            })?);
+            tiles_136.push(tm.get_tile(tile_34, is_red).map_err(&parse_err)?);
         }
         tiles_136.sort();
         Ok(Meld::new(MeldType::Chi, tiles_136, true, -1, None))
     } else {
         if digits.is_empty() {
-            return Err(ArenaError::Parse {
-                input: content.clone(),
-                message: "Meld requires at least one digit".to_string(),
-            });
+            return Err(parse_err("Meld requires at least one digit".to_string()));
         }
-        let val_d = digits[0].to_digit(10).unwrap() as usize;
+        let val_d = digits[0]
+            .to_digit(10)
+            .ok_or_else(|| parse_err(format!("Invalid tile digit '{}'", digits[0])))?
+            as usize;
         let (base_34, is_red_indicated) = if val_d == 0 {
             (suit_offset + 4, true)
         } else {
@@ -228,10 +231,7 @@ fn parse_meld(chars: &mut Peekable<Chars>, tm: &mut TileManager) -> ArenaResult<
 
         let mut got_red = false;
         if is_red_indicated {
-            tiles_136.push(tm.get_tile(base_34, true).map_err(|e| ArenaError::Parse {
-                input: content.clone(),
-                message: e,
-            })?);
+            tiles_136.push(tm.get_tile(base_34, true).map_err(&parse_err)?);
             got_red = true;
         }
 
@@ -243,16 +243,10 @@ fn parse_meld(chars: &mut Peekable<Chars>, tm: &mut TileManager) -> ArenaResult<
                     tiles_136.push(t);
                     got_red = true;
                 } else {
-                    return Err(ArenaError::Parse {
-                        input: content.clone(),
-                        message: format!("Not enough tiles for meld of {base_34}"),
-                    });
+                    return Err(parse_err(format!("Not enough tiles for meld of {base_34}")));
                 }
             } else {
-                return Err(ArenaError::Parse {
-                    input: content.clone(),
-                    message: format!("Not enough tiles for meld of {base_34}"),
-                });
+                return Err(parse_err(format!("Not enough tiles for meld of {base_34}")));
             }
         }
 
@@ -268,7 +262,7 @@ fn parse_meld(chars: &mut Peekable<Chars>, tm: &mut TileManager) -> ArenaResult<
                 }
             }
             's' => MeldType::Kakan,
-            _ => unreachable!(),
+            _ => return Err(parse_err(format!("Unknown meld prefix '{prefix}'"))),
         };
 
         let opened = mtype != MeldType::Ankan;
@@ -278,13 +272,8 @@ fn parse_meld(chars: &mut Peekable<Chars>, tm: &mut TileManager) -> ArenaResult<
 
 pub fn tid_to_mjai_non_aka(tid: u8) -> String {
     let kind = tid / 36;
-    if kind < 3 {
-        let suit_char = match kind {
-            0 => "m",
-            1 => "p",
-            2 => "s",
-            _ => unreachable!(),
-        };
+    const SUITS: [&str; 3] = ["m", "p", "s"];
+    if let Some(&suit_char) = SUITS.get(usize::from(kind)) {
         let offset = tid % 36;
         let num = offset / 4 + 1;
         format!("{num}{suit_char}")
@@ -404,7 +393,7 @@ pub fn mjai_to_mpsz(mjai: &str) -> Option<String> {
 pub fn paishan_to_wall(paishan: &str) -> ArenaResult<Vec<u8>> {
     let mut tm = TileManager::new();
     let bytes = paishan.as_bytes();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err(ArenaError::Parse {
             input: paishan.to_string(),
             message: "paishan string length must be even".to_string(),

@@ -48,9 +48,13 @@ pub fn settle_riichi_outcome(
             } else {
                 DuelPayoutKind::RonTotal
             };
-            let base =
-                duel_value::duel_payout(value, is_dealer, payout_kind, kiriage, rules.kazoe_yakuman)
-                    as i32;
+            let base = duel_value::duel_payout(
+                value,
+                is_dealer,
+                payout_kind,
+                kiriage,
+                rules.kazoe_yakuman,
+            ) as i32;
             let transfer = base + honba_pay;
             let mut deltas = [0i32; 2];
             deltas[winner.index()] = transfer + pot_pay;
@@ -372,7 +376,9 @@ impl DuelMode for RiichiMatch {
         // Transactional execution: if settling/opening the next hand fails (e.g. WallFeedExhausted),
         // `self` remains untouched and `DuelMatch::submit` restores walls & public events.
         let mut draft = self.clone();
-        draft.current_hand.apply_action(seat, action, public_events)?;
+        draft
+            .current_hand
+            .apply_action(seat, action, public_events)?;
         if draft.current_hand.is_finished() {
             draft.settle_and_advance(wall_source, public_events)?;
         }

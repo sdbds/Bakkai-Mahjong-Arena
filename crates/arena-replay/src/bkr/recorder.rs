@@ -3,12 +3,12 @@
 //! Works identically on live `arena_rules::game::Game` sessions and when migrating
 //! legacy `bakkai.offline-replay.5` engine frame logs.
 
+use arena_engine::variant::GameStateVariant;
+use arena_lut::rule::GameRule;
 use arena_rules::bitpack::{
     ID_NAGASHI_MANGAN, MeldKindCompact, MeldPack32, YakuMask64, pack_winning_decomp,
 };
 use arena_rules::game::Game;
-use arena_engine::variant::GameStateVariant;
-use arena_lut::rule::GameRule;
 use serde_json::Value;
 
 use super::codec::{BkrDocument, BkrKyoku};
@@ -236,7 +236,10 @@ impl BkrRecorder {
                     let riichi_decl = frame["players"]
                         .get(actor as usize)
                         .and_then(|p| p["river"].as_array())
-                        .and_then(|r| r.iter().rfind(|entry| entry["tileId"].as_u64() == Some(tid as u64)))
+                        .and_then(|r| {
+                            r.iter()
+                                .rfind(|entry| entry["tileId"].as_u64() == Some(tid as u64))
+                        })
                         .and_then(|entry| entry["riichiDeclaration"].as_bool())
                         .unwrap_or(false);
 
@@ -398,7 +401,8 @@ impl BkrRecorder {
                     let win_tid = win_res["winningTileId"]
                         .as_u64()
                         .or_else(|| phys.first().map(|&x| x as u64))
-                        .ok_or("win missing winningTileId")? as u8;
+                        .ok_or("win missing winningTileId")?
+                        as u8;
 
                     let mut closed_counts = [0u8; 34];
                     if let Some(c_arr) = win_res["concealedIds"].as_array() {
@@ -432,15 +436,9 @@ impl BkrRecorder {
                     let yaku_mask = YakuMask64::from_yaku_ids(&yaku_ids);
                     let yakuman_mult: u8 = sc["yakuUnits"]
                         .as_array()
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_u64().map(|n| n as u8))
-                                .sum()
-                        })
+                        .map(|arr| arr.iter().filter_map(|v| v.as_u64().map(|n| n as u8)).sum())
                         .unwrap_or(0);
-                    let pao_seat = sc["paoSeat"]
-                        .as_u64()
-                        .map_or(0xFF, |n| n as u8);
+                    let pao_seat = sc["paoSeat"].as_u64().map_or(0xFF, |n| n as u8);
                     let bonus = &sc["bonusCounts"];
                     let mut ura_tids = [0xFFu8; 5];
                     if let Some(u_arr) = win_res["uraIds"].as_array() {
@@ -561,7 +559,10 @@ impl BkrRecorder {
         let round_wind = round["roundWind"].as_u64().unwrap_or(0) as u8;
         let dealer_u64 = round["dealerSeat"].as_u64().unwrap_or(0);
         if dealer_u64 >= self.num_players as u64 {
-            return Err(format!("invalid dealerSeat {dealer_u64} for {} players", self.num_players));
+            return Err(format!(
+                "invalid dealerSeat {dealer_u64} for {} players",
+                self.num_players
+            ));
         }
         let dealer = dealer_u64 as u8;
         let hand_number = round["handNumber"]
@@ -592,13 +593,11 @@ impl BkrRecorder {
 
         // Read start_scores from the `start_kyoku` event in `frame["events"]` if present, else `players[].score`
         let mut start_scores = [0i32; 4];
-        let sk_scores = frame["events"]
-            .as_array()
-            .and_then(|evs| {
-                evs.iter()
-                    .find(|e| e["mjai"]["type"] == "start_kyoku")
-                    .and_then(|e| e["mjai"]["scores"].as_array())
-            });
+        let sk_scores = frame["events"].as_array().and_then(|evs| {
+            evs.iter()
+                .find(|e| e["mjai"]["type"] == "start_kyoku")
+                .and_then(|e| e["mjai"]["scores"].as_array())
+        });
         if let Some(s_arr) = sk_scores {
             for (i, v) in s_arr.iter().take(4).enumerate() {
                 start_scores[i] = v.as_i64().unwrap_or(0) as i32;
@@ -727,7 +726,10 @@ impl BkrRecorder {
     fn parse_seat(&self, val: &Value, err_msg: &str) -> Result<u8, String> {
         let s = val.as_u64().ok_or_else(|| err_msg.to_owned())?;
         if s >= self.num_players as u64 {
-            return Err(format!("seat {s} out of range for {} players", self.num_players));
+            return Err(format!(
+                "seat {s} out of range for {} players",
+                self.num_players
+            ));
         }
         Ok(s as u8)
     }

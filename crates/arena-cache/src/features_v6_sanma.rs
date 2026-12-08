@@ -9,7 +9,7 @@ use crate::sanma_obs::{
     InventorySanma, MeldKindSanma, PublicEventSanma, PublicMeldSanma, PublicObservationSanma,
 };
 use crate::sanma_schema::{
-    CandidateKeySanma, EVENT_SANMA_DIM, GLOBAL_CTX_SANMA_DIM, OPP_CTX_SANMA_DIM, OPP_COUNT_3P,
+    CandidateKeySanma, EVENT_SANMA_DIM, GLOBAL_CTX_SANMA_DIM, OPP_COUNT_3P, OPP_CTX_SANMA_DIM,
     PREFIX_SANMA_DIM, SANMA27_COUNT, SANMA27_NORTH, SEAT_COUNT_3P, TILE_SANMA_DIM, TileFace29,
     dora_next_sanma27, suit_bucket_sanma27,
 };
@@ -31,7 +31,11 @@ pub struct DefenseFeaturesV6Sanma {
 }
 
 /// 3-player rank order (`0 = 1st`, `1 = 2nd`, `2 = 3rd`) breaking ties by starting-dealer (chicha) priority.
-pub fn seat_ranks_3p(scores: &[i32; SEAT_COUNT_3P], dealer: usize, kyoku: u8) -> ([usize; 3], [i32; 3]) {
+pub fn seat_ranks_3p(
+    scores: &[i32; SEAT_COUNT_3P],
+    dealer: usize,
+    kyoku: u8,
+) -> ([usize; 3], [i32; 3]) {
     let init_east = (dealer + 3 - usize::from(kyoku.saturating_sub(1)) % 3) % 3;
     let mut order = [0usize, 1, 2];
     order.sort_by_key(|&s| {
@@ -486,10 +490,11 @@ pub fn build_v6_sanma_features(
                     consumed_in_meld[s][t] += 1;
                 }
             }
-            if mi + 1 == seat.melds.len() && m.kind == MeldKindSanma::Pon {
-                if let Some(pf) = primary {
-                    kuikae_blocked[s][pf.tile_type().index()] = true;
-                }
+            if mi + 1 == seat.melds.len()
+                && m.kind == MeldKindSanma::Pon
+                && let Some(pf) = primary
+            {
+                kuikae_blocked[s][pf.tile_type().index()] = true;
             }
         }
     }
@@ -560,7 +565,9 @@ pub fn build_v6_sanma_features(
     g[24] = f32::from(obs.phase == DecisionPhase::AfterCall);
     g[25] = f32::from(obs.seats[0].riichi == RiichiState::Established);
     g[26] = f32::from(obs.seats[0].riichi == RiichiState::Pending);
-    let self_since_r = riichi_at[0].map(|r| disc_cnt[0].saturating_sub(r)).unwrap_or(0);
+    let self_since_r = riichi_at[0]
+        .map(|r| disc_cnt[0].saturating_sub(r))
+        .unwrap_or(0);
     g[27] = (f32::from(self_since_r) / 20.0).min(2.0);
     g[28] = (obs.seats[0].melds.len() as f32) / 4.0;
     g[29] = f32::from(open_melds[0] > 0);
@@ -577,10 +584,9 @@ pub fn build_v6_sanma_features(
     let mut opp_ctx = [[0.0f32; OPP_CTX_SANMA_DIM]; OPP_COUNT_3P];
     let mut tiles = vec![0.0f32; OPP_COUNT_3P * SANMA27_COUNT * TILE_SANMA_DIM];
 
-    for oi in 0..OPP_COUNT_3P {
+    for (oi, oc) in opp_ctx.iter_mut().enumerate() {
         let s = oi + 1;
         let seat = &obs.seats[s];
-        let oc = &mut opp_ctx[oi];
         let r_idx = match seat.riichi {
             RiichiState::None => 0,
             RiichiState::Pending => 1,
@@ -591,7 +597,9 @@ pub fn build_v6_sanma_features(
         oc[4] = f32::from(open_melds[s]) / 4.0;
         oc[5] = (f32::from(disc_cnt[s]) / 20.0).min(2.0);
         oc[6] = f32::from(seat.concealed_slots) / 13.0;
-        let since_r = riichi_at[s].map(|r| disc_cnt[s].saturating_sub(r)).unwrap_or(0);
+        let since_r = riichi_at[s]
+            .map(|r| disc_cnt[s].saturating_sub(r))
+            .unwrap_or(0);
         oc[7] = (f32::from(since_r) / 20.0).min(2.0);
         oc[8] = f32::from(streak[s].min(8)) / 8.0;
         oc[9] = f32::from(obs.dealer.index() == s);
@@ -612,8 +620,16 @@ pub fn build_v6_sanma_features(
         oc[17] = (diff_self as f32 / 4000.0).tanh();
         let rs = ranks[s];
         oc[18 + rs] = 1.0;
-        let gap_above = if rs == 0 { 0 } else { ordered_scores[rs - 1] - scores[s] };
-        let gap_below = if rs == 2 { 0 } else { scores[s] - ordered_scores[rs + 1] };
+        let gap_above = if rs == 0 {
+            0
+        } else {
+            ordered_scores[rs - 1] - scores[s]
+        };
+        let gap_below = if rs == 2 {
+            0
+        } else {
+            scores[s] - ordered_scores[rs + 1]
+        };
         let gap_1st = ordered_scores[0] - scores[s];
         let gap_3rd = scores[s] - ordered_scores[2];
         oc[21] = (gap_above as f32 / 20_000.0).clamp(0.0, 2.0);
@@ -622,7 +638,8 @@ pub fn build_v6_sanma_features(
         oc[24] = (gap_below as f32 / 4000.0).tanh();
         oc[25] = (gap_1st as f32 / 25_000.0).clamp(0.0, 2.0);
         oc[26] = (gap_3rd as f32 / 25_000.0).clamp(0.0, 2.0);
-        oc[27] = f32::from(is_all_last && obs.dealer.index() == s && rs == 0 && scores[s] >= 40_000);
+        oc[27] =
+            f32::from(is_all_last && obs.dealer.index() == s && rs == 0 && scores[s] >= 40_000);
         oc[28] = (usize::from(meld_red5[s][0]) + usize::from(meld_red5[s][1])) as f32 / 2.0;
         oc[29] = (usize::from(river_red5[s][0]) + usize::from(river_red5[s][1])) as f32 / 2.0;
         oc[30] = (f32::from(meld_vis_dora[s]) / 8.0).min(2.0);
@@ -639,16 +656,23 @@ pub fn build_v6_sanma_features(
         oc[38] = (f32::from(last_kita_g[s]) / 55.0).min(2.0);
         oc[39] = (f32::from(disc_since_kita[s]) / 20.0).min(2.0);
 
-        let meld_tiles_sum: f32 = meld_suits[s].iter().map(|&c| f32::from(c)).sum::<f32>().max(1.0);
+        let meld_tiles_sum: f32 = meld_suits[s]
+            .iter()
+            .map(|&c| f32::from(c))
+            .sum::<f32>()
+            .max(1.0);
         let mut river_suits = [0u16; 4];
         for t in 0..SANMA27_COUNT {
             river_suits[suit_bucket_sanma27(t)] += u16::from(river_cnt[s][t]);
         }
-        let river_sum: f32 = river_suits.iter().map(|&c| f32::from(c)).sum::<f32>().max(1.0);
+        let river_sum: f32 = river_suits
+            .iter()
+            .map(|&c| f32::from(c))
+            .sum::<f32>()
+            .max(1.0);
 
-        let is_safe_tile = |tt: usize| -> bool {
-            river_cnt[s][tt] > 0 || passed_after_riichi[s][tt]
-        };
+        let is_safe_tile =
+            |tt: usize| -> bool { river_cnt[s][tt] > 0 || passed_after_riichi[s][tt] };
 
         for t in 0..SANMA27_COUNT {
             let off = (oi * SANMA27_COUNT + t) * TILE_SANMA_DIM;
@@ -688,7 +712,9 @@ pub fn build_v6_sanma_features(
                 }
             }
             row[24] = f32::from(own_hand_cnt[t]) / 4.0;
-            let pub_vis = 4u8.saturating_sub(inv.unknown[t]).saturating_sub(own_hand_cnt[t]);
+            let pub_vis = 4u8
+                .saturating_sub(inv.unknown[t])
+                .saturating_sub(own_hand_cnt[t]);
             row[25] = f32::from(pub_vis) / 4.0;
             row[26] = f32::from(dora_ind_cnt[t]) / 4.0;
             row[27] = f32::from(river_cnt[s][t]) / 4.0;

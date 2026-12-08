@@ -115,10 +115,7 @@ fn pick_unowned_copy(kind: TileKind, used: &[Tile136], prefer_aka: bool, aka: [u
     } else if let Some(&t) = copies.iter().find(|t| t.get() - base >= aka_count) {
         return t;
     }
-    copies
-        .first()
-        .copied()
-        .unwrap_or_else(|| Tile136::new(base + 3).unwrap())
+    copies.first().copied().unwrap_or_else(|| kind.tile_copy(3))
 }
 
 pub fn annotated_yaku_entries(
@@ -212,8 +209,8 @@ fn build_preview(
     let mut max_tier: Option<&'static str> = None;
 
     // Track yaku across winning waits: name -> (han, yakuman, count_in_ron, tiles)
-    let mut yaku_map: BTreeMap<String, (Option<u32>, Option<u32>, Vec<String>, bool)> =
-        BTreeMap::new();
+    type YakuWaitEntry = (Option<u32>, Option<u32>, Vec<String>, bool);
+    let mut yaku_map: BTreeMap<String, YakuWaitEntry> = BTreeMap::new();
     let total_waits = waits.len();
     let effective_riichi = already_riichi || assume_riichi;
 

@@ -492,8 +492,7 @@ impl ArenaRolloutPool {
                         || (spec.stop_at_kyoku_end
                             && (needs_next2 || cur_round2 != initial_round_key))
                     {
-                        let (ranks, payoffs_pt) =
-                            compute_ranks_and_payoffs(&scores2, &config.rule);
+                        let (ranks, payoffs_pt) = compute_ranks_and_payoffs(&scores2, &config.rule);
                         let viewer_delta =
                             scores2[spec.viewer_seat as usize] - initial_viewer_score;
                         Ok(BranchSlot {
@@ -563,13 +562,27 @@ impl ArenaRolloutPool {
         let packed: Vec<PackedRow> = if refs.len() >= 8 {
             refs.par_iter()
                 .map(|&(b_id, slot, decision)| {
-                    pack_single_row(b_id, u64::from(b_id), &slot.variant, decision, np, action_space)
+                    pack_single_row(
+                        b_id,
+                        u64::from(b_id),
+                        &slot.variant,
+                        decision,
+                        np,
+                        action_space,
+                    )
                 })
                 .collect()
         } else {
             refs.iter()
                 .map(|&(b_id, slot, decision)| {
-                    pack_single_row(b_id, u64::from(b_id), &slot.variant, decision, np, action_space)
+                    pack_single_row(
+                        b_id,
+                        u64::from(b_id),
+                        &slot.variant,
+                        decision,
+                        np,
+                        action_space,
+                    )
                 })
                 .collect()
         };
@@ -606,8 +619,8 @@ impl ArenaRolloutPool {
         let config = self.config;
 
         // Phase 1: Validate all branch actions atomically before mutating any branch state.
-        let mut validated: Vec<(HashMap<u8, Action>, Vec<(u8, Action)>)> =
-            Vec::with_capacity(self.branches.len());
+        type ValidatedBranchActions = (HashMap<u8, Action>, Vec<(u8, Action)>);
+        let mut validated: Vec<ValidatedBranchActions> = Vec::with_capacity(self.branches.len());
         for (slot, &(b_idx, acts)) in self.branches.iter().zip(slices.iter()) {
             let mut action_map = HashMap::with_capacity(acts.len());
             let mut follow_up: Vec<(u8, Action)> = Vec::new();
@@ -618,10 +631,7 @@ impl ArenaRolloutPool {
                         .get(aid as usize)
                         .and_then(Option::as_ref)
                         .ok_or_else(|| {
-                            format!(
-                                "branch {b_idx} seat {}: illegal action id {aid}",
-                                d.seat
-                            )
+                            format!("branch {b_idx} seat {}: illegal action id {aid}", d.seat)
                         })?;
                     match chosen {
                         EncodedChoice::Single(a) => {
@@ -705,7 +715,11 @@ impl ArenaRolloutPool {
                 }
             });
 
-        Ok(self.branches.iter().filter(|b| b.finished.is_some()).count())
+        Ok(self
+            .branches
+            .iter()
+            .filter(|b| b.finished.is_some())
+            .count())
     }
 }
 

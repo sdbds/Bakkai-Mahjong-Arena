@@ -20,12 +20,15 @@ pub mod types;
 pub mod yaku;
 pub mod yaku_checker;
 
-pub use action::{ACTION_SPACE_3P, ACTION_SPACE_3P_AKA, ACTION_SPACE_4P, Action, Action3P, ActionEncoder, ActionType, Phase};
+pub use action::{
+    ACTION_SPACE_3P, ACTION_SPACE_3P_AKA, ACTION_SPACE_4P, Action, Action3P, ActionEncoder,
+    ActionType, Phase,
+};
 pub use errors::{ArenaError, ArenaResult, RiichiError, RiichiResult};
 pub use evaluator::{HandEvaluator, HandEvaluator3P};
 pub use lut::{
     MahjaxLuts, POW9, POW34, SuitPattern, calc_shanten_from_counts, calc_shanten_from_counts_3p,
-    calculate_shanten, calculate_shanten_3p, check_riichi_candidates, encode34, encode_suit9, luts,
+    calculate_shanten, calculate_shanten_3p, check_riichi_candidates, encode_suit9, encode34, luts,
 };
 pub use rule::GameRule;
 pub use score::{Score, calculate_score, calculate_score_with_options};

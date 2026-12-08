@@ -325,13 +325,19 @@ impl Observation {
             let melds = &self.melds[player_idx];
             let discards = &self.discards[player_idx];
 
-            set_pair(&mut out, player_idx, 0, yaku_checker::check_tanyao(melds).to_f32());
+            set_pair(
+                &mut out,
+                player_idx,
+                0,
+                yaku_checker::check_tanyao(melds).to_f32(),
+            );
             for (yi, &tt) in [31, 32, 33].iter().enumerate() {
                 set_pair(
                     &mut out,
                     player_idx,
                     1 + yi,
-                    yaku_checker::check_yakuhai(tt, melds, discards, &self.dora_indicators).to_f32(),
+                    yaku_checker::check_yakuhai(tt, melds, discards, &self.dora_indicators)
+                        .to_f32(),
                 );
             }
             let rw = 27 + self.round_wind as usize;
@@ -352,8 +358,18 @@ impl Observation {
             let (honitsu, chinitsu) = yaku_checker::check_flush(melds);
             set_pair(&mut out, player_idx, 6, honitsu.to_f32());
             set_pair(&mut out, player_idx, 7, chinitsu.to_f32());
-            set_pair(&mut out, player_idx, 8, yaku_checker::check_toitoi(melds).to_f32());
-            set_pair(&mut out, player_idx, 9, yaku_checker::check_chiitoitsu(melds).to_f32());
+            set_pair(
+                &mut out,
+                player_idx,
+                8,
+                yaku_checker::check_toitoi(melds).to_f32(),
+            );
+            set_pair(
+                &mut out,
+                player_idx,
+                9,
+                yaku_checker::check_chiitoitsu(melds).to_f32(),
+            );
             set_pair(
                 &mut out,
                 player_idx,
@@ -366,20 +382,60 @@ impl Observation {
                 11,
                 yaku_checker::check_daisangen(melds, discards, &self.dora_indicators).to_f32(),
             );
-            set_pair(&mut out, player_idx, 12, yaku_checker::check_tsuuiisou(melds).to_f32());
-            set_pair(&mut out, player_idx, 13, yaku_checker::check_chinroutou(melds).to_f32());
-            set_pair(&mut out, player_idx, 14, yaku_checker::check_honroutou(melds).to_f32());
+            set_pair(
+                &mut out,
+                player_idx,
+                12,
+                yaku_checker::check_tsuuiisou(melds).to_f32(),
+            );
+            set_pair(
+                &mut out,
+                player_idx,
+                13,
+                yaku_checker::check_chinroutou(melds).to_f32(),
+            );
+            set_pair(
+                &mut out,
+                player_idx,
+                14,
+                yaku_checker::check_honroutou(melds).to_f32(),
+            );
             set_pair(
                 &mut out,
                 player_idx,
                 15,
                 yaku_checker::check_kokushi(melds, discards, &self.dora_indicators).to_f32(),
             );
-            set_pair(&mut out, player_idx, 16, yaku_checker::check_chanta(melds).to_f32());
-            set_pair(&mut out, player_idx, 17, yaku_checker::check_junchan(melds).to_f32());
-            set_pair(&mut out, player_idx, 18, yaku_checker::check_sanshoku_doujun(melds).to_f32());
-            set_pair(&mut out, player_idx, 19, yaku_checker::check_iipeikou(melds).to_f32());
-            set_pair(&mut out, player_idx, 20, yaku_checker::check_ittsu(melds).to_f32());
+            set_pair(
+                &mut out,
+                player_idx,
+                16,
+                yaku_checker::check_chanta(melds).to_f32(),
+            );
+            set_pair(
+                &mut out,
+                player_idx,
+                17,
+                yaku_checker::check_junchan(melds).to_f32(),
+            );
+            set_pair(
+                &mut out,
+                player_idx,
+                18,
+                yaku_checker::check_sanshoku_doujun(melds).to_f32(),
+            );
+            set_pair(
+                &mut out,
+                player_idx,
+                19,
+                yaku_checker::check_iipeikou(melds).to_f32(),
+            );
+            set_pair(
+                &mut out,
+                player_idx,
+                20,
+                yaku_checker::check_ittsu(melds).to_f32(),
+            );
         }
         out
     }
@@ -513,8 +569,16 @@ impl Observation {
             if let Some(tile) = self.riichi_sutehais[pid] {
                 let tt = (tile / 4) as usize;
                 out[opp_idx * 3] = tt as f32 / 33.0;
-                out[opp_idx * 3 + 1] = if self.rule.is_aka_tile(tile) { 1.0 } else { 0.0 };
-                out[opp_idx * 3 + 2] = if dora_types.contains(&(tile / 4)) { 1.0 } else { 0.0 };
+                out[opp_idx * 3 + 1] = if self.rule.is_aka_tile(tile) {
+                    1.0
+                } else {
+                    0.0
+                };
+                out[opp_idx * 3 + 2] = if dora_types.contains(&(tile / 4)) {
+                    1.0
+                } else {
+                    0.0
+                };
             }
             opp_idx += 1;
         }
@@ -537,8 +601,16 @@ impl Observation {
             if let Some(tile) = self.last_tedashis[pid] {
                 let tt = (tile / 4) as usize;
                 out[opp_idx * 3] = tt as f32 / 33.0;
-                out[opp_idx * 3 + 1] = if self.rule.is_aka_tile(tile) { 1.0 } else { 0.0 };
-                out[opp_idx * 3 + 2] = if dora_types.contains(&(tile / 4)) { 1.0 } else { 0.0 };
+                out[opp_idx * 3 + 1] = if self.rule.is_aka_tile(tile) {
+                    1.0
+                } else {
+                    0.0
+                };
+                out[opp_idx * 3 + 2] = if dora_types.contains(&(tile / 4)) {
+                    1.0
+                } else {
+                    0.0
+                };
             }
             opp_idx += 1;
         }
@@ -550,7 +622,11 @@ impl Observation {
         let mut arr = [0.0f32; 3];
         if let Some(tile) = self.last_discard {
             arr[0] = ((tile / 4) as f32) / 33.0;
-            arr[1] = if is_aka_u32(tile, &self.rule) { 1.0 } else { 0.0 };
+            arr[1] = if is_aka_u32(tile, &self.rule) {
+                1.0
+            } else {
+                0.0
+            };
             let is_dora = self
                 .dora_indicators
                 .iter()
@@ -633,7 +709,11 @@ impl Observation {
         }
 
         // Melds (Self) (ch 5-8)
-        for (m_idx, meld) in self.melds[self.player_id as usize].iter().take(4).enumerate() {
+        for (m_idx, meld) in self.melds[self.player_id as usize]
+            .iter()
+            .take(4)
+            .enumerate()
+        {
             for &t in &meld.tiles {
                 let idx = (t as usize) / 4;
                 if idx < 34 {
@@ -860,7 +940,13 @@ impl Observation {
 
         // Extended discards opponent 1 (ch 68-69)
         let opp1_id = ((self.player_id + 1) % 4) as usize;
-        for (i, &t) in self.discards[opp1_id].iter().rev().skip(4).take(2).enumerate() {
+        for (i, &t) in self.discards[opp1_id]
+            .iter()
+            .rev()
+            .skip(4)
+            .take(2)
+            .enumerate()
+        {
             let idx = (t as usize) / 4;
             if idx < 34 {
                 set_val(buf, W4, ch_offset, 68 + i, idx, 1.0);

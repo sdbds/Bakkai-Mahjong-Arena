@@ -104,3 +104,18 @@ panic = "unwind"
 lto = true
 codegen-units = 1
 strip = "symbols"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+# Safety & explicitness (enforced when member crates add `[lints] workspace = true`)
+undocumented_unsafe_blocks = "deny"
+await_holding_lock = "deny"
+dbg_macro = "deny"
+todo = "warn"
+# Progressive BeautifulRust rules (currently warn/opt-in while remaining expects/allows are retired):
+allow_attributes_without_reason = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "deny"

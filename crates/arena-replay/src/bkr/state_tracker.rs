@@ -4,12 +4,12 @@
 //! and all six `u64` bitsets (`present`, `wait`, `safe`, `pon`, `chi`, `kan`, `exhausted`)
 //! for both instant timeline seeking (`< 1 µs`) and zero-JSON `SidecarFrame` materialization.
 
+use arena_lut::action::{Action, ActionEncoder, ActionType};
+use arena_lut::rule::GameRule;
 use arena_rules::bitpack::{
     MeldKindCompact, MeldPack32, SANMA_ABSENT_MASK34, TileSet64, compute_hand_bitmasks,
 };
 use arena_rules::mahjax_lut::{POW34, SUIT_SIZE, encode34, luts};
-use arena_lut::action::{Action, ActionEncoder, ActionType};
-use arena_lut::rule::GameRule;
 
 use super::format::{
     EventOpcode, EventWord32, KyokuKeyframe, KyokuSettlement, SidecarFrame, deal_haipai_from_wall,
@@ -102,9 +102,7 @@ impl BkrTableState {
         let mut public_aka_visible = [0u8; 3];
         if num_players == 3 {
             // Mark excluded manzu 2m..8m (`1..=7`) as 4 visible so unseen_count == 0
-            for t in 1..=7 {
-                public_visible34[t] = 4;
-            }
+            public_visible34[1..=7].fill(4);
         }
         for i in 0..(kf.init_dora_count.min(3) as usize) {
             let dtid = kf.init_dora_tids[i];
@@ -356,7 +354,8 @@ impl BkrTableState {
                     }
                 }
                 self.temp_pass_mask64[actor] = 0;
-                let mp = MeldPack32::from_payload18(kind, word.payload18(), &self.rule, self.event_idx);
+                let mp =
+                    MeldPack32::from_payload18(kind, word.payload18(), &self.rule, self.event_idx);
                 let (tids, len, primary) = mp.unpack_tids();
                 if len == 0 {
                     return Err("invalid packed meld payload".into());
@@ -399,8 +398,10 @@ impl BkrTableState {
                     if called >= 136 {
                         return Err(format!("open call invalid called tid {called}"));
                     }
-                    self.owned34[actor][(called >> 2) as usize] =
-                        self.owned34[actor][(called >> 2) as usize].saturating_add(1).min(4);
+                    self.owned34[actor][(called >> 2) as usize] = self.owned34[actor]
+                        [(called >> 2) as usize]
+                        .saturating_add(1)
+                        .min(4);
                     for &t in &tids[..len] {
                         if t >= 136 {
                             return Err(format!("open call invalid tid {t}"));
@@ -493,11 +494,11 @@ impl BkrTableState {
     pub fn apply_end_game_scores(&mut self, final_scores: [i32; 4]) {
         let np = self.num_players as usize;
         let mut any_diff = false;
-        for s in 0..np {
-            if self.scores[s] != final_scores[s] {
+        for (score, &final_score) in self.scores.iter_mut().zip(final_scores.iter()).take(np) {
+            if *score != final_score {
                 any_diff = true;
             }
-            self.scores[s] = final_scores[s];
+            *score = final_score;
         }
         if any_diff {
             self.riichi_sticks = 0;
@@ -508,16 +509,25 @@ impl BkrTableState {
     pub fn compute_public_unseen_and_exhausted(&self) -> ([u32; 4], u64) {
         let mut unseen = [0u8; 34];
         let mut exhausted = 0u64;
-        for t in 0..34 {
-            let rem = 4u8.saturating_sub(self.public_visible34[t]);
-            unseen[t] = rem;
+        for (t, (slot, &vis)) in unseen
+            .iter_mut()
+            .zip(self.public_visible34.iter())
+            .enumerate()
+        {
+            let rem = 4u8.saturating_sub(vis);
+            *slot = rem;
             if rem == 0 {
                 exhausted |= 1u64 << t;
             }
         }
         let aka_cfg = [self.rule.aka_man, self.rule.aka_pin, self.rule.aka_sou];
-        for s in 0..3 {
-            if self.public_aka_visible[s] >= aka_cfg[s] {
+        for (s, (&vis, &cfg)) in self
+            .public_aka_visible
+            .iter()
+            .zip(aka_cfg.iter())
+            .enumerate()
+        {
+            if vis >= cfg {
                 exhausted |= 1u64 << (37 + s);
             }
         }
@@ -659,7 +669,9 @@ pub fn encode_event_action_id(
         EventOpcode::Daiminkan => {
             Action::new(ActionType::Daiminkan, Some(tid), vec![], Some(word.actor()))
         }
-        EventOpcode::Ankan => Action::new(ActionType::Ankan, Some(tid), vec![tid], Some(word.actor())),
+        EventOpcode::Ankan => {
+            Action::new(ActionType::Ankan, Some(tid), vec![tid], Some(word.actor()))
+        }
         EventOpcode::Kakan => Action::new(ActionType::Kakan, Some(tid), vec![], Some(word.actor())),
         EventOpcode::Kita => Action::new(ActionType::Kita, Some(tid), vec![], Some(word.actor())),
         EventOpcode::Hora => {

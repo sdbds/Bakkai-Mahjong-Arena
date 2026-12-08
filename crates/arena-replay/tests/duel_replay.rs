@@ -38,7 +38,12 @@ fn build_wall(placed: &[(usize, Tile136)]) -> [Tile136; 136] {
     Wall136::try_from_array(out).unwrap().0
 }
 
-fn play_riichi_to_end(mut m: DuelMatch) -> (arena_engine::duel::DuelResult, arena_engine::duel::AuditTrail) {
+fn play_riichi_to_end(
+    mut m: DuelMatch,
+) -> (
+    arena_engine::duel::DuelResult,
+    arena_engine::duel::AuditTrail,
+) {
     while !m.is_finished() {
         for seat in DuelSeat::ALL {
             if let Some(req) = m.request(seat) {
@@ -81,11 +86,20 @@ fn riichi_public_replay_distinguishes_announced_and_completed_ankan() {
     use arena_engine::duel::PublicEvent;
     use serde_json::{json, to_value};
 
-    for (kind, response) in [(0, DuelAction::Ron), (8, DuelAction::Ron), (0, DuelAction::Pass)] {
+    for (kind, response) in [
+        (0, DuelAction::Ron),
+        (8, DuelAction::Ron),
+        (0, DuelAction::Pass),
+    ] {
         // The dealer holds the quad; the opponent has Kokushi waiting only on that kind.
-        let mut placed: Vec<_> = (0..4).map(|copy| (usize::from(copy), t(kind, copy))).collect();
+        let mut placed: Vec<_> = (0..4)
+            .map(|copy| (usize::from(copy), t(kind, copy)))
+            .collect();
         let terminals = [0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33];
-        let hand = terminals.into_iter().filter(|&k| k != kind).map(|k| t(k, 0));
+        let hand = terminals
+            .into_iter()
+            .filter(|&k| k != kind)
+            .map(|k| t(k, 0));
         placed.extend((13..26).zip(hand.chain([t(33, 1)])));
         let mut game = DuelMatch::open(
             DuelPreset::BakkaiRiichiDuelR1,
@@ -98,7 +112,10 @@ fn riichi_public_replay_distinguishes_announced_and_completed_ankan() {
             .unwrap();
         let declaration = json!({"seat": "Seat0", "kind": kind});
         let event = json!({"AnkanDeclared": declaration});
-        assert_eq!(to_value(&game.public_events()[1..]).unwrap(), json!([event]));
+        assert_eq!(
+            to_value(&game.public_events()[1..]).unwrap(),
+            json!([event])
+        );
         for view in [game.public_view(), game.view(DuelSeat::Seat1).public] {
             let mode = &to_value(view.mode).unwrap()["Riichi"];
             assert_eq!(mode["pending_ankan"], declaration);
@@ -117,12 +134,18 @@ fn riichi_public_replay_distinguishes_announced_and_completed_ankan() {
             assert_eq!(to_value(&public.events[1]).unwrap(), event);
             assert!(matches!(
                 &public.events[2..],
-                [PublicEvent::HandSettled { .. }, PublicEvent::MatchFinished { .. }]
+                [
+                    PublicEvent::HandSettled { .. },
+                    PublicEvent::MatchFinished { .. }
+                ]
             ));
         } else {
             assert!(matches!(
                 &game.public_events()[2..],
-                [PublicEvent::MeldDeclared { .. }, PublicEvent::DoraRevealed { .. }]
+                [
+                    PublicEvent::MeldDeclared { .. },
+                    PublicEvent::DoraRevealed { .. }
+                ]
             ));
         }
     }
@@ -131,8 +154,11 @@ fn riichi_public_replay_distinguishes_announced_and_completed_ankan() {
 #[test]
 fn riichi_seal_replay_public_prefix_invariance_and_tamper_rejection() {
     // 1. Frozen public R1 match -> seal -> replay_audit -> public_replay -> JSON roundtrip.
-    let m = DuelMatch::open(DuelPreset::BakkaiRiichiDuelR1, WallFeed::Seeded(0x1337_CAFE))
-        .expect("open frozen R1");
+    let m = DuelMatch::open(
+        DuelPreset::BakkaiRiichiDuelR1,
+        WallFeed::Seeded(0x1337_CAFE),
+    )
+    .expect("open frozen R1");
     let (res, trail) = play_riichi_to_end(m);
     let audit = seal(trail).expect("seal R1 audit");
     assert_eq!(audit.format, DUEL_AUDIT_FORMAT);
@@ -194,7 +220,10 @@ fn riichi_seal_replay_public_prefix_invariance_and_tamper_rejection() {
     // (a) Format mismatch
     let mut bad_fmt = audit.clone();
     bad_fmt.format = "bakkai.duel.audit.v999".to_string();
-    assert!(matches!(replay_audit(&bad_fmt), Err(ReplayError::FormatMismatch { .. })));
+    assert!(matches!(
+        replay_audit(&bad_fmt),
+        Err(ReplayError::FormatMismatch { .. })
+    ));
 
     // (b) Rule hash mismatch
     let mut bad_hash = audit.clone();
@@ -228,13 +257,18 @@ fn riichi_seal_replay_public_prefix_invariance_and_tamper_rejection() {
 
     // (g) Trailing extra event after finish
     let mut trailing = audit.clone();
-    trailing.events.push(AuditEvent::AdvanceActiveMs { delta_ms: 100 });
+    trailing
+        .events
+        .push(AuditEvent::AdvanceActiveMs { delta_ms: 100 });
     assert_eq!(replay_audit(&trailing), Err(ReplayError::TrailingEvents));
 
     // (h) Tampered settlement scores
     let mut tampered = audit.clone();
     tampered.settlement.final_scores[0] += 100;
-    assert_eq!(replay_audit(&tampered), Err(ReplayError::SettlementMismatch));
+    assert_eq!(
+        replay_audit(&tampered),
+        Err(ReplayError::SettlementMismatch)
+    );
 
     // (i) Duplicate JSON keys rejected
     let dup_json = r#"{"format":"bakkai.duel.audit.v1","format":"bakkai.duel.audit.v1"}"#;
@@ -245,14 +279,34 @@ fn riichi_seal_replay_public_prefix_invariance_and_tamper_rejection() {
 fn minefield_and_ten_cross_crate_replay_and_hidden_prefix_invariance() {
     // 1. Minefield (unfrozen test entry): swap Seat1's hidden locked hand vs Seat1's hidden spare pool.
     let s0_sc = [
-        t(0, 0), t(2, 0), t(4, 1), t(6, 0), t(8, 0),
-        t(9, 0), t(11, 0), t(13, 1), t(15, 0), t(17, 0),
-        t(18, 0), t(20, 0), t(22, 1),
+        t(0, 0),
+        t(2, 0),
+        t(4, 1),
+        t(6, 0),
+        t(8, 0),
+        t(9, 0),
+        t(11, 0),
+        t(13, 1),
+        t(15, 0),
+        t(17, 0),
+        t(18, 0),
+        t(20, 0),
+        t(22, 1),
     ];
     let s1_sc = [
-        t(0, 1), t(2, 1), t(4, 2), t(6, 1), t(8, 1),
-        t(9, 1), t(11, 1), t(13, 2), t(15, 1), t(17, 1),
-        t(18, 1), t(20, 1), t(22, 2),
+        t(0, 1),
+        t(2, 1),
+        t(4, 2),
+        t(6, 1),
+        t(8, 1),
+        t(9, 1),
+        t(11, 1),
+        t(13, 2),
+        t(15, 1),
+        t(17, 1),
+        t(18, 1),
+        t(20, 1),
+        t(22, 2),
     ];
     let mut p = Vec::new();
     for (i, &tile) in s0_sc.iter().enumerate() {
@@ -277,9 +331,13 @@ fn minefield_and_ten_cross_crate_replay_and_hidden_prefix_invariance() {
                     let act = match &req.prompt {
                         RequestPrompt::BuildHand13 { pool } => {
                             if seat == DuelSeat::Seat0 {
-                                DuelAction::LockHand13 { tiles: s0_sc.to_vec() }
+                                DuelAction::LockHand13 {
+                                    tiles: s0_sc.to_vec(),
+                                }
                             } else {
-                                DuelAction::LockHand13 { tiles: pool[..13].to_vec() }
+                                DuelAction::LockHand13 {
+                                    tiles: pool[..13].to_vec(),
+                                }
                             }
                         }
                         RequestPrompt::Discrete { actions } => actions[0].clone(),
@@ -308,15 +366,34 @@ fn minefield_and_ten_cross_crate_replay_and_hidden_prefix_invariance() {
 
     // 2. Ten (unfrozen test entry): swap future 5 draws (hidden before attacker draws) + clock replay!
     let h_1p4p = [
-        t(0, 0), t(1, 0), t(2, 0),
-        t(3, 0), t(4, 1), t(5, 0),
-        t(6, 0), t(7, 0), t(8, 0),
-        t(10, 0), t(11, 0), t(24, 0), t(24, 1),
+        t(0, 0),
+        t(1, 0),
+        t(2, 0),
+        t(3, 0),
+        t(4, 1),
+        t(5, 0),
+        t(6, 0),
+        t(7, 0),
+        t(8, 0),
+        t(10, 0),
+        t(11, 0),
+        t(24, 0),
+        t(24, 1),
     ];
     let h_fill = [
-        t(1, 2), t(3, 2), t(5, 2), t(7, 2),
-        t(11, 2), t(13, 2), t(15, 2), t(17, 2),
-        t(19, 2), t(21, 2), t(23, 2), t(25, 2), t(28, 2),
+        t(1, 2),
+        t(3, 2),
+        t(5, 2),
+        t(7, 2),
+        t(11, 2),
+        t(13, 2),
+        t(15, 2),
+        t(17, 2),
+        t(19, 2),
+        t(21, 2),
+        t(23, 2),
+        t(25, 2),
+        t(28, 2),
     ];
     let mut pt = Vec::new();
     for (i, &tile) in h_1p4p.iter().enumerate() {
@@ -340,10 +417,25 @@ fn minefield_and_ten_cross_crate_replay_and_hidden_prefix_invariance() {
         .unwrap();
         m.advance_active_ms(479_000).unwrap();
         let r0 = m.request(DuelSeat::Seat0).unwrap();
-        m.submit(DuelSeat::Seat0, r0.id, DuelAction::Declare { discard: t(29, 0), riichi: false }).unwrap();
+        m.submit(
+            DuelSeat::Seat0,
+            r0.id,
+            DuelAction::Declare {
+                discard: t(29, 0),
+                riichi: false,
+            },
+        )
+        .unwrap();
         m.advance_active_ms(1_000).unwrap();
         let r1 = m.request(DuelSeat::Seat1).unwrap();
-        m.submit(DuelSeat::Seat1, r1.id, DuelAction::Guess { kinds: [tk(9), tk(1)] }).unwrap();
+        m.submit(
+            DuelSeat::Seat1,
+            r1.id,
+            DuelAction::Guess {
+                kinds: [tk(9), tk(1)],
+            },
+        )
+        .unwrap();
         let (_, trail) = m.try_finish().unwrap();
         let audit = seal(trail).unwrap();
         replay_audit(&audit).unwrap();
@@ -359,7 +451,10 @@ fn minefield_and_ten_cross_crate_replay_and_hidden_prefix_invariance() {
     );
 
     // Confirm public ruleset default check for R1 vs unfrozen M/T
-    assert!(DuelRuleset::Riichi(RiichiDuelRules::r1_default()).preset_id() == DuelPreset::BakkaiRiichiDuelR1.id());
+    assert!(
+        DuelRuleset::Riichi(RiichiDuelRules::r1_default()).preset_id()
+            == DuelPreset::BakkaiRiichiDuelR1.id()
+    );
 
     // 3. Mode T multi-hand inter-hand settlement replay + AdvanceSettlement causal tampering!
     let mut m_t2 = DuelMatch::open_unfrozen_for_test(
@@ -369,9 +464,24 @@ fn minefield_and_ten_cross_crate_replay_and_hidden_prefix_invariance() {
     .unwrap();
     m_t2.advance_active_ms(479_000).unwrap();
     let r0 = m_t2.request(DuelSeat::Seat0).unwrap();
-    m_t2.submit(DuelSeat::Seat0, r0.id, DuelAction::Declare { discard: t(29, 0), riichi: false }).unwrap();
+    m_t2.submit(
+        DuelSeat::Seat0,
+        r0.id,
+        DuelAction::Declare {
+            discard: t(29, 0),
+            riichi: false,
+        },
+    )
+    .unwrap();
     let r1 = m_t2.request(DuelSeat::Seat1).unwrap();
-    m_t2.submit(DuelSeat::Seat1, r1.id, DuelAction::Guess { kinds: [tk(9), tk(1)] }).unwrap();
+    m_t2.submit(
+        DuelSeat::Seat1,
+        r1.id,
+        DuelAction::Guess {
+            kinds: [tk(9), tk(1)],
+        },
+    )
+    .unwrap();
     assert!(m_t2.is_in_settlement());
     // 1s during inter-hand settlement is ignored; does NOT push active clock to 480,000!
     m_t2.advance_active_ms(1_000).unwrap();
@@ -380,9 +490,24 @@ fn minefield_and_ten_cross_crate_replay_and_hidden_prefix_invariance() {
     // Hand 1 (dealer Seat1): 1s active play reaches 480,000 -> finishes hand 1 and ends match!
     m_t2.advance_active_ms(1_000).unwrap();
     let r1 = m_t2.request(DuelSeat::Seat1).unwrap();
-    m_t2.submit(DuelSeat::Seat1, r1.id, DuelAction::Declare { discard: t(29, 0), riichi: false }).unwrap();
+    m_t2.submit(
+        DuelSeat::Seat1,
+        r1.id,
+        DuelAction::Declare {
+            discard: t(29, 0),
+            riichi: false,
+        },
+    )
+    .unwrap();
     let r0 = m_t2.request(DuelSeat::Seat0).unwrap();
-    m_t2.submit(DuelSeat::Seat0, r0.id, DuelAction::Guess { kinds: [tk(9), tk(1)] }).unwrap();
+    m_t2.submit(
+        DuelSeat::Seat0,
+        r0.id,
+        DuelAction::Guess {
+            kinds: [tk(9), tk(1)],
+        },
+    )
+    .unwrap();
     let (res_t2, trail_t2) = m_t2.try_finish().unwrap();
     assert_eq!(res_t2.hands_played, 2);
     let audit_t2 = seal(trail_t2).unwrap();
@@ -412,7 +537,9 @@ fn minefield_and_ten_cross_crate_replay_and_hidden_prefix_invariance() {
     };
     assert_eq!(
         replay_audit(&crafted_audit),
-        Err(ReplayError::Engine(arena_engine::duel::DuelError::InvalidRuleset))
+        Err(ReplayError::Engine(
+            arena_engine::duel::DuelError::InvalidRuleset
+        ))
     );
 }
 
@@ -420,15 +547,34 @@ fn minefield_and_ten_cross_crate_replay_and_hidden_prefix_invariance() {
 fn ten_inter_hand_settlement_replay_and_minefield_crafted_ruleset_rejected_without_panic() {
     // 1. Multi-hand Ten audit replay with inter-hand AdvanceSettlement + settlement clock pause!
     let h_1p4p = [
-        t(0, 0), t(1, 0), t(2, 0),
-        t(3, 0), t(4, 1), t(5, 0),
-        t(6, 0), t(7, 0), t(8, 0),
-        t(10, 0), t(11, 0), t(24, 0), t(24, 1),
+        t(0, 0),
+        t(1, 0),
+        t(2, 0),
+        t(3, 0),
+        t(4, 1),
+        t(5, 0),
+        t(6, 0),
+        t(7, 0),
+        t(8, 0),
+        t(10, 0),
+        t(11, 0),
+        t(24, 0),
+        t(24, 1),
     ];
     let h_fill = [
-        t(1, 2), t(3, 2), t(5, 2), t(7, 2),
-        t(11, 2), t(13, 2), t(15, 2), t(17, 2),
-        t(19, 2), t(21, 2), t(23, 2), t(25, 2), t(28, 2),
+        t(1, 2),
+        t(3, 2),
+        t(5, 2),
+        t(7, 2),
+        t(11, 2),
+        t(13, 2),
+        t(15, 2),
+        t(17, 2),
+        t(19, 2),
+        t(21, 2),
+        t(23, 2),
+        t(25, 2),
+        t(28, 2),
     ];
     let mut pt = Vec::new();
     for (i, &tile) in h_1p4p.iter().enumerate() {
@@ -448,9 +594,24 @@ fn ten_inter_hand_settlement_replay_and_minefield_crafted_ruleset_rejected_witho
     // Hand 0 at 7:59 -> ends -> inter-hand settlement pauses 1s -> Hand 1 hits 8:00 -> ends match!
     m.advance_active_ms(479_000).unwrap();
     let r0 = m.request(DuelSeat::Seat0).unwrap();
-    m.submit(DuelSeat::Seat0, r0.id, DuelAction::Declare { discard: t(29, 0), riichi: false }).unwrap();
+    m.submit(
+        DuelSeat::Seat0,
+        r0.id,
+        DuelAction::Declare {
+            discard: t(29, 0),
+            riichi: false,
+        },
+    )
+    .unwrap();
     let r1 = m.request(DuelSeat::Seat1).unwrap();
-    m.submit(DuelSeat::Seat1, r1.id, DuelAction::Guess { kinds: [tk(9), tk(1)] }).unwrap();
+    m.submit(
+        DuelSeat::Seat1,
+        r1.id,
+        DuelAction::Guess {
+            kinds: [tk(9), tk(1)],
+        },
+    )
+    .unwrap();
     assert!(m.is_in_settlement());
     m.advance_active_ms(1_000).unwrap(); // settlement screen: MUST NOT advance active clock!
     assert_eq!(m.active_elapsed_ms(), 479_000);
@@ -460,9 +621,24 @@ fn ten_inter_hand_settlement_replay_and_minefield_crafted_ruleset_rejected_witho
     // Hand 1 (dealer Seat1): advance 1_000 ms during active play -> hits 480_000 -> finishes match!
     m.advance_active_ms(1_000).unwrap();
     let r1 = m.request(DuelSeat::Seat1).unwrap();
-    m.submit(DuelSeat::Seat1, r1.id, DuelAction::Declare { discard: t(29, 0), riichi: false }).unwrap();
+    m.submit(
+        DuelSeat::Seat1,
+        r1.id,
+        DuelAction::Declare {
+            discard: t(29, 0),
+            riichi: false,
+        },
+    )
+    .unwrap();
     let r0 = m.request(DuelSeat::Seat0).unwrap();
-    m.submit(DuelSeat::Seat0, r0.id, DuelAction::Guess { kinds: [tk(9), tk(1)] }).unwrap();
+    m.submit(
+        DuelSeat::Seat0,
+        r0.id,
+        DuelAction::Guess {
+            kinds: [tk(9), tk(1)],
+        },
+    )
+    .unwrap();
     let (res, trail) = m.try_finish().unwrap();
     assert_eq!(res.hands_played, 2);
     let audit = seal(trail).unwrap();
@@ -483,7 +659,8 @@ fn ten_inter_hand_settlement_replay_and_minefield_crafted_ruleset_rejected_witho
     // 2. Crafted Minefield AuditRecord with valid rule_hash but invalid locked_hand_size / pool_size
     // MUST return Err(ReplayError::Engine(InvalidRuleset)) and NEVER panic on Timeout slice!
     for mutate in [
-        Box::new(|r: &mut MinefieldDuelRules| r.locked_hand_size = 40) as Box<dyn Fn(&mut MinefieldDuelRules)>,
+        Box::new(|r: &mut MinefieldDuelRules| r.locked_hand_size = 40)
+            as Box<dyn Fn(&mut MinefieldDuelRules)>,
         Box::new(|r: &mut MinefieldDuelRules| r.pool_size = 20),
         Box::new(|r: &mut MinefieldDuelRules| r.max_discards_per_seat = 25),
         Box::new(|r: &mut MinefieldDuelRules| r.max_hands = 0),
@@ -510,7 +687,9 @@ fn ten_inter_hand_settlement_replay_and_minefield_crafted_ruleset_rejected_witho
         };
         assert_eq!(
             replay_audit(&crafted),
-            Err(ReplayError::Engine(arena_engine::duel::DuelError::InvalidRuleset)),
+            Err(ReplayError::Engine(
+                arena_engine::duel::DuelError::InvalidRuleset
+            )),
             "crafted Minefield ruleset must fail cleanly without panicking"
         );
     }

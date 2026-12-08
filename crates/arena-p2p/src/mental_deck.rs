@@ -26,17 +26,48 @@ use crate::crypto::{
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MentalDeckError {
-    InvalidDeckSize { got: usize, expected: usize },
-    DuplicateCiphertext { slot: usize },
-    MalformedCurvePoint { slot: usize },
-    InvalidEscrowCommitment { culprit_seat: u8, slot: usize },
-    InvalidEscrowShare { culprit_seat: u8, slot: usize },
-    InvalidUnlockScalar { culprit_seat: u8, slot: usize },
-    InsufficientThresholdShares { slot: usize, have: usize, need: usize },
-    InvalidReshareBundle { culprit_seat: u8, slot: usize },
-    EnvelopeDecryptionFailed { sender_seat: u8, receiver_seat: u8 },
-    UnknownDecryptedTile { slot: usize },
-    InvalidTileProof { slot: u8, claimed_tid: u8 },
+    InvalidDeckSize {
+        got: usize,
+        expected: usize,
+    },
+    DuplicateCiphertext {
+        slot: usize,
+    },
+    MalformedCurvePoint {
+        slot: usize,
+    },
+    InvalidEscrowCommitment {
+        culprit_seat: u8,
+        slot: usize,
+    },
+    InvalidEscrowShare {
+        culprit_seat: u8,
+        slot: usize,
+    },
+    InvalidUnlockScalar {
+        culprit_seat: u8,
+        slot: usize,
+    },
+    InsufficientThresholdShares {
+        slot: usize,
+        have: usize,
+        need: usize,
+    },
+    InvalidReshareBundle {
+        culprit_seat: u8,
+        slot: usize,
+    },
+    EnvelopeDecryptionFailed {
+        sender_seat: u8,
+        receiver_seat: u8,
+    },
+    UnknownDecryptedTile {
+        slot: usize,
+    },
+    InvalidTileProof {
+        slot: u8,
+        claimed_tid: u8,
+    },
 }
 
 /// Canonical physical tile IDs for 4P (`136`) or 3P Sanma (`108`).
@@ -81,7 +112,12 @@ pub struct EscrowSharePackage {
     pub slot_shares: Vec<P384ScalarBytes>,
 }
 
-fn escrow_envelope_aad(match_id: &str, kyoku_index: u32, owner_seat: u8, target_seat: u8) -> Vec<u8> {
+fn escrow_envelope_aad(
+    match_id: &str,
+    kyoku_index: u32,
+    owner_seat: u8,
+    target_seat: u8,
+) -> Vec<u8> {
     let mut aad = Vec::with_capacity(40 + match_id.len());
     aad.extend_from_slice(b"Bakkai-P2P-EscrowShare-v3:");
     aad.extend_from_slice(&(match_id.len() as u32).to_le_bytes());
@@ -212,7 +248,9 @@ fn reshare_envelope_aad(
 
 impl ProactiveResharePackage {
     fn encode_compact(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(6 + self.unopened_entries.len() * (2 + P384_SCALAR_BYTES + 2 * P384_POINT_BYTES));
+        let mut buf = Vec::with_capacity(
+            6 + self.unopened_entries.len() * (2 + P384_SCALAR_BYTES + 2 * P384_POINT_BYTES),
+        );
         buf.push(self.offline_seat);
         buf.push(self.sender_seat);
         buf.push(self.receiver_seat);
@@ -445,8 +483,12 @@ impl MentalDeckPeer {
         let mut slot_locks = Vec::with_capacity(num_slots);
         let mut slot_unlocks = Vec::with_capacity(num_slots);
         for _ in 0..num_slots {
-            let k = Scalar384::random_nonzero(rng);
-            let d = k.invert().expect("nonzero P-384 scalar invertible");
+            let (k, d) = loop {
+                let k = Scalar384::random_nonzero(rng);
+                if let Some(d) = k.invert() {
+                    break (k, d);
+                }
+            };
             slot_locks.push(k);
             slot_unlocks.push(d);
         }
@@ -503,7 +545,13 @@ impl MentalDeckPeer {
             });
         }
         let pts = validate_encrypted_deck(shuffled_deck, self.num_slots)?;
-        let mut inv_common = self.common_lock.invert().expect("nonzero common_lock");
+        let mut inv_common =
+            self.common_lock
+                .invert()
+                .ok_or(MentalDeckError::InvalidEscrowCommitment {
+                    culprit_seat: self.seat,
+                    slot: 0,
+                })?;
         let q_common = P384Point::mul_basepoint(self.common_lock);
         let common_lock_commit = q_common.compress();
 
@@ -520,12 +568,8 @@ impl MentalDeckPeer {
             ratio.zeroize();
             out_deck.push(out_pt.compress());
 
-            let (shares, commits) = shamir_split_feldman(
-                self.slot_unlocks[slot],
-                threshold,
-                &peer_xs,
-                rng,
-            );
+            let (shares, commits) =
+                shamir_split_feldman(self.slot_unlocks[slot], threshold, &peer_xs, rng);
             let dleq = stage_b_dleq_prove(
                 self.seat,
                 slot as u16,
@@ -850,10 +894,7 @@ impl MentalDeckPeer {
         opened_slots: &[bool],
         rng: &mut impl CryptoRng,
     ) -> Result<Vec<ProactiveResharePackage>, MentalDeckError> {
-        if quorum_seats.is_empty()
-            || new_threshold == 0
-            || new_threshold > survivor_seats.len()
-        {
+        if quorum_seats.is_empty() || new_threshold == 0 || new_threshold > survivor_seats.len() {
             return Err(MentalDeckError::InvalidReshareBundle {
                 culprit_seat: self.seat,
                 slot: 0,
@@ -874,22 +915,16 @@ impl MentalDeckPeer {
         let mut per_receiver: Vec<Vec<(u16, P384ScalarBytes, Vec<P384PointBytes>)>> =
             vec![Vec::new(); survivor_seats.len()];
 
-        for slot in 0..self.num_slots {
+        for (slot, &share) in my_shares.iter().enumerate().take(self.num_slots) {
             if opened_slots.get(slot).copied().unwrap_or(false) {
                 continue;
             }
-            let (subs, sub_commits) = reshare_generate_subshares(
-                my_x,
-                my_shares[slot],
-                &quorum_xs,
-                new_threshold,
-                &target_xs,
-                rng,
-            )
-            .ok_or(MentalDeckError::InvalidReshareBundle {
-                culprit_seat: self.seat,
-                slot,
-            })?;
+            let (subs, sub_commits) =
+                reshare_generate_subshares(my_x, share, &quorum_xs, new_threshold, &target_xs, rng)
+                    .ok_or(MentalDeckError::InvalidReshareBundle {
+                        culprit_seat: self.seat,
+                        slot,
+                    })?;
             for (r_idx, &(_, sub_s)) in subs.iter().enumerate() {
                 per_receiver[r_idx].push((slot as u16, sub_s.to_bytes(), sub_commits.clone()));
             }

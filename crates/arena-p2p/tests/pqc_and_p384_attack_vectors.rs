@@ -34,16 +34,13 @@ use rand::rngs::StdRng;
 use zeroize::Zeroize;
 
 /// NIST P-384 field prime p = 2^384 - 2^128 - 2^96 + 2^32 - 1 (big-endian bytes).
-const P384_P_HEX: &str =
-    "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff";
+const P384_P_HEX: &str = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff";
 
 /// NIST P-384 prime group order n (big-endian bytes).
-const P384_N_HEX: &str =
-    "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973";
+const P384_N_HEX: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973";
 
 /// NIST SP 800-186 § G.1.3 P-384 compressed generator G (`0x03 || G_x`, since G_y ends in `0x5f` which is odd).
-const P384_G_COMPRESSED_HEX: &str =
-    "03aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7";
+const P384_G_COMPRESSED_HEX: &str = "03aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7";
 
 fn decode_hex_arr<const N: usize>(s: &str) -> [u8; N] {
     let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
@@ -115,7 +112,15 @@ fn fips204_mldsa87_deterministic_vectors_bitflips_and_context_separation() {
             }
 
             // Single-bit mutations across signature (c_tilde, z, and hint h regions) must fail
-            for idx in [0usize, 31, 63, 64, 2000, ML_DSA_87_SIG_BYTES - 80, ML_DSA_87_SIG_BYTES - 1] {
+            for idx in [
+                0usize,
+                31,
+                63,
+                64,
+                2000,
+                ML_DSA_87_SIG_BYTES - 80,
+                ML_DSA_87_SIG_BYTES - 1,
+            ] {
                 let mut bad_sig = sig_a.as_bytes().to_vec();
                 bad_sig[idx] ^= 0x01;
                 let bad_sig = MlDsa87Sig::from_bytes(bad_sig).unwrap();
@@ -135,7 +140,12 @@ fn fips204_mldsa87_deterministic_vectors_bitflips_and_context_separation() {
             assert!(!ml_dsa87_verify(kp_a.public_key(), &bad_msg, &sig_a));
 
             // Context separation checks (empty, wrong, and >255-byte contexts must fail)
-            assert!(!ml_dsa87_verify_with_context(kp_a.public_key(), msg, b"", &sig_a));
+            assert!(!ml_dsa87_verify_with_context(
+                kp_a.public_key(),
+                msg,
+                b"",
+                &sig_a
+            ));
             assert!(!ml_dsa87_verify_with_context(
                 kp_a.public_key(),
                 msg,
@@ -157,7 +167,11 @@ fn fips204_mldsa87_deterministic_vectors_bitflips_and_context_separation() {
     let kp0 = MlDsa87Keypair::from_seed(seeds[0]);
     let kp1 = MlDsa87Keypair::from_seed(seeds[1]);
     let sig0 = kp0.sign(b"cross-key-check");
-    assert!(!ml_dsa87_verify(kp1.public_key(), b"cross-key-check", &sig0));
+    assert!(!ml_dsa87_verify(
+        kp1.public_key(),
+        b"cross-key-check",
+        &sig0
+    ));
 
     // Strict JSON length & encoding checks on serde boundaries
     let pk_json = serde_json::to_string(kp0.public_key()).unwrap();
@@ -242,17 +256,29 @@ fn fips203_mlkem1024_sealed_envelope_and_attack_vectors() {
         target_seat: 1,
         slot_shares: vec![Scalar384::random_nonzero(&mut rng).to_bytes(); 4],
     };
-    let sealed_pkg = pkg.seal_for_peer("match-pq", 0, kp_a.encaps_key(), &mut rng).unwrap();
+    let sealed_pkg = pkg
+        .seal_for_peer("match-pq", 0, kp_a.encaps_key(), &mut rng)
+        .unwrap();
     let opened_pkg =
         EscrowSharePackage::open_from_envelope("match-pq", 0, 0, 1, &kp_a, &sealed_pkg).unwrap();
     assert_eq!(opened_pkg, pkg);
 
     // Swapping match_id, kyoku_index, owner, target, or recipient key MUST fail
-    assert!(EscrowSharePackage::open_from_envelope("match-other", 0, 0, 1, &kp_a, &sealed_pkg).is_err());
-    assert!(EscrowSharePackage::open_from_envelope("match-pq", 1, 0, 1, &kp_a, &sealed_pkg).is_err());
-    assert!(EscrowSharePackage::open_from_envelope("match-pq", 0, 2, 1, &kp_a, &sealed_pkg).is_err());
-    assert!(EscrowSharePackage::open_from_envelope("match-pq", 0, 0, 2, &kp_a, &sealed_pkg).is_err());
-    assert!(EscrowSharePackage::open_from_envelope("match-pq", 0, 0, 1, &kp_b, &sealed_pkg).is_err());
+    assert!(
+        EscrowSharePackage::open_from_envelope("match-other", 0, 0, 1, &kp_a, &sealed_pkg).is_err()
+    );
+    assert!(
+        EscrowSharePackage::open_from_envelope("match-pq", 1, 0, 1, &kp_a, &sealed_pkg).is_err()
+    );
+    assert!(
+        EscrowSharePackage::open_from_envelope("match-pq", 0, 2, 1, &kp_a, &sealed_pkg).is_err()
+    );
+    assert!(
+        EscrowSharePackage::open_from_envelope("match-pq", 0, 0, 2, &kp_a, &sealed_pkg).is_err()
+    );
+    assert!(
+        EscrowSharePackage::open_from_envelope("match-pq", 0, 0, 1, &kp_b, &sealed_pkg).is_err()
+    );
 
     let reshare = ProactiveResharePackage {
         offline_seat: 0,
@@ -346,8 +372,14 @@ fn p384_non_canonical_point_identity_and_off_curve_encodings_rejected() {
             found_off_curve += 1;
         }
     }
-    assert!(found_off_curve >= 10, "expected off-curve x coordinates rejected");
-    assert!(found_on_curve >= 10, "expected on-curve x coordinates accepted");
+    assert!(
+        found_off_curve >= 10,
+        "expected off-curve x coordinates rejected"
+    );
+    assert!(
+        found_on_curve >= 10,
+        "expected on-curve x coordinates accepted"
+    );
 
     // 5. Identity / invalid points injected into ANY Stage B DLEQ point slot must be rejected
     let mut rng = StdRng::seed_from_u64(0x2026_1203_0030);
@@ -373,10 +405,18 @@ fn p384_non_canonical_point_identity_and_off_curve_encodings_rejected() {
     ));
 
     let bad_pt = P384PointBytes::ZERO;
-    assert!(!stage_b_dleq_verify(0, 7, &bad_pt, &in_bytes, &out_bytes, &f0_bytes, &proof));
-    assert!(!stage_b_dleq_verify(0, 7, &q_bytes, &bad_pt, &out_bytes, &f0_bytes, &proof));
-    assert!(!stage_b_dleq_verify(0, 7, &q_bytes, &in_bytes, &bad_pt, &f0_bytes, &proof));
-    assert!(!stage_b_dleq_verify(0, 7, &q_bytes, &in_bytes, &out_bytes, &bad_pt, &proof));
+    assert!(!stage_b_dleq_verify(
+        0, 7, &bad_pt, &in_bytes, &out_bytes, &f0_bytes, &proof
+    ));
+    assert!(!stage_b_dleq_verify(
+        0, 7, &q_bytes, &bad_pt, &out_bytes, &f0_bytes, &proof
+    ));
+    assert!(!stage_b_dleq_verify(
+        0, 7, &q_bytes, &in_bytes, &bad_pt, &f0_bytes, &proof
+    ));
+    assert!(!stage_b_dleq_verify(
+        0, 7, &q_bytes, &in_bytes, &out_bytes, &bad_pt, &proof
+    ));
 }
 
 #[test]
@@ -411,8 +451,12 @@ fn p384_non_canonical_scalar_s_ge_n_malleability_rejected() {
             "serde must reject non-canonical Scalar384 >= n"
         );
     }
-    assert!(serde_json::from_str::<Scalar384>(&serde_json::to_string(&vec![0u8; 47]).unwrap()).is_err());
-    assert!(serde_json::from_str::<Scalar384>(&serde_json::to_string(&vec![0u8; 49]).unwrap()).is_err());
+    assert!(
+        serde_json::from_str::<Scalar384>(&serde_json::to_string(&vec![0u8; 47]).unwrap()).is_err()
+    );
+    assert!(
+        serde_json::from_str::<Scalar384>(&serde_json::to_string(&vec![0u8; 49]).unwrap()).is_err()
+    );
 
     // 3. TileSlotProof rejects zero and non-canonical (>= n) unlock scalars
     let locked = vec![tile_point(52).compress(); 136];
@@ -462,15 +506,21 @@ fn p384_non_canonical_scalar_s_ge_n_malleability_rejected() {
 
     let mut bad_c = proof;
     bad_c.challenge = P384ScalarBytes(n_bytes);
-    assert!(!stage_b_dleq_verify(1, 12, &q_bytes, &in_bytes, &out_bytes, &f0_bytes, &bad_c));
+    assert!(!stage_b_dleq_verify(
+        1, 12, &q_bytes, &in_bytes, &out_bytes, &f0_bytes, &bad_c
+    ));
 
     let mut bad_d = proof;
     bad_d.resp_d = P384ScalarBytes(n_plus_1);
-    assert!(!stage_b_dleq_verify(1, 12, &q_bytes, &in_bytes, &out_bytes, &f0_bytes, &bad_d));
+    assert!(!stage_b_dleq_verify(
+        1, 12, &q_bytes, &in_bytes, &out_bytes, &f0_bytes, &bad_d
+    ));
 
     let mut bad_u = proof;
     bad_u.resp_u = P384ScalarBytes([0xFF; 48]);
-    assert!(!stage_b_dleq_verify(1, 12, &q_bytes, &in_bytes, &out_bytes, &f0_bytes, &bad_u));
+    assert!(!stage_b_dleq_verify(
+        1, 12, &q_bytes, &in_bytes, &out_bytes, &f0_bytes, &bad_u
+    ));
 }
 
 fn cbor_roundtrip<T>(value: &T) -> T
@@ -490,7 +540,13 @@ fn cbor_binary_serde_roundtrip_for_pqc_keys_sigs_envelopes_and_certs() {
     let kem_kp = MlKem1024Keypair::generate(&mut rng);
     let msg = b"bakkai-cbor-binary-roundtrip";
     let sig = dsa_kp.sign(msg);
-    let env = pq_seal(kem_kp.encaps_key(), b"cbor-aad", b"secret-payload", &mut rng).unwrap();
+    let env = pq_seal(
+        kem_kp.encaps_key(),
+        b"cbor-aad",
+        b"secret-payload",
+        &mut rng,
+    )
+    .unwrap();
     let state_hash = sha384_digest(msg);
     let scalar = Scalar384::random_nonzero(&mut rng);
     let pt_bytes = tile_point(52).compress();
@@ -517,7 +573,10 @@ fn cbor_binary_serde_roundtrip_for_pqc_keys_sigs_envelopes_and_certs() {
     assert_eq!(ek_rt, *kem_kp.encaps_key());
     assert_eq!(ct_rt, env.kem_ciphertext);
     assert_eq!(env_rt, env);
-    assert_eq!(pq_open(&kem_kp, b"cbor-aad", &env_rt).unwrap(), b"secret-payload");
+    assert_eq!(
+        pq_open(&kem_kp, b"cbor-aad", &env_rt).unwrap(),
+        b"secret-payload"
+    );
     assert_eq!(hash_rt, state_hash);
     assert_eq!(scalar_rt, scalar);
     assert_eq!(pt_rt, pt_bytes);
@@ -526,10 +585,18 @@ fn cbor_binary_serde_roundtrip_for_pqc_keys_sigs_envelopes_and_certs() {
     // Confirm ML-DSA PK / Sig and ML-KEM EK / CT are encoded as CBOR major-type-2 byte strings
     let mut pk_cbor = Vec::new();
     ciborium::into_writer(dsa_kp.public_key(), &mut pk_cbor).unwrap();
-    assert_eq!(pk_cbor[0] >> 5, 2, "MlDsa87PublicKey must encode as CBOR byte string (major type 2)");
+    assert_eq!(
+        pk_cbor[0] >> 5,
+        2,
+        "MlDsa87PublicKey must encode as CBOR byte string (major type 2)"
+    );
     let mut sig_cbor = Vec::new();
     ciborium::into_writer(&sig, &mut sig_cbor).unwrap();
-    assert_eq!(sig_cbor[0] >> 5, 2, "MlDsa87Sig must encode as CBOR byte string (major type 2)");
+    assert_eq!(
+        sig_cbor[0] >> 5,
+        2,
+        "MlDsa87Sig must encode as CBOR byte string (major type 2)"
+    );
 
     // 2. Full P2P wire protocol structures roundtrip in CBOR
     let identity = SeatIdentity {
@@ -586,7 +653,11 @@ fn cbor_binary_serde_roundtrip_for_pqc_keys_sigs_envelopes_and_certs() {
 
     // 3. Negative CBOR checks: wrong byte-string lengths, integer arrays, invalid KEM EK, non-canonical scalar
     let mut short_bytes_cbor = Vec::new();
-    ciborium::into_writer(&ciborium::Value::Bytes(vec![0u8; 16]), &mut short_bytes_cbor).unwrap();
+    ciborium::into_writer(
+        &ciborium::Value::Bytes(vec![0u8; 16]),
+        &mut short_bytes_cbor,
+    )
+    .unwrap();
     assert!(ciborium::from_reader::<MlDsa87PublicKey, _>(short_bytes_cbor.as_slice()).is_err());
     assert!(ciborium::from_reader::<MlDsa87Sig, _>(short_bytes_cbor.as_slice()).is_err());
     assert!(ciborium::from_reader::<MlKem1024EncapsKey, _>(short_bytes_cbor.as_slice()).is_err());
@@ -595,7 +666,11 @@ fn cbor_binary_serde_roundtrip_for_pqc_keys_sigs_envelopes_and_certs() {
     assert!(ciborium::from_reader::<Scalar384, _>(short_bytes_cbor.as_slice()).is_err());
 
     let mut int_array_pk_cbor = Vec::new();
-    ciborium::into_writer(&dsa_kp.public_key().as_bytes().to_vec(), &mut int_array_pk_cbor).unwrap();
+    ciborium::into_writer(
+        &dsa_kp.public_key().as_bytes().to_vec(),
+        &mut int_array_pk_cbor,
+    )
+    .unwrap();
     assert!(
         ciborium::from_reader::<MlDsa87PublicKey, _>(int_array_pk_cbor.as_slice()).is_err(),
         "CBOR integer array must not deserialize into MlDsa87PublicKey expecting a byte string"
@@ -637,7 +712,10 @@ fn feldman_allows_identity_coefficient_commitments_without_relaxing_wall_checks(
             .count(),
         3
     );
-    assert_eq!(shamir_reconstruct(&shares_one[0..2]).unwrap(), Scalar384::ONE);
+    assert_eq!(
+        shamir_reconstruct(&shares_one[0..2]).unwrap(),
+        Scalar384::ONE
+    );
 
     // 2. Zero secret: 2-of-3 split with secret = 0 produces identity commitment F_0 = O;
     //    all 3/3 shares MUST verify and reconstruct 0!
@@ -652,13 +730,23 @@ fn feldman_allows_identity_coefficient_commitments_without_relaxing_wall_checks(
         3,
         "all 3/3 Feldman shares for secret=0 must verify"
     );
-    assert_eq!(shamir_reconstruct(&shares_zero[0..2]).unwrap(), Scalar384::ZERO);
-    assert_eq!(shamir_reconstruct(&shares_zero[1..3]).unwrap(), Scalar384::ZERO);
+    assert_eq!(
+        shamir_reconstruct(&shares_zero[0..2]).unwrap(),
+        Scalar384::ZERO
+    );
+    assert_eq!(
+        shamir_reconstruct(&shares_zero[1..3]).unwrap(),
+        Scalar384::ZERO
+    );
 
     // 3. Threshold 1 with secret = 0 -> 3/3 shares verify
     let (shares_t1, commits_t1) = shamir_split_feldman(Scalar384::ZERO, 1, &[1, 2, 3], &mut rng);
     assert_eq!(commits_t1, vec![P384PointBytes::ZERO]);
-    assert!(shares_t1.iter().all(|&(x, sh)| verify_feldman_share(x, sh, &commits_t1)));
+    assert!(
+        shares_t1
+            .iter()
+            .all(|&(x, sh)| verify_feldman_share(x, sh, &commits_t1))
+    );
 
     // 4. Proactive resharing when an individual peer's share evaluates to 0 (causing sub_commits[0] == O)
     let c1 = Scalar384::random_nonzero(&mut rng);
@@ -678,17 +766,51 @@ fn feldman_allows_identity_coefficient_commitments_without_relaxing_wall_checks(
     let (subs2, sub_c2) =
         reshare_generate_subshares(2, share_x2, &quorum, 2, &quorum, &mut rng).unwrap();
     assert_eq!(sub_c1[0], P384PointBytes::ZERO);
-    assert!(verify_reshared_subshare(1, &quorum, &orig_commits, &sub_c1, 1, subs1[0].1));
-    assert!(verify_reshared_subshare(1, &quorum, &orig_commits, &sub_c1, 2, subs1[1].1));
-    assert!(verify_reshared_subshare(2, &quorum, &orig_commits, &sub_c2, 1, subs2[0].1));
-    assert!(verify_reshared_subshare(2, &quorum, &orig_commits, &sub_c2, 2, subs2[1].1));
+    assert!(verify_reshared_subshare(
+        1,
+        &quorum,
+        &orig_commits,
+        &sub_c1,
+        1,
+        subs1[0].1
+    ));
+    assert!(verify_reshared_subshare(
+        1,
+        &quorum,
+        &orig_commits,
+        &sub_c1,
+        2,
+        subs1[1].1
+    ));
+    assert!(verify_reshared_subshare(
+        2,
+        &quorum,
+        &orig_commits,
+        &sub_c2,
+        1,
+        subs2[0].1
+    ));
+    assert!(verify_reshared_subshare(
+        2,
+        &quorum,
+        &orig_commits,
+        &sub_c2,
+        2,
+        subs2[1].1
+    ));
 
-    let (new_sh1, new_com) =
-        combine_reshared_packages(&[subs1[0].1, subs2[0].1], &[sub_c1.clone(), sub_c2.clone()], orig_commits[0])
-            .unwrap();
-    let (new_sh2, _) =
-        combine_reshared_packages(&[subs1[1].1, subs2[1].1], &[sub_c1, sub_c2], orig_commits[0])
-            .unwrap();
+    let (new_sh1, new_com) = combine_reshared_packages(
+        &[subs1[0].1, subs2[0].1],
+        &[sub_c1.clone(), sub_c2.clone()],
+        orig_commits[0],
+    )
+    .unwrap();
+    let (new_sh2, _) = combine_reshared_packages(
+        &[subs1[1].1, subs2[1].1],
+        &[sub_c1, sub_c2],
+        orig_commits[0],
+    )
+    .unwrap();
     assert!(verify_feldman_share(1, new_sh1, &new_com));
     assert!(verify_feldman_share(2, new_sh2, &new_com));
     assert_eq!(
@@ -700,11 +822,18 @@ fn feldman_allows_identity_coefficient_commitments_without_relaxing_wall_checks(
     let mut non_canon_zero = P384PointBytes::ZERO;
     non_canon_zero.0[48] = 1;
     assert!(eval_feldman_point(&[non_canon_zero, commits_zero[1]], 1).is_none());
-    assert!(!verify_feldman_share(1, shares_zero[0].1, &[non_canon_zero, commits_zero[1]]));
+    assert!(!verify_feldman_share(
+        1,
+        shares_zero[0].1,
+        &[non_canon_zero, commits_zero[1]]
+    ));
 
     // 6. Encrypted wall points, tile proofs, and revealed unlock scalars MUST still strictly reject identity!
     assert!(P384Point::decompress(&P384PointBytes::ZERO).is_none());
-    assert!(!verify_revealed_scalar(Scalar384::ZERO, &P384PointBytes::ZERO));
+    assert!(!verify_revealed_scalar(
+        Scalar384::ZERO,
+        &P384PointBytes::ZERO
+    ));
 
     let mut bad_deck: Vec<P384PointBytes> = (0..136u8).map(|t| tile_point(t).compress()).collect();
     bad_deck[0] = P384PointBytes::ZERO;
@@ -717,7 +846,11 @@ fn feldman_allows_identity_coefficient_commitments_without_relaxing_wall_checks(
         tid: 0,
         combined_unlock_scalar: Scalar384::ONE.to_bytes(),
     };
-    assert!(!verify_tile_slot_proof_for_players(&bad_deck, 4, &proof_zero_wall));
+    assert!(!verify_tile_slot_proof_for_players(
+        &bad_deck,
+        4,
+        &proof_zero_wall
+    ));
 
     // 7. Scalar384::zeroize wipes value cleanly via underlying p384::Scalar::zeroize
     let mut secret_scalar = Scalar384::random_nonzero(&mut rng);
@@ -773,7 +906,10 @@ fn feldman_rejects_threshold_downgrade_in_escrow_and_reshare() {
     let a2_0 = lam2.mul(shares_2of3[1].1);
 
     // Single sender submitting constant sub-polynomial for new_t = 2 must fail verify_reshared_subshare
-    let bad_sub_c = vec![P384Point::mul_basepoint(a1_0).compress(), P384PointBytes::ZERO];
+    let bad_sub_c = vec![
+        P384Point::mul_basepoint(a1_0).compress(),
+        P384PointBytes::ZERO,
+    ];
     assert!(!verify_reshared_subshare(
         1,
         &quorum,
@@ -898,7 +1034,9 @@ fn feldman_rejects_threshold_downgrade_in_escrow_and_reshare() {
     let mut peer2 = MentalDeckPeer::new(2, 3, humans.clone(), &mut rng);
 
     let basis = initial_basis_deck(3);
-    let stage_a = peer0.round1_shuffle_and_common_lock(&basis, &mut rng).unwrap();
+    let stage_a = peer0
+        .round1_shuffle_and_common_lock(&basis, &mut rng)
+        .unwrap();
     let (stage_b_out, orig_bundle_t2, orig_pkgs_t2) = peer0
         .round2_apply_slot_locks_and_escrow(&stage_a, 2, &mut rng)
         .unwrap();

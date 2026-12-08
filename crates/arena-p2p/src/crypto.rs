@@ -26,8 +26,8 @@ use ml_dsa::{
     Signature as RawMlDsaSig, SigningKey, VerifyingKey,
 };
 use ml_kem::{
-    Ciphertext as RawMlKemCt, Decapsulate, DecapsulationKey1024, Encapsulate,
-    EncapsulationKey1024, KeyExport as KemKeyExport, MlKem1024, Seed as MlKemSeed,
+    Ciphertext as RawMlKemCt, Decapsulate, DecapsulationKey1024, Encapsulate, EncapsulationKey1024,
+    KeyExport as KemKeyExport, MlKem1024, Seed as MlKemSeed,
 };
 use p384::elliptic_curve::Group;
 use p384::elliptic_curve::array::Array as EcArray;
@@ -106,8 +106,7 @@ fn deserialize_fixed_bytes<'de, const N: usize, D: Deserializer<'de>>(
         }
 
         fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
-            v.try_into()
-                .map_err(|_| E::invalid_length(v.len(), &self))
+            v.try_into().map_err(|_| E::invalid_length(v.len(), &self))
         }
 
         fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
@@ -162,7 +161,11 @@ fn deserialize_hex_bytes<'de, D: Deserializer<'de>>(
             type Value = Vec<u8>;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(formatter, "a byte string of exactly {} bytes", self.expected_len)
+                write!(
+                    formatter,
+                    "a byte string of exactly {} bytes",
+                    self.expected_len
+                )
             }
 
             fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
@@ -369,21 +372,37 @@ impl Scalar384 {
     }
 
     #[inline]
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "explicit constant-time field/group method on crypto wrapper; preserves public API"
+    )]
     pub fn add(self, rhs: Self) -> Self {
         Self(self.0 + rhs.0)
     }
 
     #[inline]
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "explicit constant-time field/group method on crypto wrapper; preserves public API"
+    )]
     pub fn sub(self, rhs: Self) -> Self {
         Self(self.0 - rhs.0)
     }
 
     #[inline]
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "explicit constant-time field/group method on crypto wrapper; preserves public API"
+    )]
     pub fn neg(self) -> Self {
         Self(-self.0)
     }
 
     #[inline]
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "explicit constant-time field/group method on crypto wrapper; preserves public API"
+    )]
     pub fn mul(self, rhs: Self) -> Self {
         Self(self.0 * rhs.0)
     }
@@ -443,7 +462,8 @@ impl P384Point {
         let mut x_arr = [0u8; P384_SCALAR_BYTES];
         x_arr.copy_from_slice(&bytes.0[1..]);
         let fb = FieldBytes::from(x_arr);
-        let affine = Option::<AffinePoint>::from(AffinePoint::decompress(&fb, Choice::from(y_is_odd)))?;
+        let affine =
+            Option::<AffinePoint>::from(AffinePoint::decompress(&fb, Choice::from(y_is_odd)))?;
         if bool::from(affine.is_identity()) {
             return None;
         }
@@ -464,6 +484,10 @@ impl P384Point {
     }
 
     #[inline]
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "explicit constant-time field/group method on crypto wrapper; preserves public API"
+    )]
     pub fn add(self, rhs: Self) -> Self {
         Self(self.0 + rhs.0)
     }
@@ -977,7 +1001,13 @@ pub fn pq_seal(
     nonce_bytes.zeroize();
 
     let aead_ciphertext = cipher
-        .encrypt(&nonce, Payload { msg: plaintext, aad })
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
         .ok()?;
     Some(PqSealedEnvelope {
         kem_ciphertext: MlKem1024Ciphertext(ct.as_slice().to_vec()),
@@ -1045,12 +1075,18 @@ fn tile_basis() -> &'static TileBasisTable {
             let proj = NistP384::hash_from_bytes(&[&msg], &[DST])
                 .expect("RFC 9380 P384_XMD:SHA-384_SSWU_RO_ hash_from_bytes valid");
             let pt = P384Point(proj);
-            assert!(!pt.is_identity(), "RFC 9380 tile basis point must not be identity");
+            assert!(
+                !pt.is_identity(),
+                "RFC 9380 tile basis point must not be identity"
+            );
             let comp = pt.compress();
             points[tid as usize] = pt;
             compressed[tid as usize] = comp;
             let prev = reverse.insert(comp, tid);
-            assert!(prev.is_none(), "tile basis points must be pairwise distinct");
+            assert!(
+                prev.is_none(),
+                "tile basis points must be pairwise distinct"
+            );
         }
         TileBasisTable {
             points,
@@ -1354,6 +1390,9 @@ pub fn shamir_reconstruct(shares: &[(u8, Scalar384)]) -> Option<Scalar384> {
     Some(acc)
 }
 
+/// `(x, share)` sub-shares and corresponding Feldman polynomial commitments.
+pub type FeldmanSubshares = (Vec<(u8, Scalar384)>, Vec<P384PointBytes>);
+
 /// Desmedt-Jajodia Zero-Decryption Proactive Threshold Reduction:
 /// Participant `my_x` (among `quorum_xs` of size $t_{\text{old}}$) converts its share `my_share`
 /// of an offline player's secret into sub-shares of threshold $t_{\text{new}}$ for `target_xs`,
@@ -1365,7 +1404,7 @@ pub fn reshare_generate_subshares(
     new_threshold: usize,
     target_xs: &[u8],
     rng: &mut impl CryptoRng,
-) -> Option<(Vec<(u8, Scalar384)>, Vec<P384PointBytes>)> {
+) -> Option<FeldmanSubshares> {
     let lam = lagrange_coeff_at_zero(my_x, quorum_xs)?;
     let mut additive_part = lam.mul(my_share);
     let out = shamir_split_feldman(additive_part, new_threshold, target_xs, rng);

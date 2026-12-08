@@ -5,9 +5,9 @@ use crate::{
         CheapLabels, DecisionKey, ReaderContext, RonCandidateLabel, RonLabels, Split, TrainingRow,
         generate_opponents, tensors,
     },
+    mjai_export::{NATIVE_LABEL_SOURCE, STANDARD_YONMA_DOMAIN},
     observation::{DecisionPhase, PublicObservation},
     schema::*,
-    mjai_export::{NATIVE_LABEL_SOURCE, STANDARD_YONMA_DOMAIN},
 };
 use arena_rules::{
     analysis::{AnalysisInput, analyze},
@@ -243,7 +243,10 @@ fn convert_record_inner(
     let (binding, prefix) = match record.labels.source.as_str() {
         LABEL_SOURCE => (binding, "mleague"),
         NATIVE_LABEL_SOURCE => (
-            STANDARD.get_or_init(standard_binding).as_ref().map_err(Clone::clone)?,
+            STANDARD
+                .get_or_init(standard_binding)
+                .as_ref()
+                .map_err(Clone::clone)?,
             "standard",
         ),
         _ => return Err(CacheError("unsupported record label source".into())),

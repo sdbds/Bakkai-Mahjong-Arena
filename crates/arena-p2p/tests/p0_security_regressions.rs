@@ -1,10 +1,10 @@
 use arena_lut::bitpack::EventOpcode;
 use arena_lut::rule::GameRule;
 use arena_p2p::crypto::{
-    ML_DSA_87_PK_BYTES, ML_DSA_87_SIG_BYTES, ML_KEM_1024_EK_BYTES, MlDsa87Keypair, MlDsa87PublicKey,
-    MlDsa87Sig, MlKem1024EncapsKey, MlKem1024Keypair, P384_SCALAR_BYTES, P384PointBytes, Scalar384,
-    combine_reshared_packages, lagrange_coeff_at_zero, ml_dsa87_verify, ml_dsa87_verify_with_context,
-    pq_open, pq_seal, shamir_split_feldman, tile_point,
+    ML_DSA_87_PK_BYTES, ML_DSA_87_SIG_BYTES, ML_KEM_1024_EK_BYTES, MlDsa87Keypair,
+    MlDsa87PublicKey, MlDsa87Sig, MlKem1024EncapsKey, MlKem1024Keypair, P384_SCALAR_BYTES,
+    P384PointBytes, Scalar384, combine_reshared_packages, lagrange_coeff_at_zero, ml_dsa87_verify,
+    ml_dsa87_verify_with_context, pq_open, pq_seal, shamir_split_feldman, tile_point,
 };
 use arena_p2p::{
     MentalDeckPeer, P2pMatchSession, TileSlotProof, verify_tile_slot_proof_for_players,
@@ -65,7 +65,9 @@ fn p0_stage_b_dleq_rejects_tampering_and_sanma_rejects_manzu_2_to_8() {
         .into_iter()
         .map(|tid| tile_point(tid).compress())
         .collect();
-    let d1 = p0.round1_shuffle_and_common_lock(&init_deck, &mut rng).unwrap();
+    let d1 = p0
+        .round1_shuffle_and_common_lock(&init_deck, &mut rng)
+        .unwrap();
     let d2 = p1.round1_shuffle_and_common_lock(&d1, &mut rng).unwrap();
 
     let (after_p0, mut commits0, pkgs0) = p0
@@ -112,7 +114,10 @@ fn p0_lagrange_and_reshare_reject_duplicates_and_bad_f0_sum() {
     // Tamper sub-commitment F0 so sum(sub_F0) != orig_F0 -> must be rejected!
     c1[0] = tile_point(0).compress();
     let res = combine_reshared_packages(&[sub1[0].1, sub2[0].1], &[c1, c2], commits[0]);
-    assert!(res.is_none(), "tampered reshare F0 commitment sum must be rejected");
+    assert!(
+        res.is_none(),
+        "tampered reshare F0 commitment sum must be rejected"
+    );
 }
 
 #[test]
@@ -151,10 +156,16 @@ fn p0_live_board_masks_draws_and_disconnect_validates_and_dedups_voters() {
 
     // Duplicate voter seats must NOT satisfy quorum (deduped [0, 0, 0] -> only 1 unique voter < 3)
     assert!(
-        session.handle_peer_disconnect(3, &[0, 0, 0], &mut rng).is_err(),
+        session
+            .handle_peer_disconnect(3, &[0, 0, 0], &mut rng)
+            .is_err(),
         "duplicate voters must not satisfy quorum"
     );
 
     // Invalid seat must fail cleanly without panicking
-    assert!(session.handle_peer_disconnect(99, &[0, 1, 2], &mut rng).is_err());
+    assert!(
+        session
+            .handle_peer_disconnect(99, &[0, 1, 2], &mut rng)
+            .is_err()
+    );
 }

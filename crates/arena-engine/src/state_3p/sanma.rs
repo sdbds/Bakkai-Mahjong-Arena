@@ -15,9 +15,16 @@ impl GameState3P {
 
         let tile = match act.tile {
             Some(t) if t / 4 == 30 => t,
-            _ if self.players[p_idx].riichi_declared => self
-                .drawn_tile
-                .expect("a legal kita after riichi must extract the drawn North"),
+            _ if self.players[p_idx].riichi_declared => {
+                let Some(drawn) = self.drawn_tile else {
+                    debug_assert!(
+                        false,
+                        "a legal kita after riichi must extract the drawn North"
+                    );
+                    return;
+                };
+                drawn
+            }
             _ => self.players[p_idx]
                 .hand
                 .iter()
@@ -33,12 +40,12 @@ impl GameState3P {
         self.players[p_idx].kita_tiles.push(tile);
         self.is_first_turn = false;
 
-        self.push_event(EngineEvent::Kita { actor: pid, pai: tile });
-
-        while self.wall.pending_kan_dora_count > 0 {
-            self.wall.pending_kan_dora_count -= 1;
-            self._reveal_kan_dora();
-        }
+        self.push_event(EngineEvent::Kita {
+            actor: pid,
+            pai: tile,
+        });
+        // Defer draining `pending_kan_dora_count` into `resolve_kita_rinshan` so Kita Chankan
+        // checks/wins do not observe an unflipped prior kan-dora (Tenhou timing).
 
         // Check opponents for chankan-style ron on kita using O(1) LUT + self.rule
         let np: u8 = 3;
@@ -54,7 +61,8 @@ impl GameState3P {
             if p.missed_agari_riichi || p.missed_agari_doujun {
                 continue;
             }
-            let wmask = lut.wait_mask_34_3p(&p.counts34, &p.base5_codes, p.melds.len(), &p.counts34);
+            let wmask =
+                lut.wait_mask_34_3p(&p.counts34, &p.base5_codes, p.melds.len(), &p.counts34);
             if (wmask & (1u64 << tile_class)) == 0 {
                 continue;
             }

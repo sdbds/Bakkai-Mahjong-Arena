@@ -6,13 +6,13 @@
 use arena_cache::{
     dtb4::{DEFAULT_FORMAT_TAG, check_physical_inventory, write_compact_v4_packet},
     labels::{Split, TrainingRow},
-    mleague,
-    observation::DecisionPhase,
     mjai_export::{
         GameSplit, Stats as ReplayStats, discard_stage_bands, export_game_reader_v3,
         export_game_reader_v3_staged_train_k_slice, export_game_reader_v3_staged_train_k_slices,
         split_of,
     },
+    mleague,
+    observation::DecisionPhase,
 };
 use arena_rules::reader_teacher::ReaderLabels;
 use flate2::read::MultiGzDecoder;
@@ -185,7 +185,9 @@ impl Args {
             + usize::from(!result.sanma_xml.is_empty())
             + usize::from(!result.sanma_bkr.is_empty());
         if sources != 1 {
-            return Err("specify exactly one of --shard, --mjai-raw, --sanma-xml, or --sanma-bkr".into());
+            return Err(
+                "specify exactly one of --shard, --mjai-raw, --sanma-xml, or --sanma-bkr".into(),
+            );
         }
         if !result.sanma_xml.is_empty() || !result.sanma_bkr.is_empty() {
             if result.format_tag == DEFAULT_FORMAT_TAG {
@@ -257,14 +259,18 @@ fn write_reject(writer: &mut Option<BufWriter<File>>, entry: &Value) -> Result<(
 
 fn collect_files_recursive(roots: &[PathBuf], exts: &[&str]) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
-    let mut stack: Vec<PathBuf> = roots.iter().cloned().collect();
+    let mut stack: Vec<PathBuf> = roots.to_vec();
     while let Some(path) = stack.pop() {
         if path.is_dir() {
             for entry in std::fs::read_dir(&path)? {
                 stack.push(entry?.path());
             }
         } else if path.is_file() {
-            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
             if exts.iter().any(|e| name.ends_with(e)) {
                 out.push(path);
             }
@@ -328,49 +334,51 @@ fn run_sanma_export(args: &Args) -> Result<()> {
         .take(args.limit_games)
         .collect();
 
-    let results: Vec<(String, std::result::Result<(Vec<arena_cache::dtb5_sanma::SanmaTrainingRow>, SanmaExportStats), String>)> =
-        selected
-            .par_iter()
-            .map(|(_, path)| {
-                let gid = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("sanma-game")
-                    .to_owned();
-                let res = (|| -> std::result::Result<_, String> {
-                    let doc = if from_xml {
-                        let xml = read_text_maybe_gz(path).map_err(|e| e.to_string())?;
-                        let d = xml_to_bkr_sanma_hanchan_aka(
-                            &xml,
-                            BkrRecorderConfig::compact_selfplay(),
-                        )?;
-                        if let Some(bkr_dir) = &args.convert_sanma_bkr {
-                            let bytes = d.to_bytes()?;
-                            let out_p = bkr_dir.join(format!("{gid}.bkr"));
-                            std::fs::write(out_p, bytes).map_err(|e| e.to_string())?;
-                        }
-                        d
+    type SanmaGameExport = (
+        Vec<arena_cache::dtb5_sanma::SanmaTrainingRow>,
+        SanmaExportStats,
+    );
+    type SanmaGameResult = (String, std::result::Result<SanmaGameExport, String>);
+    let results: Vec<SanmaGameResult> = selected
+        .par_iter()
+        .map(|(_, path)| {
+            let gid = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("sanma-game")
+                .to_owned();
+            let res = (|| -> std::result::Result<_, String> {
+                let doc = if from_xml {
+                    let xml = read_text_maybe_gz(path).map_err(|e| e.to_string())?;
+                    let d =
+                        xml_to_bkr_sanma_hanchan_aka(&xml, BkrRecorderConfig::compact_selfplay())?;
+                    if let Some(bkr_dir) = &args.convert_sanma_bkr {
+                        let bytes = d.to_bytes()?;
+                        let out_p = bkr_dir.join(format!("{gid}.bkr"));
+                        std::fs::write(out_p, bytes).map_err(|e| e.to_string())?;
+                    }
+                    d
+                } else {
+                    let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+                    let bytes = if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+                        use std::io::Read;
+                        let mut dec = MultiGzDecoder::new(raw.as_slice());
+                        let mut buf = Vec::new();
+                        dec.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+                        buf
                     } else {
-                        let raw = std::fs::read(path).map_err(|e| e.to_string())?;
-                        let bytes = if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
-                            use std::io::Read;
-                            let mut dec = MultiGzDecoder::new(raw.as_slice());
-                            let mut buf = Vec::new();
-                            dec.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-                            buf
-                        } else {
-                            raw
-                        };
-                        BkrDocument::from_bytes(&bytes)?
+                        raw
                     };
-                    let mut st = SanmaExportStats::default();
-                    let rows = export_bkr_sanma_rows(&gid, &doc, opts, &mut st)
-                        .map_err(|e| e.to_string())?;
-                    Ok((rows, st))
-                })();
-                (gid, res)
-            })
-            .collect();
+                    BkrDocument::from_bytes(&bytes)?
+                };
+                let mut st = SanmaExportStats::default();
+                let rows =
+                    export_bkr_sanma_rows(&gid, &doc, opts, &mut st).map_err(|e| e.to_string())?;
+                Ok((rows, st))
+            })();
+            (gid, res)
+        })
+        .collect();
 
     let mut output = BufWriter::with_capacity(256 << 10, std::io::stdout().lock());
     let mut reject_writer = match &args.quarantine_rejects {
@@ -537,10 +545,8 @@ fn main() -> Result<()> {
             if stop {
                 break;
             }
-            let input = BufReader::with_capacity(
-                1 << 20,
-                MultiGzDecoder::new(File::open(archive)?),
-            );
+            let input =
+                BufReader::with_capacity(1 << 20, MultiGzDecoder::new(File::open(archive)?));
             for (line_index, line) in input.lines().enumerate() {
                 let line = line?;
                 let game: Value = match serde_json::from_str(&line) {
@@ -549,7 +555,10 @@ fn main() -> Result<()> {
                         if line_index % args.game_stride == args.game_rem {
                             let reason = format!("json-row:{error}");
                             export_stats.games_quarantined += 1;
-                            *export_stats.reject_reasons.entry(reason.clone()).or_default() += 1;
+                            *export_stats
+                                .reject_reasons
+                                .entry(reason.clone())
+                                .or_default() += 1;
                             for ps in &mut per_slice_stats {
                                 ps.games_quarantined += 1;
                                 *ps.reject_reasons.entry(reason.clone()).or_default() += 1;
@@ -569,7 +578,10 @@ fn main() -> Result<()> {
                         if line_index % args.game_stride == args.game_rem {
                             let reason = "game:missing-fields".to_string();
                             export_stats.games_quarantined += 1;
-                            *export_stats.reject_reasons.entry(reason.clone()).or_default() += 1;
+                            *export_stats
+                                .reject_reasons
+                                .entry(reason.clone())
+                                .or_default() += 1;
                             for ps in &mut per_slice_stats {
                                 ps.games_quarantined += 1;
                                 *ps.reject_reasons.entry(reason.clone()).or_default() += 1;
@@ -594,7 +606,10 @@ fn main() -> Result<()> {
                         if line_index % args.game_stride == args.game_rem {
                             let reason = format!("game-json:{error}");
                             export_stats.games_quarantined += 1;
-                            *export_stats.reject_reasons.entry(reason.clone()).or_default() += 1;
+                            *export_stats
+                                .reject_reasons
+                                .entry(reason.clone())
+                                .or_default() += 1;
                             for ps in &mut per_slice_stats {
                                 ps.games_quarantined += 1;
                                 *ps.reject_reasons.entry(reason.clone()).or_default() += 1;
@@ -615,7 +630,10 @@ fn main() -> Result<()> {
                     {
                         let reason = "game:no-kyoku".to_string();
                         export_stats.games_quarantined += 1;
-                        *export_stats.reject_reasons.entry(reason.clone()).or_default() += 1;
+                        *export_stats
+                            .reject_reasons
+                            .entry(reason.clone())
+                            .or_default() += 1;
                         for ps in &mut per_slice_stats {
                             ps.games_quarantined += 1;
                             *ps.reject_reasons.entry(reason.clone()).or_default() += 1;
@@ -691,7 +709,10 @@ fn main() -> Result<()> {
                 for rej in replay_rejected {
                     export_stats.kyoku_quarantined += 1;
                     let reason = format!("replay:{}", rej.reason);
-                    *export_stats.reject_reasons.entry(reason.clone()).or_default() += 1;
+                    *export_stats
+                        .reject_reasons
+                        .entry(reason.clone())
+                        .or_default() += 1;
                     for ps in &mut per_slice_stats {
                         ps.kyoku_quarantined += 1;
                         *ps.reject_reasons.entry(reason.clone()).or_default() += 1;
@@ -709,18 +730,13 @@ fn main() -> Result<()> {
                 let mut rec_iter = records.into_iter().peekable();
                 let mut kyoku_records = Vec::with_capacity(48);
                 while let Some(first_item) = rec_iter.next() {
-                    let kyoku_id = first_item.0["kyoku_id"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_owned();
+                    let kyoku_id = first_item.0["kyoku_id"].as_str().unwrap_or("").to_owned();
                     kyoku_records.clear();
                     kyoku_records.push(first_item);
-                    while let Some(peeked) = rec_iter.peek() {
-                        if peeked.0["kyoku_id"].as_str().unwrap_or("") == kyoku_id {
-                            kyoku_records.push(rec_iter.next().unwrap());
-                        } else {
-                            break;
-                        }
+                    while let Some(item) = rec_iter
+                        .next_if(|peeked| peeked.0["kyoku_id"].as_str().unwrap_or("") == kyoku_id)
+                    {
+                        kyoku_records.push(item);
                     }
                     let kyoku_len = kyoku_records.len();
                     export_stats.rows_sampled += kyoku_len;
@@ -753,8 +769,13 @@ fn main() -> Result<()> {
                                 Ok((converted, labels)) => {
                                     let band = bands.get(ev_id).copied().flatten();
                                     let inv_p = 1.0 / converted.row.inclusion_probability;
-                                    converted_kyoku
-                                        .push((converted.row, labels, band, inv_p, mask));
+                                    converted_kyoku.push((
+                                        converted.row,
+                                        labels,
+                                        band,
+                                        inv_p,
+                                        mask,
+                                    ));
                                 }
                                 Err(reason) => {
                                     if args.quarantine_rejects.is_none() {
@@ -767,9 +788,9 @@ fn main() -> Result<()> {
                                         .into());
                                     }
                                     active_bits &= !relevant;
-                                    for p in 0..n_slices {
+                                    for (p, err_slot) in slice_errors.iter_mut().enumerate() {
                                         if (relevant & (1u64 << p)) != 0 {
-                                            slice_errors[p] = Some((ev_id, reason.clone()));
+                                            *err_slot = Some((ev_id, reason.clone()));
                                         }
                                     }
                                 }
@@ -785,11 +806,17 @@ fn main() -> Result<()> {
                                     .reject_reasons
                                     .entry(reason.clone())
                                     .or_default() += 1;
+                                let slice_idx = args
+                                    .stage_slices
+                                    .as_ref()
+                                    .and_then(|s| s.get(p))
+                                    .copied()
+                                    .ok_or("missing stage slice for multi-slice mode")?;
                                 write_reject(
                                     &mut reject_writer,
                                     &json!({"kind": "kyoku", "source": archive, "game_id": game_id,
                                             "kyoku_id": kyoku_id, "event_id": ev_id,
-                                            "slice": args.stage_slices.as_ref().unwrap()[p],
+                                            "slice": slice_idx,
                                             "dropped_rows": slice_sampled[p], "reason": reason}),
                                 )?;
                             } else if slice_sampled[p] > 0 {
@@ -818,9 +845,8 @@ fn main() -> Result<()> {
                                 export_stats.by_stage[stage] += 1;
                                 export_stats.by_stage_inverse_probability_sum[stage] += inv_p;
                             }
-                            for p in 0..n_slices {
+                            for (p, ps) in per_slice_stats.iter_mut().enumerate() {
                                 if (final_mask & (1u64 << p)) != 0 {
-                                    let ps = &mut per_slice_stats[p];
                                     ps.rows_emitted += 1;
                                     ps.inverse_probability_sum += inv_p;
                                     if is_call_window {
@@ -877,7 +903,10 @@ fn main() -> Result<()> {
                         }
                         export_stats.kyoku_quarantined += 1;
                         export_stats.rows_quarantined += kyoku_len;
-                        *export_stats.reject_reasons.entry(reason.clone()).or_default() += 1;
+                        *export_stats
+                            .reject_reasons
+                            .entry(reason.clone())
+                            .or_default() += 1;
                         write_reject(
                             &mut reject_writer,
                             &json!({"kind": "kyoku", "source": archive, "game_id": game_id,
@@ -938,75 +967,78 @@ fn main() -> Result<()> {
         let mut stop = false;
         let mut total_emitted = 0usize;
 
-        let flush_kyoku = |pending_records: &mut Vec<(usize, Value)>,
-                           pending_key: &mut Option<(String, String)>,
-                           source: &PathBuf,
-                           game_emitted_any: &mut bool,
-                           export_stats: &mut ExportStats,
-                           reject_writer: &mut Option<BufWriter<File>>,
-                           push: &mut dyn FnMut(TrainingRow, Vec<ReaderLabels>, u64) -> Result<()>,
-                           stop: &mut bool,
-                           total_emitted: &mut usize|
-         -> Result<()> {
-            if pending_records.is_empty() {
-                return Ok(());
-            }
-            let (gid, kid) = pending_key.take().unwrap_or_default();
-            let count = pending_records.len();
-            export_stats.rows_sampled += count;
-            let mut converted_kyoku = Vec::with_capacity(count);
-            let mut kyoku_error: Option<(usize, String)> = None;
-            for (line_no, rec) in pending_records.drain(..) {
-                let checked = check_physical_inventory(&rec).and_then(|_| {
-                    mleague::convert_reader_value_raw_v6(rec, &binding, args.window)
-                        .map_err(|e| e.to_string())
-                });
-                match checked {
-                    Ok((converted, labels)) => {
-                        let inv_p = 1.0 / converted.row.inclusion_probability;
-                        converted_kyoku.push((converted.row, labels, inv_p));
+        let flush_kyoku =
+            |pending_records: &mut Vec<(usize, Value)>,
+             pending_key: &mut Option<(String, String)>,
+             source: &PathBuf,
+             game_emitted_any: &mut bool,
+             export_stats: &mut ExportStats,
+             reject_writer: &mut Option<BufWriter<File>>,
+             push: &mut dyn FnMut(TrainingRow, Vec<ReaderLabels>, u64) -> Result<()>,
+             stop: &mut bool,
+             total_emitted: &mut usize|
+             -> Result<()> {
+                if pending_records.is_empty() {
+                    return Ok(());
+                }
+                let (gid, kid) = pending_key.take().unwrap_or_default();
+                let count = pending_records.len();
+                export_stats.rows_sampled += count;
+                let mut converted_kyoku = Vec::with_capacity(count);
+                let mut kyoku_error: Option<(usize, String)> = None;
+                for (line_no, rec) in pending_records.drain(..) {
+                    let checked = check_physical_inventory(&rec).and_then(|_| {
+                        mleague::convert_reader_value_raw_v6(rec, &binding, args.window)
+                            .map_err(|e| e.to_string())
+                    });
+                    match checked {
+                        Ok((converted, labels)) => {
+                            let inv_p = 1.0 / converted.row.inclusion_probability;
+                            converted_kyoku.push((converted.row, labels, inv_p));
+                        }
+                        Err(reason) => {
+                            kyoku_error = Some((line_no, reason));
+                            break;
+                        }
                     }
-                    Err(reason) => {
-                        kyoku_error = Some((line_no, reason));
+                }
+                if let Some((line_no, reason)) = kyoku_error {
+                    if args.quarantine_rejects.is_none() {
+                        return Err(format!("{}:{}: {reason}", source.display(), line_no).into());
+                    }
+                    export_stats.kyoku_quarantined += 1;
+                    export_stats.rows_quarantined += count;
+                    *export_stats
+                        .reject_reasons
+                        .entry(reason.clone())
+                        .or_default() += 1;
+                    write_reject(
+                        reject_writer,
+                        &json!({"kind": "kyoku", "source": source, "game_id": gid, "kyoku_id": kid,
+                            "line": line_no, "dropped_rows": count, "reason": reason}),
+                    )?;
+                    return Ok(());
+                }
+                export_stats.kyoku_kept += 1;
+                for (row, labels, inv_p) in converted_kyoku {
+                    export_stats.rows_emitted += 1;
+                    export_stats.inverse_probability_sum += inv_p;
+                    *game_emitted_any = true;
+                    push(row, labels, 1u64)?;
+                    *total_emitted += 1;
+                    if *total_emitted >= args.limit {
+                        *stop = true;
                         break;
                     }
                 }
-            }
-            if let Some((line_no, reason)) = kyoku_error {
-                if args.quarantine_rejects.is_none() {
-                    return Err(format!("{}:{}: {reason}", source.display(), line_no).into());
-                }
-                export_stats.kyoku_quarantined += 1;
-                export_stats.rows_quarantined += count;
-                *export_stats.reject_reasons.entry(reason.clone()).or_default() += 1;
-                write_reject(
-                    reject_writer,
-                    &json!({"kind": "kyoku", "source": source, "game_id": gid, "kyoku_id": kid,
-                            "line": line_no, "dropped_rows": count, "reason": reason}),
-                )?;
-                return Ok(());
-            }
-            export_stats.kyoku_kept += 1;
-            for (row, labels, inv_p) in converted_kyoku {
-                export_stats.rows_emitted += 1;
-                export_stats.inverse_probability_sum += inv_p;
-                *game_emitted_any = true;
-                push(row, labels, 1u64)?;
-                *total_emitted += 1;
-                if *total_emitted >= args.limit {
-                    *stop = true;
-                    break;
-                }
-            }
-            Ok(())
-        };
+                Ok(())
+            };
 
         for shard in &args.shards {
             if stop {
                 break;
             }
-            let input =
-                BufReader::with_capacity(1 << 20, MultiGzDecoder::new(File::open(shard)?));
+            let input = BufReader::with_capacity(1 << 20, MultiGzDecoder::new(File::open(shard)?));
             for (index, line) in input.lines().enumerate() {
                 let line = line?;
                 let rec: Value = serde_json::from_str(&line)
@@ -1090,7 +1122,6 @@ fn main() -> Result<()> {
         }
     }
 
-    drop(push);
     if !rows.is_empty() {
         let masks = if multi_slice_mode {
             Some(slice_masks_buf.as_slice())
@@ -1173,6 +1204,9 @@ fn main() -> Result<()> {
     if total == 0 && args.stats_out.is_none() {
         return Err("no decisions in requested split".into());
     }
-    eprintln!("Exported {total} validated CompactV4 decisions ({})", args.format_tag);
+    eprintln!(
+        "Exported {total} validated CompactV4 decisions ({})",
+        args.format_tag
+    );
     Ok(())
 }

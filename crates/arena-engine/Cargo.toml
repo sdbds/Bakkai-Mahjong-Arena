@@ -8,7 +8,6 @@ description = "Zero-JSON, zero-PyO3, MahJax-LUT-driven 4-player and 3-player Rii
 
 [dependencies]
 arena-lut.workspace = true
-hex.workspace = true
 rand.workspace = true
 serde.workspace = true
 sha2.workspace = true

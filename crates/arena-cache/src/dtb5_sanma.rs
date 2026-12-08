@@ -99,10 +99,8 @@ pub fn encode_event_v5_sanma(event: &PublicEventSanma, out: &mut Vec<u8>) -> Res
                     tile_list[..=pos].rotate_right(1);
                 }
             }
-            let b0 = 0xC0
-                | (actor.raw() << 4)
-                | (u8::from(is_kan) << 3)
-                | (meld.kind.index() as u8);
+            let b0 =
+                0xC0 | (actor.raw() << 4) | (u8::from(is_kan) << 3) | (meld.kind.index() as u8);
             let src = meld.source.map(|s| s.raw()).unwrap_or(4);
             let b1 = (src << 4) | (nt as u8);
             out.push(b0);
@@ -233,7 +231,9 @@ pub fn encode_header_v5_sanma(row: &SanmaTrainingRow) -> Result<[u8; HEADER_V5_S
     Ok(h)
 }
 
-pub fn encode_style_prior_sanma(prior: Option<&[StyleTallySanma; OPP_COUNT_3P]>) -> [u8; STYLE_PRIOR_SANMA_BYTES] {
+pub fn encode_style_prior_sanma(
+    prior: Option<&[StyleTallySanma; OPP_COUNT_3P]>,
+) -> [u8; STYLE_PRIOR_SANMA_BYTES] {
     let mut out = [0u8; STYLE_PRIOR_SANMA_BYTES];
     let Some(tallies) = prior else {
         return out;
@@ -264,8 +264,8 @@ pub fn encode_var_blob_sanma(row: &SanmaTrainingRow, out: &mut Vec<u8>) -> Resul
     // 2. Ron positives (flat index = cand_idx * 2 + oi)
     let mut ron_pos = Vec::new();
     for (ci, r) in row.ron_target.iter().enumerate() {
-        for oi in 0..OPP_COUNT_3P {
-            if r[oi] {
+        for (oi, &is_ron) in r.iter().enumerate() {
+            if is_ron {
                 ron_pos.push((ci * OPP_COUNT_3P + oi) as u8);
             }
         }
@@ -406,7 +406,8 @@ pub fn write_compact_v5_sanma_packet<W: Write>(
         prior_raw.extend_from_slice(&sp);
 
         encode_var_blob_sanma(row, &mut var_data)?;
-        var_offs.push(u32::try_from(var_data.len()).map_err(|_| CacheError("var_data > 4GB".into()))?);
+        var_offs
+            .push(u32::try_from(var_data.len()).map_err(|_| CacheError("var_data > 4GB".into()))?);
 
         // Always encode the full public event prefix so DTB5 replay preserves initial dora,
         // early discards, melds, and kita counts without silent prefix truncation.
@@ -455,7 +456,9 @@ pub fn write_compact_v5_sanma_packet<W: Write>(
 
     let write_err = |e: std::io::Error| CacheError(format!("DTB5 write error: {e}"));
     writer.write_all(b"DTB5").map_err(write_err)?;
-    writer.write_all(&meta_len.to_le_bytes()).map_err(write_err)?;
+    writer
+        .write_all(&meta_len.to_le_bytes())
+        .map_err(write_err)?;
     writer.write_all(&meta_bytes).map_err(write_err)?;
     writer.write_all(&headers_raw).map_err(write_err)?;
     writer.write_all(&prior_raw).map_err(write_err)?;

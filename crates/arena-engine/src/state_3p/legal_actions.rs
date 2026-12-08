@@ -66,14 +66,24 @@ impl GameState3PLegalActions for GameState3P {
                     true,
                 );
                 if res.is_win && (res.yakuman || res.han >= 1) {
-                    legals.push(Action::new(ActionType::Tsumo, Some(tile), vec![], Some(pid)));
+                    legals.push(Action::new(
+                        ActionType::Tsumo,
+                        Some(tile),
+                        vec![],
+                        Some(pid),
+                    ));
                 }
             }
 
             // 2. Discard / Riichi — O(1) Base-5 LUT
             if p.riichi_declared {
                 if let Some(dt) = self.drawn_tile {
-                    legals.push(Action::new(ActionType::Discard, Some(dt), vec![], Some(pid)));
+                    legals.push(Action::new(
+                        ActionType::Discard,
+                        Some(dt),
+                        vec![],
+                        Some(pid),
+                    ));
                 }
             } else if p.riichi_stage {
                 let mut tenpai_kind = [false; 34];
@@ -233,8 +243,9 @@ impl GameState3PLegalActions for GameState3P {
         if !in_discards && !in_missed {
             let wmask = lut.wait_mask_34_3p(&p.counts34, &p.base5_codes, melds.len(), &p.counts34);
             if (wmask & (1u64 << tile_class)) != 0 {
-                let is_furiten =
-                    (wmask & p.discard_mask34) != 0 || p.missed_agari_riichi || p.missed_agari_doujun;
+                let is_furiten = (wmask & p.discard_mask34) != 0
+                    || p.missed_agari_riichi
+                    || p.missed_agari_doujun;
                 if !is_furiten {
                     let cond = Conditions {
                         tsumo: false,

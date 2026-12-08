@@ -90,8 +90,13 @@ pub(crate) struct WallSource {
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 enum WallFeedState {
-    Fixed { walls: Vec<Wall136>, next_idx: usize },
-    Seeded { state: u64 },
+    Fixed {
+        walls: Vec<Wall136>,
+        next_idx: usize,
+    },
+    Seeded {
+        state: u64,
+    },
 }
 
 /// Platform-independent SplitMix64 generator for deterministic `WallFeed::Seeded`.
@@ -453,6 +458,10 @@ impl DuelMatch {
 
     /// Non-destructive match completion extraction: if the match has not finished yet, returns
     /// `Err((self, DuelError::MatchNotFinished))` so live state is never lost.
+    #[expect(
+        clippy::result_large_err,
+        reason = "returns owned Self on failure so callers retain live match state without breaking API"
+    )]
     pub fn try_finish(self) -> Result<(DuelResult, AuditTrail), (Self, DuelError)> {
         if self.finished_extracted {
             return Err((self, DuelError::MatchFinished));

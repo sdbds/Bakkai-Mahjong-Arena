@@ -230,7 +230,7 @@ fn pinfu_parts(ctx: &Context) -> Vec<FuPart> {
 }
 
 fn terminal(tile: u8) -> bool {
-    tile >= 27 || tile % 9 == 0 || tile % 9 == 8
+    tile >= 27 || tile.is_multiple_of(9) || tile % 9 == 8
 }
 
 // riichienv-core's calculate_fu_with_waiting, addend by addend.

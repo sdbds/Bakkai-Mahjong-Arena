@@ -10,8 +10,6 @@ name = "arena-cache-export"
 path = "src/bin/arena_cache_export.rs"
 
 [dependencies]
-arena-engine.workspace = true
-arena-json.workspace = true
 arena-lut.workspace = true
 arena-replay.workspace = true
 arena-rules.workspace = true

@@ -173,9 +173,7 @@ fn validate_claims(state: &Value) -> Result<()> {
         }
     }
     if !claims.is_empty() {
-        return Err(CacheError(
-            "meld source is absent from public river".into(),
-        ));
+        return Err(CacheError("meld source is absent from public river".into()));
     }
     Ok(())
 }

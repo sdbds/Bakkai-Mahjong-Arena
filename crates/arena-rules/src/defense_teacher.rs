@@ -121,8 +121,8 @@ impl RulesAdapter {
         viewer_seat: usize,
         decision_id: &str,
     ) -> Result<NativeRonBatch, TeacherError> {
-        let native_rule_hash = identity::rule_hash("yonma")
-            .map_err(|_| TeacherError("teacher-rule-hash"))?;
+        let native_rule_hash =
+            identity::rule_hash("yonma").map_err(|_| TeacherError("teacher-rule-hash"))?;
         self.defense_ron_labels_with_identity(
             viewer_seat,
             decision_id,
@@ -146,7 +146,7 @@ impl RulesAdapter {
         };
         if game.mode != "yonma"
             || state.game_mode != 2
-            || serde_json::to_value(&state.rule).ok()
+            || serde_json::to_value(state.rule).ok()
                 != serde_json::to_value(GameRule::default_tenhou()).ok()
         {
             return Err("teacher-rule-mismatch".into());

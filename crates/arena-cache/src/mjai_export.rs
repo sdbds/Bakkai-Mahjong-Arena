@@ -35,7 +35,21 @@ pub struct KyokuRejection {
 }
 
 fn hash64(text: &str) -> u64 {
-    u64::from_be_bytes(Sha256::digest(text.as_bytes())[..8].try_into().unwrap())
+    let digest = Sha256::digest(text.as_bytes());
+    u64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
+}
+
+fn sample_uniform_hash(threshold: u64, mut make_key: impl FnMut(u64) -> String) -> u64 {
+    let mut attempt = 0u64;
+    loop {
+        let draw = hash64(&make_key(attempt));
+        if draw >= threshold {
+            return draw;
+        }
+        attempt = attempt.wrapping_add(1);
+    }
 }
 
 fn canonical_split_tile(pai: &str) -> String {
@@ -246,7 +260,7 @@ impl Kyoku {
             kyoku,
             honba: e["honba"].as_u64().ok_or("field:honba")?,
             sticks: e["kyotaku"].as_u64().ok_or("field:kyotaku")?,
-            scores: scores.try_into().unwrap(),
+            scores: scores.try_into().map_err(|_| "field:scores")?,
             river: Default::default(),
             melds: Default::default(),
             riichi: ["None"; 4],
@@ -711,14 +725,9 @@ fn stage_samples(
         }
         let n = pool.len() as u64;
         let threshold = n.wrapping_neg() % n;
-        let draw = (0u64..)
-            .map(|attempt| {
-                hash64(&format!(
-                    "mjai-stage-v1:{seed}:{game_id}:{kyoku}:{stage}:{attempt}"
-                ))
-            })
-            .find(|&x| x >= threshold)
-            .unwrap();
+        let draw = sample_uniform_hash(threshold, |attempt| {
+            format!("mjai-stage-v1:{seed}:{game_id}:{kyoku}:{stage}:{attempt}")
+        });
         Some((pool[(draw % n) as usize], pool.len()))
     }))
 }
@@ -771,14 +780,9 @@ fn stage_samples_k_slice(
             for step in 0..shuffle_steps {
                 let rem = (n - step) as u64;
                 let threshold = rem.wrapping_neg() % rem;
-                let draw = (0u64..)
-                    .map(|attempt| {
-                        hash64(&format!(
-                            "mjai-stage-v2:{seed}:{game_id}:{kyoku}:{stage}:{step}:{attempt}"
-                        ))
-                    })
-                    .find(|&x| x >= threshold)
-                    .unwrap();
+                let draw = sample_uniform_hash(threshold, |attempt| {
+                    format!("mjai-stage-v2:{seed}:{game_id}:{kyoku}:{stage}:{step}:{attempt}")
+                });
                 let pick = step + (draw % rem) as usize;
                 pool.swap(step, pick);
             }
@@ -872,14 +876,9 @@ fn stage_samples_k_slices(
         for step in 0..shuffle_steps {
             let rem = (n - step) as u64;
             let threshold = rem.wrapping_neg() % rem;
-            let draw = (0u64..)
-                .map(|attempt| {
-                    hash64(&format!(
-                        "mjai-stage-v2:{seed}:{game_id}:{kyoku}:{stage}:{step}:{attempt}"
-                    ))
-                })
-                .find(|&x| x >= threshold)
-                .unwrap();
+            let draw = sample_uniform_hash(threshold, |attempt| {
+                format!("mjai-stage-v2:{seed}:{game_id}:{kyoku}:{stage}:{step}:{attempt}")
+            });
             let pick = step + (draw % rem) as usize;
             pool.swap(step, pick);
         }
@@ -911,7 +910,14 @@ pub fn export_game(
     per_kyoku: Option<usize>,
     stats: &mut Stats,
 ) -> Vec<Value> {
-    export_game_inner(game_id, events, split, Sampling::Legacy(per_kyoku), stats, None)
+    export_game_inner(
+        game_id,
+        events,
+        split,
+        Sampling::Legacy(per_kyoku),
+        stats,
+        None,
+    )
 }
 
 pub fn export_game_reader_v2(
@@ -1163,17 +1169,17 @@ pub fn export_game_style_only_staged_train_k_slices(
                     .map(|(i, _, _, mask)| (i, mask))
                     .collect();
 
-            let snap = |st: &StyleTallyTracker, viewer: usize| {
-                match (
-                    st.opp_tallies(viewer),
-                    st.opp_prior_tallies(viewer),
-                    st.completed_hands(),
-                ) {
-                    (Some(live), Some(prior), Some(ch)) => {
-                        (ch, pack_style_bytes_126(&live), pack_style_bytes_126(&prior))
-                    }
-                    _ => (255u8, [0u8; 126], [0u8; 126]),
-                }
+            let snap = |st: &StyleTallyTracker, viewer: usize| match (
+                st.opp_tallies(viewer),
+                st.opp_prior_tallies(viewer),
+                st.completed_hands(),
+            ) {
+                (Some(live), Some(prior), Some(ch)) => (
+                    ch,
+                    pack_style_bytes_126(&live),
+                    pack_style_bytes_126(&prior),
+                ),
+                _ => (255u8, [0u8; 126], [0u8; 126]),
             };
 
             for (i, e) in events.iter().enumerate().take(end).skip(begin) {
@@ -1260,6 +1266,9 @@ fn export_game_inner(
         .collect()
 }
 
+type CallResponseSample = (usize, f64, u64);
+type CallResponseSampleMap = BTreeMap<usize, Vec<CallResponseSample>>;
+
 #[allow(clippy::too_many_arguments)]
 fn call_response_samples(
     game_id: &str,
@@ -1271,7 +1280,7 @@ fn call_response_samples(
     seed: u64,
     per_kyoku: usize,
     slices: &[usize],
-) -> Result<BTreeMap<usize, Vec<(usize, f64, u64)>>, String> {
+) -> Result<CallResponseSampleMap, String> {
     if per_kyoku == 0 {
         return Ok(BTreeMap::new());
     }
@@ -1302,7 +1311,7 @@ fn call_response_samples(
             normal_pool.push((i, actor));
         }
     }
-    let mut out: BTreeMap<usize, Vec<(usize, f64, u64)>> = BTreeMap::new();
+    let mut out: CallResponseSampleMap = BTreeMap::new();
     let mut by_key: BTreeMap<(usize, usize), (f64, u64)> = BTreeMap::new();
     for (pos, &slice) in slices.iter().enumerate() {
         let bit = 1u64 << pos;
@@ -1311,7 +1320,9 @@ fn call_response_samples(
         if !riichi_pool.is_empty() && rem > 0 {
             let mut rp = riichi_pool.clone();
             rp.sort_by_key(|&(idx, _)| {
-                hash64(&format!("mjai-call-r:{seed}:{game_id}:{kyoku}:{slice}:{idx}"))
+                hash64(&format!(
+                    "mjai-call-r:{seed}:{game_id}:{kyoku}:{slice}:{idx}"
+                ))
             });
             let k = rem.min(rp.len());
             for &(idx, actor) in &rp[..k] {
@@ -1326,7 +1337,9 @@ fn call_response_samples(
         if !normal_pool.is_empty() && rem > 0 {
             let mut np = normal_pool.clone();
             np.sort_by_key(|&(idx, _)| {
-                hash64(&format!("mjai-call-n:{seed}:{game_id}:{kyoku}:{slice}:{idx}"))
+                hash64(&format!(
+                    "mjai-call-n:{seed}:{game_id}:{kyoku}:{slice}:{idx}"
+                ))
             });
             let k = rem.min(np.len());
             for &(idx, actor) in &np[..k] {
@@ -1422,10 +1435,12 @@ fn export_game_inner_masked(
                     seed,
                     per_stage,
                     slice,
-                } => stage_samples_k_slice(game_id, kyoku, events, &discards, seed, per_stage, slice)?
-                    .into_iter()
-                    .map(|(i, k, n)| (i, (k as f64 / n as f64, 1u64)))
-                    .collect(),
+                } => stage_samples_k_slice(
+                    game_id, kyoku, events, &discards, seed, per_stage, slice,
+                )?
+                .into_iter()
+                .map(|(i, k, n)| (i, (k as f64 / n as f64, 1u64)))
+                .collect(),
                 Sampling::TrainStagesMulti {
                     seed,
                     per_stage,
@@ -1511,8 +1526,7 @@ fn export_game_inner_masked(
                     if events[prev_idx]["type"] != "dahai" {
                         continue;
                     }
-                    let (Ok(winner), Ok(loser)) =
-                        (seat_field(e, "actor"), seat_field(e, "target"))
+                    let (Ok(winner), Ok(loser)) = (seat_field(e, "actor"), seat_field(e, "target"))
                     else {
                         continue;
                     };
