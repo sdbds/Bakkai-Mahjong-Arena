@@ -175,6 +175,8 @@ class MatchSeatStyleStats:
     win_pts_sum: int = 0
     deal_ins: int = 0
     deal_in_pts_sum: int = 0
+    tenpai_kyokus: int = 0
+    mangan_wins: int = 0
 
     def add_inplace(self, other: MatchSeatStyleStats) -> None:
         self.kyokus += other.kyokus
@@ -190,6 +192,8 @@ class MatchSeatStyleStats:
         self.win_pts_sum += other.win_pts_sum
         self.deal_ins += other.deal_ins
         self.deal_in_pts_sum += other.deal_in_pts_sum
+        self.tenpai_kyokus += other.tenpai_kyokus
+        self.mangan_wins += other.mangan_wins
 
     def to_dict(self) -> dict[str, int]:
         return {
@@ -206,29 +210,103 @@ class MatchSeatStyleStats:
             "winPtsSum": int(self.win_pts_sum),
             "dealIns": int(self.deal_ins),
             "dealInPtsSum": int(self.deal_in_pts_sum),
+            "tenpaiKyokus": int(self.tenpai_kyokus),
+            "manganWins": int(self.mangan_wins),
         }
 
 
-def extract_match_style_stats_from_mjai(
+def wilson_ci95(wins: float, total: int, z: float = 1.959963984540054) -> tuple[float, float, float]:
+    """Return ``(rate, ci_low, ci_high)`` in ``[0.0, 1.0]`` using the 95% Wilson score interval."""
+    n = int(total)
+    if n <= 0:
+        return 0.0, 0.0, 0.0
+    p = max(0.0, min(1.0, float(wins) / n))
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (p + z2 / (2.0 * n)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * n)) / n)) / denom
+    return round(p, 4), round(max(0.0, center - half), 4), round(min(1.0, center + half), 4)
+
+
+def summarize_matchup_metrics(stats: MatchSeatStyleStats, matches_count: int) -> dict[str, Any]:
+    """Compute human-facing head-to-head comparison metrics (progression, value, attack-defense index)."""
+    k = max(0, int(stats.kyokus))
+    wins = max(0, int(stats.wins))
+    win_pts = max(0, int(stats.win_pts_sum))
+    di = max(0, int(stats.deal_ins))
+    di_pts = max(0, int(stats.deal_in_pts_sum))
+    oh = max(0, min(k, int(stats.open_hands))) if k > 0 else max(0, int(stats.open_hands))
+    rch = max(0, int(stats.riichi))
+    tp = max(0, min(k, int(stats.tenpai_kyokus))) if k > 0 else max(0, int(stats.tenpai_kyokus))
+    mg = max(0, min(wins, int(stats.mangan_wins))) if wins > 0 else 0
+    fr = max(0, int(stats.facing_riichi))
+    psh = max(0, min(fr, int(stats.pushes))) if fr > 0 else 0
+    fld = max(0, min(fr, int(stats.folds))) if fr > 0 else 0
+
+    furo_rate = round(oh / k, 4) if k > 0 else None
+    reach_rate = round(rch / k, 4) if k > 0 else None
+    tenpai_rate = round(tp / k, 4) if k > 0 else None
+    agari_rate = round(wins / k, 4) if k > 0 else None
+    dealin_rate = round(di / k, 4) if k > 0 else None
+    push_rate = round(psh / fr, 4) if fr > 0 else None
+    fold_rate = round(fld / fr, 4) if fr > 0 else None
+    avg_win_pts = int(round(win_pts / wins)) if wins > 0 else None
+    avg_dealin_pts = int(round(di_pts / di)) if di > 0 else None
+    mangan_rate = round(mg / wins, 4) if wins > 0 else None
+    if k > 0:
+        exp_gain = win_pts / k
+        exp_loss = di_pts / k
+        ad_index: int | None = int(round(exp_gain - exp_loss))
+    else:
+        ad_index = None
+
+    return {
+        "matches": max(0, int(matches_count)),
+        "kyokus": k,
+        "wins": wins,
+        "dealIns": di,
+        "openHands": oh,
+        "riichi": rch,
+        "tenpaiKyokus": tp,
+        "manganWins": mg,
+        "facingRiichi": fr,
+        "pushes": psh,
+        "folds": fld,
+        "furoRate": furo_rate,
+        "reachRate": reach_rate,
+        "tenpaiRate": tenpai_rate,
+        "agariRate": agari_rate,
+        "dealinRate": dealin_rate,
+        "pushRate": push_rate,
+        "foldRate": fold_rate,
+        "avgWinPts": avg_win_pts,
+        "avgDealinPts": avg_dealin_pts,
+        "manganRate": mangan_rate,
+        "attackDefenseIndex": ad_index,
+    }
+
+
+def extract_match_analytics_from_mjai(
     events: Iterable[dict[str, Any]],
     *,
     num_players: int = 4,
-) -> list[MatchSeatStyleStats]:
-    """Extract per-seat causal style tallies from a canonical MJAI event stream (3P or 4P).
-
-    Mirrors the causal push/fold and open-hand accounting used in the Bakkai replay reviewer
-    (`web/reviewer/app/replay.py`), generalized to both 4-player Yonma and 3-player Sanma.
-    Only open calls (`chi`, `pon`, `daiminkan`) open a hand; closed `ankan`, `kakan`, and
-    Sanma `nukidora`/`kita` preserve menzen status.
+) -> tuple[list[MatchSeatStyleStats], dict[tuple[int, int], tuple[int, int]]]:
+    """Extract per-seat causal style tallies (including tenpai kyokus and mangan+ wins)
+    plus directed Ron deal-in totals ``{(loser_seat, winner_seat): (count, pts_sum)}``.
     """
     np_cnt = 3 if int(num_players) == 3 else 4
     stats = [MatchSeatStyleStats() for _ in range(np_cnt)]
+    pair_deal_ins: dict[tuple[int, int], list[int]] = {}
 
+    oya = 0
+    honba = 0
+    kyotaku_pts = 0
     hand_opened = [False] * np_cnt
     riichi_abs = [False] * np_cnt
     riichi_active = [False] * np_cnt
     pending_reach_decl = [False] * np_cnt
     riichi_recorded = [False] * np_cnt
+    tenpai_recorded = [False] * np_cnt
     river_sets: list[set[str]] = [set() for _ in range(np_cnt)]
     passed_after_r: list[set[str]] = [set() for _ in range(np_cnt)]
 
@@ -239,11 +317,16 @@ def extract_match_style_stats_from_mjai(
         if typ == "start_kyoku":
             for s in range(np_cnt):
                 stats[s].kyokus += 1
+            raw_oya = ev.get("oya")
+            oya = int(raw_oya) if isinstance(raw_oya, int) and 0 <= raw_oya < np_cnt else 0
+            honba = max(0, int(ev.get("honba") or 0))
+            kyotaku_pts = max(0, int(ev.get("kyotaku") or 0)) * 1000
             hand_opened = [False] * np_cnt
             riichi_abs = [False] * np_cnt
             riichi_active = [False] * np_cnt
             pending_reach_decl = [False] * np_cnt
             riichi_recorded = [False] * np_cnt
+            tenpai_recorded = [False] * np_cnt
             river_sets = [set() for _ in range(np_cnt)]
             passed_after_r = [set() for _ in range(np_cnt)]
         elif typ == "reach":
@@ -256,6 +339,7 @@ def extract_match_style_stats_from_mjai(
                 riichi_abs[actor] = True
                 riichi_active[actor] = True
                 pending_reach_decl[actor] = False
+                kyotaku_pts += 1000
                 if not riichi_recorded[actor]:
                     riichi_recorded[actor] = True
                     stats[actor].riichi += 1
@@ -311,19 +395,81 @@ def extract_match_style_stats_from_mjai(
             deltas = ev.get("deltas")
             if isinstance(actor, int) and 0 <= actor < np_cnt:
                 stats[actor].wins += 1
+                if not tenpai_recorded[actor]:
+                    tenpai_recorded[actor] = True
+                    stats[actor].tenpai_kyokus += 1
                 if isinstance(deltas, list) and actor < len(deltas):
-                    stats[actor].win_pts_sum += max(0, int(deltas[actor]))
+                    gain = max(0, int(deltas[actor]))
+                    stats[actor].win_pts_sum += gain
+                    honba_bonus = honba * (np_cnt - 1) * 100
+                    # Subtract kyotaku & honba sticks to classify base hand value accurately (consumed on first win).
+                    if isinstance(target, int) and target != actor and target < len(deltas):
+                        loser_loss = max(0, -int(deltas[target]))
+                        base_hand_pts = max(0, loser_loss - honba_bonus)
+                    else:
+                        base_hand_pts = max(0, gain - kyotaku_pts - honba_bonus)
+                    kyotaku_pts = 0
+                    mangan_floor = 12_000 if actor == oya else 8_000
+                    if base_hand_pts >= mangan_floor:
+                        stats[actor].mangan_wins += 1
             if (
                 isinstance(target, int)
                 and 0 <= target < np_cnt
                 and isinstance(actor, int)
+                and 0 <= actor < np_cnt
                 and target != actor
             ):
+                loss = max(0, -int(deltas[target])) if (isinstance(deltas, list) and target < len(deltas)) else 0
                 stats[target].deal_ins += 1
-                if isinstance(deltas, list) and target < len(deltas):
-                    stats[target].deal_in_pts_sum += max(0, -int(deltas[target]))
+                stats[target].deal_in_pts_sum += loss
+                bucket = pair_deal_ins.get((target, actor))
+                if bucket is None:
+                    pair_deal_ins[(target, actor)] = [1, loss]
+                else:
+                    bucket[0] += 1
+                    bucket[1] += loss
+        elif typ == "ryukyoku":
+            reason = str(ev.get("reason") or "exhaustive_draw").strip().lower()
+            deltas = ev.get("deltas")
+            if reason in ("exhaustive_draw", "fanpai", ""):
+                for s in range(np_cnt):
+                    if tenpai_recorded[s]:
+                        continue
+                    paid_tenpai = isinstance(deltas, list) and s < len(deltas) and int(deltas[s]) > 0
+                    if paid_tenpai or riichi_active[s]:
+                        tenpai_recorded[s] = True
+                        stats[s].tenpai_kyokus += 1
 
+    frozen_pairs = {k: (v[0], v[1]) for k, v in pair_deal_ins.items()}
+    return stats, frozen_pairs
+
+
+def extract_match_style_stats_from_mjai(
+    events: Iterable[dict[str, Any]],
+    *,
+    num_players: int = 4,
+) -> list[MatchSeatStyleStats]:
+    """Extract per-seat causal style tallies from a canonical MJAI event stream (3P or 4P)."""
+    stats, _ = extract_match_analytics_from_mjai(events, num_players=num_players)
     return stats
+
+
+def extract_match_analytics_from_bkr(
+    bkr_bytes: bytes | bytearray | memoryview,
+    *,
+    num_players: int = 4,
+) -> tuple[list[MatchSeatStyleStats], dict[tuple[int, int], tuple[int, int]]] | None:
+    """Decode a `.bkr` replay and return ``(seat_stats, pair_deal_ins)``, or ``None`` if invalid."""
+    if not bkr_bytes:
+        return None
+    try:
+        events = BkrReplay(bkr_bytes).to_mjai()
+    except Exception:
+        return None
+    stats, pairs = extract_match_analytics_from_mjai(events, num_players=num_players)
+    if all(s.kyokus == 0 and s.discards == 0 for s in stats):
+        return None
+    return stats, pairs
 
 
 def extract_match_style_stats_from_bkr(
@@ -332,16 +478,8 @@ def extract_match_style_stats_from_bkr(
     num_players: int = 4,
 ) -> list[MatchSeatStyleStats] | None:
     """Decode a `.bkr` replay and return per-seat `MatchSeatStyleStats`, or `None` if invalid."""
-    if not bkr_bytes:
-        return None
-    try:
-        events = BkrReplay(bkr_bytes).to_mjai()
-    except Exception:
-        return None
-    stats = extract_match_style_stats_from_mjai(events, num_players=num_players)
-    if all(s.kyokus == 0 and s.discards == 0 for s in stats):
-        return None
-    return stats
+    res = extract_match_analytics_from_bkr(bkr_bytes, num_players=num_players)
+    return None if res is None else res[0]
 
 
 @dataclass(frozen=True)
@@ -603,7 +741,11 @@ __all__ = [
     "STYLE_QUADRANT_SPECS",
     "STYLE_WINDOW_MATCHES",
     "classify_bot_style",
+    "extract_match_analytics_from_bkr",
+    "extract_match_analytics_from_mjai",
     "extract_match_style_stats_from_bkr",
     "extract_match_style_stats_from_mjai",
     "style_quadrant_schema",
+    "summarize_matchup_metrics",
+    "wilson_ci95",
 ]

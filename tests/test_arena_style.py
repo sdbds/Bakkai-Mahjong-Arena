@@ -603,3 +603,117 @@ def test_official_mlai_bots_occupy_pro_xx_slots_and_sync(tmp_path: Path) -> None
         store.close()
 
     asyncio.run(_run())
+
+
+def test_head_to_head_wilson_ci_deal_ins_and_mlai_bundle_backfill(tmp_path: Path) -> None:
+    """Verify tenpai/mangan extraction, directed pair deal-ins, Wilson 95% CI,
+    `/head-to-head` & `/head-to-head/{opp}` comparison APIs, and gzipped bundle backfill.
+    """
+    import gzip
+    import json
+
+    from bakkai_arena.server import extract_match_analytics_from_mjai, wilson_ci95
+    from bakkai_arena.server.mlai_sync import sync_mleague_simulations_to_store
+
+    rate, lo, hi = wilson_ci95(17, 27)
+    assert abs(rate - 17 / 27) < 0.001
+    assert 0.42 < lo < rate < hi < 0.80
+    assert wilson_ci95(0, 0) == (0.0, 0.0, 0.0)
+    _, lo0, hi0 = wilson_ci95(0, 10)
+    assert lo0 == 0.0 and 0.2 < hi0 < 0.35
+
+    mjai_events = [
+        {"type": "start_game"},
+        # Kyoku 1 (oya=0, honba=0): seat 1 (ko) wins 8000 (mangan) off seat 2 via Ron
+        {"type": "start_kyoku", "oya": 0, "honba": 0, "kyotaku": 0},
+        {"type": "pon", "actor": 1, "target": 0, "pai": "5z", "consumed": ["5z", "5z"]},
+        {"type": "hora", "actor": 1, "target": 2, "deltas": [0, 8000, -8000, 0]},
+        {"type": "end_kyoku"},
+        # Kyoku 2 (oya=0, honba=0): exhaustive draw, seat 0 & seat 2 tenpai
+        {"type": "start_kyoku", "oya": 0, "honba": 0, "kyotaku": 0},
+        {"type": "ryukyoku", "reason": "exhaustive_draw", "deltas": [1500, -1500, 1500, -1500]},
+        {"type": "end_kyoku"},
+        # Kyoku 3 (oya=0, honba=1): seat 0 (oya) wins 9600+300 off seat 1 (NOT mangan for oya!)
+        {"type": "start_kyoku", "oya": 0, "honba": 1, "kyotaku": 0},
+        {"type": "hora", "actor": 0, "target": 1, "deltas": [9900, -9900, 0, 0]},
+        {"type": "end_kyoku"},
+        {"type": "end_game"},
+    ]
+    st, pairs = extract_match_analytics_from_mjai(mjai_events, num_players=4)
+    assert st[1].kyokus == 3 and st[1].wins == 1 and st[1].mangan_wins == 1 and st[1].tenpai_kyokus == 1
+    assert st[0].wins == 1 and st[0].mangan_wins == 0 and st[0].tenpai_kyokus == 2
+    assert st[2].tenpai_kyokus == 1 and st[2].deal_ins == 1 and st[2].deal_in_pts_sum == 8000
+    assert pairs == {(2, 1): (1, 8000), (1, 0): (1, 9900)}
+
+    # Build two fake gzipped M-League simulation bundles and backfill
+    sim_dir = tmp_path / "sims"
+    for code, date_str, seats in [
+        (
+            "L001_TEST_01",
+            "2026-12-01",
+            [
+                {"seat": 0, "model_id": "pro_22", "score": 38000, "rank": 1, "points": 58.0},
+                {"seat": 1, "model_id": "pro_13", "score": 28000, "rank": 2, "points": 8.0},
+                {"seat": 2, "model_id": "pro_01", "score": 20000, "rank": 3, "points": -20.0},
+                {"seat": 3, "model_id": "pro_02", "score": 14000, "rank": 4, "points": -46.0},
+            ],
+        ),
+        (
+            "L001_TEST_02",
+            "2026-12-02",
+            [
+                {"seat": 0, "model_id": "pro_22", "score": 35000, "rank": 1, "points": 55.0},
+                {"seat": 1, "model_id": "pro_03", "score": 27000, "rank": 2, "points": 7.0},
+                {"seat": 2, "model_id": "pro_01", "score": 22000, "rank": 3, "points": -18.0},
+                {"seat": 3, "model_id": "pro_04", "score": 16000, "rank": 4, "points": -44.0},
+            ],
+        ),
+    ]:
+        gdir = sim_dir / code
+        gdir.mkdir(parents=True)
+        bundle = {
+            "schema_version": 1,
+            "generated_at": "2026-12-02T12:00:00Z",
+            "game": {"code": code, "date": date_str, "day_game_number": 1, "wall_fingerprint": "abcd1234"},
+            "model_bundle": {"rule_preset": "mleague", "preset": "V6.8-Test"},
+            "rotations": [{"rotation": 0, "sim_id": f"{code}-r0", "kyokus": 3, "seats": seats, "mjai_events": mjai_events}],
+        }
+        (gdir / "bundle.json.gz").write_bytes(gzip.compress(json.dumps(bundle).encode("utf-8")))
+
+    app = create_arena_app(tmp_path / "arena", ArenaServerConfig(mode="yonma"))
+    store: ArenaStore = app.state.store
+    r1 = sync_mleague_simulations_to_store(store, sim_dir, bundle_preset="V6.8-Test")
+    assert r1["hanchansImported"] == 2
+    # Idempotent second run
+    r2 = sync_mleague_simulations_to_store(store, sim_dir, bundle_preset="V6.8-Test")
+    assert r2["hanchansImported"] == 0
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            h2h_list = (await client.get("/api/bots/pro_22/head-to-head?mode=yonma")).json()
+            assert h2h_list["ciMethod"] == "wilson-95"
+            by_opp = {o["botId"]: o for o in h2h_list["opponents"]}
+            assert by_opp["pro_01"]["games"] == 2 and by_opp["pro_01"]["wins"] == 2
+            assert by_opp["pro_13"]["games"] == 1 and by_opp["pro_13"]["wins"] == 1
+            assert by_opp["pro_13"]["oppToSelfDealIns"] == 1 and by_opp["pro_13"]["oppToSelfDealInPts"] == 9900
+            assert 0.0 < by_opp["pro_01"]["winRateCi95Low"] < by_opp["pro_01"]["winRateCi95High"] <= 1.0
+
+            det = (await client.get("/api/bots/mleague-ml-pro_22/head-to-head/pro_13?mode=yonma")).json()
+            assert det["bot"]["botId"] == "pro_22" and det["opponent"]["botId"] == "pro_13"
+            assert det["summary"]["games"] == 1 and det["summary"]["wins"] == 1
+            assert det["summary"]["ptDiffTotal"] == 50.0
+            assert det["directDealIns"]["oppToSelfCount"] == 1
+            assert det["directDealIns"]["oppToSelfPts"] == 9900
+            assert det["selfComparison"]["overall"]["matches"] == 2
+            assert det["selfComparison"]["headToHead"]["matches"] == 1
+            assert det["opponentComparison"]["headToHead"]["manganRate"] == 1.0
+            assert det["recentMatches"][0]["isMlSim"] is True
+            assert "reviewUrl" in det["recentMatches"][0]
+
+            assert (await client.get("/api/bots/pro_22/head-to-head/pro_22")).status_code == 400
+            assert (await client.get("/api/bots/pro_22/head-to-head/bot-missing")).status_code == 404
+
+        store.close()
+
+    asyncio.run(_run())

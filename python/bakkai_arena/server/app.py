@@ -862,6 +862,49 @@ def create_arena_app(
             "quadrants": style_quadrant_schema(),
         }
 
+    @app.get("/api/bots/{bot_id}/head-to-head")
+    async def list_bot_head_to_head(
+        bot_id: str,
+        mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
+        limit: int = Query(default=120, ge=1, le=300),
+    ) -> dict[str, Any]:
+        arena_mode = normalize_mode(mode, default=cfg.mode)
+        canon_id = resolve_official_bot_id(bot_id)
+        payload = await asyncio.to_thread(
+            store.list_bot_head_to_head,
+            canon_id,
+            mode=arena_mode,
+            limit=limit,
+        )
+        if payload is None:
+            raise HTTPException(status_code=404, detail=f"bot {bot_id!r} not found")
+        payload["rulePreset"] = cfg.rule_for_mode(arena_mode)
+        return payload
+
+    @app.get("/api/bots/{bot_id}/head-to-head/{opponent_id}")
+    async def get_bot_head_to_head_detail(
+        bot_id: str,
+        opponent_id: str,
+        mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
+        match_limit: int = Query(default=20, ge=1, le=100),
+    ) -> dict[str, Any]:
+        arena_mode = normalize_mode(mode, default=cfg.mode)
+        self_id = resolve_official_bot_id(bot_id)
+        opp_id = resolve_official_bot_id(opponent_id)
+        if self_id == opp_id:
+            raise HTTPException(status_code=400, detail="opponent_id must differ from bot_id")
+        payload = await asyncio.to_thread(
+            store.get_bot_head_to_head_detail,
+            self_id,
+            opp_id,
+            mode=arena_mode,
+            match_limit=match_limit,
+        )
+        if payload is None:
+            raise HTTPException(status_code=404, detail="bot or opponent not found")
+        payload["rulePreset"] = cfg.rule_for_mode(arena_mode)
+        return payload
+
     @app.post("/api/admin/bots/{bot_id}/issue-key")
     async def admin_issue_official_bot_key(
         bot_id: str,

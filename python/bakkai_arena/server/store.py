@@ -38,8 +38,11 @@ from .style import (
     BotStyleProfile,
     MatchSeatStyleStats,
     classify_bot_style,
+    extract_match_analytics_from_bkr,
     extract_match_style_stats_from_bkr,
     style_quadrant_schema,
+    summarize_matchup_metrics,
+    wilson_ci95,
 )
 
 logger = logging.getLogger(__name__)
@@ -360,7 +363,8 @@ class ArenaStore:
                     bkr_relpath TEXT NOT NULL,
                     bkr_size_bytes INTEGER NOT NULL,
                     bkr_sha256 TEXT NOT NULL DEFAULT '',
-                    seats_json TEXT NOT NULL
+                    seats_json TEXT NOT NULL,
+                    meta_json TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS bot_match_styles (
@@ -382,9 +386,25 @@ class ArenaStore:
                     win_pts_sum INTEGER NOT NULL DEFAULT 0,
                     deal_ins INTEGER NOT NULL DEFAULT 0,
                     deal_in_pts_sum INTEGER NOT NULL DEFAULT 0,
+                    tenpai_kyokus INTEGER NOT NULL DEFAULT 0,
+                    mangan_wins INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (match_id, seat),
                     FOREIGN KEY (match_id) REFERENCES matches(match_id) ON DELETE CASCADE,
                     FOREIGN KEY (bot_id) REFERENCES bots(bot_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS bot_match_pair_events (
+                    match_id TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    ended_at_ms INTEGER NOT NULL,
+                    loser_bot_id TEXT NOT NULL,
+                    winner_bot_id TEXT NOT NULL,
+                    deal_in_count INTEGER NOT NULL DEFAULT 0,
+                    deal_in_pts_sum INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (match_id, loser_bot_id, winner_bot_id),
+                    FOREIGN KEY (match_id) REFERENCES matches(match_id) ON DELETE CASCADE,
+                    FOREIGN KEY (loser_bot_id) REFERENCES bots(bot_id) ON DELETE CASCADE,
+                    FOREIGN KEY (winner_bot_id) REFERENCES bots(bot_id) ON DELETE CASCADE
                 );
 
                 CREATE TABLE IF NOT EXISTS bot_match_participants (
@@ -411,6 +431,12 @@ class ArenaStore:
                     ON bot_match_styles(bot_id, mode, ended_at_ms DESC, match_id DESC);
                 CREATE INDEX IF NOT EXISTS idx_bot_match_participants_lookup
                     ON bot_match_participants(bot_id, mode, ended_at_ms DESC, match_id DESC);
+                CREATE INDEX IF NOT EXISTS idx_bot_match_participants_match
+                    ON bot_match_participants(mode, match_id, bot_id);
+                CREATE INDEX IF NOT EXISTS idx_bot_match_pair_fwd
+                    ON bot_match_pair_events(mode, loser_bot_id, winner_bot_id);
+                CREATE INDEX IF NOT EXISTS idx_bot_match_pair_rev
+                    ON bot_match_pair_events(mode, winner_bot_id, loser_bot_id);
                 CREATE INDEX IF NOT EXISTS idx_bot_ratings_mode ON bot_ratings(mode);
                 CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id);
                 CREATE INDEX IF NOT EXISTS idx_user_sessions_exp ON user_sessions(expires_at_ms);
@@ -424,6 +450,17 @@ class ArenaStore:
             }
             if "bkr_sha256" not in match_cols:
                 self._conn.execute("ALTER TABLE matches ADD COLUMN bkr_sha256 TEXT NOT NULL DEFAULT ''")
+            if "meta_json" not in match_cols:
+                self._conn.execute("ALTER TABLE matches ADD COLUMN meta_json TEXT NOT NULL DEFAULT ''")
+
+            style_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(bot_match_styles)").fetchall()
+            }
+            if "tenpai_kyokus" not in style_cols:
+                self._conn.execute("ALTER TABLE bot_match_styles ADD COLUMN tenpai_kyokus INTEGER NOT NULL DEFAULT 0")
+            if "mangan_wins" not in style_cols:
+                self._conn.execute("ALTER TABLE bot_match_styles ADD COLUMN mangan_wins INTEGER NOT NULL DEFAULT 0")
 
             bot_cols = {
                 str(r["name"])
@@ -1334,7 +1371,7 @@ class ArenaStore:
     def _match_row_to_summary(cls, r: sqlite3.Row) -> dict[str, Any]:
         raw_seats = json.loads(r["seats_json"])
         seats = [cls._normalize_seat_record(s) for s in raw_seats]
-        return {
+        out: dict[str, Any] = {
             "matchId": str(r["match_id"]),
             "mode": str(r["mode"]),
             "roundMode": str(r["round_mode"]),
@@ -1349,6 +1386,18 @@ class ArenaStore:
             "ptScale": int(PT_SCALE),
             "seats": seats,
         }
+        keys = set(r.keys())
+        raw_meta = r["meta_json"] if "meta_json" in keys else ""
+        if raw_meta:
+            try:
+                meta = json.loads(str(raw_meta))
+                if isinstance(meta, dict):
+                    for mk, mv in meta.items():
+                        if mk not in out:
+                            out[mk] = mv
+            except ValueError:
+                pass
+        return out
 
     @staticmethod
     def _publish_bkr_for_uncommitted_match(
@@ -1407,19 +1456,29 @@ class ArenaStore:
         seat_timeouts: list[int],
         bkr_bytes: bytes,
         seat_style_stats: list[MatchSeatStyleStats] | None = None,
+        pair_deal_ins: dict[tuple[int, int], tuple[int, int]] | None = None,
+        meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Idempotently persist `.bkr` replay to disk and atomically update OpenSkill ratings, `pt` stats, and per-match style tallies."""
         arena_mode = normalize_mode(mode)
         day_str = time.strftime("%Y-%m-%d", time.gmtime(ended_at_ms / 1000.0))
-        rel_path = f"replays/{day_str}/{match_id}.bkr"
-        full_bkr_path = self.data_dir / rel_path
-        bkr_sha256 = hashlib.sha256(bkr_bytes).hexdigest()
+        rel_path = f"replays/{day_str}/{match_id}.bkr" if bkr_bytes else ""
+        full_bkr_path = (self.data_dir / rel_path) if rel_path else None
+        bkr_sha256 = hashlib.sha256(bkr_bytes).hexdigest() if bkr_bytes else str((meta or {}).get("bkrSha256") or "")
+        bkr_size = len(bkr_bytes) if bkr_bytes else int((meta or {}).get("bkrSizeBytes") or 0)
         np_cnt = len(seat_bot_ids)
-        resolved_styles = (
-            seat_style_stats
-            if seat_style_stats is not None and len(seat_style_stats) == np_cnt
-            else extract_match_style_stats_from_bkr(bkr_bytes, num_players=np_cnt)
+        resolved_styles: list[MatchSeatStyleStats] | None = (
+            seat_style_stats if seat_style_stats is not None and len(seat_style_stats) == np_cnt else None
         )
+        resolved_pairs: dict[tuple[int, int], tuple[int, int]] | None = pair_deal_ins
+        if (resolved_styles is None or resolved_pairs is None) and bkr_bytes:
+            analytics = extract_match_analytics_from_bkr(bkr_bytes, num_players=np_cnt)
+            if analytics is not None:
+                if resolved_styles is None:
+                    resolved_styles = analytics[0]
+                if resolved_pairs is None:
+                    resolved_pairs = analytics[1]
+        meta_blob = json.dumps(meta, ensure_ascii=False, separators=(",", ":")) if meta else ""
 
         with self._lock:
             existing = self._conn.execute(
@@ -1505,8 +1564,8 @@ class ArenaStore:
                     INSERT INTO matches (
                         match_id, mode, round_mode, rule_preset, seed_hex,
                         started_at_ms, ended_at_ms, total_steps, bkr_relpath,
-                        bkr_size_bytes, bkr_sha256, seats_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        bkr_size_bytes, bkr_sha256, seats_json, meta_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         match_id,
@@ -1518,9 +1577,10 @@ class ArenaStore:
                         ended_at_ms,
                         int(total_steps),
                         rel_path,
-                        len(bkr_bytes),
+                        bkr_size,
                         bkr_sha256,
                         json.dumps(seat_records, ensure_ascii=False),
+                        meta_blob,
                     ),
                 )
 
@@ -1572,16 +1632,28 @@ class ArenaStore:
                     seat_records=seat_records,
                 )
 
+                canon_seat_ids = [p.bot_id for p in profiles]
                 if resolved_styles is not None and len(resolved_styles) == np_cnt:
                     self._insert_match_styles_locked(
                         match_id=match_id,
                         mode=arena_mode,
                         ended_at_ms=ended_at_ms,
-                        seat_bot_ids=seat_bot_ids,
+                        seat_bot_ids=canon_seat_ids,
                         seat_styles=resolved_styles,
                     )
 
-                if self._publish_bkr_for_uncommitted_match(full_bkr_path, bkr_bytes, bkr_sha256):
+                if resolved_pairs:
+                    self._insert_match_pair_events_locked(
+                        match_id=match_id,
+                        mode=arena_mode,
+                        ended_at_ms=ended_at_ms,
+                        seat_bot_ids=canon_seat_ids,
+                        pair_deal_ins=resolved_pairs,
+                    )
+
+                if full_bkr_path is not None and self._publish_bkr_for_uncommitted_match(
+                    full_bkr_path, bkr_bytes, bkr_sha256
+                ):
                     created_bkr_path = full_bkr_path
 
                 self._conn.commit()
@@ -1619,12 +1691,13 @@ class ArenaStore:
             "startedAtMs": started_at_ms,
             "endedAtMs": ended_at_ms,
             "totalSteps": int(total_steps),
-            "bkrSizeBytes": len(bkr_bytes),
+            "bkrSizeBytes": bkr_size,
             "bkrSha256": bkr_sha256,
             "ratingSystem": RATING_SYSTEM_NAME,
             "ptUnit": "pt",
             "ptScale": int(PT_SCALE),
             "seats": seat_records,
+            **(meta if isinstance(meta, dict) else {}),
         }
 
     def _unlink_replay_relpath(self, rel_path: str) -> tuple[bool, int]:
@@ -1846,10 +1919,12 @@ class ArenaStore:
                 int(st.facing_riichi),
                 int(st.pushes),
                 int(st.folds),
-                int(st.wins),
+                st.wins,
                 int(st.win_pts_sum),
                 int(st.deal_ins),
                 int(st.deal_in_pts_sum),
+                int(st.tenpai_kyokus),
+                int(st.mangan_wins),
             )
             for seat_idx, st in enumerate(seat_styles)
         ]
@@ -1859,8 +1934,49 @@ class ArenaStore:
                 match_id, seat, bot_id, mode, ended_at_ms,
                 kyokus, discards, tedashi, open_hands, open_melds,
                 riichi, facing_riichi, pushes, folds,
-                wins, win_pts_sum, deal_ins, deal_in_pts_sum
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                wins, win_pts_sum, deal_ins, deal_in_pts_sum,
+                tenpai_kyokus, mangan_wins
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+
+    def _insert_match_pair_events_locked(
+        self,
+        *,
+        match_id: str,
+        mode: str,
+        ended_at_ms: int,
+        seat_bot_ids: list[str],
+        pair_deal_ins: dict[tuple[int, int], tuple[int, int]],
+    ) -> None:
+        agg: dict[tuple[str, str], list[int]] = {}
+        n_seats = len(seat_bot_ids)
+        for (loser_seat, winner_seat), (cnt, pts) in pair_deal_ins.items():
+            if not (0 <= loser_seat < n_seats and 0 <= winner_seat < n_seats):
+                continue
+            loser_id = resolve_official_bot_id(seat_bot_ids[loser_seat])
+            winner_id = resolve_official_bot_id(seat_bot_ids[winner_seat])
+            if not loser_id or not winner_id or loser_id == winner_id or cnt <= 0:
+                continue
+            cur = agg.get((loser_id, winner_id))
+            if cur is None:
+                agg[(loser_id, winner_id)] = [int(cnt), int(pts)]
+            else:
+                cur[0] += int(cnt)
+                cur[1] += int(pts)
+        if not agg:
+            return
+        rows = [
+            (match_id, mode, int(ended_at_ms), lid, wid, v[0], v[1])
+            for (lid, wid), v in agg.items()
+        ]
+        self._conn.executemany(
+            """
+            INSERT OR REPLACE INTO bot_match_pair_events (
+                match_id, mode, ended_at_ms, loser_bot_id, winner_bot_id,
+                deal_in_count, deal_in_pts_sum
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             rows,
         )
@@ -2075,10 +2191,11 @@ class ArenaStore:
             except Exception:
                 skipped += 1
                 continue
-            styles = extract_match_style_stats_from_bkr(raw, num_players=len(seat_bot_ids))
-            if styles is None or len(styles) != len(seat_bot_ids):
+            analytics = extract_match_analytics_from_bkr(raw, num_players=len(seat_bot_ids))
+            if analytics is None or len(analytics[0]) != len(seat_bot_ids):
                 skipped += 1
                 continue
+            styles, pairs = analytics
             with self._lock, self._conn:
                 self._insert_match_styles_locked(
                     match_id=str(row["match_id"]),
@@ -2087,6 +2204,14 @@ class ArenaStore:
                     seat_bot_ids=seat_bot_ids,
                     seat_styles=styles,
                 )
+                if pairs:
+                    self._insert_match_pair_events_locked(
+                        match_id=str(row["match_id"]),
+                        mode=str(row["mode"]),
+                        ended_at_ms=int(row["ended_at_ms"]),
+                        seat_bot_ids=seat_bot_ids,
+                        pair_deal_ins=pairs,
+                    )
             populated += 1
 
         return {"scanned": scanned, "populated": populated, "skipped": skipped}
@@ -2457,4 +2582,409 @@ class ArenaStore:
             "ratingHistory": rating_history,
             "recentMatches": matches,
             "totalMatches": total_matches,
+        }
+
+    def _query_style_totals_locked(
+        self,
+        bot_id: str,
+        *,
+        mode: str,
+        with_opponent_id: str | None = None,
+    ) -> tuple[MatchSeatStyleStats, int]:
+        if with_opponent_id is None:
+            row = self._conn.execute(
+                """
+                SELECT
+                    COUNT(DISTINCT match_id) AS matches_cnt,
+                    COALESCE(SUM(kyokus), 0) AS kyokus,
+                    COALESCE(SUM(discards), 0) AS discards,
+                    COALESCE(SUM(tedashi), 0) AS tedashi,
+                    COALESCE(SUM(open_hands), 0) AS open_hands,
+                    COALESCE(SUM(open_melds), 0) AS open_melds,
+                    COALESCE(SUM(riichi), 0) AS riichi,
+                    COALESCE(SUM(facing_riichi), 0) AS facing_riichi,
+                    COALESCE(SUM(pushes), 0) AS pushes,
+                    COALESCE(SUM(folds), 0) AS folds,
+                    COALESCE(SUM(wins), 0) AS wins,
+                    COALESCE(SUM(win_pts_sum), 0) AS win_pts_sum,
+                    COALESCE(SUM(deal_ins), 0) AS deal_ins,
+                    COALESCE(SUM(deal_in_pts_sum), 0) AS deal_in_pts_sum,
+                    COALESCE(SUM(tenpai_kyokus), 0) AS tenpai_kyokus,
+                    COALESCE(SUM(mangan_wins), 0) AS mangan_wins
+                FROM bot_match_styles
+                WHERE bot_id = ? AND mode = ?
+                """,
+                (bot_id, mode),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                """
+                SELECT
+                    COUNT(DISTINCT s.match_id) AS matches_cnt,
+                    COALESCE(SUM(s.kyokus), 0) AS kyokus,
+                    COALESCE(SUM(s.discards), 0) AS discards,
+                    COALESCE(SUM(s.tedashi), 0) AS tedashi,
+                    COALESCE(SUM(s.open_hands), 0) AS open_hands,
+                    COALESCE(SUM(s.open_melds), 0) AS open_melds,
+                    COALESCE(SUM(s.riichi), 0) AS riichi,
+                    COALESCE(SUM(s.facing_riichi), 0) AS facing_riichi,
+                    COALESCE(SUM(s.pushes), 0) AS pushes,
+                    COALESCE(SUM(s.folds), 0) AS folds,
+                    COALESCE(SUM(s.wins), 0) AS wins,
+                    COALESCE(SUM(s.win_pts_sum), 0) AS win_pts_sum,
+                    COALESCE(SUM(s.deal_ins), 0) AS deal_ins,
+                    COALESCE(SUM(s.deal_in_pts_sum), 0) AS deal_in_pts_sum,
+                    COALESCE(SUM(s.tenpai_kyokus), 0) AS tenpai_kyokus,
+                    COALESCE(SUM(s.mangan_wins), 0) AS mangan_wins
+                FROM bot_match_styles s
+                WHERE s.bot_id = ? AND s.mode = ?
+                  AND EXISTS (
+                      SELECT 1
+                      FROM bot_match_participants opp
+                      WHERE opp.match_id = s.match_id
+                        AND opp.mode = s.mode
+                        AND opp.bot_id = ?
+                        AND opp.seat != s.seat
+                  )
+                """,
+                (bot_id, mode, with_opponent_id),
+            ).fetchone()
+        st = MatchSeatStyleStats(
+            kyokus=int(row["kyokus"]),
+            discards=int(row["discards"]),
+            tedashi=int(row["tedashi"]),
+            open_hands=int(row["open_hands"]),
+            open_melds=int(row["open_melds"]),
+            riichi=int(row["riichi"]),
+            facing_riichi=int(row["facing_riichi"]),
+            pushes=int(row["pushes"]),
+            folds=int(row["folds"]),
+            wins=int(row["wins"]),
+            win_pts_sum=int(row["win_pts_sum"]),
+            deal_ins=int(row["deal_ins"]),
+            deal_in_pts_sum=int(row["deal_in_pts_sum"]),
+            tenpai_kyokus=int(row["tenpai_kyokus"]),
+            mangan_wins=int(row["mangan_wins"]),
+        )
+        return st, int(row["matches_cnt"])
+
+    @staticmethod
+    def _compact_bot_meta(prof: BotProfile) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "botId": prof.bot_id,
+            "name": prof.name,
+            "isAnchor": prof.is_anchor,
+            "isOfficial": prof.is_official or prof.is_anchor,
+            "isMlModel": prof.is_ml_model,
+            "isFoundation": prof.is_foundation,
+            "games": prof.games_played,
+            "displayRating": round(1500.0 + 20.0 * prof.ordinal),
+        }
+        if prof.model_id:
+            out["modelId"] = prof.model_id
+        if prof.names:
+            out["names"] = dict(prof.names)
+        return out
+
+    def list_bot_head_to_head(
+        self,
+        bot_id: str,
+        *,
+        mode: str = "yonma",
+        limit: int = 120,
+    ) -> dict[str, Any] | None:
+        """Aggregate shared-table head-to-head finish records and 95% Wilson CIs for `bot_id`
+        against every opponent it has faced in `mode`.
+        """
+        m = normalize_mode(mode)
+        lim = max(1, min(300, int(limit)))
+        canon_id = resolve_official_bot_id(bot_id)
+        with self._lock:
+            self_prof = self._get_bot_locked(canon_id, m)
+            if self_prof is None:
+                return None
+            rows = self._conn.execute(
+                """
+                SELECT
+                    b.bot_id AS opp_id,
+                    ob.name AS opp_name,
+                    ob.names_json AS opp_names_json,
+                    ob.model_id AS opp_model_id,
+                    ob.is_anchor AS opp_is_anchor,
+                    ob.is_official AS opp_is_official,
+                    ob.is_ml_model AS opp_is_ml_model,
+                    ob.is_foundation AS opp_is_foundation,
+                    COUNT(*) AS games,
+                    SUM(CASE WHEN a.rank < b.rank THEN 1 ELSE 0 END) AS wins,
+                    SUM(CASE WHEN a.rank > b.rank THEN 1 ELSE 0 END) AS losses,
+                    SUM(CASE WHEN a.rank = b.rank THEN 1 ELSE 0 END) AS ties,
+                    SUM(CAST(a.payoff_pt - b.payoff_pt AS REAL)) AS diff_raw_sum,
+                    SUM(CAST(a.payoff_pt - b.payoff_pt AS REAL) * CAST(a.payoff_pt - b.payoff_pt AS REAL)) AS diff_raw_sq,
+                    AVG(CAST(a.rank AS REAL)) AS self_avg_rank,
+                    AVG(CAST(b.rank AS REAL)) AS opp_avg_rank,
+                    MAX(a.ended_at_ms) AS last_played_ms
+                FROM bot_match_participants a
+                JOIN bot_match_participants b
+                  ON a.match_id = b.match_id
+                 AND a.mode = b.mode
+                 AND a.seat != b.seat
+                 AND a.bot_id != b.bot_id
+                JOIN bots ob ON ob.bot_id = b.bot_id
+                WHERE a.bot_id = ? AND a.mode = ?
+                GROUP BY b.bot_id
+                ORDER BY games DESC, wins DESC, diff_raw_sum DESC, b.bot_id ASC
+                LIMIT ?
+                """,
+                (canon_id, m, lim),
+            ).fetchall()
+
+            fwd_rows = self._conn.execute(
+                """
+                SELECT winner_bot_id AS opp_id,
+                       COALESCE(SUM(deal_in_count), 0) AS cnt,
+                       COALESCE(SUM(deal_in_pts_sum), 0) AS pts
+                FROM bot_match_pair_events
+                WHERE mode = ? AND loser_bot_id = ?
+                GROUP BY winner_bot_id
+                """,
+                (m, canon_id),
+            ).fetchall()
+            rev_rows = self._conn.execute(
+                """
+                SELECT loser_bot_id AS opp_id,
+                       COALESCE(SUM(deal_in_count), 0) AS cnt,
+                       COALESCE(SUM(deal_in_pts_sum), 0) AS pts
+                FROM bot_match_pair_events
+                WHERE mode = ? AND winner_bot_id = ?
+                GROUP BY loser_bot_id
+                """,
+                (m, canon_id),
+            ).fetchall()
+
+        fwd_map = {str(r["opp_id"]): (int(r["cnt"]), int(r["pts"])) for r in fwd_rows}
+        rev_map = {str(r["opp_id"]): (int(r["cnt"]), int(r["pts"])) for r in rev_rows}
+
+        opponents: list[dict[str, Any]] = []
+        for r in rows:
+            oid = str(r["opp_id"])
+            g = int(r["games"])
+            w = int(r["wins"])
+            lo = int(r["losses"])
+            ti = int(r["ties"])
+            rate, ci_lo, ci_hi = wilson_ci95(w + 0.5 * ti, g)
+            diff_sum_pt = float(r["diff_raw_sum"] or 0.0) / PT_SCALE
+            diff_sq_pt = float(r["diff_raw_sq"] or 0.0) / (PT_SCALE * PT_SCALE)
+            diff_mean_pt = diff_sum_pt / g if g > 0 else 0.0
+            if g > 1:
+                var = max(0.0, (diff_sq_pt - g * diff_mean_pt * diff_mean_pt) / (g - 1))
+                diff_ci95 = 1.959963984540054 * math.sqrt(var / g)
+            else:
+                diff_ci95 = 0.0
+            s_di_cnt, s_di_pts = fwd_map.get(oid, (0, 0))
+            o_di_cnt, o_di_pts = rev_map.get(oid, (0, 0))
+            names_parsed: dict[str, str] | None = None
+            if r["opp_names_json"]:
+                try:
+                    loaded = json.loads(str(r["opp_names_json"]))
+                    if isinstance(loaded, dict):
+                        names_parsed = {str(k): str(v) for k, v in loaded.items() if v}
+                except ValueError:
+                    names_parsed = None
+            entry: dict[str, Any] = {
+                "botId": oid,
+                "name": str(r["opp_name"]),
+                "isAnchor": bool(r["opp_is_anchor"]),
+                "isOfficial": bool(r["opp_is_official"] or r["opp_is_anchor"]),
+                "isMlModel": bool(r["opp_is_ml_model"]),
+                "isFoundation": bool(r["opp_is_foundation"]),
+                "games": g,
+                "wins": w,
+                "losses": lo,
+                "ties": ti,
+                "leadDiff": w - lo,
+                "winRate": rate,
+                "winRateCi95Low": ci_lo,
+                "winRateCi95High": ci_hi,
+                "ptDiffTotal": round(diff_sum_pt, 1),
+                "ptDiffMean": round(diff_mean_pt, 2),
+                "ptDiffCi95": round(diff_ci95, 2),
+                "selfAvgRank": round(float(r["self_avg_rank"] or 0.0), 3),
+                "oppAvgRank": round(float(r["opp_avg_rank"] or 0.0), 3),
+                "selfToOppDealIns": s_di_cnt,
+                "selfToOppDealInPts": s_di_pts,
+                "oppToSelfDealIns": o_di_cnt,
+                "oppToSelfDealInPts": o_di_pts,
+                "lastPlayedAtMs": int(r["last_played_ms"] or 0),
+            }
+            if r["opp_model_id"]:
+                entry["modelId"] = str(r["opp_model_id"])
+            if names_parsed:
+                entry["names"] = names_parsed
+            opponents.append(entry)
+
+        return {
+            "bot": self._compact_bot_meta(self_prof),
+            "mode": m,
+            "ciMethod": "wilson-95",
+            "totalOpponents": len(opponents),
+            "opponents": opponents,
+        }
+
+    def get_bot_head_to_head_detail(
+        self,
+        bot_id: str,
+        opponent_id: str,
+        *,
+        mode: str = "yonma",
+        match_limit: int = 20,
+    ) -> dict[str, Any] | None:
+        """Return full direct-matchup breakdown comparing both bots' overall baseline stats
+        against their stats when seated at the same table, plus direct Ron counts and recent matches.
+        """
+        m = normalize_mode(mode)
+        lim = max(1, min(100, int(match_limit)))
+        self_id = resolve_official_bot_id(bot_id)
+        opp_id = resolve_official_bot_id(opponent_id)
+        with self._lock:
+            self_prof = self._get_bot_locked(self_id, m)
+            opp_prof = self._get_bot_locked(opp_id, m)
+            if self_prof is None or opp_prof is None:
+                return None
+
+            agg = self._conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS games,
+                    SUM(CASE WHEN a.rank < b.rank THEN 1 ELSE 0 END) AS wins,
+                    SUM(CASE WHEN a.rank > b.rank THEN 1 ELSE 0 END) AS losses,
+                    SUM(CASE WHEN a.rank = b.rank THEN 1 ELSE 0 END) AS ties,
+                    SUM(CAST(a.payoff_pt AS REAL)) AS self_raw_sum,
+                    SUM(CAST(b.payoff_pt AS REAL)) AS opp_raw_sum,
+                    SUM(CAST(a.payoff_pt - b.payoff_pt AS REAL)) AS diff_raw_sum,
+                    SUM(CAST(a.payoff_pt - b.payoff_pt AS REAL) * CAST(a.payoff_pt - b.payoff_pt AS REAL)) AS diff_raw_sq,
+                    AVG(CAST(a.rank AS REAL)) AS self_avg_rank,
+                    AVG(CAST(b.rank AS REAL)) AS opp_avg_rank
+                FROM bot_match_participants a
+                JOIN bot_match_participants b
+                  ON a.match_id = b.match_id
+                 AND a.mode = b.mode
+                 AND a.seat != b.seat
+                WHERE a.bot_id = ? AND b.bot_id = ? AND a.mode = ?
+                """,
+                (self_id, opp_id, m),
+            ).fetchone()
+
+            fwd = self._conn.execute(
+                """
+                SELECT COALESCE(SUM(deal_in_count), 0) AS cnt,
+                       COALESCE(SUM(deal_in_pts_sum), 0) AS pts
+                FROM bot_match_pair_events
+                WHERE mode = ? AND loser_bot_id = ? AND winner_bot_id = ?
+                """,
+                (m, self_id, opp_id),
+            ).fetchone()
+            rev = self._conn.execute(
+                """
+                SELECT COALESCE(SUM(deal_in_count), 0) AS cnt,
+                       COALESCE(SUM(deal_in_pts_sum), 0) AS pts
+                FROM bot_match_pair_events
+                WHERE mode = ? AND loser_bot_id = ? AND winner_bot_id = ?
+                """,
+                (m, opp_id, self_id),
+            ).fetchone()
+
+            self_all_st, self_all_n = self._query_style_totals_locked(self_id, mode=m)
+            self_h2h_st, self_h2h_n = self._query_style_totals_locked(
+                self_id, mode=m, with_opponent_id=opp_id
+            )
+            opp_all_st, opp_all_n = self._query_style_totals_locked(opp_id, mode=m)
+            opp_h2h_st, opp_h2h_n = self._query_style_totals_locked(
+                opp_id, mode=m, with_opponent_id=self_id
+            )
+
+            match_rows = self._conn.execute(
+                """
+                SELECT m.*
+                FROM matches m
+                JOIN (
+                    SELECT a.match_id, MAX(a.ended_at_ms) AS ended_at_ms
+                    FROM bot_match_participants a
+                    JOIN bot_match_participants b
+                      ON a.match_id = b.match_id
+                     AND a.mode = b.mode
+                     AND a.seat != b.seat
+                    WHERE a.bot_id = ? AND b.bot_id = ? AND a.mode = ?
+                    GROUP BY a.match_id
+                    ORDER BY ended_at_ms DESC, a.match_id DESC
+                    LIMIT ?
+                ) shared ON shared.match_id = m.match_id
+                ORDER BY m.ended_at_ms DESC, m.match_id DESC
+                """,
+                (self_id, opp_id, m, lim),
+            ).fetchall()
+
+        g = int(agg["games"] or 0)
+        w = int(agg["wins"] or 0)
+        lo = int(agg["losses"] or 0)
+        ti = int(agg["ties"] or 0)
+        rate, ci_lo, ci_hi = wilson_ci95(w + 0.5 * ti, g)
+        self_tot_pt = float(agg["self_raw_sum"] or 0.0) / PT_SCALE
+        opp_tot_pt = float(agg["opp_raw_sum"] or 0.0) / PT_SCALE
+        diff_sum_pt = float(agg["diff_raw_sum"] or 0.0) / PT_SCALE
+        diff_sq_pt = float(agg["diff_raw_sq"] or 0.0) / (PT_SCALE * PT_SCALE)
+        diff_mean_pt = diff_sum_pt / g if g > 0 else 0.0
+        if g > 1:
+            var = max(0.0, (diff_sq_pt - g * diff_mean_pt * diff_mean_pt) / (g - 1))
+            diff_ci95 = 1.959963984540054 * math.sqrt(var / g)
+        else:
+            diff_ci95 = 0.0
+
+        recent_matches: list[dict[str, Any]] = []
+        for mr in match_rows:
+            summary = self._match_row_to_summary(mr)
+            s_seat = next((s for s in summary["seats"] if s.get("botId") == self_id), None)
+            o_seat = next((s for s in summary["seats"] if s.get("botId") == opp_id), None)
+            if s_seat is not None:
+                summary["selfSeat"] = s_seat
+            if o_seat is not None:
+                summary["opponentSeat"] = o_seat
+            recent_matches.append(summary)
+
+        return {
+            "bot": self._compact_bot_meta(self_prof),
+            "opponent": self._compact_bot_meta(opp_prof),
+            "mode": m,
+            "ciMethod": "wilson-95",
+            "summary": {
+                "games": g,
+                "wins": w,
+                "losses": lo,
+                "ties": ti,
+                "leadDiff": w - lo,
+                "winRate": rate,
+                "winRateCi95Low": ci_lo,
+                "winRateCi95High": ci_hi,
+                "selfTotalPt": round(self_tot_pt, 1),
+                "oppTotalPt": round(opp_tot_pt, 1),
+                "ptDiffTotal": round(diff_sum_pt, 1),
+                "ptDiffMean": round(diff_mean_pt, 2),
+                "ptDiffCi95": round(diff_ci95, 2),
+                "selfAvgRank": round(float(agg["self_avg_rank"] or 0.0), 3) if g > 0 else 0.0,
+                "oppAvgRank": round(float(agg["opp_avg_rank"] or 0.0), 3) if g > 0 else 0.0,
+            },
+            "directDealIns": {
+                "selfToOppCount": int(fwd["cnt"] or 0),
+                "selfToOppPts": int(fwd["pts"] or 0),
+                "oppToSelfCount": int(rev["cnt"] or 0),
+                "oppToSelfPts": int(rev["pts"] or 0),
+            },
+            "selfComparison": {
+                "overall": summarize_matchup_metrics(self_all_st, self_all_n),
+                "headToHead": summarize_matchup_metrics(self_h2h_st, self_h2h_n),
+            },
+            "opponentComparison": {
+                "overall": summarize_matchup_metrics(opp_all_st, opp_all_n),
+                "headToHead": summarize_matchup_metrics(opp_h2h_st, opp_h2h_n),
+            },
+            "recentMatches": recent_matches,
         }

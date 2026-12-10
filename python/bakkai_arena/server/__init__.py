@@ -20,9 +20,13 @@ from .style import (
     BotStyleProfile,
     MatchSeatStyleStats,
     classify_bot_style,
+    extract_match_analytics_from_bkr,
+    extract_match_analytics_from_mjai,
     extract_match_style_stats_from_bkr,
     extract_match_style_stats_from_mjai,
     style_quadrant_schema,
+    summarize_matchup_metrics,
+    wilson_ci95,
 )
 
 __all__ = [
@@ -43,6 +47,8 @@ __all__ = [
     "SubprocessMjaiBot",
     "classify_bot_style",
     "create_arena_app",
+    "extract_match_analytics_from_bkr",
+    "extract_match_analytics_from_mjai",
     "extract_match_style_stats_from_bkr",
     "extract_match_style_stats_from_mjai",
     "is_reserved_official_bot_id",
@@ -51,4 +57,6 @@ __all__ = [
     "run_bap1_bot",
     "run_mjai_bot",
     "style_quadrant_schema",
+    "summarize_matchup_metrics",
+    "wilson_ci95",
 ]
