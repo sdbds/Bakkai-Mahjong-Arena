@@ -20,17 +20,24 @@ from ..protocol import (
 )
 
 
+DEFAULT_HTTP_USER_AGENT = "bakkai-arena-client/1.0"
+
+
 def register_bot_http(
     server_http_url: str,
     name: str,
     *,
     protocol_hint: str = "bap1",
     admin_token: str | None = None,
+    user_agent: str = DEFAULT_HTTP_USER_AGENT,
 ) -> dict[str, Any]:
     """Register a bot via `POST /api/bots/register` and return ``{"bot": ..., "apiKey": ...}``."""
     url = server_http_url.rstrip("/") + "/api/bots/register"
     payload = json.dumps({"name": name, "protocolHint": protocol_hint}).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": user_agent,
+    }
     if admin_token is not None:
         headers["X-Admin-Token"] = admin_token
     req = urllib.request.Request(url, data=payload, headers=headers, method="POST")

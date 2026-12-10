@@ -1205,3 +1205,32 @@ def test_patch_auth_me_updates_display_name_and_survives_oauth_login(tmp_path: P
 
 
 
+
+
+def test_register_bot_http_sets_explicit_user_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import json as _json
+    import urllib.request
+    from bakkai_arena.server.client import DEFAULT_HTTP_USER_AGENT, register_bot_http
+
+    captured: list[urllib.request.Request] = []
+
+    class _DummyResp(io.BytesIO):
+        def __enter__(self) -> "_DummyResp":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self.close()
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 10.0) -> _DummyResp:
+        captured.append(req)
+        return _DummyResp(_json.dumps({"bot": {"botId": "b1"}, "apiKey": "k1"}).encode("utf-8"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    out = register_bot_http("https://bakkai-mahjong.com/arena", "TestBot")
+    assert out["bot"]["botId"] == "b1"
+    ua0 = captured[0].get_header("User-agent")
+    assert ua0 == DEFAULT_HTTP_USER_AGENT and not ua0.startswith("Python-urllib")
+
+    register_bot_http("https://bakkai-mahjong.com/arena", "TestBot", user_agent="custom-bot/2.0")
+    assert captured[1].get_header("User-agent") == "custom-bot/2.0"
