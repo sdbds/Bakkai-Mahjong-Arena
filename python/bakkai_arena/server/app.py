@@ -57,6 +57,10 @@ class AuthCredentialsRequest(BaseModel):
     password: str = Field(..., min_length=8, max_length=128)
 
 
+class UpdateProfileRequest(BaseModel):
+    displayName: str = Field(..., min_length=1, max_length=64)
+
+
 class SyncMlaiLeaderboardRequest(BaseModel):
     mode: str = Field(default="yonma", pattern="^(yonma|sanma)$")
     bots: list[dict[str, Any]] = Field(default_factory=list)
@@ -501,6 +505,22 @@ def create_arena_app(
             "identities": identities,
             **common,
         }
+
+    @app.patch("/api/auth/me")
+    async def auth_update_me(body: UpdateProfileRequest, request: Request) -> dict[str, Any]:
+        user = await _current_user(request)
+        if user is None:
+            raise HTTPException(status_code=401, detail="account sign-in required")
+        limiter.check("auth_profile_update", _client_ip(request), limit=30, window_sec=600.0)
+        try:
+            updated = await asyncio.to_thread(
+                store.update_user_display_name, user.user_id, body.displayName
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"ok": True, "user": updated.to_dict()}
 
     @app.get("/api/auth/oauth/{provider}/start")
     async def oauth_start(

@@ -346,6 +346,7 @@ def test_arena_http_style_endpoints(tmp_path: Path) -> None:
 
 
 def test_bot_detail_developer_rating_history_and_paginated_matches(tmp_path: Path) -> None:
+    from bakkai_arena.server.app import _SESSION_COOKIE_NAME
     from bakkai_arena.server.oauth import OAuthProfile
 
     async def _run() -> None:
@@ -1134,5 +1135,73 @@ def test_dynamic_style_axis_scale_centers_pool_and_preserves_order() -> None:
     assert ax["x"]["metric"] == "furoRate" and ax["y"]["metric"] == "dealinRate"
     assert ax["x"]["min"] < ax["x"]["center"] < ax["x"]["max"]
     assert ax["y"]["min"] < ax["y"]["center"] < ax["y"]["max"]
+
+
+def test_patch_auth_me_updates_display_name_and_survives_oauth_login(tmp_path: Path) -> None:
+    from bakkai_arena.server.app import _SESSION_COOKIE_NAME
+    from bakkai_arena.server.oauth import OAuthProfile
+
+    async def _run() -> None:
+        cfg = ArenaServerConfig(mode="yonma", round_mode="south", rule_preset="tenhou", allow_open_registration=True)
+        app = create_arena_app(data_dir=tmp_path / "arena_data", config=cfg)
+        store: ArenaStore = app.state.store
+
+        oauth_prof = OAuthProfile(
+            provider="google",
+            provider_user_id="g-998877",
+            username="",
+            display_name="Google Original",
+            email="g@example.com",
+            avatar_url="https://example.com/a.png",
+        )
+        user, token, created = store.upsert_oauth_user(oauth_prof)
+        assert created is True
+        bot, _ = store.register_bot("OAuthBot", owner_user_id=user.user_id)
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # Unauthenticated rejected
+            assert (await client.patch("/api/auth/me", json={"displayName": "NoAuth"})).status_code == 401
+
+            client.cookies.set(_SESSION_COOKIE_NAME, token)
+            # Whitespace-only, control chars, and >32 chars rejected
+            assert (await client.patch("/api/auth/me", json={"displayName": "   "})).status_code == 400
+            assert (await client.patch("/api/auth/me", json={"displayName": "bad\u202ename"})).status_code == 400
+            assert (await client.patch("/api/auth/me", json={"displayName": "字" * 33})).status_code == 400
+
+            # Unicode nickname saved cleanly with collapsed spaces
+            r = await client.patch("/api/auth/me", json={"displayName": "  雀圣   小白  "})
+            assert r.status_code == 200
+            payload = r.json()
+            assert payload["ok"] is True
+            assert payload["user"]["displayName"] == "雀圣 小白"
+            assert payload["user"]["username"] == user.username
+
+            # Reflected in /api/auth/me and /api/bots/{id} developer card
+            me = (await client.get("/api/auth/me")).json()
+            assert me["user"]["displayName"] == "雀圣 小白"
+            dev = (await client.get(f"/api/bots/{bot.bot_id}?mode=yonma")).json()["developer"]
+            assert dev["displayName"] == "雀圣 小白"
+            assert dev["username"] == user.username
+
+            # Re-signing in via Google OAuth must not overwrite the user's chosen nickname
+            oauth_updated = OAuthProfile(
+                provider="google",
+                provider_user_id="g-998877",
+                username="",
+                display_name="Google Renamed Upstream",
+                email="g@example.com",
+                avatar_url="https://example.com/a.png",
+            )
+            re_user, _, re_created = store.upsert_oauth_user(oauth_updated)
+            assert re_created is False
+            assert re_user.display_name == "雀圣 小白"
+            dev2 = (await client.get(f"/api/bots/{bot.bot_id}?mode=yonma")).json()["developer"]
+            assert dev2["displayName"] == "雀圣 小白"
+
+        store.close()
+
+    asyncio.run(_run())
+
 
 

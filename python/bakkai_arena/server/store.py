@@ -16,6 +16,7 @@ import sqlite3
 import threading
 import time
 from typing import Any
+import unicodedata
 
 from .mlai_roster import (
     OFFICIAL_MLAI_BOTS,
@@ -79,6 +80,19 @@ SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000  # 30 days
 VALID_ARENA_MODES: tuple[str, str] = ("yonma", "sanma")
 RATING_SYSTEM_NAME = "openskill-plackett-luce"
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{2,31}$")
+MAX_DISPLAY_NAME_LEN = 32
+
+
+def normalize_display_name(raw: str) -> str:
+    """Validate and collapse whitespace in a user-chosen public nickname (1–32 chars, Unicode allowed)."""
+    cleaned = re.sub(r"\s+", " ", str(raw or "").strip())
+    if not cleaned:
+        raise ValueError("display name cannot be empty")
+    if len(cleaned) > MAX_DISPLAY_NAME_LEN:
+        raise ValueError(f"display name must be at most {MAX_DISPLAY_NAME_LEN} characters")
+    if any(unicodedata.category(ch) in ("Cc", "Cf", "Cs") for ch in cleaned):
+        raise ValueError("display name contains disallowed control characters")
+    return cleaned
 
 
 def _now_ms() -> int:
@@ -139,11 +153,13 @@ class UserAccount:
     created_at_ms: int
     last_login_ms: int
     has_password: bool = True
+    display_name: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "userId": self.user_id,
             "username": self.username,
+            "displayName": self.display_name,
             "createdAtMs": self.created_at_ms,
             "lastLoginMs": self.last_login_ms,
             "hasPassword": self.has_password,
@@ -303,6 +319,7 @@ class ArenaStore:
                     username TEXT NOT NULL,
                     username_lower TEXT NOT NULL UNIQUE,
                     password_hash TEXT NOT NULL,
+                    display_name TEXT NOT NULL DEFAULT '',
                     created_at_ms INTEGER NOT NULL,
                     last_login_ms INTEGER NOT NULL
                 );
@@ -485,6 +502,13 @@ class ArenaStore:
                 CREATE INDEX IF NOT EXISTS idx_oauth_states_exp ON oauth_states(expires_at_ms);
                 """
             )
+            user_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(users)").fetchall()
+            }
+            if "display_name" not in user_cols:
+                self._conn.execute("ALTER TABLE users ADD COLUMN display_name TEXT NOT NULL DEFAULT ''")
+
             match_cols = {
                 str(r["name"])
                 for r in self._conn.execute("PRAGMA table_info(matches)").fetchall()
@@ -655,12 +679,14 @@ class ArenaStore:
 
     @staticmethod
     def _row_to_user(r: sqlite3.Row) -> UserAccount:
+        keys = set(r.keys())
         return UserAccount(
             user_id=str(r["user_id"]),
             username=str(r["username"]),
             created_at_ms=int(r["created_at_ms"]),
             last_login_ms=int(r["last_login_ms"]),
             has_password=str(r["password_hash"]).startswith("scrypt$"),
+            display_name=str(r["display_name"] or "") if "display_name" in keys else "",
         )
 
     @staticmethod
@@ -829,6 +855,23 @@ class ArenaStore:
         sh = hash_session_token(session_token)
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM user_sessions WHERE session_hash = ?", (sh,))
+
+    def update_user_display_name(self, user_id: str, display_name: str) -> UserAccount:
+        """Update a user's editable public nickname without altering login `username` or OAuth links."""
+        clean_name = normalize_display_name(display_name)
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE users SET display_name = ? WHERE user_id = ?",
+                (clean_name, str(user_id)),
+            )
+            if cur.rowcount == 0:
+                raise LookupError("user_not_found")
+            row = self._conn.execute(
+                "SELECT * FROM users WHERE user_id = ?",
+                (str(user_id),),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_user(row)
 
     def create_oauth_state(
         self,
@@ -2437,7 +2480,7 @@ class ArenaStore:
                 "identities": [],
             }
         u_row = self._conn.execute(
-            "SELECT user_id, username, created_at_ms FROM users WHERE user_id = ?",
+            "SELECT user_id, username, display_name, created_at_ms FROM users WHERE user_id = ?",
             (owner_user_id,),
         ).fetchone()
         if u_row is None:
@@ -2468,7 +2511,8 @@ class ArenaStore:
         )
         identities: list[dict[str, Any]] = []
         avatar_url = ""
-        display_name = str(u_row["username"])
+        custom_display_name = str(u_row["display_name"] or "").strip()
+        display_name = custom_display_name or str(u_row["username"])
         for ir in id_rows:
             prov = str(ir["provider"])
             puname = str(ir["provider_username"] or "")
@@ -2476,7 +2520,7 @@ class ArenaStore:
             av = str(ir["avatar_url"] or "")
             if av and not avatar_url and av.startswith(("https://", "http://")):
                 avatar_url = av
-            if dname and display_name == str(u_row["username"]):
+            if not custom_display_name and dname and display_name == str(u_row["username"]):
                 display_name = dname
             identities.append(
                 {
