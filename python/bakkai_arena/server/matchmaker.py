@@ -64,7 +64,8 @@ class ArenaServerConfig:
     allow_open_registration: bool = False  # Explicit opt-in to allow unauthenticated bot registration
     root_path: str = ""              # Optional reverse-proxy URL prefix (e.g. "/arena")
     require_account: bool = False    # Require user account login before creating a Bot API key
-    max_bots_per_user: int = 10      # Max bots a single user account may own
+    max_bots_per_user: int = 2       # Max bots a single user account may own
+    max_bots_per_mode: int | None = 1  # Max bots per arena mode (1 yonma + 1 sanma; None disables)
     replay_retention_days: int | None = 30  # Delete `.bkr` files older than N days (None/0 disables)
     replay_max_total_bytes: int | None = 2 * 1024 * 1024 * 1024  # Total `.bkr` disk cap (2 GiB; None/0 disables)
     oauth: OAuthConfig = field(default_factory=OAuthConfig.from_env)

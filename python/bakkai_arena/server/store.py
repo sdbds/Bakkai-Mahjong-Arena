@@ -81,6 +81,7 @@ VALID_ARENA_MODES: tuple[str, str] = ("yonma", "sanma")
 RATING_SYSTEM_NAME = "openskill-plackett-luce"
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{2,31}$")
 MAX_DISPLAY_NAME_LEN = 32
+MAX_BOT_DESCRIPTION_LEN = 500
 
 
 def normalize_display_name(raw: str) -> str:
@@ -93,6 +94,41 @@ def normalize_display_name(raw: str) -> str:
     if any(unicodedata.category(ch) in ("Cc", "Cf", "Cs") for ch in cleaned):
         raise ValueError("display name contains disallowed control characters")
     return cleaned
+
+
+def normalize_bot_name(raw: str) -> str:
+    """Validate a challenger bot's unique public name (2–48 chars, no control characters)."""
+    cleaned = re.sub(r"\s+", " ", str(raw or "").strip())
+    if not (2 <= len(cleaned) <= 48):
+        raise ValueError("bot name must be between 2 and 48 characters")
+    if any(unicodedata.category(ch) in ("Cc", "Cf", "Cs") for ch in cleaned):
+        raise ValueError("bot name contains disallowed control characters")
+    if is_reserved_official_bot_id(cleaned):
+        raise ValueError(f"bot name {cleaned!r} uses a reserved official bot identifier")
+    return cleaned
+
+
+def normalize_bot_description(raw: str) -> str:
+    """Validate an optional public introduction shown on the bot detail page (0–500 chars)."""
+    text = str(raw or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if len(text) > MAX_BOT_DESCRIPTION_LEN:
+        raise ValueError(f"bot description must be at most {MAX_BOT_DESCRIPTION_LEN} characters")
+    if any(ch != "\n" and unicodedata.category(ch) in ("Cc", "Cf", "Cs") for ch in text):
+        raise ValueError("bot description contains disallowed control characters")
+    return text
+
+
+_PUBLIC_OWNER_USERNAME_SQL = """
+    CASE
+        WHEN u.is_anonymous = 1 THEN NULL
+        WHEN u.password_hash = '!oauth-only' AND EXISTS (
+            SELECT 1 FROM user_identities ui
+            WHERE ui.user_id = u.user_id AND ui.provider = 'google'
+        ) THEN NULL
+        ELSE u.username
+    END AS owner_username,
+    COALESCE(u.is_anonymous, 0) AS owner_is_anonymous
+""".strip()
 
 
 def _now_ms() -> int:
@@ -154,12 +190,14 @@ class UserAccount:
     last_login_ms: int
     has_password: bool = True
     display_name: str = ""
+    is_anonymous: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "userId": self.user_id,
             "username": self.username,
             "displayName": self.display_name,
+            "isAnonymous": self.is_anonymous,
             "createdAtMs": self.created_at_ms,
             "lastLoginMs": self.last_login_ms,
             "hasPassword": self.has_password,
@@ -188,6 +226,8 @@ class BotProfile:
     last_seen_ms: int
     owner_user_id: str | None = None
     owner_username: str | None = None
+    owner_is_anonymous: bool = False
+    description: str = ""
     is_official: bool = False
     is_ml_model: bool = False
     is_foundation: bool = False
@@ -208,12 +248,14 @@ class BotProfile:
         """OpenSkill skill uncertainty ``sigma``."""
         return self.sigma
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, include_private_owner: bool = False) -> dict[str, Any]:
         g = max(1, self.games_played)
         ord_val = self.ordinal
+        hide_owner = self.owner_is_anonymous and not include_private_owner
         out: dict[str, Any] = {
             "botId": self.bot_id,
             "name": self.name,
+            "description": self.description,
             "isAnchor": self.is_anchor,
             "isOfficial": self.is_official or self.is_anchor,
             "isMlModel": self.is_ml_model,
@@ -222,8 +264,8 @@ class BotProfile:
             "protocolHint": self.protocol_hint,
             "mode": self.mode,
             "modeHint": self.mode_hint,
-            "ownerUserId": self.owner_user_id,
-            "ownerUsername": self.owner_username,
+            "ownerUserId": None if hide_owner else self.owner_user_id,
+            "ownerUsername": None if hide_owner else self.owner_username,
             "ratingSystem": RATING_SYSTEM_NAME,
             "mu": round(self.mu, 2),
             "sigma": round(self.sigma, 2),
@@ -508,6 +550,15 @@ class ArenaStore:
             }
             if "display_name" not in user_cols:
                 self._conn.execute("ALTER TABLE users ADD COLUMN display_name TEXT NOT NULL DEFAULT ''")
+            if "is_anonymous" not in user_cols:
+                self._conn.execute("ALTER TABLE users ADD COLUMN is_anonymous INTEGER NOT NULL DEFAULT 0")
+
+            bot_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(bots)").fetchall()
+            }
+            if "description" not in bot_cols:
+                self._conn.execute("ALTER TABLE bots ADD COLUMN description TEXT NOT NULL DEFAULT ''")
 
             match_cols = {
                 str(r["name"])
@@ -687,6 +738,7 @@ class ArenaStore:
             last_login_ms=int(r["last_login_ms"]),
             has_password=str(r["password_hash"]).startswith("scrypt$"),
             display_name=str(r["display_name"] or "") if "display_name" in keys else "",
+            is_anonymous=bool(r["is_anonymous"]) if "is_anonymous" in keys and r["is_anonymous"] else False,
         )
 
     @staticmethod
@@ -753,6 +805,8 @@ class ArenaStore:
             last_seen_ms=last_seen,
             owner_user_id=str(owner_uid) if owner_uid is not None else None,
             owner_username=str(owner_uname) if owner_uname is not None else None,
+            owner_is_anonymous=bool(r["owner_is_anonymous"]) if "owner_is_anonymous" in keys and r["owner_is_anonymous"] else False,
+            description=str(r["description"] or "") if "description" in keys and r["description"] is not None else "",
             is_official=is_official or is_anchor,
             is_ml_model=is_ml_model,
             is_foundation=is_foundation,
@@ -856,13 +910,29 @@ class ArenaStore:
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM user_sessions WHERE session_hash = ?", (sh,))
 
-    def update_user_display_name(self, user_id: str, display_name: str) -> UserAccount:
-        """Update a user's editable public nickname without altering login `username` or OAuth links."""
-        clean_name = normalize_display_name(display_name)
+    def update_user_profile(
+        self,
+        user_id: str,
+        *,
+        display_name: str | None = None,
+        is_anonymous: bool | None = None,
+    ) -> UserAccount:
+        """Update editable user profile fields (`display_name` and/or `is_anonymous`)."""
+        sets: list[str] = []
+        params: list[Any] = []
+        if display_name is not None:
+            sets.append("display_name = ?")
+            params.append(normalize_display_name(display_name))
+        if is_anonymous is not None:
+            sets.append("is_anonymous = ?")
+            params.append(1 if bool(is_anonymous) else 0)
+        if not sets:
+            raise ValueError("no profile fields specified")
+        params.append(str(user_id))
         with self._lock, self._conn:
             cur = self._conn.execute(
-                "UPDATE users SET display_name = ? WHERE user_id = ?",
-                (clean_name, str(user_id)),
+                f"UPDATE users SET {', '.join(sets)} WHERE user_id = ?",
+                params,
             )
             if cur.rowcount == 0:
                 raise LookupError("user_not_found")
@@ -872,6 +942,10 @@ class ArenaStore:
             ).fetchone()
         assert row is not None
         return self._row_to_user(row)
+
+    def update_user_display_name(self, user_id: str, display_name: str) -> UserAccount:
+        """Update a user's editable public nickname without altering login `username` or OAuth links."""
+        return self.update_user_profile(user_id, display_name=display_name)
 
     def create_oauth_state(
         self,
@@ -942,7 +1016,7 @@ class ArenaStore:
         return [
             {
                 "provider": str(r["provider"]),
-                "username": str(r["provider_username"]),
+                "username": "" if str(r["provider"]) == "google" else str(r["provider_username"]),
                 "displayName": str(r["display_name"]),
                 "avatarUrl": str(r["avatar_url"]),
                 "linkedAtMs": int(r["created_at_ms"]),
@@ -1091,7 +1165,7 @@ class ArenaStore:
                 primary_mode = "sanma" if mh == "sanma" else "yonma"
                 primary = self._get_bot_locked(bid, primary_mode)
                 assert primary is not None
-                d = primary.to_dict()
+                d = primary.to_dict(include_private_owner=True)
                 ratings_map: dict[str, dict[str, Any]] = {}
                 for m in VALID_ARENA_MODES:
                     r_row = self._conn.execute(
@@ -1112,22 +1186,48 @@ class ArenaStore:
                 out.append(d)
         return out
 
+    def _count_user_mode_slots_locked(self, user_id: str) -> dict[str, int]:
+        rows = self._conn.execute(
+            "SELECT mode_hint FROM bots WHERE owner_user_id = ? AND is_anchor = 0 AND is_official = 0",
+            (user_id,),
+        ).fetchall()
+        counts = {"yonma": 0, "sanma": 0}
+        for r in rows:
+            mh = str(r["mode_hint"] or "yonma").strip().lower()
+            if mh == "both":
+                counts["yonma"] += 1
+                counts["sanma"] += 1
+            elif mh == "sanma":
+                counts["sanma"] += 1
+            else:
+                counts["yonma"] += 1
+        return counts
+
+    def get_user_mode_quota(self, user_id: str, *, max_per_mode: int | None = 1) -> dict[str, dict[str, int | None]]:
+        """Return per-arena slot usage for `user_id` (`both`-mode bots occupy 1 slot in each mode)."""
+        with self._lock:
+            slots = self._count_user_mode_slots_locked(user_id)
+        lim = int(max_per_mode) if (max_per_mode is not None and int(max_per_mode) > 0) else None
+        return {
+            "yonma": {"used": slots["yonma"], "max": lim},
+            "sanma": {"used": slots["sanma"], "max": lim},
+        }
+
     def register_bot(
         self,
         name: str,
         *,
         protocol_hint: str = "bap1",
         mode_hint: str = "yonma",
+        description: str = "",
         custom_api_key: str | None = None,
         owner_user_id: str | None = None,
         max_bots_per_user: int | None = None,
+        max_bots_per_mode: int | None = None,
     ) -> tuple[BotProfile, str]:
         """Register a new Challenger AI Bot and return ``(profile, plaintext_api_key)``."""
-        clean_name = name.strip()
-        if not (2 <= len(clean_name) <= 48):
-            raise ValueError("bot name must be between 2 and 48 characters")
-        if is_reserved_official_bot_id(clean_name):
-            raise ValueError(f"bot name {clean_name!r} uses a reserved official bot identifier")
+        clean_name = normalize_bot_name(name)
+        clean_desc = normalize_bot_description(description)
         clean_mode = (mode_hint or "yonma").strip().lower()
         if clean_mode not in ("yonma", "sanma", "both"):
             raise ValueError("mode_hint must be 'yonma', 'sanma', or 'both'")
@@ -1138,9 +1238,16 @@ class ArenaStore:
         seed_modes = VALID_ARENA_MODES if clean_mode == "both" else (clean_mode,)
         primary_mode = "sanma" if clean_mode == "sanma" else "yonma"
         with self._lock, self._conn:
+            if owner_user_id is not None and max_bots_per_mode is not None and max_bots_per_mode > 0:
+                slots = self._count_user_mode_slots_locked(owner_user_id)
+                for req_m in seed_modes:
+                    if slots[req_m] >= max_bots_per_mode:
+                        raise ValueError(
+                            f"account {req_m} bot quota reached (max {max_bots_per_mode} per mode)"
+                        )
             if owner_user_id is not None and max_bots_per_user is not None and max_bots_per_user > 0:
                 cnt_row = self._conn.execute(
-                    "SELECT COUNT(*) AS c FROM bots WHERE owner_user_id = ? AND is_anchor = 0",
+                    "SELECT COUNT(*) AS c FROM bots WHERE owner_user_id = ? AND is_anchor = 0 AND is_official = 0",
                     (owner_user_id,),
                 ).fetchone()
                 if int(cnt_row["c"]) >= max_bots_per_user:
@@ -1149,11 +1256,11 @@ class ArenaStore:
                 self._conn.execute(
                     """
                     INSERT INTO bots (
-                        bot_id, name, api_key_hash, owner_user_id, is_anchor, pinned_rating,
+                        bot_id, name, description, api_key_hash, owner_user_id, is_anchor, pinned_rating,
                         protocol_hint, mode_hint, created_at_ms, last_seen_ms
-                    ) VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)
                     """,
-                    (bot_id, clean_name, key_hash, owner_user_id, protocol_hint, clean_mode, now, now),
+                    (bot_id, clean_name, clean_desc, key_hash, owner_user_id, protocol_hint, clean_mode, now, now),
                 )
             except sqlite3.IntegrityError as exc:
                 raise ValueError(f"bot name {clean_name!r} or key already registered") from exc
@@ -1162,6 +1269,48 @@ class ArenaStore:
             prof = self._get_bot_locked(bot_id, primary_mode)
             assert prof is not None
         return prof, api_key
+
+    def update_bot_profile(
+        self,
+        bot_id: str,
+        *,
+        owner_user_id: str,
+        name: str | None = None,
+        description: str | None = None,
+    ) -> BotProfile:
+        """Update an owned challenger bot's public `name` and/or `description`."""
+        sets: list[str] = []
+        params: list[Any] = []
+        clean_name: str | None = None
+        if name is not None:
+            clean_name = normalize_bot_name(name)
+            sets.append("name = ?")
+            params.append(clean_name)
+        if description is not None:
+            sets.append("description = ?")
+            params.append(normalize_bot_description(description))
+        if not sets:
+            raise ValueError("no bot fields specified")
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT bot_id, owner_user_id, mode_hint FROM bots WHERE bot_id = ? AND is_anchor = 0 AND is_official = 0",
+                (bot_id,),
+            ).fetchone()
+            if row is None:
+                raise LookupError(f"bot {bot_id!r} not found")
+            if str(row["owner_user_id"] or "") != owner_user_id:
+                raise PermissionError("you do not own this bot")
+            try:
+                self._conn.execute(
+                    f"UPDATE bots SET {', '.join(sets)} WHERE bot_id = ?",
+                    [*params, bot_id],
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(f"bot name {clean_name!r} already registered") from exc
+            primary_mode = "sanma" if str(row["mode_hint"] or "yonma") == "sanma" else "yonma"
+            prof = self._get_bot_locked(bot_id, primary_mode)
+            assert prof is not None
+        return prof
 
     def rotate_bot_api_key(self, bot_id: str, *, owner_user_id: str) -> tuple[BotProfile, str]:
         """Rotate a Bot's API key (verifying ownership) and return ``(profile, new_plaintext_api_key)``."""
@@ -1236,7 +1385,7 @@ class ArenaStore:
             rows = self._conn.execute(
                 f"""
                 SELECT b.*,
-                       u.username AS owner_username,
+                       {_PUBLIC_OWNER_USERNAME_SQL},
                        r.mode AS mode,
                        r.mu AS mu,
                        r.sigma AS sigma,
@@ -1400,9 +1549,9 @@ class ArenaStore:
         m = normalize_mode(mode)
         canon_id = resolve_official_bot_id(bot_id)
         row = self._conn.execute(
-            """
+            f"""
             SELECT b.*,
-                   u.username AS owner_username,
+                   {_PUBLIC_OWNER_USERNAME_SQL},
                    r.mode AS mode,
                    r.mu AS mu,
                    r.sigma AS sigma,
@@ -1454,7 +1603,7 @@ class ArenaStore:
             rows = self._conn.execute(
                 f"""
                 SELECT b.*,
-                       u.username AS owner_username,
+                       {_PUBLIC_OWNER_USERNAME_SQL},
                        r.mode AS mode,
                        r.mu AS mu,
                        r.sigma AS sigma,
@@ -2480,7 +2629,7 @@ class ArenaStore:
                 "identities": [],
             }
         u_row = self._conn.execute(
-            "SELECT user_id, username, display_name, created_at_ms FROM users WHERE user_id = ?",
+            "SELECT user_id, username, display_name, password_hash, is_anonymous, created_at_ms FROM users WHERE user_id = ?",
             (owner_user_id,),
         ).fetchone()
         if u_row is None:
@@ -2489,6 +2638,17 @@ class ArenaStore:
                 "userId": None,
                 "username": None,
                 "displayName": "Independent Developer",
+                "avatarUrl": "",
+                "joinedAtMs": None,
+                "botCount": None,
+                "identities": [],
+            }
+        if bool(u_row["is_anonymous"]):
+            return {
+                "type": "anonymous",
+                "userId": None,
+                "username": None,
+                "displayName": "Anonymous Developer",
                 "avatarUrl": "",
                 "joinedAtMs": None,
                 "botCount": None,
@@ -2505,35 +2665,42 @@ class ArenaStore:
         ).fetchall()
         bot_count = int(
             self._conn.execute(
-                "SELECT COUNT(*) FROM bots WHERE owner_user_id = ? AND is_anchor = 0",
+                "SELECT COUNT(*) FROM bots WHERE owner_user_id = ? AND is_anchor = 0 AND is_official = 0",
                 (owner_user_id,),
             ).fetchone()[0]
         )
         identities: list[dict[str, Any]] = []
         avatar_url = ""
+        has_google = False
         custom_display_name = str(u_row["display_name"] or "").strip()
-        display_name = custom_display_name or str(u_row["username"])
+        raw_username = str(u_row["username"])
+        display_name = custom_display_name or raw_username
         for ir in id_rows:
             prov = str(ir["provider"])
             puname = str(ir["provider_username"] or "")
             dname = str(ir["display_name"] or "")
             av = str(ir["avatar_url"] or "")
+            if prov == "google":
+                has_google = True
             if av and not avatar_url and av.startswith(("https://", "http://")):
                 avatar_url = av
-            if not custom_display_name and dname and display_name == str(u_row["username"]):
+            if not custom_display_name and dname and display_name == raw_username:
                 display_name = dname
             identities.append(
                 {
                     "provider": prov,
-                    "username": puname,
+                    "username": "" if prov == "google" else puname,
                     "displayName": dname,
                     "profileUrl": self._safe_public_provider_url(prov, puname),
                 }
             )
+        hide_username = has_google and str(u_row["password_hash"] or "") == "!oauth-only"
+        if hide_username and display_name == raw_username:
+            display_name = "Arena Developer"
         return {
             "type": "user",
             "userId": str(u_row["user_id"]),
-            "username": str(u_row["username"]),
+            "username": None if hide_username else raw_username,
             "displayName": display_name,
             "avatarUrl": avatar_url,
             "joinedAtMs": int(u_row["created_at_ms"]),

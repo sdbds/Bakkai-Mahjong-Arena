@@ -90,8 +90,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--max-bots-per-user",
         type=int,
-        default=int(os.environ.get("ARENA_MAX_BOTS_PER_USER", "10")),
-        help="Maximum number of bots each user account can create",
+        default=int(os.environ.get("ARENA_MAX_BOTS_PER_USER", "2")),
+        help="Maximum total number of bots each user account can create",
+    )
+    p.add_argument(
+        "--max-bots-per-mode",
+        type=int,
+        default=int(os.environ.get("ARENA_MAX_BOTS_PER_MODE", "1")),
+        help="Maximum number of bots each user account can create per arena mode (0 disables)",
     )
     p.add_argument(
         "--replay-retention-days",
@@ -134,6 +140,7 @@ def config_from_args(args: argparse.Namespace) -> ArenaServerConfig:
         root_path=args.root_path,
         require_account=bool(args.require_account),
         max_bots_per_user=max(1, int(args.max_bots_per_user)),
+        max_bots_per_mode=int(args.max_bots_per_mode) if int(args.max_bots_per_mode) > 0 else None,
         replay_retention_days=retention_days if retention_days > 0 else None,
         replay_max_total_bytes=max_mb * 1024 * 1024 if max_mb > 0 else None,
     )

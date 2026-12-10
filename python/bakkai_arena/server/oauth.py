@@ -279,12 +279,12 @@ async def _exchange_google(
     email = str(u.get("email") or "").strip()
     name = str(u.get("name") or "").strip()
     picture = str(u.get("picture") or "").strip()
-    preferred = email.split("@", 1)[0] if "@" in email else name
+    preferred = name or "Google User"
     return OAuthProfile(
         provider="google",
         provider_user_id=sub,
-        username=preferred,
-        display_name=name or preferred,
+        username="",
+        display_name=preferred,
         email=email,
         avatar_url=picture,
     )

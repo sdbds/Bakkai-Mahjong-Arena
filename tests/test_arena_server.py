@@ -1316,7 +1316,7 @@ def test_account_auth_subpath_quota_and_key_rotation(tmp_path: Path) -> None:
         b2 = client.post(
             "/api/bots/register",
             headers=hdr1,
-            json={"name": "AlphaBot-2", "protocolHint": "mjai"},
+            json={"name": "AlphaBot-2", "protocolHint": "mjai", "modeHint": "sanma"},
         )
         assert b2.status_code == 200
 

@@ -50,6 +50,12 @@ class RegisterBotRequest(BaseModel):
     name: str = Field(..., min_length=2, max_length=48)
     protocolHint: str = Field(default="bap1", pattern="^(bap1|json|mjai)$")
     modeHint: str = Field(default="yonma", pattern="^(yonma|sanma|both)$")
+    description: str = Field(default="", max_length=600)
+
+
+class UpdateBotRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=48)
+    description: str | None = Field(default=None, max_length=600)
 
 
 class AuthCredentialsRequest(BaseModel):
@@ -58,7 +64,8 @@ class AuthCredentialsRequest(BaseModel):
 
 
 class UpdateProfileRequest(BaseModel):
-    displayName: str = Field(..., min_length=1, max_length=64)
+    displayName: str | None = Field(default=None, min_length=1, max_length=64)
+    isAnonymous: bool | None = None
 
 
 class SyncMlaiLeaderboardRequest(BaseModel):
@@ -485,6 +492,7 @@ def create_arena_app(
                 cfg.allow_open_registration and cfg.admin_token is None and not cfg.require_account
             ),
             "maxBotsPerUser": cfg.max_bots_per_user,
+            "maxBotsPerMode": cfg.max_bots_per_mode,
             "endpoints": _endpoints_payload(),
         }
         if user is None:
@@ -493,16 +501,22 @@ def create_arena_app(
                 "user": None,
                 "bots": [],
                 "identities": [],
+                "modeQuota": None,
                 **common,
             }
-        bots, identities = await asyncio.to_thread(
-            lambda: (store.list_user_bots(user.user_id), store.list_user_identities(user.user_id))
+        bots, identities, mode_quota = await asyncio.to_thread(
+            lambda: (
+                store.list_user_bots(user.user_id),
+                store.list_user_identities(user.user_id),
+                store.get_user_mode_quota(user.user_id, max_per_mode=cfg.max_bots_per_mode),
+            )
         )
         return {
             "authenticated": True,
             "user": user.to_dict(),
             "bots": bots,
             "identities": identities,
+            "modeQuota": mode_quota,
             **common,
         }
 
@@ -511,10 +525,15 @@ def create_arena_app(
         user = await _current_user(request)
         if user is None:
             raise HTTPException(status_code=401, detail="account sign-in required")
+        if body.displayName is None and body.isAnonymous is None:
+            raise HTTPException(status_code=400, detail="no profile fields specified")
         limiter.check("auth_profile_update", _client_ip(request), limit=30, window_sec=600.0)
         try:
             updated = await asyncio.to_thread(
-                store.update_user_display_name, user.user_id, body.displayName
+                store.update_user_profile,
+                user.user_id,
+                display_name=body.displayName,
+                is_anonymous=body.isAnonymous,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1057,16 +1076,43 @@ def create_arena_app(
                 body.name,
                 protocol_hint=body.protocolHint,
                 mode_hint=body.modeHint,
+                description=body.description,
                 owner_user_id=user.user_id if user is not None else None,
                 max_bots_per_user=cfg.max_bots_per_user if user is not None else None,
+                max_bots_per_mode=cfg.max_bots_per_mode if user is not None else None,
             )
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {
-            "bot": prof.to_dict(),
+            "bot": prof.to_dict(include_private_owner=user is not None),
             "apiKey": api_key,
             "endpoints": _endpoints_payload(body.modeHint),
         }
+
+    @app.patch("/api/bots/{bot_id}")
+    async def update_bot_profile(bot_id: str, body: UpdateBotRequest, request: Request) -> dict[str, Any]:
+        user = await _current_user(request)
+        if user is None:
+            raise HTTPException(status_code=401, detail="account sign-in required")
+        if body.name is None and body.description is None:
+            raise HTTPException(status_code=400, detail="no bot fields specified")
+        limiter.check("bot_update", _client_ip(request), limit=30, window_sec=600.0)
+        try:
+            prof = await asyncio.to_thread(
+                store.update_bot_profile,
+                bot_id,
+                owner_user_id=user.user_id,
+                name=body.name,
+                description=body.description,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            status = 409 if "already registered" in str(exc) else 400
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+        return {"ok": True, "bot": prof.to_dict(include_private_owner=True)}
 
     @app.post("/api/bots/{bot_id}/rotate-key")
     async def rotate_bot_key(bot_id: str, request: Request) -> dict[str, Any]:
@@ -1196,6 +1242,14 @@ def create_arena_app(
             arena_mode = prof.mode_hint
         else:
             arena_mode = cfg.mode
+        if (
+            not prof.is_official
+            and not prof.is_anchor
+            and prof.mode_hint in VALID_ARENA_MODES
+            and arena_mode != prof.mode_hint
+        ):
+            await ws.close(code=4403, reason=f"bot is registered for {prof.mode_hint} mode only")
+            return
         prof = await asyncio.to_thread(store.get_bot, prof.bot_id, mode=arena_mode) or prof
 
         if chosen_subprotocol is not None:
