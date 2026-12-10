@@ -467,7 +467,11 @@ def test_official_mlai_bots_occupy_pro_xx_slots_and_sync(tmp_path: Path) -> None
 
     assert len(OFFICIAL_MLAI_BOTS) == 57
     assert resolve_official_bot_id("mleague-ml-pro_44") == "pro_44"
-    assert resolve_official_bot_id("mleague-ml-foundation") == "foundation"
+    assert resolve_official_bot_id("mleague-ml-foundation") == "pro_00"
+    assert resolve_official_bot_id("foundation") == "pro_00"
+    assert resolve_official_bot_id("base") == "pro_00"
+    assert resolve_official_bot_id("0") == "pro_00"
+    assert resolve_official_bot_id("pro_0") == "pro_00"
     assert resolve_official_bot_id("pro_1") == "pro_01"
 
     app = create_arena_app(
@@ -489,10 +493,17 @@ def test_official_mlai_bots_occupy_pro_xx_slots_and_sync(tmp_path: Path) -> None
             off = (await client.get("/api/bots/official?mode=yonma")).json()
             assert off["count"] == 60
             ids = [b["botId"] for b in off["bots"]]
-            assert ids[0] == "foundation"
+            assert ids[0] == "pro_00"
             assert ids[1] == "pro_01"
             assert ids[56] == "pro_56"
             assert "anchor-fast-shanten" in ids
+
+            # Base foundation aliases ("0", "foundation", "base") all map to canonical pro_00
+            for alias in ("pro_00", "0", "foundation", "base"):
+                fd = (await client.get(f"/api/bots/{alias}?mode=yonma")).json()
+                assert fd["bot"]["botId"] == "pro_00"
+                assert fd["bot"]["modelId"] == "pro_00"
+                assert fd["bot"]["isFoundation"] is True
 
             # 2. Direct /api/bots/pro_44 and legacy alias /api/bots/mleague-ml-pro_44 both resolve to pro_44
             d_direct = (await client.get("/api/bots/pro_44?mode=yonma")).json()
@@ -557,11 +568,11 @@ def test_official_mlai_bots_occupy_pro_xx_slots_and_sync(tmp_path: Path) -> None
             )
             assert sync_resp.status_code == 200
             sync_data = sync_resp.json()
-            assert sync_data["updatedBotIds"] == ["pro_44", "pro_51", "foundation"]
+            assert sync_data["updatedBotIds"] == ["pro_44", "pro_51", "pro_00"]
 
             lb = (await client.get("/api/leaderboard?mode=yonma&include_unranked=false")).json()
             ranked_ids = [b["botId"] for b in lb["bots"]]
-            assert ranked_ids == ["pro_44", "foundation", "pro_51"]
+            assert ranked_ids == ["pro_44", "pro_00", "pro_51"]
             assert lb["bots"][0]["rank"] == 1
             assert lb["bots"][0]["isOfficial"] is True
             assert lb["bots"][0]["isMlModel"] is True

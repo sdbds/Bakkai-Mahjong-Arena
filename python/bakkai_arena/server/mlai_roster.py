@@ -28,7 +28,7 @@ class OfficialMlaiBotSpec:
 # while `full_name_ja` matches `pro_split_v6.json` / M-League DuckDB names.
 _RAW_OFFICIAL_MLAI_SPECS: tuple[tuple[str, str, str, str, str, str, bool], ...] = (
     # (bot_id, model_id, zh, zh_hant, ja_short, full_name_ja, is_foundation)
-    ("foundation", "foundation", "分割线", "分割線", "分割線", "BAKKAI Foundation", True),
+    ("pro_00", "pro_00", "分割线", "分割線", "分割線", "BAKKAI Foundation", True),
     ("pro_01", "pro_01", "园田", "園田", "園田", "園田賢", False),
     ("pro_02", "pro_02", "铃木 良", "鈴木 良", "鈴木 良", "鈴木優", False),
     ("pro_03", "pro_03", "堀", "堀", "堀", "堀慎吾", False),
@@ -109,8 +109,9 @@ _PRO_ID_RE = re.compile(r"^pro_(\d{1,3})$", re.IGNORECASE)
 
 
 def resolve_official_bot_id(raw_bot_id: str) -> str:
-    """Resolve legacy MLAI aliases (`mleague-ml-pro_01`, `mleague-ml-foundation`, `base`)
-    to their canonical official bot ID (`pro_01`, `foundation`).
+    """Resolve legacy MLAI aliases (`0`, `pro_0`, `foundation`, `base`,
+    `mleague-ml-foundation`, `mleague-ml-pro_01`) to their canonical official
+    bot ID (`pro_00`, `pro_01`..`pro_56`).
     """
     cleaned = (raw_bot_id or "").strip()
     if not cleaned:
@@ -118,8 +119,8 @@ def resolve_official_bot_id(raw_bot_id: str) -> str:
     lower = cleaned.lower()
     if lower.startswith(_LEGACY_ML_PREFIX):
         suffix = lower[len(_LEGACY_ML_PREFIX) :]
-        if suffix in ("foundation", "base"):
-            return "foundation"
+        if suffix in ("0", "pro_0", "pro_00", "foundation", "base"):
+            return "pro_00"
         m = _PRO_ID_RE.match(suffix)
         if m:
             cand = f"pro_{int(m.group(1)):02d}"
@@ -127,8 +128,8 @@ def resolve_official_bot_id(raw_bot_id: str) -> str:
                 return cand
         if suffix in OFFICIAL_MLAI_BY_ID:
             return suffix
-    if lower in ("foundation", "base"):
-        return "foundation"
+    if lower in ("0", "pro_0", "pro_00", "foundation", "base"):
+        return "pro_00"
     m = _PRO_ID_RE.match(lower)
     if m:
         cand = f"pro_{int(m.group(1)):02d}"
@@ -148,7 +149,7 @@ def is_reserved_official_bot_id(bot_id: str) -> bool:
         cleaned.startswith("pro_")
         or cleaned.startswith("anchor-")
         or cleaned.startswith(_LEGACY_ML_PREFIX)
-        or cleaned in ("foundation", "base")
+        or cleaned in ("0", "foundation", "base")
     )
 
 

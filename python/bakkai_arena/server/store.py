@@ -519,9 +519,52 @@ class ArenaStore:
                         (bid, arena_mode, float(mu), float(sigma), now),
                     )
 
+    def _migrate_legacy_foundation_id_locked(self) -> None:
+        """Migrate any pre-existing official `'foundation'` bot row to canonical `'pro_00'`."""
+        legacy = self._conn.execute(
+            "SELECT * FROM bots WHERE bot_id = 'foundation'"
+        ).fetchone()
+        if legacy is None:
+            return
+        target = self._conn.execute(
+            "SELECT bot_id FROM bots WHERE bot_id = 'pro_00'"
+        ).fetchone()
+        if target is None:
+            self._conn.execute(
+                "UPDATE bots SET bot_id = 'pro_00', model_id = 'pro_00', is_foundation = 1, is_official = 1, is_ml_model = 1 WHERE bot_id = 'foundation'"
+            )
+            self._conn.execute(
+                "UPDATE OR REPLACE bot_ratings SET bot_id = 'pro_00' WHERE bot_id = 'foundation'"
+            )
+        else:
+            self._conn.execute(
+                "DELETE FROM bot_ratings WHERE bot_id = 'foundation' AND mode IN (SELECT mode FROM bot_ratings WHERE bot_id = 'pro_00' AND games_played > 0)"
+            )
+            self._conn.execute(
+                "UPDATE OR REPLACE bot_ratings SET bot_id = 'pro_00' WHERE bot_id = 'foundation'"
+            )
+            self._conn.execute("DELETE FROM bots WHERE bot_id = 'foundation'")
+        self._conn.execute(
+            "UPDATE OR IGNORE bot_match_participants SET bot_id = 'pro_00' WHERE bot_id = 'foundation'"
+        )
+        self._conn.execute("DELETE FROM bot_match_participants WHERE bot_id = 'foundation'")
+        self._conn.execute(
+            "UPDATE OR IGNORE bot_match_styles SET bot_id = 'pro_00' WHERE bot_id = 'foundation'"
+        )
+        self._conn.execute("DELETE FROM bot_match_styles WHERE bot_id = 'foundation'")
+        self._conn.execute(
+            "UPDATE OR IGNORE bot_match_pair_events SET loser_bot_id = 'pro_00' WHERE loser_bot_id = 'foundation'"
+        )
+        self._conn.execute(
+            "UPDATE OR IGNORE bot_match_pair_events SET winner_bot_id = 'pro_00' WHERE winner_bot_id = 'foundation'"
+        )
+        self._conn.execute(
+            "DELETE FROM bot_match_pair_events WHERE loser_bot_id = 'foundation' OR winner_bot_id = 'foundation'"
+        )
+
     def _ensure_official_mlai_bots(self) -> None:
-        """Reserve canonical leading official Bot IDs (`foundation`, `pro_01`..`pro_56`)
-        for BAKKAI's official MLAI models.
+        """Reserve canonical leading official Bot IDs (`pro_00`..`pro_56`)
+        for BAKKAI's official MLAI models (`pro_00` is the neutral base foundation model).
 
         Only the `bots` registry row is seeded up-front; a `bot_ratings` row is
         created when an official MLAI bot plays a match or receives synced stats,
@@ -530,9 +573,10 @@ class ArenaStore:
         """
         now = _now_ms()
         # Deterministic early timestamps keep official MLAI slots ordered cleanly
-        # at the front of the registry (`foundation`, `pro_01`..`pro_56`).
+        # at the front of the registry (`pro_00`, `pro_01`..`pro_56`).
         base_created_ms = max(1, now - 10_000)
         with self._lock, self._conn:
+            self._migrate_legacy_foundation_id_locked()
             for idx, spec in enumerate(OFFICIAL_MLAI_BOTS):
                 names_blob = json.dumps(spec.names, ensure_ascii=False, separators=(",", ":"))
                 # Guard against an existing non-official bot already using the short name
@@ -1861,15 +1905,16 @@ class ArenaStore:
         mode: str | None = None,
     ) -> list[dict[str, Any]]:
         with self._lock:
+            cf_filter = "meta_json NOT LIKE '%\"isFoundationCounterfactual\":true%'"
             if mode is not None:
                 m = normalize_mode(mode)
                 rows = self._conn.execute(
-                    "SELECT * FROM matches WHERE mode = ? ORDER BY ended_at_ms DESC LIMIT ?",
+                    f"SELECT * FROM matches WHERE mode = ? AND {cf_filter} ORDER BY ended_at_ms DESC LIMIT ?",
                     (m, int(limit)),
                 ).fetchall()
             else:
                 rows = self._conn.execute(
-                    "SELECT * FROM matches ORDER BY ended_at_ms DESC LIMIT ?",
+                    f"SELECT * FROM matches WHERE {cf_filter} ORDER BY ended_at_ms DESC LIMIT ?",
                     (int(limit),),
                 ).fetchall()
         return [self._match_row_to_summary(r) for r in rows]

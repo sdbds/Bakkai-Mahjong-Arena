@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .mlai_roster import OFFICIAL_MLAI_BY_ID, resolve_official_bot_id
+from .openskill import MU_DEFAULT, SIGMA_DEFAULT, OpenSkillRating, rate_ffa
 from .store import PT_SCALE, ArenaStore
 from .style import extract_match_analytics_from_mjai
 
@@ -48,16 +49,36 @@ def _match_timestamp_ms(game: dict[str, Any], rotation: int, generated_at: str) 
 
 
 def _review_url(sim_id: str, east_model_id: str, reviewer_base: str = DEFAULT_REVIEWER_BASE) -> str:
-    models = f"foundation,{east_model_id}" if east_model_id and east_model_id != "foundation" else "foundation"
+    models = (
+        f"foundation,{east_model_id}"
+        if east_model_id and east_model_id not in ("foundation", "pro_00")
+        else "foundation"
+    )
     return f"{reviewer_base}?src=bma_sim&id={sim_id}&p=0&m={models}"
 
 
 def _seat_bot_id(seat: dict[str, Any]) -> str:
     if seat.get("is_fallback"):
-        return "foundation"
+        return "pro_00"
     raw = str(seat.get("model_id") or seat.get("botId") or "").strip()
     canon = resolve_official_bot_id(raw)
-    return canon if canon in OFFICIAL_MLAI_BY_ID else "foundation"
+    return canon if canon in OFFICIAL_MLAI_BY_ID else "pro_00"
+
+
+def _step_foundation_rating(
+    f_rating: OpenSkillRating,
+    opp_ratings: list[OpenSkillRating],
+    rank_1based: int,
+) -> OpenSkillRating:
+    rk = max(1, min(4, int(rank_1based)))
+    sorted_opps = sorted(opp_ratings, key=lambda r: r.mu, reverse=True)
+    other_ranks = [r for r in (1, 2, 3, 4) if r != rk]
+    post = rate_ffa(
+        [f_rating, *sorted_opps],
+        [rk, *other_ranks],
+        pinned=[False, True, True, True],
+    )
+    return post[0]
 
 
 def sync_mleague_simulations_to_store(
@@ -143,9 +164,20 @@ def sync_mleague_simulations_to_store(
                     code = str(game.get("code") or game_dir.name)
                     preset = str(mb.get("preset") or "")
                     rots = sm.get("rotations") or []
+                    pls = sm.get("players") or []
                     if target_preset and preset and preset != target_preset:
                         continue
-                    if rots and all(str(r.get("sim_id") or f"{code}-r{r.get('rotation', 0)}") in existing_ids for r in rots):
+                    rots_done = bool(rots) and all(
+                        str(r.get("sim_id") or f"{code}-r{r.get('rotation', 0)}") in existing_ids
+                        for r in rots
+                    )
+                    cf_ids = [
+                        f"{code}-avg-s{int(p.get('seat', i))}"
+                        for i, p in enumerate(pls)
+                        if isinstance(p.get("avg_ai"), dict) and p["avg_ai"].get("rank") is not None
+                    ]
+                    cf_done = all(cid in existing_ids for cid in cf_ids)
+                    if rots_done and cf_done:
                         continue
                 except (OSError, ValueError):
                     pass
@@ -155,8 +187,16 @@ def sync_mleague_simulations_to_store(
 
     games_scanned = 0
     hanchans_imported = 0
+    foundation_cf_imported = 0
     hanchans_skipped = 0
     errors = 0
+    f_prof0 = store.get_bot("pro_00", mode="yonma")
+    f_rating = (
+        OpenSkillRating(mu=f_prof0.mu, sigma=f_prof0.sigma)
+        if f_prof0 is not None and not reset_mlai and f_prof0.games_played > 0
+        else OpenSkillRating(mu=MU_DEFAULT, sigma=SIGMA_DEFAULT)
+    )
+    f_spec = OFFICIAL_MLAI_BY_ID["pro_00"]
 
     for _date_s, _day_num, code, bundle_gz in candidates:
         games_scanned += 1
@@ -233,12 +273,136 @@ def sync_mleague_simulations_to_store(
             existing_ids.add(sim_id)
             hanchans_imported += 1
 
+        # Record `pro_00` (foundation base model) counterfactual `avg_ai` trajectory rows
+        # without mutating the 3 opponent pros' 4-rotation records or head-to-head standings.
+        players = sorted(doc.get("players") or [], key=lambda p: int(p.get("seat") or 0))
+        if len(players) == 4:
+            for p_idx, p in enumerate(players):
+                avg = p.get("avg_ai")
+                if not isinstance(avg, dict) or avg.get("rank") is None:
+                    continue
+                seat_num = int(p.get("seat", p_idx))
+                cf_id = f"{code}-avg-s{seat_num}"
+                if cf_id in existing_ids:
+                    continue
+                opp_ids = [
+                    _seat_bot_id(q)
+                    for q_idx, q in enumerate(players)
+                    if int(q.get("seat", q_idx)) != seat_num
+                ]
+                if len(opp_ids) != 3:
+                    continue
+                opp_profs = store.get_bots_batch(opp_ids, mode="yonma")
+                opp_ratings = [
+                    OpenSkillRating(mu=opp_profs[oid].mu, sigma=opp_profs[oid].sigma)
+                    if oid in opp_profs
+                    else OpenSkillRating(mu=MU_DEFAULT, sigma=SIGMA_DEFAULT)
+                    for oid in opp_ids
+                ]
+                rk = int(avg["rank"])
+                score_val = int(avg.get("score") or 0)
+                pt_raw = int(round(float(avg.get("points") or 0.0) * PT_SCALE))
+                ord_before = f_rating.ordinal
+                f_rating = _step_foundation_rating(f_rating, opp_ratings, rk)
+                ord_after = f_rating.ordinal
+                ts_ms = _match_timestamp_ms(game, 10 + seat_num, gen_at)
+                seat_records: list[dict[str, Any]] = [
+                    {
+                        "seat": seat_num,
+                        "botId": "pro_00",
+                        "modelId": "pro_00",
+                        "name": f_spec.name,
+                        "names": dict(f_spec.names),
+                        "isAnchor": False,
+                        "isOfficial": True,
+                        "isMlModel": True,
+                        "isFoundation": True,
+                        "score": score_val,
+                        "rank": rk,
+                        "payoffPt": pt_raw,
+                        "payoffRawPoints": pt_raw,
+                        "payoffPtUnit": "raw_points",
+                        "pt": round(pt_raw / PT_SCALE, 1),
+                        "ptUnit": "pt",
+                        "ptScale": int(PT_SCALE),
+                        "ordinalBefore": round(ord_before, 2),
+                        "ordinalAfter": round(ord_after, 2),
+                        "ordinalDelta": round(ord_after - ord_before, 2),
+                    }
+                ]
+                for q_idx, q in enumerate(players):
+                    qs = int(q.get("seat", q_idx))
+                    if qs == seat_num:
+                        continue
+                    oid = _seat_bot_id(q)
+                    ospec = OFFICIAL_MLAI_BY_ID.get(oid)
+                    seat_records.append(
+                        {
+                            "seat": qs,
+                            "botId": oid,
+                            "modelId": oid,
+                            "name": ospec.name if ospec else oid,
+                            "names": dict(ospec.names) if ospec else None,
+                            "isOfficial": True,
+                            "isMlModel": True,
+                            "score": None,
+                            "rank": 0,
+                        }
+                    )
+                cf_meta = {
+                    "isMlSim": True,
+                    "isFoundationCounterfactual": True,
+                    "code": code,
+                    "replacedSeat": seat_num,
+                    "date": date_str,
+                    "kyokus": int(avg.get("kyokus") or 0),
+                }
+                with store._lock, store._conn:
+                    store._conn.execute(
+                        """
+                        INSERT OR IGNORE INTO matches (
+                            match_id, mode, round_mode, rule_preset, seed_hex,
+                            started_at_ms, ended_at_ms, total_steps, bkr_relpath,
+                            bkr_size_bytes, bkr_sha256, seats_json, meta_json
+                        ) VALUES (?, 'yonma', 'south', ?, ?, ?, ?, 0, '', 0, '', ?, ?)
+                        """,
+                        (
+                            cf_id,
+                            rule_label,
+                            seed_hex,
+                            ts_ms - 1800_000,
+                            ts_ms,
+                            json.dumps(seat_records, ensure_ascii=False),
+                            json.dumps(cf_meta, ensure_ascii=False, separators=(",", ":")),
+                        ),
+                    )
+                    store._conn.execute(
+                        """
+                        INSERT OR IGNORE INTO bot_match_participants (
+                            match_id, seat, bot_id, mode, ended_at_ms,
+                            score, rank, payoff_pt, ordinal_after, ordinal_delta, timeouts
+                        ) VALUES (?, ?, 'pro_00', 'yonma', ?, ?, ?, ?, ?, ?, 0)
+                        """,
+                        (
+                            cf_id,
+                            seat_num,
+                            ts_ms,
+                            score_val,
+                            rk,
+                            pt_raw,
+                            round(ord_after, 4),
+                            round(ord_after - ord_before, 4),
+                        ),
+                    )
+                existing_ids.add(cf_id)
+                foundation_cf_imported += 1
+
     foundation_synced = False
     if sync_foundation_from_leaderboard and isinstance(lb_payload, dict):
         fnd_rows = [
             b
             for b in (lb_payload.get("bots") or [])
-            if resolve_official_bot_id(str(b.get("botId") or b.get("modelId") or "")) == "foundation"
+            if resolve_official_bot_id(str(b.get("botId") or b.get("modelId") or "")) == "pro_00"
         ]
         if fnd_rows:
             store.sync_mlai_leaderboard(fnd_rows, mode="yonma")
@@ -248,6 +412,7 @@ def sync_mleague_simulations_to_store(
         "targetPreset": target_preset,
         "gamesScanned": games_scanned,
         "hanchansImported": hanchans_imported,
+        "foundationCounterfactualsImported": foundation_cf_imported,
         "hanchansSkipped": hanchans_skipped,
         "errors": errors,
         "foundationSynced": foundation_synced,
