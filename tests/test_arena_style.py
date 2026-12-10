@@ -1,0 +1,605 @@
+"""Unit and end-to-end tests for Arena 4-quadrant (青龙/白虎/朱雀/玄武) style analysis."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import httpx
+import pytest
+
+import bakkai_arena as ba
+from bakkai_arena.server import (
+    STYLE_WINDOW_MATCHES,
+    ArenaServerConfig,
+    ArenaStore,
+    MatchSeatStyleStats,
+    classify_bot_style,
+    create_arena_app,
+    extract_match_style_stats_from_bkr,
+    extract_match_style_stats_from_mjai,
+    style_quadrant_schema,
+)
+
+
+def _stats_from_rates(
+    *,
+    kyokus: int = 2400,
+    furo_r: float,
+    reach_r: float,
+    agari_r: float,
+    dealin_r: float,
+    push_r: float | None = None,
+    facing_riichi: int = 600,
+    avg_pts: int = 6600,
+) -> MatchSeatStyleStats:
+    wins = round(kyokus * agari_r)
+    fr = facing_riichi if push_r is not None else 0
+    pushes = round(fr * push_r) if push_r is not None else 0
+    folds = fr - pushes
+    return MatchSeatStyleStats(
+        kyokus=kyokus,
+        discards=kyokus * 11,
+        tedashi=kyokus * 6,
+        open_hands=round(kyokus * furo_r),
+        open_melds=round(kyokus * furo_r * 1.3),
+        riichi=round(kyokus * reach_r),
+        facing_riichi=fr,
+        pushes=pushes,
+        folds=folds,
+        wins=wins,
+        win_pts_sum=wins * avg_pts,
+        deal_ins=round(kyokus * dealin_r),
+        deal_in_pts_sum=round(kyokus * dealin_r) * 5200,
+    )
+
+
+def test_four_quadrants_align_with_reviewer_mleague_centroids() -> None:
+    # Exact 4-guardian M-League career centroids from Bakkai replay reviewer (`mleague_db.py`)
+    cases = [
+        ("open_speed", "open_attack", "青龙", "dragon", "副露速攻", 0.2929, 0.2215, 0.2122, 0.1128, 0.355, 6506),
+        ("balanced", "open_defense", "朱雀", "phoenix", "攻守均衡", 0.2359, 0.2073, 0.2018, 0.1026, 0.295, 6424),
+        ("riichi_attack", "menzen_attack", "白虎", "tiger", "立直强攻", 0.2323, 0.2395, 0.2022, 0.1180, 0.375, 6568),
+        ("menzen_power", "menzen_defense", "玄武", "tortoise", "门清重炮", 0.1774, 0.2217, 0.1855, 0.1081, 0.320, 7066),
+    ]
+    for arch, quad, guardian, gkey, label, fr, rr, ar, dr, pr, pts in cases:
+        # Both with push/fold observations and without push/fold observations
+        for use_push in (True, False):
+            st = _stats_from_rates(
+                kyokus=2400,
+                furo_r=fr,
+                reach_r=rr,
+                agari_r=ar,
+                dealin_r=dr,
+                push_r=pr if use_push else None,
+                avg_pts=pts,
+            )
+            prof = classify_bot_style(st, matches_analyzed=300, mode="yonma")
+            assert prof.archetype == arch, f"expected {arch} (use_push={use_push}), got {prof}"
+            assert prof.quadrant == quad
+            assert prof.guardian == guardian
+            assert prof.guardian_key == gkey
+            assert prof.label == label
+            assert not prof.provisional
+            assert prof.confidence == pytest.approx(1.0)
+            d = prof.to_dict()
+            assert d["dimensions"]["menzen"] + d["dimensions"]["furo"] == pytest.approx(100.0, abs=0.2)
+            assert d["dimensions"]["attack"] + d["dimensions"]["defense"] == pytest.approx(100.0, abs=0.2)
+            if quad.startswith("open_"):
+                assert prof.x >= 0.0 and d["dimensions"]["furo"] >= 50.0
+            else:
+                assert prof.x < 0.0 and d["dimensions"]["menzen"] > 50.0
+            if quad.endswith("_attack"):
+                assert prof.y >= 0.0 and d["dimensions"]["attack"] >= 50.0
+            else:
+                assert prof.y < 0.0 and d["dimensions"]["defense"] > 50.0
+
+
+def test_observing_threshold_and_sanma_baselines() -> None:
+    empty = MatchSeatStyleStats()
+    obs = classify_bot_style(empty, matches_analyzed=0, mode="yonma")
+    assert obs.archetype == "observing"
+    assert obs.guardian is None
+    assert obs.quadrant is None
+    assert obs.provisional is True
+    assert obs.confidence == 0.0
+
+    # Sanma 4-quadrant sanity check
+    sanma_dragon = _stats_from_rates(
+        kyokus=1500, furo_r=0.32, reach_r=0.25, agari_r=0.31, dealin_r=0.145, push_r=0.45, avg_pts=8200
+    )
+    sanma_tortoise = _stats_from_rates(
+        kyokus=1500, furo_r=0.10, reach_r=0.24, agari_r=0.25, dealin_r=0.090, push_r=0.22, avg_pts=9800
+    )
+    p_dr = classify_bot_style(sanma_dragon, matches_analyzed=200, mode="sanma")
+    p_to = classify_bot_style(sanma_tortoise, matches_analyzed=200, mode="sanma")
+    assert p_dr.guardian == "青龙" and p_dr.quadrant == "open_attack"
+    assert p_to.guardian == "玄武" and p_to.quadrant == "menzen_defense"
+
+
+def test_extract_match_style_stats_from_mjai_causal_push_fold_and_open_calls() -> None:
+    events = [
+        {"type": "start_game"},
+        {"type": "start_kyoku", "bakaze": "E", "kyoku": 1, "honba": 0, "kyotaku": 0, "oya": 0, "scores": [25000] * 4},
+        # Seat 0 discards 1m, then seat 1 calls pon (opens hand) and later ankan (does not double-open)
+        {"type": "dahai", "actor": 0, "pai": "1m", "tsumogiri": False},
+        {"type": "pon", "actor": 1, "target": 0, "pai": "1m", "consumed": ["1m", "1m"]},
+        {"type": "dahai", "actor": 1, "pai": "9p", "tsumogiri": False},
+        # Seat 2 declares closed ankan & seat 2 extracts nukidora: neither opens seat 2's hand!
+        {"type": "ankan", "actor": 2, "consumed": ["E", "E", "E", "E"]},
+        {"type": "nukidora", "actor": 2, "pai": "N"},
+        # Seat 0 declares riichi discarding 5mr (5m is now genbutsu against seat 0)
+        {"type": "reach", "actor": 0},
+        {"type": "dahai", "actor": 0, "pai": "5mr", "tsumogiri": False},
+        {"type": "reach_accepted", "actor": 0},
+        # Seat 1 folds by discarding genbutsu 5m (same tile34 kind as 5mr!)
+        {"type": "dahai", "actor": 1, "pai": "5m", "tsumogiri": False},
+        # Seat 2 pushes by discarding non-genbutsu 4p (which becomes passed_after_r for seat 0!)
+        {"type": "dahai", "actor": 2, "pai": "4p", "tsumogiri": True},
+        # Seat 3 folds by discarding 4p (safe via passed_after_r!)
+        {"type": "dahai", "actor": 3, "pai": "4p", "tsumogiri": False},
+        # Seat 0 wins ron off seat 2 for 8000
+        {"type": "hora", "actor": 0, "target": 2, "deltas": [8000, 0, -8000, 0]},
+        {"type": "end_kyoku"},
+        {"type": "end_game"},
+    ]
+    st = extract_match_style_stats_from_mjai(events, num_players=4)
+    assert [s.kyokus for s in st] == [1, 1, 1, 1]
+    assert st[0].riichi == 1 and st[0].wins == 1 and st[0].win_pts_sum == 8000
+    assert st[1].open_hands == 1 and st[1].open_melds == 1
+    assert st[1].facing_riichi == 1 and st[1].folds == 1 and st[1].pushes == 0
+    assert st[2].open_hands == 0 and st[2].open_melds == 0  # ankan + nukidora stay menzen
+    assert st[2].facing_riichi == 1 and st[2].pushes == 1 and st[2].folds == 0
+    assert st[2].deal_ins == 1 and st[2].deal_in_pts_sum == 8000
+    assert st[3].facing_riichi == 1 and st[3].folds == 1 and st[3].pushes == 0
+
+
+def test_store_rolling_300_match_window_and_backfill(tmp_path: Path) -> None:
+    store = ArenaStore(tmp_path / "arena_data")
+    try:
+        bots = [store.register_bot(f"StyleBot-{i}")[0] for i in range(4)]
+        seat_ids = [b.bot_id for b in bots]
+
+        # Oldest 50 matches: Bot 0 plays extreme 玄武 (menzen_defense)
+        old_st = MatchSeatStyleStats(
+            kyokus=10, discards=110, tedashi=50, open_hands=0, open_melds=0,
+            riichi=1, facing_riichi=12, pushes=1, folds=11, wins=1, win_pts_sum=12000, deal_ins=0,
+        )
+        # Newest 300 matches: Bot 0 switches to extreme 青龙 (open_attack)
+        new_st = MatchSeatStyleStats(
+            kyokus=10, discards=110, tedashi=70, open_hands=5, open_melds=7,
+            riichi=2, facing_riichi=10, pushes=7, folds=3, wins=3, win_pts_sum=18000, deal_ins=2,
+        )
+        other_st = MatchSeatStyleStats(
+            kyokus=10, discards=110, tedashi=60, open_hands=2, open_melds=3,
+            riichi=2, facing_riichi=8, pushes=3, folds=5, wins=2, win_pts_sum=13000, deal_ins=1,
+        )
+
+        base_ts = 1_700_000_000_000
+        for idx in range(350):
+            s0 = old_st if idx < 50 else new_st
+            store.record_finished_match(
+                match_id=f"m-win-{idx:04d}",
+                mode="yonma",
+                round_mode="south",
+                rule_preset="tenhou",
+                seed_hex=f"{idx:016x}",
+                started_at_ms=base_ts + idx * 1000,
+                ended_at_ms=base_ts + idx * 1000 + 500,
+                total_steps=50,
+                seat_bot_ids=seat_ids,
+                scores=[35000, 25000, 22000, 18000],
+                ranks_1based=[1, 2, 3, 4],
+                payoffs_pt=[45000, 5000, -18000, -32000],
+                seat_timeouts=[0, 0, 0, 0],
+                bkr_bytes=b"synthetic-bkr",
+                seat_style_stats=[s0, other_st, other_st, other_st],
+            )
+
+        prof0 = store.get_bot_style(bots[0].bot_id, mode="yonma")
+        assert prof0 is not None
+        assert prof0.window_matches == STYLE_WINDOW_MATCHES == 300
+        assert prof0.matches_analyzed == 300
+        # Purely the latest 300 matches (50% open_hands, 70% push) -> 青龙 (open_speed), 0 contamination from oldest 50!
+        assert prof0.kyokus == 3000
+        assert prof0.open_hands == 1500
+        assert prof0.furo_rate == pytest.approx(0.5)
+        assert prof0.guardian == "青龙"
+        assert prof0.archetype == "open_speed"
+        assert prof0.quadrant == "open_attack"
+        assert not prof0.provisional
+
+        # Batch lookup matches single lookup identically
+        batch = store.get_bot_styles_batch(seat_ids, mode="yonma")
+        assert batch[bots[0].bot_id].to_dict() == prof0.to_dict()
+
+        # Sanma mode is strictly isolated (0 matches -> observing)
+        prof0_sanma = store.get_bot_style(bots[0].bot_id, mode="sanma")
+        assert prof0_sanma is not None
+        assert prof0_sanma.matches_analyzed == 0
+        assert prof0_sanma.archetype == "observing"
+
+        # Real .bkr replay extraction + historical backfill verification
+        game = ba.ArenaGame(mode="yonma", round_mode="single", seed_hex="000000000000002a", rule="tenhou")
+        while not game.done():
+            rev = game.revision
+            for seat in list(game.active_seats):
+                req = game.decision_request(seat)
+                assert req is not None
+                game.submit(rev, seat, req["defaultCandidateId"])
+        bkr = game.export_bkr(ended_at_ms=base_ts + 999_999)
+        assert bkr is not None
+        bkr_bytes = bkr.to_bytes()
+        extracted = extract_match_style_stats_from_bkr(bkr_bytes, num_players=4)
+        assert extracted is not None and len(extracted) == 4 and all(s.kyokus == 1 for s in extracted)
+
+        # Persist with empty style rows then delete them to simulate pre-upgrade DB and run backfill
+        store.record_finished_match(
+            match_id="m-backfill-001",
+            mode="yonma",
+            round_mode="single",
+            rule_preset="tenhou",
+            seed_hex="000000000000002a",
+            started_at_ms=base_ts + 999_000,
+            ended_at_ms=base_ts + 999_999,
+            total_steps=30,
+            seat_bot_ids=seat_ids,
+            scores=[25000, 25000, 25000, 25000],
+            ranks_1based=[1, 2, 3, 4],
+            payoffs_pt=[0, 0, 0, 0],
+            seat_timeouts=[0, 0, 0, 0],
+            bkr_bytes=bkr_bytes,
+        )
+        with store._lock, store._conn:
+            store._conn.execute("DELETE FROM bot_match_styles WHERE match_id = 'm-backfill-001'")
+        bf = store.backfill_match_styles()
+        assert bf["populated"] == 1
+        with store._lock:
+            cnt = store._conn.execute(
+                "SELECT COUNT(*) FROM bot_match_styles WHERE match_id = 'm-backfill-001'"
+            ).fetchone()[0]
+        assert int(cnt) == 4
+    finally:
+        store.close()
+
+
+def test_arena_http_style_endpoints(tmp_path: Path) -> None:
+    async def _run() -> None:
+        cfg = ArenaServerConfig(
+            mode="yonma",
+            round_mode="south",
+            rule_preset="tenhou",
+            allow_open_registration=True,
+        )
+        app = create_arena_app(data_dir=tmp_path / "arena_data", config=cfg)
+        store: ArenaStore = app.state.store
+
+        # Seed 4 bots with distinct quadrant profiles
+        specs = [
+            ("DragonBot", _stats_from_rates(kyokus=10, furo_r=0.45, reach_r=0.20, agari_r=0.28, dealin_r=0.14, push_r=0.60, facing_riichi=10)),
+            ("PhoenixBot", _stats_from_rates(kyokus=10, furo_r=0.40, reach_r=0.10, agari_r=0.20, dealin_r=0.05, push_r=0.15, facing_riichi=10)),
+            ("TigerBot", _stats_from_rates(kyokus=10, furo_r=0.05, reach_r=0.35, agari_r=0.26, dealin_r=0.16, push_r=0.65, facing_riichi=10)),
+            ("TortoiseBot", _stats_from_rates(kyokus=10, furo_r=0.05, reach_r=0.18, agari_r=0.16, dealin_r=0.04, push_r=0.10, facing_riichi=10)),
+        ]
+        profiles = [store.register_bot(name)[0] for name, _ in specs]
+        seat_ids = [p.bot_id for p in profiles]
+        seat_stats = [st for _, st in specs]
+
+        for i in range(5):
+            store.record_finished_match(
+                match_id=f"m-api-style-{i}",
+                mode="yonma",
+                round_mode="south",
+                rule_preset="tenhou",
+                seed_hex=f"{i:016x}",
+                started_at_ms=1_700_000_000_000 + i * 1000,
+                ended_at_ms=1_700_000_000_500 + i * 1000,
+                total_steps=40,
+                seat_bot_ids=seat_ids,
+                scores=[40000, 30000, 20000, 10000],
+                ranks_1based=[1, 2, 3, 4],
+                payoffs_pt=[50000, 10000, -20000, -40000],
+                seat_timeouts=[0, 0, 0, 0],
+                bkr_bytes=b"synthetic-bkr",
+                seat_style_stats=seat_stats,
+            )
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. /api/leaderboard embeds `style` and `styleQuadrants`
+            lb_resp = await client.get("/api/leaderboard?mode=yonma")
+            assert lb_resp.status_code == 200
+            lb_data = lb_resp.json()
+            assert lb_data["styleWindowMatches"] == 300
+            assert len(lb_data["styleQuadrants"]["quadrants"]) == 4
+            by_name = {b["name"]: b for b in lb_data["bots"]}
+            assert by_name["DragonBot"]["style"]["guardian"] == "青龙"
+            assert by_name["PhoenixBot"]["style"]["guardian"] == "朱雀"
+            assert by_name["TigerBot"]["style"]["guardian"] == "白虎"
+            assert by_name["TortoiseBot"]["style"]["guardian"] == "玄武"
+            assert by_name["Anchor-FastShanten"]["style"]["archetype"] == "observing"
+
+            # 2. /api/styles returns 4-quadrant distribution and coordinates
+            st_resp = await client.get("/api/styles?mode=yonma")
+            assert st_resp.status_code == 200
+            st_data = st_resp.json()
+            assert st_data["windowMatches"] == 300
+            assert st_data["distribution"]["byGuardian"] == {"青龙": 1, "朱雀": 1, "白虎": 1, "玄武": 1}
+            assert st_data["quadrants"] == style_quadrant_schema()
+            assert len(st_data["bots"]) == 4
+
+            # 3. /api/bots/{bot_id}/style returns individual profile + 404 for unknown bot
+            b_resp = await client.get(f"/api/bots/{profiles[2].bot_id}/style?mode=yonma&window=300")
+            assert b_resp.status_code == 200
+            b_data = b_resp.json()
+            assert b_data["bot"]["name"] == "TigerBot"
+            assert b_data["style"]["guardian"] == "白虎"
+            assert b_data["style"]["archetype"] == "riichi_attack"
+            assert b_data["style"]["matchesAnalyzed"] == 5
+
+            miss = await client.get("/api/bots/bot-does-not-exist/style")
+            assert miss.status_code == 404
+
+        store.close()
+
+    asyncio.run(_run())
+
+
+def test_bot_detail_developer_rating_history_and_paginated_matches(tmp_path: Path) -> None:
+    from bakkai_arena.server.oauth import OAuthProfile
+
+    async def _run() -> None:
+        cfg = ArenaServerConfig(
+            mode="yonma",
+            round_mode="south",
+            rule_preset="tenhou",
+            allow_open_registration=True,
+        )
+        app = create_arena_app(data_dir=tmp_path / "arena_data", config=cfg)
+        store: ArenaStore = app.state.store
+
+        # Register developer account with linked GitHub identity (must never leak email!)
+        user, _tok, _created = store.upsert_oauth_user(
+            OAuthProfile(
+                provider="github",
+                provider_user_id="gh-1001",
+                username="riichi_dev",
+                display_name="Riichi Dev",
+                email="private@example.com",
+                avatar_url="https://avatars.githubusercontent.com/u/1001",
+            )
+        )
+        bot_a, _ = store.register_bot(
+            "DevBot-Alpha",
+            protocol_hint="bap1",
+            mode_hint="both",
+            owner_user_id=user.user_id,
+        )
+        bot_b, _ = store.register_bot("Unclaimed-Beta", protocol_hint="mjai")
+        bot_c, _ = store.register_bot("Unclaimed-Gamma", protocol_hint="mjai")
+        bot_d, _ = store.register_bot("Unclaimed-Delta", protocol_hint="mjai")
+        seat_ids = [bot_a.bot_id, bot_b.bot_id, bot_c.bot_id, bot_d.bot_id]
+
+        dragon_st = _stats_from_rates(
+            kyokus=10, furo_r=0.45, reach_r=0.20, agari_r=0.28, dealin_r=0.14, push_r=0.60, facing_riichi=10
+        )
+        other_st = _stats_from_rates(
+            kyokus=10, furo_r=0.18, reach_r=0.22, agari_r=0.19, dealin_r=0.10, push_r=0.30, facing_riichi=10
+        )
+        for idx in range(6):
+            store.record_finished_match(
+                match_id=f"m-det-{idx:03d}",
+                mode="yonma",
+                round_mode="south",
+                rule_preset="tenhou",
+                seed_hex=f"{idx + 1:016x}",
+                started_at_ms=1_700_000_000_000 + idx * 10_000,
+                ended_at_ms=1_700_000_005_000 + idx * 10_000,
+                total_steps=40,
+                seat_bot_ids=seat_ids,
+                scores=[45000, 28000, 17000, 10000],
+                ranks_1based=[1, 2, 3, 4],
+                payoffs_pt=[55000, 8000, -23000, -40000],
+                seat_timeouts=[0, 0, 0, 0],
+                bkr_bytes=b"synthetic-bkr",
+                seat_style_stats=[dragon_st, other_st, other_st, other_st],
+            )
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Full bot detail endpoint
+            resp = await client.get(f"/api/bots/{bot_a.bot_id}?mode=yonma&limit=2&offset=0")
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["bot"]["botId"] == bot_a.bot_id
+            assert data["bot"]["name"] == "DevBot-Alpha"
+            assert data["bot"]["ownerUsername"] == "riichi_dev"
+            assert data["bot"]["rank"] == 1
+            assert data["bot"]["games"] == 6
+            assert data["developer"]["type"] == "user"
+            assert data["developer"]["username"] == "riichi_dev"
+            assert data["developer"]["displayName"] == "Riichi Dev"
+            assert data["developer"]["botCount"] == 1
+            assert data["developer"]["identities"][0]["profileUrl"] == "https://github.com/riichi_dev"
+            assert "email" not in data["developer"]
+            assert "private@example.com" not in resp.text
+            assert set(data["modes"].keys()) == {"yonma", "sanma"}
+            assert data["modes"]["yonma"]["games"] == 6
+            assert data["modes"]["sanma"]["games"] == 0
+            assert data["style"]["guardian"] == "青龙"
+            assert data["totalMatches"] == 6
+            assert len(data["recentMatches"]) == 2
+            assert data["recentMatches"][0]["matchId"] == "m-det-005"
+            assert data["recentMatches"][0]["botSeat"]["botId"] == bot_a.bot_id
+            assert len(data["ratingHistory"]) == 6
+            assert data["ratingHistory"][0]["matchId"] == "m-det-000"
+            assert data["ratingHistory"][-1]["matchId"] == "m-det-005"
+
+            # 2. Paginated /api/bots/{bot_id}/matches & /api/matches?bot_id=...
+            pg2 = (await client.get(f"/api/bots/{bot_a.bot_id}/matches?mode=yonma&limit=2&offset=2")).json()
+            assert pg2["total"] == 6
+            assert [m["matchId"] for m in pg2["matches"]] == ["m-det-003", "m-det-002"]
+
+            filt = (await client.get(f"/api/matches?mode=yonma&bot_id={bot_a.bot_id}&limit=3")).json()
+            assert filt["total"] == 6
+            assert len(filt["matches"]) == 3
+
+            # 3. Anchor bot shows official builtin developer card
+            anc = (await client.get("/api/bots/anchor-fast-shanten?mode=yonma")).json()
+            assert anc["developer"]["type"] == "builtin"
+            assert anc["developer"]["username"] == "BAKKAI"
+
+            # 4. Unknown bot returns 404
+            assert (await client.get("/api/bots/bot-missing")).status_code == 404
+            assert (await client.get("/api/bots/bot-missing/matches")).status_code == 404
+
+        store.close()
+
+    asyncio.run(_run())
+
+
+def test_official_mlai_bots_occupy_pro_xx_slots_and_sync(tmp_path: Path) -> None:
+    """All 57 official MLAI models (`foundation`, `pro_01`..`pro_56`) must be pre-provisioned
+    as official BAKKAI bots, resolve legacy `mleague-ml-*` aliases, support admin key issuance
+    and leaderboard snapshot sync, and occupy canonical `pro_xx` bot IDs on the ladder.
+    """
+    from bakkai_arena.server import OFFICIAL_MLAI_BOTS, resolve_official_bot_id
+
+    assert len(OFFICIAL_MLAI_BOTS) == 57
+    assert resolve_official_bot_id("mleague-ml-pro_44") == "pro_44"
+    assert resolve_official_bot_id("mleague-ml-foundation") == "foundation"
+    assert resolve_official_bot_id("pro_1") == "pro_01"
+
+    app = create_arena_app(
+        tmp_path,
+        ArenaServerConfig(mode="yonma", admin_token="secret-admin", allow_open_registration=False),
+    )
+    store: ArenaStore = app.state.store
+
+    # Reserved official bot IDs cannot be registered by regular users
+    with pytest.raises(ValueError, match="reserved official bot identifier"):
+        store.register_bot("pro_01")
+    with pytest.raises(ValueError, match="reserved official bot identifier"):
+        store.register_bot("foundation")
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. /api/bots/official lists all 60 official bots (57 MLAI + 3 builtin anchors)
+            off = (await client.get("/api/bots/official?mode=yonma")).json()
+            assert off["count"] == 60
+            ids = [b["botId"] for b in off["bots"]]
+            assert ids[0] == "foundation"
+            assert ids[1] == "pro_01"
+            assert ids[56] == "pro_56"
+            assert "anchor-fast-shanten" in ids
+
+            # 2. Direct /api/bots/pro_44 and legacy alias /api/bots/mleague-ml-pro_44 both resolve to pro_44
+            d_direct = (await client.get("/api/bots/pro_44?mode=yonma")).json()
+            d_alias = (await client.get("/api/bots/mleague-ml-pro_44?mode=yonma")).json()
+            assert d_direct["bot"]["botId"] == "pro_44"
+            assert d_alias["bot"]["botId"] == "pro_44"
+            assert d_direct["bot"]["isOfficial"] is True
+            assert d_direct["bot"]["isMlModel"] is True
+            assert d_direct["bot"]["names"]["ja"] == "朝倉"
+            assert d_direct["developer"]["type"] == "official_mlai"
+            assert d_direct["developer"]["username"] == "BAKKAI"
+            assert d_direct["developer"]["botCount"] == 60
+
+            # 3. Admin-guarded MLAI snapshot sync populates canonical pro_xx entries on the leaderboard
+            assert (
+                await client.post("/api/admin/mlai/sync", json={"mode": "yonma", "bots": []})
+            ).status_code == 403
+
+            sync_resp = await client.post(
+                "/api/admin/mlai/sync",
+                headers={"X-Admin-Token": "secret-admin"},
+                json={
+                    "mode": "yonma",
+                    "bots": [
+                        {
+                            "botId": "mleague-ml-pro_44",
+                            "modelId": "pro_44",
+                            "mu": 31.84,
+                            "sigma": 2.60,
+                            "games": 76,
+                            "ptUnit": "pt",
+                            "ptScale": 1000,
+                            "totalPt": 1347.9,
+                            "ci95Pt": 9.35,
+                            "rankCounts": [29, 24, 17, 6],
+                        },
+                        {
+                            "botId": "pro_51",
+                            "mu": 26.98,
+                            "sigma": 1.87,
+                            "games": 232,
+                            "ptUnit": "pt",
+                            "ptScale": 1000,
+                            "totalPt": 800.8,
+                            "ci95Pt": 6.0,
+                            "rankCounts": [65, 55, 61, 51],
+                        },
+                        {
+                            "botId": "mleague-ml-foundation",
+                            "modelId": "base",
+                            "mu": 25.0,
+                            "sigma": 1.2,
+                            "games": 500,
+                            "ptUnit": "pt",
+                            "ptScale": 1000,
+                            "totalPt": 0.0,
+                            "ci95Pt": 3.0,
+                            "rankCounts": [125, 125, 125, 125],
+                        },
+                    ],
+                },
+            )
+            assert sync_resp.status_code == 200
+            sync_data = sync_resp.json()
+            assert sync_data["updatedBotIds"] == ["pro_44", "pro_51", "foundation"]
+
+            lb = (await client.get("/api/leaderboard?mode=yonma&include_unranked=false")).json()
+            ranked_ids = [b["botId"] for b in lb["bots"]]
+            assert ranked_ids == ["pro_44", "foundation", "pro_51"]
+            assert lb["bots"][0]["rank"] == 1
+            assert lb["bots"][0]["isOfficial"] is True
+            assert lb["bots"][0]["isMlModel"] is True
+            assert lb["bots"][0]["games"] == 76
+
+            # 4. Admin can issue a WebSocket API key for pro_01 and authenticate live matches
+            key_resp = await client.post(
+                "/api/admin/bots/pro_01/issue-key",
+                headers={"X-Admin-Token": "secret-admin"},
+            )
+            assert key_resp.status_code == 200
+            key_data = key_resp.json()
+            assert key_data["bot"]["botId"] == "pro_01"
+            authed = store.authenticate_bot(key_data["apiKey"], mode="yonma")
+            assert authed is not None and authed.bot_id == "pro_01"
+
+            # Record a match using legacy alias & canonical ID seamlessly
+            store.record_finished_match(
+                match_id="ml-live-001",
+                mode="yonma",
+                round_mode="south",
+                rule_preset="tenhou",
+                seed_hex="aa",
+                started_at_ms=10_000,
+                ended_at_ms=11_000,
+                total_steps=90,
+                seat_bot_ids=["pro_01", "mleague-ml-pro_02", "anchor-fast-shanten", "anchor-tsumogiri"],
+                scores=[42_000, 31_000, 19_000, 8_000],
+                ranks_1based=[1, 2, 3, 4],
+                payoffs_pt=[52_000, 11_000, -21_000, -42_000],
+                seat_timeouts=[0, 0, 0, 0],
+                bkr_bytes=b"BKR1-ML-LIVE",
+            )
+            p1_detail = (await client.get("/api/bots/pro_01?mode=yonma")).json()
+            assert p1_detail["bot"]["games"] == 1
+            assert p1_detail["totalMatches"] == 1
+            assert p1_detail["recentMatches"][0]["seats"][1]["botId"] == "pro_02"
+
+        store.close()
+
+    asyncio.run(_run())

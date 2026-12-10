@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from ..bkr import BkrReplay
 from .matchmaker import ArenaCoordinator, ArenaServerConfig, RemoteBotConnection
+from .mlai_roster import resolve_official_bot_id
 from .oauth import (
     OAUTH_PROVIDERS,
     OAUTH_STATE_TTL_MS,
@@ -36,6 +37,7 @@ from .store import (
     UserAccount,
     normalize_mode,
 )
+from .style import STYLE_WINDOW_MATCHES, style_quadrant_schema
 
 _SESSION_COOKIE_NAME = "bakkai_session"
 _OAUTH_STATE_COOKIE_NAME = "bakkai_oauth_state"
@@ -53,6 +55,11 @@ class RegisterBotRequest(BaseModel):
 class AuthCredentialsRequest(BaseModel):
     username: str = Field(..., min_length=3, max_length=32)
     password: str = Field(..., min_length=8, max_length=128)
+
+
+class SyncMlaiLeaderboardRequest(BaseModel):
+    mode: str = Field(default="yonma", pattern="^(yonma|sanma)$")
+    bots: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class _SlidingWindowLimiter:
@@ -237,6 +244,27 @@ def _ws_message_size_bytes(msg: dict[str, Any]) -> int:
     return 0
 
 
+def _load_leaderboard_and_styles(
+    store: ArenaStore,
+    *,
+    mode: str,
+    limit: int,
+    include_unranked: bool,
+    window_matches: int,
+) -> tuple[list[Any], dict[str, Any]]:
+    profiles = store.list_leaderboard(
+        mode=mode,
+        limit=limit,
+        include_unranked=include_unranked,
+    )
+    style_map = store.get_bot_styles_batch(
+        [p.bot_id for p in profiles],
+        mode=mode,
+        window_matches=window_matches,
+    )
+    return profiles, style_map
+
+
 def create_arena_app(
     data_dir: str | Path = "./arena_data",
     config: ArenaServerConfig | None = None,
@@ -297,6 +325,10 @@ def create_arena_app(
                 await asyncio.to_thread(store.prune_replays, sweep_orphans=True)
             except Exception:
                 logger.warning("startup replay retention sweep failed", exc_info=True)
+        try:
+            await asyncio.to_thread(store.backfill_match_styles)
+        except Exception:
+            logger.warning("startup style backfill failed", exc_info=True)
         await coordinator.start()
         try:
             yield
@@ -602,11 +634,14 @@ def create_arena_app(
         include_unranked: bool = Query(default=True),
     ) -> dict[str, Any]:
         arena_mode = normalize_mode(mode, default=cfg.mode)
-        profiles = await asyncio.to_thread(
-            store.list_leaderboard,
-            mode=arena_mode,
-            limit=limit,
-            include_unranked=include_unranked,
+        profiles, style_map = await asyncio.to_thread(
+            lambda: _load_leaderboard_and_styles(
+                store,
+                mode=arena_mode,
+                limit=limit,
+                include_unranked=include_unranked,
+                window_matches=STYLE_WINDOW_MATCHES,
+            )
         )
         rows = []
         official_rank = 0
@@ -626,6 +661,9 @@ def create_arena_app(
             d["activeMatchId"] = (
                 conn.active_match_id if (in_this_arena and conn is not None) else None
             )
+            style_prof = style_map.get(prof.bot_id)
+            if style_prof is not None:
+                d["style"] = style_prof.to_dict()
             rows.append(d)
         return {
             "mode": arena_mode,
@@ -633,8 +671,244 @@ def create_arena_app(
             "ratingSystem": RATING_SYSTEM_NAME,
             "ptUnit": "pt",
             "ptScale": 1000,
+            "styleWindowMatches": STYLE_WINDOW_MATCHES,
+            "styleQuadrants": style_quadrant_schema(),
             "bots": rows,
         }
+
+    @app.get("/api/styles")
+    async def get_styles_overview(
+        mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
+        limit: int = Query(default=100, ge=1, le=500),
+        window: int = Query(default=STYLE_WINDOW_MATCHES, ge=1, le=1000),
+        include_unranked: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        arena_mode = normalize_mode(mode, default=cfg.mode)
+        profiles, style_map = await asyncio.to_thread(
+            lambda: _load_leaderboard_and_styles(
+                store,
+                mode=arena_mode,
+                limit=limit,
+                include_unranked=include_unranked,
+                window_matches=window,
+            )
+        )
+        by_archetype: dict[str, int] = {
+            "open_speed": 0,
+            "balanced": 0,
+            "riichi_attack": 0,
+            "menzen_power": 0,
+            "observing": 0,
+        }
+        by_guardian: dict[str, int] = {
+            "青龙": 0,
+            "朱雀": 0,
+            "白虎": 0,
+            "玄武": 0,
+        }
+        entries = []
+        official_rank = 0
+        for prof in profiles:
+            if prof.games_played > 0:
+                official_rank += 1
+                rank_val: int | None = official_rank
+            else:
+                rank_val = None
+            st = style_map[prof.bot_id]
+            by_archetype[st.archetype] = by_archetype.get(st.archetype, 0) + 1
+            if st.guardian in by_guardian:
+                by_guardian[st.guardian] += 1
+            entries.append(
+                {
+                    "botId": prof.bot_id,
+                    "name": prof.name,
+                    "isAnchor": prof.is_anchor,
+                    "rank": rank_val,
+                    "rating": round(prof.rating, 2),
+                    "games": prof.games_played,
+                    "style": st.to_dict(),
+                }
+            )
+        return {
+            "mode": arena_mode,
+            "rulePreset": cfg.rule_for_mode(arena_mode),
+            "windowMatches": int(window),
+            "quadrants": style_quadrant_schema(),
+            "distribution": {
+                "byArchetype": by_archetype,
+                "byGuardian": by_guardian,
+            },
+            "bots": entries,
+        }
+
+    @app.get("/api/bots/official")
+    async def list_official_bots(
+        mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
+        include_anchors: bool = Query(default=True),
+        include_mlai: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        arena_mode = normalize_mode(mode, default=cfg.mode)
+        profiles = await asyncio.to_thread(
+            store.list_official_bots,
+            mode=arena_mode,
+            include_anchors=include_anchors,
+            include_mlai=include_mlai,
+        )
+        entries = []
+        for prof in profiles:
+            d = prof.to_dict()
+            conn = coordinator.connections.get(prof.bot_id)
+            in_mode = conn is not None and not conn.closed and conn.mode == arena_mode
+            d["online"] = bool(prof.is_anchor or in_mode)
+            d["inQueue"] = coordinator.is_queued(prof.bot_id, arena_mode)
+            d["activeMatchId"] = conn.active_match_id if (in_mode and conn is not None) else None
+            entries.append(d)
+        return {
+            "mode": arena_mode,
+            "rulePreset": cfg.rule_for_mode(arena_mode),
+            "count": len(entries),
+            "bots": entries,
+        }
+
+    @app.get("/api/bots/{bot_id}")
+    async def get_bot_detail(
+        bot_id: str,
+        mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
+        limit: int = Query(default=30, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
+        history_limit: int = Query(default=100, ge=1, le=500),
+        window: int = Query(default=STYLE_WINDOW_MATCHES, ge=1, le=1000),
+    ) -> dict[str, Any]:
+        arena_mode = normalize_mode(mode, default=cfg.mode)
+        canon_id = resolve_official_bot_id(bot_id)
+        detail = await asyncio.to_thread(
+            store.get_bot_detail,
+            canon_id,
+            mode=arena_mode,
+            match_limit=limit,
+            match_offset=offset,
+            history_limit=history_limit,
+            style_window=window,
+        )
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"bot {bot_id!r} not found")
+        conn = coordinator.connections.get(canon_id)
+        is_anchor = bool(detail["bot"].get("isAnchor"))
+        for m_key, m_info in detail.get("modes", {}).items():
+            in_m = conn is not None and not conn.closed and conn.mode == m_key
+            m_info["online"] = bool(is_anchor or in_m)
+            m_info["inQueue"] = coordinator.is_queued(canon_id, m_key)
+            m_info["activeMatchId"] = conn.active_match_id if (in_m and conn is not None) else None
+        in_primary = conn is not None and not conn.closed and conn.mode == arena_mode
+        detail["bot"]["online"] = bool(is_anchor or in_primary)
+        detail["bot"]["inQueue"] = coordinator.is_queued(canon_id, arena_mode)
+        detail["bot"]["activeMatchId"] = (
+            conn.active_match_id if (in_primary and conn is not None) else None
+        )
+        detail["rulePreset"] = cfg.rule_for_mode(arena_mode)
+        return detail
+
+    @app.get("/api/bots/{bot_id}/matches")
+    async def list_bot_matches(
+        bot_id: str,
+        mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
+        limit: int = Query(default=30, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        canon_id = resolve_official_bot_id(bot_id)
+        prof = await asyncio.to_thread(store.get_bot, canon_id, mode=mode or cfg.mode)
+        if prof is None:
+            raise HTTPException(status_code=404, detail=f"bot {bot_id!r} not found")
+        matches, total = await asyncio.to_thread(
+            store.list_bot_matches,
+            canon_id,
+            mode=mode,
+            limit=limit,
+            offset=offset,
+        )
+        return {
+            "botId": canon_id,
+            "mode": mode,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "ratingSystem": RATING_SYSTEM_NAME,
+            "ptUnit": "pt",
+            "ptScale": 1000,
+            "matches": matches,
+        }
+
+    @app.get("/api/bots/{bot_id}/style")
+    async def get_bot_style(
+        bot_id: str,
+        mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
+        window: int = Query(default=STYLE_WINDOW_MATCHES, ge=1, le=1000),
+    ) -> dict[str, Any]:
+        arena_mode = normalize_mode(mode, default=cfg.mode)
+        canon_id = resolve_official_bot_id(bot_id)
+        prof, style_prof = await asyncio.to_thread(
+            lambda: (
+                store.get_bot(canon_id, mode=arena_mode),
+                store.get_bot_style(canon_id, mode=arena_mode, window_matches=window),
+            )
+        )
+        if prof is None or style_prof is None:
+            raise HTTPException(status_code=404, detail=f"bot {bot_id!r} not found")
+        return {
+            "bot": prof.to_dict(),
+            "mode": arena_mode,
+            "windowMatches": int(window),
+            "style": style_prof.to_dict(),
+            "quadrants": style_quadrant_schema(),
+        }
+
+    @app.post("/api/admin/bots/{bot_id}/issue-key")
+    async def admin_issue_official_bot_key(
+        bot_id: str,
+        request: Request,
+        x_admin_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        client_ip = _client_ip(request)
+        is_admin = (
+            cfg.admin_token is not None
+            and x_admin_token is not None
+            and hmac.compare_digest(x_admin_token, cfg.admin_token)
+        )
+        if not is_admin:
+            limiter.check("admin_token_fail", client_ip, limit=15, window_sec=300.0)
+            raise HTTPException(status_code=403, detail="invalid or missing X-Admin-Token")
+        canon_id = resolve_official_bot_id(bot_id)
+        try:
+            prof, api_key = await asyncio.to_thread(store.issue_official_bot_api_key, canon_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        await coordinator.revoke_bot_connection(canon_id, reason="official api key rotated")
+        return {
+            "bot": prof.to_dict(),
+            "apiKey": api_key,
+            "endpoints": _endpoints_payload(prof.mode_hint),
+        }
+
+    @app.post("/api/admin/mlai/sync")
+    async def admin_sync_mlai_leaderboard(
+        body: SyncMlaiLeaderboardRequest,
+        request: Request,
+        x_admin_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        client_ip = _client_ip(request)
+        is_admin = (
+            cfg.admin_token is not None
+            and x_admin_token is not None
+            and hmac.compare_digest(x_admin_token, cfg.admin_token)
+        )
+        if not is_admin:
+            limiter.check("admin_token_fail", client_ip, limit=15, window_sec=300.0)
+            raise HTTPException(status_code=403, detail="invalid or missing X-Admin-Token")
+        return await asyncio.to_thread(
+            store.sync_mlai_leaderboard,
+            body.bots,
+            mode=body.mode,
+        )
 
     @app.post("/api/bots/register")
     async def register_bot(
@@ -719,8 +993,30 @@ def create_arena_app(
     @app.get("/api/matches")
     async def list_matches(
         mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
+        bot_id: str | None = Query(default=None),
         limit: int = Query(default=30, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
+        if bot_id:
+            canon_id = resolve_official_bot_id(bot_id)
+            matches, total = await asyncio.to_thread(
+                store.list_bot_matches,
+                canon_id,
+                mode=mode,
+                limit=limit,
+                offset=offset,
+            )
+            return {
+                "mode": mode,
+                "botId": canon_id,
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "ratingSystem": RATING_SYSTEM_NAME,
+                "ptUnit": "pt",
+                "ptScale": 1000,
+                "matches": matches,
+            }
         matches = await asyncio.to_thread(store.list_recent_matches, limit=limit, mode=mode)
         return {
             "mode": mode,
