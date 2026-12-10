@@ -81,7 +81,7 @@ VALID_ARENA_MODES: tuple[str, str] = ("yonma", "sanma")
 RATING_SYSTEM_NAME = "openskill-plackett-luce"
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{2,31}$")
 MAX_DISPLAY_NAME_LEN = 32
-MAX_BOT_DESCRIPTION_LEN = 500
+MAX_BOT_DESCRIPTION_LEN = 100
 
 
 def normalize_display_name(raw: str) -> str:
@@ -109,7 +109,7 @@ def normalize_bot_name(raw: str) -> str:
 
 
 def normalize_bot_description(raw: str) -> str:
-    """Validate an optional public introduction shown on the bot detail page (0–500 chars)."""
+    """Validate an optional public introduction shown on the bot detail page (0–100 chars)."""
     text = str(raw or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if len(text) > MAX_BOT_DESCRIPTION_LEN:
         raise ValueError(f"bot description must be at most {MAX_BOT_DESCRIPTION_LEN} characters")

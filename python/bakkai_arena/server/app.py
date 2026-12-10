@@ -50,12 +50,12 @@ class RegisterBotRequest(BaseModel):
     name: str = Field(..., min_length=2, max_length=48)
     protocolHint: str = Field(default="bap1", pattern="^(bap1|json|mjai)$")
     modeHint: str = Field(default="yonma", pattern="^(yonma|sanma|both)$")
-    description: str = Field(default="", max_length=600)
+    description: str = Field(default="", max_length=200)
 
 
 class UpdateBotRequest(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=48)
-    description: str | None = Field(default=None, max_length=600)
+    description: str | None = Field(default=None, max_length=200)
 
 
 class AuthCredentialsRequest(BaseModel):

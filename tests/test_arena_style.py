@@ -1353,7 +1353,8 @@ def test_privacy_anonymous_bot_bio_and_per_mode_quota(tmp_path: Path) -> None:
             # PATCH /api/bots/{bot_id}: rename, update & clear bio, validation & collision
             assert (await client.patch(f"/api/bots/{y_bot['botId']}", json={})).status_code == 400
             assert (await client.patch(f"/api/bots/{y_bot['botId']}", json={"description": "bad\u202ebio"})).status_code == 400
-            assert (await client.patch(f"/api/bots/{y_bot['botId']}", json={"description": "x" * 501})).status_code == 400
+            assert (await client.patch(f"/api/bots/{y_bot['botId']}", json={"description": "x" * 101})).status_code == 400
+            assert (await client.patch(f"/api/bots/{y_bot['botId']}", json={"description": "字" * 100})).status_code == 200
             assert (await client.patch(f"/api/bots/{y_bot['botId']}", json={"name": "SanmaAlpha"})).status_code == 409
 
             r_upd = await client.patch(
