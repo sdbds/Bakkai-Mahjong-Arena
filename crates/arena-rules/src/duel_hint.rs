@@ -39,20 +39,20 @@ fn to_lut_melds(melds: &[PublicMeld]) -> Vec<Meld> {
         .collect()
 }
 
-fn score_tier(val: &HandValue) -> Option<&'static str> {
+fn score_tier(val: &HandValue, rules: &RiichiDuelRules) -> Option<&'static str> {
     if !val.has_shape || !val.has_yaku {
         return None;
     }
-    if val.yakuman_mult > 0 || val.han >= 13 {
+    if val.yakuman_mult > 0 || (rules.kazoe_yakuman && val.han >= 13) {
         return Some("yakuman");
     }
     match val.han {
-        11 | 12 => Some("sanbaiman"),
+        h if h >= 11 => Some("sanbaiman"),
         8..=10 => Some("baiman"),
         6 | 7 => Some("haneman"),
         5 => Some("mangan"),
-        4 if val.fu >= 40 => Some("mangan"),
-        3 if val.fu >= 70 => Some("mangan"),
+        4 if val.fu >= 40 || (rules.kiriage_four_han_30_fu && val.fu == 30) => Some("mangan"),
+        3 if val.fu >= 70 || (rules.kiriage_three_han_60_fu && val.fu == 60) => Some("mangan"),
         _ => None,
     }
 }
@@ -96,7 +96,46 @@ fn visible_counts(view: &SeatView, own_hand: &[Tile136]) -> [u8; 34] {
     vis
 }
 
-fn pick_unowned_copy(kind: TileKind, used: &[Tile136], prefer_aka: bool, aka: [u8; 3]) -> Tile136 {
+/// Marks every concrete tile entity visible to the viewing seat: its own concealed hand, all
+/// rivers, all melds and the dora indicators. Sealed tiles, the opponent's concealed hand, the
+/// live/rinshan walls and ura indicators are never marked.
+fn visible_tile_mask(view: &SeatView, own_hand: &[Tile136]) -> [bool; 136] {
+    let mut mask = [false; 136];
+    let mut mark = |t: Tile136| {
+        if let Some(slot) = mask.get_mut(t.as_usize()) {
+            *slot = true;
+        }
+    };
+    for &t in own_hand {
+        mark(t);
+    }
+    for s in &view.public.seats {
+        for r in &s.river {
+            mark(r.tile);
+        }
+        for m in &s.melds {
+            for &t in &m.tiles {
+                mark(t);
+            }
+        }
+    }
+    if let ModePublicView::Riichi {
+        dora_indicators, ..
+    } = &view.public.mode
+    {
+        for &ind in dora_indicators {
+            mark(ind);
+        }
+    }
+    mask
+}
+
+fn pick_unowned_copy(
+    kind: TileKind,
+    used: &[bool; 136],
+    prefer_aka: bool,
+    aka: [u8; 3],
+) -> Tile136 {
     let base = kind.get() * 4;
     let aka_count = match kind.get() {
         4 => aka[0],
@@ -106,7 +145,7 @@ fn pick_unowned_copy(kind: TileKind, used: &[Tile136], prefer_aka: bool, aka: [u
     };
     let copies: Vec<Tile136> = (0..4u8)
         .filter_map(|c| Tile136::new(base + c))
-        .filter(|t| !used.contains(t))
+        .filter(|t| !used.get(t.as_usize()).copied().unwrap_or(false))
         .collect();
     if prefer_aka && aka_count > 0 {
         if let Some(&t) = copies.iter().find(|t| t.get() - base < aka_count) {
@@ -177,6 +216,7 @@ fn build_preview(
     lut_melds: &[Meld],
     dora_indicators: &[Tile136],
     visible: &[u8; 34],
+    visible_mask: &[bool; 136],
     own_river_kinds: &[bool; 34],
     extra_furiten: bool,
     round_wind: Wind,
@@ -196,11 +236,6 @@ fn build_preview(
         four_han_30_fu: rules.kiriage_four_han_30_fu,
         three_han_60_fu: rules.kiriage_three_han_60_fu,
     };
-    let mut owned_tiles: Vec<Tile136> = concealed13.to_vec();
-    for m in melds {
-        owned_tiles.extend_from_slice(&m.tiles);
-    }
-
     let furiten = extra_furiten || waits.iter().any(|w| own_river_kinds[w.as_usize()]);
     let mut wait_entries = Vec::with_capacity(waits.len());
     let mut karaten = true;
@@ -208,8 +243,8 @@ fn build_preview(
     let mut min_tier: Option<&'static str> = None;
     let mut max_tier: Option<&'static str> = None;
 
-    // Track yaku across winning waits: name -> (han, yakuman, count_in_ron, tiles)
-    type YakuWaitEntry = (Option<u32>, Option<u32>, Vec<String>, bool);
+    // Track yaku across winning waits: name -> (per-wait (face, han, yakuman), is_assumed_riichi)
+    type YakuWaitEntry = (Vec<(String, Option<u32>, Option<u32>)>, bool);
     let mut yaku_map: BTreeMap<String, YakuWaitEntry> = BTreeMap::new();
     let total_waits = waits.len();
     let effective_riichi = already_riichi || assume_riichi;
@@ -220,8 +255,8 @@ fn build_preview(
         if left > 0 {
             karaten = false;
         }
-        let normal_win = pick_unowned_copy(wk, &owned_tiles, false, aka);
-        let aka_win = pick_unowned_copy(wk, &owned_tiles, true, aka);
+        let normal_win = pick_unowned_copy(wk, visible_mask, false, aka);
+        let aka_win = pick_unowned_copy(wk, visible_mask, true, aka);
 
         let eval = |win_tile: Tile136, is_tsumo: bool| -> HandValue {
             let input = HandInput {
@@ -298,13 +333,13 @@ fn build_preview(
         } else {
             payout_tsumo(&tsumo_norm)
         };
-        let base_tier = base_val.and_then(score_tier);
+        let base_tier = base_val.and_then(|v| score_tier(v, rules));
 
         let candidates = [
-            (payout_ron(&ron_norm), score_tier(&ron_norm)),
-            (payout_ron(&ron_aka), score_tier(&ron_aka)),
-            (payout_tsumo(&tsumo_norm), score_tier(&tsumo_norm)),
-            (payout_tsumo(&tsumo_aka), score_tier(&tsumo_aka)),
+            (payout_ron(&ron_norm), score_tier(&ron_norm, rules)),
+            (payout_ron(&ron_aka), score_tier(&ron_aka, rules)),
+            (payout_tsumo(&tsumo_norm), score_tier(&tsumo_norm, rules)),
+            (payout_tsumo(&tsumo_aka), score_tier(&tsumo_aka, rules)),
         ];
         let max_points = candidates.iter().filter_map(|(p, _)| *p).max();
         let wait_max_tier = candidates
@@ -333,9 +368,9 @@ fn build_preview(
                 let is_riichi_yaku = assume_riichi && !already_riichi && name == "立直";
                 let e = yaku_map
                     .entry(name)
-                    .or_insert_with(|| (han, ym, Vec::new(), is_riichi_yaku));
-                if !e.2.contains(&face) {
-                    e.2.push(face.clone());
+                    .or_insert_with(|| (Vec::new(), is_riichi_yaku));
+                if !e.0.iter().any(|(f, _, _)| *f == face) {
+                    e.0.push((face.clone(), han, ym));
                 }
             }
         }
@@ -356,33 +391,62 @@ fn build_preview(
     let mut certain_han: u32 = 0;
     let mut possible_han: u32 = 0;
     let mut any_yakuman = false;
-    for (name, (han, ym, w_tiles, is_assumed_riichi)) in yaku_map {
-        if ym.is_some() {
+    for (name, (occs, is_assumed_riichi)) in yaku_map {
+        if occs.iter().any(|(_, _, ym)| ym.is_some()) {
             any_yakuman = true;
         }
-        if w_tiles.len() == total_waits && !is_assumed_riichi {
-            if let Some(h) = han {
-                certain_han = certain_han.saturating_add(h);
+        let min_h = occs.iter().filter_map(|(_, h, _)| *h).min();
+        let max_h = occs.iter().filter_map(|(_, h, _)| *h).max();
+        let max_ym = occs.iter().filter_map(|(_, _, u)| *u).max();
+        if occs.len() == total_waits && !is_assumed_riichi {
+            if let (Some(lo), Some(hi)) = (min_h, max_h)
+                && hi > lo
+            {
+                // Variable han (e.g. dora on only some waits): split into guaranteed + possible.
+                certain_han = certain_han.saturating_add(lo);
+                certain.push(json!({
+                    "name": name,
+                    "han": lo,
+                    "yakuman": Value::Null,
+                    "cond": null,
+                }));
+                let extra_tiles: Vec<&String> = occs
+                    .iter()
+                    .filter(|(_, h, _)| *h > Some(lo))
+                    .map(|(f, _, _)| f)
+                    .collect();
+                possible_han = possible_han.saturating_add(hi - lo);
+                possible.push(json!({
+                    "name": name,
+                    "han": hi - lo,
+                    "yakuman": Value::Null,
+                    "cond": { "kind": "tiles", "tiles": extra_tiles },
+                }));
+            } else {
+                if let Some(h) = min_h {
+                    certain_han = certain_han.saturating_add(h);
+                }
+                certain.push(json!({
+                    "name": name,
+                    "han": min_h,
+                    "yakuman": max_ym,
+                    "cond": null,
+                }));
             }
-            certain.push(json!({
-                "name": name,
-                "han": han,
-                "yakuman": ym,
-                "cond": null,
-            }));
         } else {
-            if let Some(h) = han {
+            if let Some(h) = max_h {
                 possible_han = possible_han.saturating_add(h);
             }
             let cond = if is_assumed_riichi {
                 json!({ "kind": "riichi" })
             } else {
-                json!({ "kind": "tiles", "tiles": w_tiles })
+                let faces: Vec<&String> = occs.iter().map(|(f, _, _)| f).collect();
+                json!({ "kind": "tiles", "tiles": faces })
             };
             possible.push(json!({
                 "name": name,
-                "han": han,
-                "yakuman": ym,
+                "han": max_h,
+                "yakuman": max_ym,
                 "cond": cond,
             }));
         }
@@ -416,10 +480,18 @@ pub fn compute_tenpai_hint(
     if view.public.finished {
         return None;
     }
-    let own_hand = match &view.private {
-        ModeSeatPrivateView::Riichi { own_hand, .. } => own_hand.as_slice(),
+    let (own_hand, doujun_furiten, riichi_furiten) = match &view.private {
+        ModeSeatPrivateView::Riichi {
+            own_hand,
+            doujun_furiten,
+            riichi_furiten,
+            ..
+        } => (own_hand.as_slice(), *doujun_furiten, *riichi_furiten),
         _ => return None,
     };
+    // Discarding one's own tile clears temporary (doujun) furiten, whereas riichi furiten persists.
+    let post_discard_extra_furiten = extra_furiten || riichi_furiten;
+    let current_extra_furiten = extra_furiten || doujun_furiten || riichi_furiten;
     let (round_wind, dora_indicators) = match &view.public.mode {
         ModePublicView::Riichi {
             round_wind,
@@ -433,6 +505,7 @@ pub fn compute_tenpai_hint(
     let is_dealer = view.seat == view.public.dealer;
     let lut_melds = to_lut_melds(&me.melds);
     let visible = visible_counts(view, own_hand);
+    let visible_mask = visible_tile_mask(view, own_hand);
 
     let mut own_river_kinds = [false; 34];
     for r in &me.river {
@@ -472,8 +545,9 @@ pub fn compute_tenpai_hint(
                 &lut_melds,
                 dora_indicators,
                 &visible,
+                &visible_mask,
                 &river_after,
-                extra_furiten,
+                post_discard_extra_furiten,
                 round_wind,
                 seat_wind,
                 is_dealer,
@@ -490,8 +564,9 @@ pub fn compute_tenpai_hint(
                         &lut_melds,
                         dora_indicators,
                         &visible,
+                        &visible_mask,
                         &river_after,
-                        extra_furiten,
+                        post_discard_extra_furiten,
                         round_wind,
                         seat_wind,
                         is_dealer,
@@ -513,8 +588,9 @@ pub fn compute_tenpai_hint(
             &lut_melds,
             dora_indicators,
             &visible,
+            &visible_mask,
             &own_river_kinds,
-            extra_furiten,
+            current_extra_furiten,
             round_wind,
             seat_wind,
             is_dealer,
@@ -536,4 +612,318 @@ pub fn compute_tenpai_hint(
         "riichiPreviews": riichi_previews,
         "current": current,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arena_engine::duel::{DuelSeat, PublicRiverTile, PublicSeatState, PublicView};
+
+    fn tile(kind: u8, copy: u8) -> Tile136 {
+        Tile136::new(kind * 4 + copy).expect("valid tile")
+    }
+
+    fn seat_state(
+        seat: DuelSeat,
+        wind: Wind,
+        riichi: bool,
+        river: Vec<Tile136>,
+    ) -> PublicSeatState {
+        PublicSeatState {
+            seat,
+            score: 25_000,
+            seat_wind: Some(wind),
+            hand_count: 13,
+            riichi,
+            river: river
+                .into_iter()
+                .map(|t| PublicRiverTile {
+                    tile: t,
+                    tsumogiri: false,
+                    riichi_declared: false,
+                    called: false,
+                })
+                .collect(),
+            melds: Vec::new(),
+            hand_locked: false,
+            spare_pool_count: 0,
+        }
+    }
+
+    /// Seat0 (non-dealer, South) in riichi holding `own_hand`; Seat1 is dealer with `opp_river`.
+    fn view_for(own_hand: Vec<Tile136>, opp_river: Vec<Tile136>, dora: Vec<Tile136>) -> SeatView {
+        SeatView {
+            seat: DuelSeat::Seat0,
+            public: PublicView {
+                preset_id: "bakkai.riichi-duel.r1".to_string(),
+                hand_index: 0,
+                dealer: DuelSeat::Seat1,
+                honba: 0,
+                kyotaku: 0,
+                seats: [
+                    seat_state(DuelSeat::Seat0, Wind::South, true, Vec::new()),
+                    seat_state(DuelSeat::Seat1, Wind::East, false, opp_river),
+                ],
+                finished: false,
+                mode: ModePublicView::Riichi {
+                    round_wind: Wind::East,
+                    hand_number: 0,
+                    live_wall_remaining: 20,
+                    dead_wall_remaining: 14,
+                    sealed_wall_count: 56,
+                    dora_indicators: dora,
+                    kan_count: 0,
+                    pending_ankan: None,
+                },
+            },
+            private: ModeSeatPrivateView::Riichi {
+                own_hand,
+                just_drawn: None,
+                doujun_furiten: false,
+                riichi_furiten: false,
+            },
+        }
+    }
+
+    fn current_hint(view: &SeatView, rules: &RiichiDuelRules) -> Value {
+        let hint = compute_tenpai_hint(view, rules, &HashMap::new(), None, false)
+            .expect("tenpai hint for 13-tile hand");
+        hint["current"].clone()
+    }
+
+    /// 123m 456m 789m 4p6p 44s: single kanchan wait on 5p, riichi only (no dora in hand).
+    fn kanchan_5p_hand() -> Vec<Tile136> {
+        vec![
+            tile(0, 1),
+            tile(1, 1),
+            tile(2, 1),
+            tile(3, 1),
+            tile(4, 1),
+            tile(5, 1),
+            tile(6, 1),
+            tile(7, 1),
+            tile(8, 1),
+            tile(12, 1),
+            tile(14, 1),
+            tile(21, 1),
+            tile(21, 2),
+        ]
+    }
+
+    fn u64_of(v: &Value) -> u64 {
+        v.as_u64().expect("numeric value")
+    }
+
+    #[test]
+    fn visible_red_five_in_opponent_river_excludes_aka_bonus() {
+        let rules = RiichiDuelRules::r1_default();
+        // Control: red 5p (copy 0) still unseen -> best case includes the aka han.
+        let open = current_hint(&view_for(kanchan_5p_hand(), Vec::new(), Vec::new()), &rules);
+        let open_wait = &open["waits"][0];
+        assert_eq!(open_wait["tile"], "p5");
+        assert!(
+            u64_of(&open_wait["maxPoints"]) > u64_of(&open_wait["basePoints"]),
+            "unseen red five must raise maxPoints above basePoints"
+        );
+
+        // Red 5p visible in the opponent river: no aka bonus is possible any more, so the best
+        // case (tsumo without aka) is strictly below the unseen-red best case, and the base is
+        // unchanged.
+        let seen = current_hint(
+            &view_for(kanchan_5p_hand(), vec![tile(13, 0)], Vec::new()),
+            &rules,
+        );
+        let seen_wait = &seen["waits"][0];
+        assert_eq!(seen_wait["basePoints"], open_wait["basePoints"]);
+        assert!(
+            u64_of(&seen_wait["maxPoints"]) < u64_of(&open_wait["maxPoints"]),
+            "visible red five must remove the aka bonus from maxPoints"
+        );
+    }
+
+    #[test]
+    fn three_visible_normal_fives_force_base_points_to_use_the_red_five() {
+        let rules = RiichiDuelRules::r1_default();
+        let open = current_hint(&view_for(kanchan_5p_hand(), Vec::new(), Vec::new()), &rules);
+        let open_base = u64_of(&open["waits"][0]["basePoints"]);
+
+        let river = vec![tile(13, 1), tile(13, 2), tile(13, 3)];
+        // Own hand holds 4p/6p only; the three normal 5p copies are all visible.
+        let hint = current_hint(&view_for(kanchan_5p_hand(), river, Vec::new()), &rules);
+        let wait = &hint["waits"][0];
+        assert_eq!(wait["left"], 1);
+        assert!(
+            u64_of(&wait["basePoints"]) > open_base,
+            "only the red five remains, so basePoints must include the aka han"
+        );
+        assert_eq!(wait["basePoints"], wait["maxPoints"]);
+    }
+
+    /// 1m + 23m 456m 789m + 45p(+) 44s with riichi: two-sided wait on 3p/6p where the hand already
+    /// holds one dora (1m) and exactly one wait tile is also dora.
+    fn two_sided_dora_hint(indicators: Vec<Tile136>) -> Value {
+        let hand = vec![
+            tile(0, 1),
+            tile(1, 1),
+            tile(2, 1),
+            tile(3, 1),
+            tile(4, 1),
+            tile(5, 1),
+            tile(6, 1),
+            tile(7, 1),
+            tile(8, 1),
+            tile(12, 1),
+            tile(13, 1),
+            tile(21, 1),
+            tile(21, 2),
+        ];
+        // 123m is not 1m-based dora unless an indicator for 1m is present (9m -> 1m).
+        let mut dora = vec![tile(8, 3)];
+        dora.extend(indicators);
+        current_hint(
+            &view_for(hand, Vec::new(), dora),
+            &RiichiDuelRules::r1_default(),
+        )
+    }
+
+    fn assert_variable_dora(current: &Value, dora_face: &str) {
+        let possible = current["possible"].as_array().expect("possible array");
+        let split = possible
+            .iter()
+            .find(|e| e["cond"]["tiles"] == json!([dora_face]))
+            .unwrap_or_else(|| panic!("possible dora entry keyed to {dora_face}: {current}"));
+        assert_eq!(split["han"], 1, "extra dora is +1 han");
+        let name = split["name"].as_str().expect("yaku name");
+        let certain = current["certain"].as_array().expect("certain array");
+        let base = certain
+            .iter()
+            .find(|e| e["name"] == name)
+            .unwrap_or_else(|| panic!("certain base dora entry {name}: {current}"));
+        assert_eq!(base["han"], 1, "base dora from the hand is guaranteed");
+        assert!(base["cond"].is_null());
+        assert_eq!(
+            u64_of(&current["possibleHan"]),
+            u64_of(&current["certainHan"]) + 1
+        );
+    }
+
+    #[test]
+    fn two_sided_wait_with_only_the_second_wait_dora_splits_certain_and_possible() {
+        // Indicator 5p -> dora 6p (higher wait).
+        let current = two_sided_dora_hint(vec![tile(13, 3)]);
+        assert_eq!(current["waits"].as_array().map(Vec::len), Some(2));
+        assert_variable_dora(&current, "p6");
+    }
+
+    #[test]
+    fn two_sided_wait_with_only_the_first_wait_dora_splits_certain_and_possible() {
+        // Indicator 2p -> dora 3p (lower wait).
+        let current = two_sided_dora_hint(vec![tile(10, 3)]);
+        assert_eq!(current["waits"].as_array().map(Vec::len), Some(2));
+        assert_variable_dora(&current, "p3");
+    }
+
+    fn hv(han: u8, fu: u8) -> HandValue {
+        HandValue {
+            has_shape: true,
+            has_yaku: true,
+            han,
+            fu,
+            ..HandValue::default()
+        }
+    }
+
+    #[test]
+    fn score_tier_honors_kiriage_and_kazoe_yakuman_flags() {
+        let mut rules = RiichiDuelRules::r1_default();
+        assert_eq!(score_tier(&hv(4, 30), &rules), None);
+        assert_eq!(score_tier(&hv(3, 60), &rules), None);
+        assert_eq!(score_tier(&hv(4, 40), &rules), Some("mangan"));
+        assert_eq!(score_tier(&hv(3, 70), &rules), Some("mangan"));
+        assert_eq!(score_tier(&hv(13, 30), &rules), Some("yakuman"));
+
+        rules.kiriage_four_han_30_fu = true;
+        assert_eq!(score_tier(&hv(4, 30), &rules), Some("mangan"));
+        assert_eq!(score_tier(&hv(3, 60), &rules), None);
+
+        rules.kiriage_three_han_60_fu = true;
+        assert_eq!(score_tier(&hv(3, 60), &rules), Some("mangan"));
+
+        rules.kazoe_yakuman = false;
+        assert_eq!(score_tier(&hv(13, 30), &rules), Some("sanbaiman"));
+        assert_eq!(score_tier(&hv(12, 30), &rules), Some("sanbaiman"));
+        let yakuman = HandValue {
+            yakuman_mult: 1,
+            ..hv(13, 30)
+        };
+        assert_eq!(score_tier(&yakuman, &rules), Some("yakuman"));
+    }
+
+    #[test]
+    fn compute_tenpai_hint_honors_private_view_furiten_flags() {
+        let rules = RiichiDuelRules::r1_default();
+        let hand13 = kanchan_5p_hand();
+        let extra = tile(30, 0);
+        let mut hand14 = hand13.clone();
+        hand14.push(extra);
+        let tile_refs = HashMap::from([(extra, "t_extra".to_owned())]);
+        let actions = [DuelAction::Discard {
+            tile: extra,
+            riichi: false,
+        }];
+
+        let with_flags = |hand: Vec<Tile136>, doujun: bool, riichi: bool| {
+            let mut v = view_for(hand, Vec::new(), Vec::new());
+            if let ModeSeatPrivateView::Riichi {
+                doujun_furiten,
+                riichi_furiten,
+                ..
+            } = &mut v.private
+            {
+                *doujun_furiten = doujun;
+                *riichi_furiten = riichi;
+            }
+            v
+        };
+
+        let cur_doujun = compute_tenpai_hint(
+            &with_flags(hand13.clone(), true, false),
+            &rules,
+            &HashMap::new(),
+            None,
+            false,
+        )
+        .expect("tenpai hint");
+        assert_eq!(cur_doujun["current"]["furiten"], json!(true));
+
+        let disc_doujun = compute_tenpai_hint(
+            &with_flags(hand14.clone(), true, false),
+            &rules,
+            &tile_refs,
+            Some(&actions),
+            false,
+        )
+        .expect("discard tenpai hint");
+        assert_eq!(disc_doujun["previews"]["t_extra"]["furiten"], json!(false));
+
+        let cur_riichi = compute_tenpai_hint(
+            &with_flags(hand13, false, true),
+            &rules,
+            &HashMap::new(),
+            None,
+            false,
+        )
+        .expect("tenpai hint");
+        assert_eq!(cur_riichi["current"]["furiten"], json!(true));
+
+        let disc_riichi = compute_tenpai_hint(
+            &with_flags(hand14, false, true),
+            &rules,
+            &tile_refs,
+            Some(&actions),
+            false,
+        )
+        .expect("discard tenpai hint");
+        assert_eq!(disc_riichi["previews"]["t_extra"]["furiten"], json!(true));
+    }
 }

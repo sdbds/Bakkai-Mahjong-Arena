@@ -2401,3 +2401,306 @@ fn r4_10_duel_unannounced_kan_dora_hidden_swap_invariance() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// H4 / M5: authoritative furiten flags on `ModeSeatPrivateView::Riichi`
+// ---------------------------------------------------------------------------------------------
+
+fn open_hand_with_rules(rules: RiichiDuelRules, wall: Wall136) -> (RiichiHand, Vec<PublicEvent>) {
+    let mut events = Vec::new();
+    let hand = RiichiHand::open(
+        rules,
+        wall,
+        Wind::East,
+        0,
+        0,
+        DuelSeat::Seat0,
+        [25_000, 25_000],
+        0,
+        0,
+        &mut events,
+    )
+    .expect("open hand");
+    (hand, events)
+}
+
+/// `(doujun_furiten, riichi_furiten)` as exposed to `seat`'s own private view.
+fn furiten_flags(hand: &RiichiHand, seat: DuelSeat) -> (bool, bool) {
+    match hand.seat_view(seat, false).private {
+        crate::duel::ModeSeatPrivateView::Riichi {
+            doujun_furiten,
+            riichi_furiten,
+            ..
+        } => (doujun_furiten, riichi_furiten),
+        other => panic!("expected Riichi private view, got {other:?}"),
+    }
+}
+
+/// Seat1 waits on 1s/4s with `111s` in hand (+ East triplet for yaku); Seat0 discards the 4th
+/// `1s`, giving Seat1 both `Ron` and `Daiminkan`.
+fn daiminkan_wall() -> Wall136 {
+    build_wall(&[
+        (0, t(18, 3)),
+        (1, t(21, 0)),
+        (2, t(21, 1)),
+        (3, t(4, 1)),
+        (4, t(5, 0)),
+        (5, t(6, 0)),
+        (6, t(10, 0)),
+        (7, t(12, 0)),
+        (8, t(14, 0)),
+        (9, t(16, 0)),
+        (10, t(25, 0)),
+        (11, t(29, 0)),
+        (12, t(30, 0)),
+        (13, t(27, 0)),
+        (14, t(27, 1)),
+        (15, t(27, 2)),
+        (16, t(1, 1)),
+        (17, t(2, 1)),
+        (18, t(3, 1)),
+        (19, t(18, 0)),
+        (20, t(18, 1)),
+        (21, t(18, 2)),
+        (22, t(19, 0)),
+        (23, t(20, 0)),
+        (24, t(22, 1)),
+        (25, t(22, 2)),
+        (26, t(31, 0)),
+        (27, t(32, 0)),
+        (28, t(33, 0)),
+        (29, t(31, 1)),
+        (66, t(32, 1)),
+    ])
+}
+
+/// Plays Seat0's `1s` discard and Seat1's `Daiminkan` (skipping the available Ron).
+fn play_to_daiminkan(rules: RiichiDuelRules) -> (RiichiHand, Vec<PublicEvent>) {
+    let (mut h, mut ev) = open_hand_with_rules(rules, daiminkan_wall());
+    assert_eq!(furiten_flags(&h, DuelSeat::Seat1), (false, false));
+    h.apply_action(
+        DuelSeat::Seat0,
+        DuelAction::Discard {
+            tile: t(18, 3),
+            riichi: false,
+        },
+        &mut ev,
+    )
+    .expect("seat0 discards 1s");
+    assert!(discrete_actions(&h, DuelSeat::Seat1).contains(&DuelAction::Ron));
+    h.apply_action(
+        DuelSeat::Seat1,
+        DuelAction::Daiminkan {
+            consumed: [t(18, 0), t(18, 1), t(18, 2)],
+        },
+        &mut ev,
+    )
+    .expect("seat1 daiminkan");
+    (h, ev)
+}
+
+#[test]
+fn seat_view_exposes_doujun_furiten_after_daiminkan_keeps_it_after_discard_and_clears_on_draw() {
+    let (mut h, mut ev) = play_to_daiminkan(RiichiDuelRules::r1_default());
+    assert_eq!(
+        furiten_flags(&h, DuelSeat::Seat1),
+        (true, false),
+        "skipping Ron via Daiminkan sets doujun furiten (R1 default does not clear on rinshan)"
+    );
+    assert_eq!(furiten_flags(&h, DuelSeat::Seat0), (false, false));
+
+    h.apply_action(
+        DuelSeat::Seat1,
+        DuelAction::Discard {
+            tile: t(32, 1),
+            riichi: false,
+        },
+        &mut ev,
+    )
+    .expect("seat1 discards rinshan");
+    assert_eq!(
+        furiten_flags(&h, DuelSeat::Seat1),
+        (true, false),
+        "discarding must not clear doujun furiten"
+    );
+
+    h.apply_action(
+        DuelSeat::Seat0,
+        DuelAction::Discard {
+            tile: t(21, 0),
+            riichi: false,
+        },
+        &mut ev,
+    )
+    .expect("seat0 discards 4s");
+    if discrete_actions(&h, DuelSeat::Seat1).contains(&DuelAction::Pass) {
+        h.apply_action(DuelSeat::Seat1, DuelAction::Pass, &mut ev)
+            .expect("seat1 passes chi");
+    }
+    assert_eq!(
+        furiten_flags(&h, DuelSeat::Seat1),
+        (false, false),
+        "next normal draw clears doujun furiten"
+    );
+}
+
+#[test]
+fn seat_view_exposes_doujun_furiten_after_pon_over_yakuless_wait() {
+    // Seat1: 123m 456m 789p 55s 77s (menzen, no yaku -> no Ron), shanpon wait on 5s/7s.
+    let (mut h, mut ev) = open_default_hand(build_wall(&[
+        (13, t(0, 0)),
+        (14, t(1, 0)),
+        (15, t(2, 0)),
+        (16, t(3, 0)),
+        (17, t(4, 0)),
+        (18, t(5, 0)),
+        (19, t(15, 0)),
+        (20, t(16, 0)),
+        (21, t(17, 0)),
+        (22, t(22, 1)),
+        (23, t(22, 2)),
+        (24, t(24, 0)),
+        (25, t(24, 1)),
+        (26, t(22, 3)),
+    ]));
+    h.apply_action(
+        DuelSeat::Seat0,
+        DuelAction::Discard {
+            tile: t(22, 3),
+            riichi: false,
+        },
+        &mut ev,
+    )
+    .expect("seat0 discards 5s");
+    let opts = discrete_actions(&h, DuelSeat::Seat1);
+    assert!(
+        !opts.contains(&DuelAction::Ron),
+        "yakuless wait must not offer Ron"
+    );
+    let pon = opts
+        .into_iter()
+        .find(|a| matches!(a, DuelAction::Pon { .. }))
+        .expect("pon offered");
+    h.apply_action(DuelSeat::Seat1, pon, &mut ev)
+        .expect("seat1 pons 5s");
+    assert_eq!(
+        furiten_flags(&h, DuelSeat::Seat1),
+        (true, false),
+        "skipping a yakuless wait via Pon sets doujun furiten"
+    );
+    h.apply_action(
+        DuelSeat::Seat1,
+        DuelAction::Discard {
+            tile: t(0, 0),
+            riichi: false,
+        },
+        &mut ev,
+    )
+    .expect("seat1 discards after pon");
+    assert_eq!(
+        furiten_flags(&h, DuelSeat::Seat1),
+        (true, false),
+        "discarding must not clear doujun furiten"
+    );
+}
+
+#[test]
+fn seat_view_exposes_riichi_furiten_after_passing_ron_while_in_riichi() {
+    // Same layout as `r1_riichi_eligibility_*`: Seat0 tenpai on 1p/4p, Seat1 tenpai on 1s/4s.
+    let (mut h, mut ev) = open_default_hand(build_wall(&[
+        (0, t(0, 0)),
+        (1, t(1, 0)),
+        (2, t(2, 0)),
+        (3, t(3, 0)),
+        (4, t(4, 1)),
+        (5, t(5, 0)),
+        (6, t(6, 0)),
+        (7, t(7, 0)),
+        (8, t(8, 0)),
+        (9, t(10, 0)),
+        (10, t(11, 0)),
+        (11, t(24, 0)),
+        (12, t(24, 1)),
+        (13, t(9, 1)),
+        (14, t(10, 1)),
+        (15, t(11, 1)),
+        (16, t(12, 1)),
+        (17, t(13, 1)),
+        (18, t(14, 1)),
+        (19, t(15, 1)),
+        (20, t(16, 1)),
+        (21, t(17, 1)),
+        (22, t(19, 0)),
+        (23, t(20, 0)),
+        (24, t(7, 1)),
+        (25, t(7, 2)),
+        (26, t(28, 0)),
+        (27, t(29, 0)),
+        (28, t(30, 0)),
+        (29, t(9, 0)),
+    ]));
+    h.apply_action(
+        DuelSeat::Seat0,
+        DuelAction::Discard {
+            tile: t(28, 0),
+            riichi: true,
+        },
+        &mut ev,
+    )
+    .expect("seat0 riichi");
+    h.apply_action(
+        DuelSeat::Seat1,
+        DuelAction::Discard {
+            tile: t(29, 0),
+            riichi: true,
+        },
+        &mut ev,
+    )
+    .expect("seat1 riichi");
+    h.apply_action(
+        DuelSeat::Seat0,
+        DuelAction::Discard {
+            tile: t(30, 0),
+            riichi: false,
+        },
+        &mut ev,
+    )
+    .expect("seat0 tsumogiri");
+    assert_eq!(furiten_flags(&h, DuelSeat::Seat0), (false, false));
+    // Seat1 tsumogiri 1p(0): Seat0 (riichi, waiting on 1p) may Ron.
+    h.apply_action(
+        DuelSeat::Seat1,
+        DuelAction::Discard {
+            tile: t(9, 0),
+            riichi: false,
+        },
+        &mut ev,
+    )
+    .expect("seat1 tsumogiri 1p");
+    assert!(discrete_actions(&h, DuelSeat::Seat0).contains(&DuelAction::Ron));
+    h.apply_action(DuelSeat::Seat0, DuelAction::Pass, &mut ev)
+        .expect("seat0 passes ron");
+    let (_, riichi_furiten) = furiten_flags(&h, DuelSeat::Seat0);
+    assert!(
+        riichi_furiten,
+        "passing Ron while in riichi must expose riichi_furiten"
+    );
+    assert!(!furiten_flags(&h, DuelSeat::Seat1).1);
+}
+
+#[test]
+fn daiminkan_clears_doujun_furiten_only_when_rule_enabled() {
+    let default_rules = RiichiDuelRules::r1_default();
+    assert!(!default_rules.daiminkan_clears_doujun_furiten);
+    let (h_default, _) = play_to_daiminkan(default_rules);
+    assert!(furiten_flags(&h_default, DuelSeat::Seat1).0);
+
+    let mut clearing = RiichiDuelRules::r1_default();
+    clearing.daiminkan_clears_doujun_furiten = true;
+    let (h_clear, _) = play_to_daiminkan(clearing);
+    assert_eq!(
+        furiten_flags(&h_clear, DuelSeat::Seat1),
+        (false, false),
+        "rinshan draw after Daiminkan clears doujun furiten when the rule is enabled"
+    );
+}

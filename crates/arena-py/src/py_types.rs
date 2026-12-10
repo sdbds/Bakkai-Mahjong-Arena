@@ -845,6 +845,7 @@ impl PyGameRule {
         nagashi_mangan=true,
         split_tie_uma=false,
         allow_riichi_without_next_draw=false,
+        double_wind_4fu=true,
     ))]
     pub fn py_new(
         allows_ron_on_ankan_for_kokushi_musou: bool,
@@ -880,6 +881,7 @@ impl PyGameRule {
         nagashi_mangan: bool,
         split_tie_uma: bool,
         allow_riichi_without_next_draw: bool,
+        double_wind_4fu: bool,
     ) -> PyResult<Self> {
         let mut uma_arr = [20_000, 10_000, -10_000, -20_000];
         if let Some(u) = uma {
@@ -926,6 +928,7 @@ impl PyGameRule {
                 nagashi_mangan,
                 split_tie_uma,
                 allow_riichi_without_next_draw,
+                double_wind_4fu,
             },
         })
     }
@@ -1283,6 +1286,14 @@ impl PyGameRule {
     #[setter]
     fn set_allow_riichi_without_next_draw(&mut self, v: bool) {
         self.inner.allow_riichi_without_next_draw = v;
+    }
+    #[getter]
+    fn double_wind_4fu(&self) -> bool {
+        self.inner.double_wind_4fu
+    }
+    #[setter]
+    fn set_double_wind_4fu(&mut self, v: bool) {
+        self.inner.double_wind_4fu = v;
     }
 
     fn __repr__(&self) -> String {

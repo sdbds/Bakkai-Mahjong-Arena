@@ -367,3 +367,67 @@ fn post_riichi_ankan_with_full_counts_excludes_prior_ankan_fifth_copy_wait() {
         "when 2m is still live, Ankan of 1m changes waits [2m,3m]->[3m] and must be rejected"
     );
 }
+
+#[test]
+fn double_wind_pair_2fu_vs_4fu_and_legacy_bitpack() {
+    // 1m 3m (win 2m kanchan +2), 444p (closed +4), 234s, 678s, SS (double wind South).
+    // Base 20 + tsumo 2 + 4 + 2 = 28; Tenhou (+4) -> 32 -> 40 fu (400/700); M-League (+2) -> 30 fu (300/500).
+    let hand_13 = vec![0u8, 8, 48, 49, 50, 76, 80, 84, 92, 96, 100, 112, 113];
+    let cond = Conditions {
+        tsumo: true,
+        player_wind: Wind::South,
+        round_wind: Wind::South,
+        ..Default::default()
+    };
+
+    let tenhou = GameRule::default_tenhou();
+    assert!(tenhou.double_wind_4fu);
+    let r_ten = HandEvaluator::with_rule(hand_13.clone(), vec![], tenhou).calc(
+        4,
+        vec![],
+        vec![],
+        Some(cond),
+    );
+    assert!(
+        r_ten.is_win && r_ten.han == 1 && r_ten.fu == 40,
+        "{r_ten:?}"
+    );
+    assert_eq!((r_ten.tsumo_agari_ko, r_ten.tsumo_agari_oya), (400, 700));
+
+    let ml = GameRule::default_mleague();
+    assert!(!ml.double_wind_4fu);
+    let r_ml = HandEvaluator::with_rule(hand_13, vec![], ml).calc(4, vec![], vec![], Some(cond));
+    assert!(r_ml.is_win && r_ml.han == 1 && r_ml.fu == 30, "{r_ml:?}");
+    assert_eq!((r_ml.tsumo_agari_ko, r_ml.tsumo_agari_oya), (300, 500));
+
+    // Double-wind pair still disqualifies Pinfu under M-League 2-fu rule (53 = non-red 5p).
+    let pinfu_shape = vec![4u8, 8, 48, 53, 56, 76, 80, 84, 92, 96, 100, 112, 113];
+    let r_np =
+        HandEvaluator::with_rule(pinfu_shape, vec![], ml).calc(12, vec![], vec![], Some(cond));
+    assert!(
+        r_np.is_win && r_np.han == 1 && r_np.fu == 30,
+        "must not award pinfu: {r_np:?}"
+    );
+
+    // Bitpack inverted bit 25: M-League packs bit 25 = 1; legacy bit 25 = 0 unpacks to 4 fu; bit 26 rejected.
+    let mut packed = arena_lut::bitpack::pack_game_rule(&ml);
+    let flags = u32::from_le_bytes([packed[0], packed[1], packed[2], packed[3]]);
+    assert_eq!((flags >> 25) & 1, 1);
+    assert!(
+        !arena_lut::bitpack::unpack_game_rule(&packed)
+            .unwrap()
+            .double_wind_4fu
+    );
+
+    let legacy_flags = flags & !(1u32 << 25);
+    packed[0..4].copy_from_slice(&legacy_flags.to_le_bytes());
+    assert!(
+        arena_lut::bitpack::unpack_game_rule(&packed)
+            .unwrap()
+            .double_wind_4fu
+    );
+
+    let future_flags = flags | (1u32 << 26);
+    packed[0..4].copy_from_slice(&future_flags.to_le_bytes());
+    assert!(arena_lut::bitpack::unpack_game_rule(&packed).is_err());
+}

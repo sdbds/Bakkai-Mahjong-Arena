@@ -317,6 +317,7 @@ pub fn evaluate(input: &HandInput, ctx: &DuelValueContext) -> HandValue {
         is_dealer: ctx.is_dealer,
         sanshoku_tsuukan_han: ctx.sanshoku_tsuukan_han,
         sanshoku_tsuukan_kuisagari: ctx.sanshoku_tsuukan_kuisagari,
+        double_wind_4fu: true,
     };
 
     let mut yaku_res = calculate_yaku_lut_extended(

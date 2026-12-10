@@ -1282,8 +1282,9 @@ impl RiichiHand {
                 Ok(())
             }
             DuelAction::Daiminkan { consumed } => {
-                // Choosing Daiminkan while waiting on the discarded tile triggers general minogashi,
-                // AND Daiminkan's rinshan draw does NOT clear it!
+                // Choosing Daiminkan while waiting on the discarded tile triggers general minogashi.
+                // The rinshan draw clears it only when `rules.daiminkan_clears_doujun_furiten` is
+                // true (frozen R1 default is false, so it normally stays set).
                 if responder_waited_on_tile {
                     self.seats[responder.index()].doujun_furiten = true;
                 }
@@ -1306,7 +1307,11 @@ impl RiichiHand {
                 )?;
                 self.record_kan_opened(responder);
                 self.pending_kan_dora += 1;
-                self.draw_rinshan(responder)
+                self.draw_rinshan(responder)?;
+                if self.rules.daiminkan_clears_doujun_furiten {
+                    self.seats[responder.index()].doujun_furiten = false;
+                }
+                Ok(())
             }
             _ => Err(DuelError::IllegalAction),
         }
@@ -1650,6 +1655,8 @@ impl RiichiHand {
             private: ModeSeatPrivateView::Riichi {
                 own_hand,
                 just_drawn: st.just_drawn,
+                doujun_furiten: st.doujun_furiten,
+                riichi_furiten: st.riichi_furiten,
             },
         }
     }

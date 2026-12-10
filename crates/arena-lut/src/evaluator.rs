@@ -590,12 +590,15 @@ fn evaluate_hand_core(
         allow_kuitan: rule.kuitan_allowed,
     };
 
-    let mut yaku_res = calculate_yaku_lut(
+    let mut ext_opts = ExtendedYakuOptions::from_legacy_ctx(&ctx);
+    ext_opts.double_wind_4fu = rule.double_wind_4fu;
+    let mut yaku_res = calculate_yaku_lut_extended(
         &c14,
         &full14,
         &codes14,
         melds_34,
         &ctx,
+        ext_opts,
         win_tile_34,
         is_standard,
         is_chiitoi,
@@ -667,6 +670,7 @@ pub(crate) struct ExtendedYakuOptions {
     pub is_dealer: bool,
     pub sanshoku_tsuukan_han: u8,
     pub sanshoku_tsuukan_kuisagari: bool,
+    pub double_wind_4fu: bool,
 }
 
 impl ExtendedYakuOptions {
@@ -680,6 +684,7 @@ impl ExtendedYakuOptions {
             is_dealer: ctx.seat_wind == 27,
             sanshoku_tsuukan_han: 0,
             sanshoku_tsuukan_kuisagari: true,
+            double_wind_4fu: true,
         }
     }
 }
@@ -1045,10 +1050,16 @@ pub(crate) fn calculate_yaku_lut_extended(
                     }
                 }
 
-                let pair_fu = (u8::from(opts.round_wind == Some(head_kind))
-                    + u8::from(opts.seat_wind == Some(head_kind))
-                    + u8::from(head_kind >= 31))
-                    * 2;
+                let wind_pair_fu = if opts.double_wind_4fu {
+                    (u8::from(opts.round_wind == Some(head_kind))
+                        + u8::from(opts.seat_wind == Some(head_kind)))
+                        * 2
+                } else {
+                    u8::from(
+                        opts.round_wind == Some(head_kind) || opts.seat_wind == Some(head_kind),
+                    ) * 2
+                };
+                let pair_fu = wind_pair_fu + u8::from(head_kind >= 31) * 2;
 
                 for (role_id, &present) in role_flags.iter().enumerate() {
                     if !present {

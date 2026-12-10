@@ -345,6 +345,10 @@ fn eval_hand_win_yaku(
     (res.is_win, has_pinfu, has_tanyao)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal analytics helper mirroring flat per-kyoku evaluation inputs"
+)]
 fn has_closed_ron_yaku(
     closed_tids: &[u8],
     melds: &[Meld],
@@ -654,6 +658,10 @@ fn compute_unseen_ukeire(
     (eff, unseen_total)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal analytics helper borrowing disjoint per-kyoku battle state slices"
+)]
 fn snapshot_riichi_battle(
     riichi_seats: &[usize],
     riichi_wait_masks: &[u64],
@@ -738,10 +746,10 @@ fn snapshot_riichi_battle(
         .collect()
 }
 
-fn extract_match_analytics_core(
-    events: &[Value],
-    num_players: usize,
-) -> (Vec<SeatStatsRaw>, Vec<(usize, usize, i64, i64)>) {
+type PairDealInRow = (usize, usize, i64, i64);
+type MatchAnalyticsRaw = (Vec<SeatStatsRaw>, Vec<PairDealInRow>);
+
+fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAnalyticsRaw {
     let np_cnt = if num_players == 3 { 3 } else { 4 };
     let is_sanma = np_cnt == 3;
     let mut stats = vec![SeatStatsRaw::default(); np_cnt];
@@ -840,7 +848,12 @@ fn extract_match_analytics_core(
                 oya = seat_index_opt(ev, "oya", np_cnt).unwrap_or(0);
                 stats[oya].oya_kyokus += 1;
                 honba = ev.get("honba").and_then(Value::as_i64).unwrap_or(0).max(0);
-                kyotaku_pts = ev.get("kyotaku").and_then(Value::as_i64).unwrap_or(0).max(0) * 1000;
+                kyotaku_pts = ev
+                    .get("kyotaku")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .max(0)
+                    * 1000;
                 live_wall = if is_sanma { 55 } else { 70 };
                 if let Some(arr) = ev.get("scores").and_then(Value::as_array)
                     && arr.len() >= np_cnt
@@ -1124,7 +1137,10 @@ fn extract_match_analytics_core(
                 let pai_str = ev.get("pai").and_then(Value::as_str).unwrap_or("");
                 let parsed = parse_mjai_tile(pai_str);
                 let t34 = parsed.map(|(k, _)| k);
-                let tsumogiri = ev.get("tsumogiri").and_then(Value::as_bool).unwrap_or(false);
+                let tsumogiri = ev
+                    .get("tsumogiri")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let rdecl = pending_reach_decl[actor];
 
                 let mut other_r = 0usize;
@@ -1201,7 +1217,8 @@ fn extract_match_analytics_core(
                             hand_valid[actor] = false;
                         }
                     } else {
-                        discarded_tid = Some((k * 4 + usize::from(matches!(k, 4 | 13 | 22) && !is_red)) as u8);
+                        discarded_tid =
+                            Some((k * 4 + usize::from(matches!(k, 4 | 13 | 22) && !is_red)) as u8);
                     }
                     public_counts[k] = public_counts[k].saturating_add(1);
                 }
@@ -1209,12 +1226,8 @@ fn extract_match_analytics_core(
                 let expected_13 = expected_14 - 1;
                 if !own_locked && hand_valid[actor] && closed_tids[actor].len() == expected_13 {
                     let codes13 = encode34(&closed_counts[actor]);
-                    let post_sh = calc_shanten(
-                        &closed_counts[actor],
-                        &codes13,
-                        n_melds[actor],
-                        is_sanma,
-                    );
+                    let post_sh =
+                        calc_shanten(&closed_counts[actor], &codes13, n_melds[actor], is_sanma);
                     if let Some(pre_sh) = pre_shanten
                         && pre_sh >= 0
                     {
@@ -1252,9 +1265,7 @@ fn extract_match_analytics_core(
                                 stats[actor].good_wait_tenpai += 1;
                             }
                         }
-                        if !hand_opened[actor]
-                            && !yaku_tenpai_recorded[actor]
-                            && ws.wait_mask != 0
+                        if !hand_opened[actor] && !yaku_tenpai_recorded[actor] && ws.wait_mask != 0
                         {
                             let seat_wind = Wind::from(((actor + np_cnt - oya) % np_cnt) as u8);
                             if has_closed_ron_yaku(
@@ -1332,7 +1343,8 @@ fn extract_match_analytics_core(
                         if let (Some((ck, cred)), Some(cons_arr)) = (claimed, consumed)
                             && cons_arr.len() == need_consumed
                         {
-                            let claimed_tid = last_discard_tid.unwrap_or_else(|| copy_pool.alloc(ck, cred));
+                            let claimed_tid =
+                                last_discard_tid.unwrap_or_else(|| copy_pool.alloc(ck, cred));
                             let mut mtids = Vec::with_capacity(need_consumed + 1);
                             mtids.push(claimed_tid);
                             let mut ok = true;
@@ -1410,7 +1422,13 @@ fn extract_match_analytics_core(
                             }
                             if ok {
                                 mtids.sort_unstable();
-                                melds[actor].push(Meld::new(MeldType::Ankan, mtids, false, 0, None));
+                                melds[actor].push(Meld::new(
+                                    MeldType::Ankan,
+                                    mtids,
+                                    false,
+                                    0,
+                                    None,
+                                ));
                                 n_melds[actor] += 1;
                             } else {
                                 hand_valid[actor] = false;
@@ -1433,8 +1451,10 @@ fn extract_match_analytics_core(
                 if let Some(actor) = seat_index_opt(ev, "actor", np_cnt) {
                     stats[actor].kan_count += 1;
                     after_kan_or_kita[actor] = true;
-                    if let Some((k, is_red)) =
-                        ev.get("pai").and_then(Value::as_str).and_then(parse_mjai_tile)
+                    if let Some((k, is_red)) = ev
+                        .get("pai")
+                        .and_then(Value::as_str)
+                        .and_then(parse_mjai_tile)
                     {
                         if hand_valid[actor]
                             && closed_counts[actor][k] > 0
@@ -1514,19 +1534,17 @@ fn extract_match_analytics_core(
                     }
 
                     let win_tid_opt = if is_tsumo {
-                        last_tsumo_tid[actor]
-                            .or_else(|| {
-                                ev.get("pai")
-                                    .and_then(Value::as_str)
-                                    .and_then(parse_mjai_tile)
-                                    .and_then(|(k, is_red)| {
-                                        closed_tids[actor].iter().copied().find(|&t| {
-                                            usize::from(t / 4) == k
-                                                && (!matches!(k, 4 | 13 | 22)
-                                                    || (t % 4 == 0) == is_red)
-                                        })
+                        last_tsumo_tid[actor].or_else(|| {
+                            ev.get("pai")
+                                .and_then(Value::as_str)
+                                .and_then(parse_mjai_tile)
+                                .and_then(|(k, is_red)| {
+                                    closed_tids[actor].iter().copied().find(|&t| {
+                                        usize::from(t / 4) == k
+                                            && (!matches!(k, 4 | 13 | 22) || (t % 4 == 0) == is_red)
                                     })
-                            })
+                                })
+                        })
                     } else {
                         last_discard_tid.or_else(|| {
                             ev.get("pai")
@@ -1605,9 +1623,7 @@ fn extract_match_analytics_core(
                             && hand_valid[actor]
                         {
                             let mut counts_win = owned_counts[actor];
-                            if !is_tsumo
-                                && let Some(wtid) = win_tid_opt
-                            {
+                            if !is_tsumo && let Some(wtid) = win_tid_opt {
                                 let wk = usize::from(wtid / 4);
                                 if wk < 34 {
                                     counts_win[wk] = counts_win[wk].saturating_add(1);
@@ -1781,7 +1797,10 @@ fn extract_match_analytics_core(
 
 fn parse_counts_34(name: &str, v: &[u8]) -> PyResult<[u8; 34]> {
     if v.len() != 34 {
-        return Err(val_err(format!("{name} must have length 34, got {}", v.len())));
+        return Err(val_err(format!(
+            "{name} must have length 34, got {}",
+            v.len()
+        )));
     }
     let mut arr = [0u8; 34];
     for (i, &c) in v.iter().enumerate() {
@@ -1837,7 +1856,11 @@ pub fn classify_wait_shape<'py>(
 }
 
 #[pyfunction]
-pub fn classify_suji_danger(tile_34: usize, river_mask: u64, passed_mask: u64) -> PyResult<&'static str> {
+pub fn classify_suji_danger(
+    tile_34: usize,
+    river_mask: u64,
+    passed_mask: u64,
+) -> PyResult<&'static str> {
     if tile_34 >= 34 {
         return Err(val_err(format!("tile_34 must be in 0..34, got {tile_34}")));
     }
@@ -1858,7 +1881,9 @@ pub fn extract_match_analytics_mjai<'py>(
     num_players: usize,
 ) -> PyResult<PyAnalyticsReturn<'py>> {
     if num_players != 3 && num_players != 4 {
-        return Err(val_err(format!("unsupported num_players {num_players}; expected 3 or 4")));
+        return Err(val_err(format!(
+            "unsupported num_players {num_players}; expected 3 or 4"
+        )));
     }
     let text = jsonl_text.to_owned();
     let (stats, pairs) = py
@@ -1882,7 +1907,9 @@ pub fn extract_match_analytics_bkr<'py>(
     num_players: usize,
 ) -> PyResult<PyAnalyticsReturn<'py>> {
     if num_players != 3 && num_players != 4 {
-        return Err(val_err(format!("unsupported num_players {num_players}; expected 3 or 4")));
+        return Err(val_err(format!(
+            "unsupported num_players {num_players}; expected 3 or 4"
+        )));
     }
     let raw = bkr_bytes.to_vec();
     let (stats, pairs) = py

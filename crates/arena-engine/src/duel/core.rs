@@ -151,7 +151,7 @@ impl WallSource {
                 // Fisher-Yates shuffle using SplitMix64.
                 let mut i = arr.len() - 1;
                 while i > 0 {
-                    let j = (splitmix64_next(state) as usize) % (i + 1);
+                    let j = (splitmix64_next(state) % (i as u64 + 1)) as usize;
                     arr.swap(i, j);
                     i -= 1;
                 }

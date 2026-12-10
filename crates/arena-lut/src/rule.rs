@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 const fn default_true() -> bool {
     true
 }
+const fn is_true(v: &bool) -> bool {
+    *v
+}
 const fn default_one() -> u8 {
     1
 }
@@ -107,8 +110,16 @@ pub struct GameRule {
     /// `true` in official M-League; `false` in Tenhou / Majsoul / WRC / EMA.
     #[serde(default)]
     pub allow_riichi_without_next_draw: bool,
+    /// Score a double-wind pair (round wind == seat wind) as 4 fu (`true` in Tenhou / Majsoul;
+    /// `false` = 2 fu in M-League / WRC).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub double_wind_4fu: bool,
 }
 
+#[expect(
+    clippy::derivable_impls,
+    reason = "struct update base Self::default_tenhou() sets non-zero/true defaults"
+)]
 impl Default for GameRule {
     fn default() -> Self {
         Self {
@@ -166,6 +177,7 @@ impl GameRule {
             nagashi_mangan: true,
             split_tie_uma: false,
             allow_riichi_without_next_draw: false,
+            double_wind_4fu: true,
         }
     }
 
@@ -220,6 +232,7 @@ impl GameRule {
             nagashi_mangan: false,
             split_tie_uma: true,
             allow_riichi_without_next_draw: true,
+            double_wind_4fu: false,
         }
     }
 

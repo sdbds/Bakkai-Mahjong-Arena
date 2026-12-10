@@ -1290,6 +1290,7 @@ pub fn pack_game_rule(rule: &GameRule) -> [u8; 40] {
         rule.nagashi_mangan,                        // 22
         rule.split_tie_uma,                         // 23
         rule.allow_riichi_without_next_draw,        // 24
+        !rule.double_wind_4fu,                      // 25 (inverted: 0 = legacy 4 fu, 1 = 2 fu)
     ];
     for (bit, &b) in bools.iter().enumerate() {
         if b {
@@ -1315,7 +1316,7 @@ pub fn pack_game_rule(rule: &GameRule) -> [u8; 40] {
 /// Unpack a 40-byte binary block back into `GameRule`.
 pub fn unpack_game_rule(bytes: &[u8; 40]) -> Result<GameRule, &'static str> {
     let flags = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    if (flags >> 25) != 0 {
+    if (flags >> 26) != 0 {
         return Err("unsupported future GameRule flag bits");
     }
     let aka_man = bytes[4];
@@ -1356,6 +1357,7 @@ pub fn unpack_game_rule(bytes: &[u8; 40]) -> Result<GameRule, &'static str> {
         nagashi_mangan: bit(22),
         split_tie_uma: bit(23),
         allow_riichi_without_next_draw: bit(24),
+        double_wind_4fu: !bit(25),
         aka_man,
         aka_pin,
         aka_sou,

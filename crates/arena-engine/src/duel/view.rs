@@ -127,6 +127,10 @@ pub enum ModeSeatPrivateView {
         /// Canonically sorted concealed hand tiles owned by this seat.
         own_hand: Vec<Tile136>,
         just_drawn: Option<Tile136>,
+        /// Temporary (same-turn / 同巡) furiten flag; visible only to the owning seat.
+        doujun_furiten: bool,
+        /// Permanent riichi furiten flag; visible only to the owning seat.
+        riichi_furiten: bool,
     },
     Minefield {
         /// Canonically sorted initial 34-tile pool (during build phase) or empty once locked.
