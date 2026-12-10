@@ -85,7 +85,7 @@ SOUTH = Wind.South
 WEST = Wind.West
 NORTH = Wind.North
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "EAST",

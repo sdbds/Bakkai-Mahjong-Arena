@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "bakkai-mahjong-arena"
-version = "0.1.0"
+version = "0.2.0"
 description = "High-speed Riichi Mahjong engine, customizable rules, MahJax LUTs, replay formats, CompactV4 Lance cache, parallel CPU VecEnv, and CUDA GPU acceleration"
 readme = "README.md"
 license = "AGPL-3.0-or-later"

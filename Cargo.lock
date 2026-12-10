@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "arena-cache"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arena-lut",
  "arena-replay",
@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "arena-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arena-lut",
  "rand",
@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "arena-env"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arena-engine",
  "arena-lut",
@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "arena-json"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -95,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "arena-lut"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rand",
  "rayon",
@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "arena-obs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arena-engine",
  "arena-lut",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "arena-p2p"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "arena-lut",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "arena-py"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arena-cache",
  "arena-engine",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "arena-replay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arena-engine",
  "arena-json",
@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "arena-rules"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arena-engine",
  "arena-json",

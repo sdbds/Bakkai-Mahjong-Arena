@@ -349,7 +349,7 @@ def create_arena_app(
 
     app = FastAPI(
         title="Bakkai Mahjong AI Arena",
-        version="0.1.0",
+        version="0.2.0",
         lifespan=lifespan,
     )
     app.state.store = store
@@ -360,7 +360,7 @@ def create_arena_app(
     async def index_metadata() -> dict[str, Any]:
         return {
             "service": "bakkai-mahjong-arena",
-            "version": "0.1.0",
+            "version": "0.2.0",
             "headless": True,
             "defaultMode": cfg.mode,
             "roundMode": cfg.round_mode,
