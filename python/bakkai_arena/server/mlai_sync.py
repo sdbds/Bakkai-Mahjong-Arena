@@ -115,6 +115,7 @@ def _apply_foundation_cf_analytics_locked(
     seat_bot_ids: list[str] = []
     seat_records: list[dict[str, Any]] = []
     opp_rows: list[tuple[Any, ...]] = []
+    self_update: tuple[Any, ...] | None = None
     for idx, sr in enumerate(ordered_seats):
         s_num = int(sr.get("seat", idx))
         bid = "pro_00" if s_num == target_seat else _seat_bot_id(sr)
@@ -147,6 +148,7 @@ def _apply_foundation_cf_analytics_locked(
             for k in ("ordinalBefore", "ordinalAfter", "ordinalDelta"):
                 if k in prev:
                     rec[k] = prev[k]
+            self_update = (score_val, rk, pt_raw, cf_id, s_num)
         else:
             opp_rows.append((cf_id, s_num, bid, int(ended_at_ms), score_val, rk, pt_raw))
         seat_bot_ids.append(bid)
@@ -174,6 +176,15 @@ def _apply_foundation_cf_analytics_locked(
             cf_id,
         ),
     )
+    if self_update is not None:
+        store._conn.execute(
+            """
+            UPDATE bot_match_participants
+            SET score = ?, rank = ?, payoff_pt = ?
+            WHERE match_id = ? AND seat = ? AND bot_id = 'pro_00'
+            """,
+            self_update,
+        )
     if opp_rows:
         store._conn.executemany(
             """
