@@ -34,6 +34,7 @@ from .openskill import (
     rate_ffa,
 )
 from .style import (
+    CAREER_STAT_LOWER_IS_BETTER,
     STYLE_WINDOW_MATCHES,
     BotStyleProfile,
     MatchSeatStyleStats,
@@ -2697,6 +2698,10 @@ class ArenaStore:
             last_place_rate=primary_dict.get("lastPlaceRate"),
             tobi_count=tobi_cnt,
         )
+        career_ranks, pool_size = self._compute_career_stat_ranks(canon_id, career_stats, mode=m)
+        career_stats["ranks"] = career_ranks
+        career_stats["rankedPoolSize"] = pool_size
+        career_stats["lowerIsBetter"] = sorted(CAREER_STAT_LOWER_IS_BETTER.keys())
 
         return {
             "bot": primary_dict,
@@ -2711,6 +2716,130 @@ class ArenaStore:
             "recentMatches": matches,
             "totalMatches": total_matches,
         }
+
+    def _compute_career_stat_ranks(
+        self,
+        bot_id: str,
+        target_career: dict[str, Any],
+        *,
+        mode: str,
+    ) -> tuple[dict[str, dict[str, int]], int]:
+        """Compute per-metric competition ranks across all bots in `mode` with parsed style stats."""
+        m = normalize_mode(mode)
+        if int(target_career.get("kyokus") or 0) <= 0:
+            return {}, 0
+        last_col = "r.rank3" if m == "sanma" else "r.rank4"
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT
+                    s.bot_id AS bot_id,
+                    COUNT(DISTINCT s.match_id) AS matches_cnt,
+                    COALESCE(SUM(s.kyokus), 0) AS kyokus,
+                    COALESCE(SUM(s.discards), 0) AS discards,
+                    COALESCE(SUM(s.tedashi), 0) AS tedashi,
+                    COALESCE(SUM(s.open_hands), 0) AS open_hands,
+                    COALESCE(SUM(s.riichi), 0) AS riichi,
+                    COALESCE(SUM(s.facing_riichi), 0) AS facing_riichi,
+                    COALESCE(SUM(s.pushes), 0) AS pushes,
+                    COALESCE(SUM(s.folds), 0) AS folds,
+                    COALESCE(SUM(s.wins), 0) AS wins,
+                    COALESCE(SUM(s.win_pts_sum), 0) AS win_pts_sum,
+                    COALESCE(SUM(s.deal_ins), 0) AS deal_ins,
+                    COALESCE(SUM(s.deal_in_pts_sum), 0) AS deal_in_pts_sum,
+                    COALESCE(SUM(s.mangan_wins), 0) AS mangan_wins,
+                    COALESCE(SUM(s.tsumo_wins), 0) AS tsumo_wins,
+                    COALESCE(SUM(s.dama_wins), 0) AS dama_wins,
+                    COALESCE(SUM(s.riichi_wins), 0) AS riichi_wins,
+                    COALESCE(SUM(s.open_wins), 0) AS open_wins,
+                    COALESCE(SUM(s.win_turn_sum), 0) AS win_turn_sum,
+                    COALESCE(SUM(s.riichi_turn_sum), 0) AS riichi_turn_sum,
+                    COALESCE(SUM(s.first_riichi), 0) AS first_riichi,
+                    COALESCE(SUM(s.ryukyoku_kyokus), 0) AS ryukyoku_kyokus,
+                    COALESCE(SUM(s.ryukyoku_tenpai), 0) AS ryukyoku_tenpai,
+                    COALESCE(SUM(s.deal_in_after_riichi), 0) AS deal_in_after_riichi,
+                    COALESCE(MAX(s.max_win_pts), 0) AS max_win_pts,
+                    COALESCE(r.games_played, 0) AS games_played,
+                    COALESCE({last_col}, 0) AS last_cnt
+                FROM bot_match_styles s
+                LEFT JOIN bot_ratings r ON r.bot_id = s.bot_id AND r.mode = s.mode
+                WHERE s.mode = ?
+                GROUP BY s.bot_id
+                HAVING kyokus > 0
+                """,
+                (m,),
+            ).fetchall()
+            tobi_rows = self._conn.execute(
+                """
+                SELECT bot_id, COUNT(*) AS cnt
+                FROM bot_match_participants
+                WHERE mode = ? AND score < 0
+                GROUP BY bot_id
+                """,
+                (m,),
+            ).fetchall()
+
+        tobi_map = {str(r["bot_id"]): int(r["cnt"] or 0) for r in tobi_rows}
+        metric_buckets: dict[str, list[float]] = {}
+        target_vals: dict[str, float] = {}
+        for grp in ("attack", "defense", "speed"):
+            for k, v in (target_career.get(grp) or {}).items():
+                if v is not None:
+                    target_vals[k] = float(v)
+                    metric_buckets[k] = []
+
+        for r in rows:
+            bid = str(r["bot_id"])
+            g_played = int(r["games_played"] or 0)
+            last_rate = (int(r["last_cnt"] or 0) / g_played) if g_played > 0 else None
+            st = MatchSeatStyleStats(
+                kyokus=int(r["kyokus"]),
+                discards=int(r["discards"]),
+                tedashi=int(r["tedashi"]),
+                open_hands=int(r["open_hands"]),
+                riichi=int(r["riichi"]),
+                facing_riichi=int(r["facing_riichi"]),
+                pushes=int(r["pushes"]),
+                folds=int(r["folds"]),
+                wins=int(r["wins"]),
+                win_pts_sum=int(r["win_pts_sum"]),
+                deal_ins=int(r["deal_ins"]),
+                deal_in_pts_sum=int(r["deal_in_pts_sum"]),
+                mangan_wins=int(r["mangan_wins"]),
+                tsumo_wins=int(r["tsumo_wins"]),
+                dama_wins=int(r["dama_wins"]),
+                riichi_wins=int(r["riichi_wins"]),
+                open_wins=int(r["open_wins"]),
+                win_turn_sum=int(r["win_turn_sum"]),
+                riichi_turn_sum=int(r["riichi_turn_sum"]),
+                first_riichi=int(r["first_riichi"]),
+                ryukyoku_kyokus=int(r["ryukyoku_kyokus"]),
+                ryukyoku_tenpai=int(r["ryukyoku_tenpai"]),
+                deal_in_after_riichi=int(r["deal_in_after_riichi"]),
+                max_win_pts=int(r["max_win_pts"]),
+            )
+            cs = summarize_career_stats(
+                st,
+                matches_analyzed=int(r["matches_cnt"]),
+                total_games=g_played,
+                last_place_rate=last_rate,
+                tobi_count=tobi_map.get(bid, 0),
+            )
+            for grp in ("attack", "defense", "speed"):
+                gdict = cs.get(grp) or {}
+                for mk in metric_buckets:
+                    if mk in gdict and gdict[mk] is not None:
+                        metric_buckets[mk].append(float(gdict[mk]))
+
+        ranks: dict[str, dict[str, int]] = {}
+        for mk, my_val in target_vals.items():
+            vals = metric_buckets.get(mk) or []
+            if not vals:
+                continue
+            low_better = bool(CAREER_STAT_LOWER_IS_BETTER.get(mk, False))
+            better = sum(1 for v in vals if (v < my_val - 1e-9 if low_better else v > my_val + 1e-9))
+            ranks[mk] = {"rank": better + 1, "total": len(vals)}
+        return ranks, len(rows)
 
     def _query_style_totals_locked(
         self,

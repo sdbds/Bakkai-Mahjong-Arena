@@ -381,7 +381,7 @@ def test_bot_detail_developer_rating_history_and_paginated_matches(tmp_path: Pat
         seat_ids = [bot_a.bot_id, bot_b.bot_id, bot_c.bot_id, bot_d.bot_id]
 
         dragon_st = _stats_from_rates(
-            kyokus=10, furo_r=0.45, reach_r=0.20, agari_r=0.28, dealin_r=0.14, push_r=0.60, facing_riichi=10
+            kyokus=10, furo_r=0.45, reach_r=0.20, agari_r=0.28, dealin_r=0.20, push_r=0.60, facing_riichi=10
         )
         other_st = _stats_from_rates(
             kyokus=10, furo_r=0.18, reach_r=0.22, agari_r=0.19, dealin_r=0.10, push_r=0.30, facing_riichi=10
@@ -427,6 +427,16 @@ def test_bot_detail_developer_rating_history_and_paginated_matches(tmp_path: Pat
             assert data["modes"]["yonma"]["games"] == 6
             assert data["modes"]["sanma"]["games"] == 0
             assert data["style"]["guardian"] == "青龙"
+            assert data["style"]["tedashiRate"] is not None
+            assert data["style"]["tsumogiriRate"] == pytest.approx(round(1.0 - data["style"]["tedashiRate"], 4))
+            cs = data["careerStats"]
+            assert cs["speed"]["tsumogiriRate"] == pytest.approx(round(1.0 - cs["speed"]["tedashiRate"], 4))
+            assert cs["rankedPoolSize"] == 4
+            assert cs["ranks"]["agariRate"] == {"rank": 1, "total": 4}
+            assert cs["ranks"]["furoRate"] == {"rank": 1, "total": 4}
+            assert cs["ranks"]["dealinRate"] == {"rank": 4, "total": 4}  # lower is better
+            assert "dealinRate" in cs["lowerIsBetter"]
+            assert "avgWinTurn" in cs["lowerIsBetter"]
             assert data["totalMatches"] == 6
             assert len(data["recentMatches"]) == 2
             assert data["recentMatches"][0]["matchId"] == "m-det-005"

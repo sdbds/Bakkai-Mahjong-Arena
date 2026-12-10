@@ -397,8 +397,20 @@ def summarize_career_stats(
             "menzenRate": round(max(0.0, 1.0 - oh / k), 4) if k > 0 else None,
             "ryukyokuTenpaiRate": round(rk_tp / rk_k, 4) if rk_k > 0 else None,
             "tedashiRate": round(ted / disc, 4) if disc > 0 else None,
+            "tsumogiriRate": round(max(0, disc - ted) / disc, 4) if disc > 0 else None,
         },
     }
+
+
+# Metric ranking orientation for career telemetry: True = lower value ranks #1 (better/faster).
+CAREER_STAT_LOWER_IS_BETTER: dict[str, bool] = {
+    "dealinRate": True,
+    "avgDealinPts": True,
+    "dealinAfterRiichiRate": True,
+    "tobiRate": True,
+    "avgWinTurn": True,
+    "avgRiichiTurn": True,
+}
 
 
 def extract_match_analytics_from_mjai(
@@ -712,6 +724,9 @@ class BotStyleProfile:
             "pushRate": self.push_rate,
             "foldRate": self.fold_rate,
             "tedashiRate": self.tedashi_rate,
+            "tsumogiriRate": round(max(0.0, 1.0 - self.tedashi_rate), 4)
+            if self.tedashi_rate is not None
+            else None,
             "avgWinPts": self.avg_win_pts,
         }
 
@@ -882,6 +897,7 @@ def classify_bot_style(
 
 __all__ = [
     "BotStyleProfile",
+    "CAREER_STAT_LOWER_IS_BETTER",
     "MIN_STYLE_DISCARDS",
     "MIN_STYLE_KYOKUS",
     "MatchSeatStyleStats",
