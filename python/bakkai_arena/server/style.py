@@ -146,6 +146,91 @@ _OBSERVING_SPEC: dict[str, Any] = {
 }
 
 
+@dataclass(frozen=True)
+class StyleAxisScale:
+    """Linear coordinate mapping for the 4-quadrant style scatter (`x = furoRate`, `y = dealinRate`)."""
+
+    x_center: float
+    x_half_span: float
+    y_center: float
+    y_half_span: float
+    pool_size: int = 0
+    dynamic: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "x": {
+                "metric": "furoRate",
+                "min": round(max(0.0, self.x_center - self.x_half_span), 4),
+                "center": round(self.x_center, 4),
+                "max": round(min(1.0, self.x_center + self.x_half_span), 4),
+            },
+            "y": {
+                "metric": "dealinRate",
+                "min": round(max(0.0, self.y_center - self.y_half_span), 4),
+                "center": round(self.y_center, 4),
+                "max": round(min(1.0, self.y_center + self.y_half_span), 4),
+            },
+            "poolSize": int(self.pool_size),
+            "dynamic": bool(self.dynamic),
+        }
+
+
+_MIN_STYLE_HALF_SPAN_X = 0.04
+_MIN_STYLE_HALF_SPAN_Y = 0.015
+
+
+def default_style_axis_scale(mode: str = "yonma") -> StyleAxisScale:
+    """Fallback static `(furoRate, dealinRate)` axis scale when fewer than 2 active bots exist."""
+    norm_mode = "sanma" if str(mode).strip().lower() == "sanma" else "yonma"
+    ref = _MODE_BASELINES[norm_mode]
+    return StyleAxisScale(
+        x_center=ref.furo,
+        x_half_span=max(_MIN_STYLE_HALF_SPAN_X, ref.furo_std * 2.5),
+        y_center=ref.dealin,
+        y_half_span=max(_MIN_STYLE_HALF_SPAN_Y, ref.dealin_std * 2.5),
+        pool_size=0,
+        dynamic=False,
+    )
+
+
+def compute_style_axis_scale(
+    pool_rates: Iterable[tuple[float, float]],
+    *,
+    mode: str = "yonma",
+) -> StyleAxisScale:
+    """Center `(furoRate, dealinRate)` on the active mode pool mean with a symmetric linear half-span.
+
+    For pools of 5+ bots, half-spans cap extreme single-bot outliers at `3.2 * std` so one degenerate
+    bot cannot collapse the rest of the leaderboard toward the crosshairs.
+    """
+    pts = [(float(fx), float(dy)) for fx, dy in pool_rates if math.isfinite(fx) and math.isfinite(dy)]
+    if len(pts) < 2:
+        return default_style_axis_scale(mode)
+
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    cx = sum(xs) / len(xs)
+    cy = sum(ys) / len(ys)
+
+    def _span(vals: list[float], center: float, floor: float) -> float:
+        max_dev = max(abs(v - center) for v in vals)
+        if len(vals) >= 5:
+            std = math.sqrt(sum((v - center) ** 2 for v in vals) / len(vals))
+            if std > 1e-6:
+                max_dev = min(max_dev, 3.2 * std)
+        return max(floor, max_dev * 1.10)
+
+    return StyleAxisScale(
+        x_center=cx,
+        x_half_span=_span(xs, cx, _MIN_STYLE_HALF_SPAN_X),
+        y_center=cy,
+        y_half_span=_span(ys, cy, _MIN_STYLE_HALF_SPAN_Y),
+        pool_size=len(pts),
+        dynamic=True,
+    )
+
+
 def style_quadrant_schema() -> dict[str, Any]:
     """Return machine-readable metadata for the 4-quadrant / 4-guardian taxonomy."""
     return {
@@ -153,11 +238,13 @@ def style_quadrant_schema() -> dict[str, Any]:
         "axes": {
             "x": {
                 "key": "openness",
+                "metric": "furoRate",
                 "negative": {"key": "menzen", "label": "门清"},
                 "positive": {"key": "furo", "label": "副露"},
             },
             "y": {
                 "key": "aggression",
+                "metric": "dealinRate",
                 "negative": {"key": "defense", "label": "防守"},
                 "positive": {"key": "attack", "label": "进攻"},
             },
@@ -493,6 +580,7 @@ def summarize_career_stats(
     rk_tp = max(0, min(rk_k, int(stats.ryukyoku_tenpai))) if rk_k > 0 else 0
     g_tot = max(0, int(total_games))
     m_cnt = max(0, int(matches_analyzed))
+    has_v2 = (stats.haipai_dora_sum > 0) or (stats.oya_kyokus > 0) or (stats.tsumo_hit_count > 0)
     v3k = max(0, int(stats.v3_kyokus))
     has_v3 = v3k > 0
     rb = max(0, int(stats.riichi_battles))
@@ -537,7 +625,7 @@ def summarize_career_stats(
             else None,
             "riichiBattleWinRate": rb_act_rate,
             "riichiBattleExpectedWinRate": rb_exp_rate,
-            "chaseRiichiRate": round(stats.chase_riichi / rch, 4) if rch > 0 else None,
+            "chaseRiichiRate": round(stats.chase_riichi / rch, 4) if rch > 0 and has_v2 else None,
             "goodWaitRate": round(stats.good_wait_tenpai / stats.tenpai_shape_samples, 4)
             if stats.tenpai_shape_samples > 0
             else None,
@@ -588,9 +676,9 @@ def summarize_career_stats(
             if stats.open_wins > 0 and stats.open_win_pts_sum > 0
             else None,
             "meldsPerKyoku": round(stats.open_melds / k, 2) if k > 0 else None,
-            "chiRate": round(stats.chi_count / k, 4) if k > 0 else None,
-            "ponRate": round(stats.pon_count / k, 4) if k > 0 else None,
-            "kanRate": round(stats.kan_count / k, 4) if k > 0 else None,
+            "chiRate": round(stats.chi_count / k, 4) if k > 0 and has_v2 else None,
+            "ponRate": round(stats.pon_count / k, 4) if k > 0 and has_v2 else None,
+            "kanRate": round(stats.kan_count / k, 4) if k > 0 and has_v2 else None,
             "menzenRate": round(max(0.0, 1.0 - oh / k), 4) if k > 0 else None,
             "shantenBacktrackRate": round(stats.shanten_backtracks / stats.shanten_eval_discards, 4)
             if stats.shanten_eval_discards > 0
@@ -598,7 +686,7 @@ def summarize_career_stats(
             "sixBlockRate": round(stats.six_block_kept / stats.six_block_kyokus, 4)
             if stats.six_block_kyokus > 0
             else None,
-            "tenpaiRate": round(stats.tenpai_kyokus / k, 4) if k > 0 else None,
+            "tenpaiRate": round(stats.tenpai_kyokus / k, 4) if k > 0 and has_v3 else None,
             "ryukyokuTenpaiRate": round(rk_tp / rk_k, 4) if rk_k > 0 else None,
             "orasRankUpRate": round(stats.oras_rank_ups / stats.oras_games, 4)
             if stats.oras_games > 0
@@ -911,16 +999,16 @@ def compute_flat_ranking_metrics(
         if st.open_wins > 0 and st.open_win_pts_sum > 0
         else None,
         "meldsPerKyoku": round(st.open_melds / k, 2) if k > 0 else None,
-        "chiRate": round(st.chi_count / k, 4) if k > 0 and (st.chi_count + st.pon_count + st.kan_count > 0 or oh == 0) else None,
-        "ponRate": round(st.pon_count / k, 4) if k > 0 and (st.chi_count + st.pon_count + st.kan_count > 0 or oh == 0) else None,
-        "kanRate": round(st.kan_count / k, 4) if k > 0 and (st.chi_count + st.pon_count + st.kan_count > 0 or oh == 0) else None,
+        "chiRate": round(st.chi_count / k, 4) if k > 0 and has_v2 else None,
+        "ponRate": round(st.pon_count / k, 4) if k > 0 and has_v2 else None,
+        "kanRate": round(st.kan_count / k, 4) if k > 0 and has_v2 else None,
         "dealinWhileOpenRate": round(st.deal_in_while_open / oh, 4) if oh > 0 else None,
         "riichiRate": round(rch / k, 4) if k > 0 else None,
         "riichiWinRate": round(st.riichi_wins / rch, 4) if rch > 0 else None,
         "riichiBattleWinRate": rb_act,
         "riichiBattleExpectedWinRate": rb_exp,
         "firstRiichiRate": round(st.first_riichi / rch, 4) if rch > 0 else None,
-        "chaseRiichiRate": round(st.chase_riichi / rch, 4) if rch > 0 and (st.chase_riichi > 0 or st.first_riichi == rch) else None,
+        "chaseRiichiRate": round(st.chase_riichi / rch, 4) if rch > 0 and has_v2 else None,
         "musujiPushRate": round(st.musuji_pushes / fr, 4) if fr > 0 and has_v3 else None,
         "musujiPushDealinRate": round(st.musuji_deal_ins / st.musuji_pushes, 4) if st.musuji_pushes > 0 and has_v3 else None,
         "damaTenpaiRate": round(st.dama_tenpai_kyokus / st.yaku_tenpai_kyokus, 4) if st.yaku_tenpai_kyokus > 0 else None,
@@ -933,7 +1021,7 @@ def compute_flat_ranking_metrics(
         "avgDealinPts": int(round(st.deal_in_pts_sum / di)) if di > 0 else None,
         "dealinAfterRiichiRate": round(st.deal_in_after_riichi / rch, 4) if rch > 0 else None,
         "avgRiichiTurn": round(st.riichi_turn_sum / rch, 2) if rch > 0 and st.riichi_turn_sum > 0 else None,
-        "tenpaiRate": round(st.tenpai_kyokus / k, 4) if k > 0 else None,
+        "tenpaiRate": round(st.tenpai_kyokus / k, 4) if k > 0 and has_v3 else None,
         "ryukyokuRate": round(rk_k / k, 4) if k > 0 else None,
         "ryukyokuTenpaiRate": round(rk_tp / rk_k, 4) if rk_k > 0 else None,
         "tsumogiriRate": round(max(0, disc - ted) / disc, 4) if disc > 0 else None,
@@ -1523,6 +1611,7 @@ class BotStyleProfile:
     fold_rate: float | None
     tedashi_rate: float | None
     avg_win_pts: int | None
+    axis_scale: StyleAxisScale | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1568,6 +1657,7 @@ class BotStyleProfile:
             if self.tedashi_rate is not None
             else None,
             "avgWinPts": self.avg_win_pts,
+            "axisScale": (self.axis_scale or default_style_axis_scale(self.mode)).to_dict(),
         }
 
 
@@ -1577,10 +1667,16 @@ def classify_bot_style(
     matches_analyzed: int,
     mode: str = "yonma",
     window_matches: int = STYLE_WINDOW_MATCHES,
+    axis_scale: StyleAxisScale | None = None,
 ) -> BotStyleProfile:
-    """Classify aggregated recent-match stats into the 4-quadrant / 4-guardian taxonomy."""
+    """Classify aggregated recent-match stats onto the direct `(furoRate, dealinRate)` 4-quadrant plane.
+
+    Horizontal axis `x` maps call rate (`furoRate`, menzen `-1` .. furo `+1`) and vertical axis `y`
+    maps deal-in rate (`dealinRate`, defense `-1` .. attack `+1`) linearly around `axis_scale`
+    (the active mode pool mean when supplied by `ArenaStore`, otherwise static mode defaults).
+    """
     norm_mode = "sanma" if str(mode).strip().lower() == "sanma" else "yonma"
-    ref = _MODE_BASELINES[norm_mode]
+    scale = axis_scale if axis_scale is not None else default_style_axis_scale(norm_mode)
     win_n = max(1, int(window_matches))
     n_matches = max(0, int(matches_analyzed))
 
@@ -1610,7 +1706,7 @@ def classify_bot_style(
     confidence = min(1.0, n_matches / float(win_n))
     provisional = n_matches < PROVISIONAL_MATCH_THRESHOLD
 
-    if n_matches == 0 or (k < MIN_STYLE_KYOKUS and disc < MIN_STYLE_DISCARDS):
+    if n_matches == 0 or k == 0 or (k < MIN_STYLE_KYOKUS and disc < MIN_STYLE_DISCARDS):
         return BotStyleProfile(
             mode=norm_mode,
             window_matches=win_n,
@@ -1649,36 +1745,19 @@ def classify_bot_style(
             fold_rate=fold_rate,
             tedashi_rate=tedashi_rate,
             avg_win_pts=avg_win_pts,
+            axis_scale=scale,
         )
 
-    # Empirical-Bayes smoothed rates (stabilizes small samples; vanishes across 300 matches).
+    # Light empirical-Bayes shrinkage toward the pool center stabilizes tiny samples while
+    # strictly preserving each bot's quadrant side (`sm - center` shares sign with `raw - center`).
     k_prior = 8.0
-    f_prior = 12.0
-    sm_furo = (oh + k_prior * ref.furo) / (k + k_prior)
-    sm_reach = (rch + k_prior * ref.reach) / (k + k_prior)
-    sm_agari = (wins + k_prior * ref.agari) / (k + k_prior)
-    sm_dealin = (di + k_prior * ref.dealin) / (k + k_prior)
-    sm_push = (psh + f_prior * ref.push) / (fr + f_prior)
+    sm_furo = (oh + k_prior * scale.x_center) / (k + k_prior)
+    sm_dealin = (di + k_prior * scale.y_center) / (k + k_prior)
 
-    z_furo = (sm_furo - ref.furo) / ref.furo_std
-    z_reach = (sm_reach - ref.reach) / ref.reach_std
-    z_agari = (sm_agari - ref.agari) / ref.agari_std
-    z_dealin = (sm_dealin - ref.dealin) / ref.dealin_std
-    z_push = (sm_push - ref.push) / ref.push_std
-
-    # Axis X: 门清 (-1) <-> 副露 (+1)
-    open_raw = z_furo - 0.35 * z_reach
-    x = math.tanh(0.65 * open_raw)
-
-    # Axis Y: 防守 (-1) <-> 进攻 (+1)
-    # Blends direct facing-riichi push/fold behavior with dealin, riichi, and agari intensity.
-    push_w = min(1.0, fr / 20.0) * 0.45
-    rem_w = 1.0 - push_w
-    attack_raw = (
-        push_w * z_push
-        + rem_w * (0.50 * z_dealin + 0.30 * z_reach + 0.20 * z_agari)
-    )
-    y = math.tanh(0.65 * attack_raw)
+    x_span = max(1e-6, float(scale.x_half_span))
+    y_span = max(1e-6, float(scale.y_half_span))
+    x = max(-1.0, min(1.0, (sm_furo - scale.x_center) / x_span))
+    y = max(-1.0, min(1.0, (sm_dealin - scale.y_center) / y_span))
 
     if x >= 0.0 and y >= 0.0:
         spec = STYLE_QUADRANT_SPECS["open_attack"]
@@ -1732,6 +1811,7 @@ def classify_bot_style(
         fold_rate=fold_rate,
         tedashi_rate=tedashi_rate,
         avg_win_pts=avg_win_pts,
+        axis_scale=scale,
     )
 
 
@@ -1748,9 +1828,12 @@ __all__ = [
     "RANKING_METRICS",
     "STYLE_QUADRANT_SPECS",
     "STYLE_WINDOW_MATCHES",
+    "StyleAxisScale",
     "attach_luck_deviation_scores",
     "classify_bot_style",
     "compute_flat_ranking_metrics",
+    "compute_style_axis_scale",
+    "default_style_axis_scale",
     "extract_match_analytics_from_bkr",
     "extract_match_analytics_from_mjai",
     "extract_match_style_stats_from_bkr",

@@ -37,14 +37,18 @@ from .style import (
     ALL_STYLE_COLUMNS,
     CAREER_STAT_LOWER_IS_BETTER,
     EXTENDED_STYLE_COLUMNS,
+    MIN_STYLE_DISCARDS,
+    MIN_STYLE_KYOKUS,
     RANKING_CATEGORIES,
     RANKING_METRICS,
     STYLE_WINDOW_MATCHES,
     BotStyleProfile,
     MatchSeatStyleStats,
+    StyleAxisScale,
     attach_luck_deviation_scores,
     classify_bot_style,
     compute_flat_ranking_metrics,
+    compute_style_axis_scale,
     extract_match_analytics_from_bkr,
     extract_match_style_stats_from_bkr,
     style_quadrant_schema,
@@ -2092,6 +2096,7 @@ class ArenaStore:
                 """,
                 (canon_id, m, win_n),
             ).fetchone()
+            axis_scale = self._get_style_axis_scale_locked(m, win_n)
         agg = MatchSeatStyleStats(
             kyokus=int(row["kyokus"]),
             discards=int(row["discards"]),
@@ -2112,7 +2117,47 @@ class ArenaStore:
             matches_analyzed=int(row["matches_analyzed"]),
             mode=m,
             window_matches=win_n,
+            axis_scale=axis_scale,
         )
+
+    def _get_style_axis_scale_locked(self, mode: str, window_matches: int) -> StyleAxisScale:
+        """Compute the shared dynamic `(furoRate, dealinRate)` pool scale for `(mode, window_matches)`."""
+        rows = self._conn.execute(
+            """
+            WITH ranked AS (
+                SELECT
+                    bot_id, kyokus, discards, open_hands, deal_ins,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY bot_id
+                        ORDER BY ended_at_ms DESC, match_id DESC
+                    ) AS rn
+                FROM bot_match_styles
+                WHERE mode = ?
+                  AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
+            )
+            SELECT
+                COUNT(*) AS matches_analyzed,
+                COALESCE(SUM(kyokus), 0) AS kyokus,
+                COALESCE(SUM(discards), 0) AS discards,
+                COALESCE(SUM(open_hands), 0) AS open_hands,
+                COALESCE(SUM(deal_ins), 0) AS deal_ins
+            FROM ranked
+            WHERE rn <= ?
+            GROUP BY bot_id
+            """,
+            (mode, window_matches),
+        ).fetchall()
+        pool_rates: list[tuple[float, float]] = []
+        for r in rows:
+            n_m = int(r["matches_analyzed"])
+            k = int(r["kyokus"])
+            disc = int(r["discards"])
+            if n_m <= 0 or k <= 0 or (k < MIN_STYLE_KYOKUS and disc < MIN_STYLE_DISCARDS):
+                continue
+            oh = max(0, min(k, int(r["open_hands"])))
+            di = max(0, int(r["deal_ins"]))
+            pool_rates.append((oh / k, di / k))
+        return compute_style_axis_scale(pool_rates, mode=mode)
 
     def get_bot_styles_batch(
         self,
@@ -2192,6 +2237,7 @@ class ArenaStore:
                             deal_in_pts_sum=int(row["deal_in_pts_sum"]),
                         ),
                     )
+            axis_scale = self._get_style_axis_scale_locked(m, win_n)
 
         out: dict[str, BotStyleProfile] = {}
         empty = MatchSeatStyleStats()
@@ -2203,6 +2249,7 @@ class ArenaStore:
                     matches_analyzed=0,
                     mode=m,
                     window_matches=win_n,
+                    axis_scale=axis_scale,
                 )
             else:
                 n_matches, agg = hit
@@ -2211,6 +2258,7 @@ class ArenaStore:
                     matches_analyzed=n_matches,
                     mode=m,
                     window_matches=win_n,
+                    axis_scale=axis_scale,
                 )
         return out
 

@@ -1096,3 +1096,43 @@ def test_v3_metrics_guard_and_luck_adjusted_rank() -> None:
     # Same raw avgRank, so the unluckier bot earns a higher luck-adjusted rank delta.
     assert pool["b"]["luckAdjustedRankDelta"] > pool["a"]["luckAdjustedRankDelta"]
 
+
+def test_dynamic_style_axis_scale_centers_pool_and_preserves_order() -> None:
+    from bakkai_arena.server.style import compute_style_axis_scale
+
+    pool = [(0.16, 0.095), (0.20, 0.110), (0.22, 0.120), (0.28, 0.135)]
+    scale = compute_style_axis_scale(pool, mode="yonma")
+    assert scale.dynamic is True
+    assert scale.pool_size == 4
+    assert scale.x_center == pytest.approx(0.215)
+    assert scale.y_center == pytest.approx(0.115)
+
+    p_lo = classify_bot_style(
+        _stats_from_rates(kyokus=1000, furo_r=0.16, reach_r=0.22, agari_r=0.20, dealin_r=0.095),
+        matches_analyzed=100,
+        mode="yonma",
+        axis_scale=scale,
+    )
+    p_hi = classify_bot_style(
+        _stats_from_rates(kyokus=1000, furo_r=0.28, reach_r=0.22, agari_r=0.20, dealin_r=0.135),
+        matches_analyzed=100,
+        mode="yonma",
+        axis_scale=scale,
+    )
+    assert p_lo.guardian == "玄武" and p_lo.x < 0.0 and p_lo.y < 0.0
+    assert p_hi.guardian == "青龙" and p_hi.x > 0.0 and p_hi.y > 0.0
+    # Strict linear monotonicity on furoRate / dealinRate independent of reachRate or pushRate.
+    p_hi_low_reach = classify_bot_style(
+        _stats_from_rates(kyokus=1000, furo_r=0.28, reach_r=0.12, agari_r=0.15, dealin_r=0.135, push_r=0.10),
+        matches_analyzed=100,
+        mode="yonma",
+        axis_scale=scale,
+    )
+    assert p_hi_low_reach.x == pytest.approx(p_hi.x)
+    assert p_hi_low_reach.y == pytest.approx(p_hi.y)
+    ax = p_hi.to_dict()["axisScale"]
+    assert ax["x"]["metric"] == "furoRate" and ax["y"]["metric"] == "dealinRate"
+    assert ax["x"]["min"] < ax["x"]["center"] < ax["x"]["max"]
+    assert ax["y"]["min"] < ax["y"]["center"] < ax["y"]["max"]
+
+
