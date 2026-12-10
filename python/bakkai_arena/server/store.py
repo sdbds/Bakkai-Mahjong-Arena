@@ -34,11 +34,17 @@ from .openskill import (
     rate_ffa,
 )
 from .style import (
+    ALL_STYLE_COLUMNS,
     CAREER_STAT_LOWER_IS_BETTER,
+    EXTENDED_STYLE_COLUMNS,
+    RANKING_CATEGORIES,
+    RANKING_METRICS,
     STYLE_WINDOW_MATCHES,
     BotStyleProfile,
     MatchSeatStyleStats,
+    attach_luck_deviation_scores,
     classify_bot_style,
+    compute_flat_ranking_metrics,
     extract_match_analytics_from_bkr,
     extract_match_style_stats_from_bkr,
     style_quadrant_schema,
@@ -46,6 +52,19 @@ from .style import (
     summarize_matchup_metrics,
     wilson_ci95,
 )
+
+
+def _style_agg_select_sql(alias: str = "") -> str:
+    pfx = f"{alias}." if alias else ""
+    parts: list[str] = []
+    for col in ALL_STYLE_COLUMNS:
+        fn = "MAX" if col == "max_win_pts" else "SUM"
+        parts.append(f"COALESCE({fn}({pfx}{col}), 0) AS {col}")
+    return ",\n                    ".join(parts)
+
+
+def _style_stats_from_row(row: sqlite3.Row) -> MatchSeatStyleStats:
+    return MatchSeatStyleStats(**{col: int(row[col] or 0) for col in ALL_STYLE_COLUMNS})
 
 logger = logging.getLogger(__name__)
 _UNSET: Any = object()
@@ -475,24 +494,7 @@ class ArenaStore:
                 str(r["name"])
                 for r in self._conn.execute("PRAGMA table_info(bot_match_styles)").fetchall()
             }
-            for extra_col in (
-                "tenpai_kyokus",
-                "mangan_wins",
-                "tsumo_wins",
-                "dama_wins",
-                "riichi_wins",
-                "open_wins",
-                "win_turn_sum",
-                "riichi_turn_sum",
-                "first_riichi",
-                "ryukyoku_kyokus",
-                "ryukyoku_tenpai",
-                "deal_in_after_riichi",
-                "deal_in_while_open",
-                "max_win_pts",
-                "haneman_wins",
-                "yakuman_wins",
-            ):
+            for extra_col in EXTENDED_STYLE_COLUMNS:
                 if extra_col not in style_cols:
                     self._conn.execute(
                         f"ALTER TABLE bot_match_styles ADD COLUMN {extra_col} INTEGER NOT NULL DEFAULT 0"
@@ -1984,6 +1986,8 @@ class ArenaStore:
         seat_bot_ids: list[str],
         seat_styles: list[MatchSeatStyleStats],
     ) -> None:
+        cols_sql = ", ".join(ALL_STYLE_COLUMNS)
+        qmarks = ", ".join("?" for _ in range(5 + len(ALL_STYLE_COLUMNS)))
         rows = [
             (
                 match_id,
@@ -1991,64 +1995,14 @@ class ArenaStore:
                 seat_bot_ids[seat_idx],
                 mode,
                 int(ended_at_ms),
-                int(st.kyokus),
-                int(st.discards),
-                int(st.tedashi),
-                int(st.open_hands),
-                int(st.open_melds),
-                int(st.riichi),
-                int(st.facing_riichi),
-                int(st.pushes),
-                int(st.folds),
-                st.wins,
-                int(st.win_pts_sum),
-                int(st.deal_ins),
-                int(st.deal_in_pts_sum),
-                int(st.tenpai_kyokus),
-                int(st.mangan_wins),
-                int(st.tsumo_wins),
-                int(st.dama_wins),
-                int(st.riichi_wins),
-                int(st.open_wins),
-                int(st.win_turn_sum),
-                int(st.riichi_turn_sum),
-                int(st.first_riichi),
-                int(st.ryukyoku_kyokus),
-                int(st.ryukyoku_tenpai),
-                int(st.deal_in_after_riichi),
-                int(st.deal_in_while_open),
-                int(st.max_win_pts),
-                int(st.haneman_wins),
-                int(st.yakuman_wins),
+                *(int(getattr(st, col)) for col in ALL_STYLE_COLUMNS),
             )
             for seat_idx, st in enumerate(seat_styles)
         ]
         self._conn.executemany(
-            """
-            INSERT OR REPLACE INTO bot_match_styles (
-                match_id, seat, bot_id, mode, ended_at_ms,
-                kyokus, discards, tedashi, open_hands, open_melds,
-                riichi, facing_riichi, pushes, folds,
-                wins, win_pts_sum, deal_ins, deal_in_pts_sum,
-                tenpai_kyokus, mangan_wins,
-                tsumo_wins, dama_wins, riichi_wins, open_wins,
-                win_turn_sum, riichi_turn_sum, first_riichi,
-                ryukyoku_kyokus, ryukyoku_tenpai,
-                deal_in_after_riichi, deal_in_while_open,
-                max_win_pts, haneman_wins, yakuman_wins
-            ) VALUES (
-                ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?,
-                ?, ?, ?, ?,
-                ?, ?, ?, ?,
-                ?, ?,
-                ?, ?, ?, ?,
-                ?, ?, ?,
-                ?, ?,
-                ?, ?,
-                ?, ?, ?
-            )
-            """,
+            f"INSERT OR REPLACE INTO bot_match_styles "
+            f"(match_id, seat, bot_id, mode, ended_at_ms, {cols_sql}) "
+            f"VALUES ({qmarks})",
             rows,
         )
 
@@ -2732,124 +2686,39 @@ class ArenaStore:
         *,
         mode: str,
     ) -> tuple[dict[str, dict[str, int]], int]:
-        """Compute per-metric competition ranks across all bots in `mode` with parsed style stats."""
+        """Compute per-metric competition ranks across all bots in `mode` with parsed style stats
+        and populate composite luck deviation scores on `target_career["luck"]`.
+        """
         m = normalize_mode(mode)
         if int(target_career.get("kyokus") or 0) <= 0:
             return {}, 0
-        last_col = "r.rank3" if m == "sanma" else "r.rank4"
-        with self._lock:
-            rows = self._conn.execute(
-                f"""
-                SELECT
-                    s.bot_id AS bot_id,
-                    COUNT(DISTINCT s.match_id) AS matches_cnt,
-                    COALESCE(SUM(s.kyokus), 0) AS kyokus,
-                    COALESCE(SUM(s.discards), 0) AS discards,
-                    COALESCE(SUM(s.tedashi), 0) AS tedashi,
-                    COALESCE(SUM(s.open_hands), 0) AS open_hands,
-                    COALESCE(SUM(s.riichi), 0) AS riichi,
-                    COALESCE(SUM(s.facing_riichi), 0) AS facing_riichi,
-                    COALESCE(SUM(s.pushes), 0) AS pushes,
-                    COALESCE(SUM(s.folds), 0) AS folds,
-                    COALESCE(SUM(s.wins), 0) AS wins,
-                    COALESCE(SUM(s.win_pts_sum), 0) AS win_pts_sum,
-                    COALESCE(SUM(s.deal_ins), 0) AS deal_ins,
-                    COALESCE(SUM(s.deal_in_pts_sum), 0) AS deal_in_pts_sum,
-                    COALESCE(SUM(s.mangan_wins), 0) AS mangan_wins,
-                    COALESCE(SUM(s.tsumo_wins), 0) AS tsumo_wins,
-                    COALESCE(SUM(s.dama_wins), 0) AS dama_wins,
-                    COALESCE(SUM(s.riichi_wins), 0) AS riichi_wins,
-                    COALESCE(SUM(s.open_wins), 0) AS open_wins,
-                    COALESCE(SUM(s.win_turn_sum), 0) AS win_turn_sum,
-                    COALESCE(SUM(s.riichi_turn_sum), 0) AS riichi_turn_sum,
-                    COALESCE(SUM(s.first_riichi), 0) AS first_riichi,
-                    COALESCE(SUM(s.ryukyoku_kyokus), 0) AS ryukyoku_kyokus,
-                    COALESCE(SUM(s.ryukyoku_tenpai), 0) AS ryukyoku_tenpai,
-                    COALESCE(SUM(s.deal_in_after_riichi), 0) AS deal_in_after_riichi,
-                    COALESCE(MAX(s.max_win_pts), 0) AS max_win_pts,
-                    COALESCE(r.games_played, 0) AS games_played,
-                    COALESCE({last_col}, 0) AS last_cnt
-                FROM bot_match_styles s
-                LEFT JOIN bot_ratings r ON r.bot_id = s.bot_id AND r.mode = s.mode
-                WHERE s.mode = ?
-                  AND (s.bot_id = 'pro_00' OR s.match_id NOT LIKE '%-avg-s%')
-                GROUP BY s.bot_id
-                HAVING kyokus > 0
-                """,
-                (m,),
-            ).fetchall()
-            tobi_rows = self._conn.execute(
-                """
-                SELECT bot_id, COUNT(*) AS cnt
-                FROM bot_match_participants
-                WHERE mode = ? AND score < 0
-                  AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
-                GROUP BY bot_id
-                """,
-                (m,),
-            ).fetchall()
+        agg_pack = self._aggregate_bots_metrics_for_period(mode=m, period="all")
+        bot_vals = agg_pack["values"]
+        my_flat = bot_vals.get(bot_id)
+        if my_flat is not None:
+            luck_blk = target_career.setdefault("luck", {})
+            for lk in ("overallLuckScore", "haipaiLuckScore", "drawLuckScore", "avoidLuckScore"):
+                luck_blk[lk] = my_flat.get(lk)
+            plc_blk = target_career.setdefault("placement", {})
+            for pk in ("avgRank", "top1Rate", "top1Count", "maxMatchScore", "avoidLastRate", "top2Rate"):
+                plc_blk[pk] = my_flat.get(pk)
 
-        tobi_map = {str(r["bot_id"]): int(r["cnt"] or 0) for r in tobi_rows}
-        metric_buckets: dict[str, list[float]] = {}
         target_vals: dict[str, float] = {}
-        for grp in ("attack", "defense", "speed"):
+        for grp in ("placement", "attack", "defense", "speed", "luck"):
             for k, v in (target_career.get(grp) or {}).items():
                 if v is not None:
                     target_vals[k] = float(v)
-                    metric_buckets[k] = []
-
-        for r in rows:
-            bid = str(r["bot_id"])
-            g_played = int(r["games_played"] or 0)
-            last_rate = (int(r["last_cnt"] or 0) / g_played) if g_played > 0 else None
-            st = MatchSeatStyleStats(
-                kyokus=int(r["kyokus"]),
-                discards=int(r["discards"]),
-                tedashi=int(r["tedashi"]),
-                open_hands=int(r["open_hands"]),
-                riichi=int(r["riichi"]),
-                facing_riichi=int(r["facing_riichi"]),
-                pushes=int(r["pushes"]),
-                folds=int(r["folds"]),
-                wins=int(r["wins"]),
-                win_pts_sum=int(r["win_pts_sum"]),
-                deal_ins=int(r["deal_ins"]),
-                deal_in_pts_sum=int(r["deal_in_pts_sum"]),
-                mangan_wins=int(r["mangan_wins"]),
-                tsumo_wins=int(r["tsumo_wins"]),
-                dama_wins=int(r["dama_wins"]),
-                riichi_wins=int(r["riichi_wins"]),
-                open_wins=int(r["open_wins"]),
-                win_turn_sum=int(r["win_turn_sum"]),
-                riichi_turn_sum=int(r["riichi_turn_sum"]),
-                first_riichi=int(r["first_riichi"]),
-                ryukyoku_kyokus=int(r["ryukyoku_kyokus"]),
-                ryukyoku_tenpai=int(r["ryukyoku_tenpai"]),
-                deal_in_after_riichi=int(r["deal_in_after_riichi"]),
-                max_win_pts=int(r["max_win_pts"]),
-            )
-            cs = summarize_career_stats(
-                st,
-                matches_analyzed=int(r["matches_cnt"]),
-                total_games=g_played,
-                last_place_rate=last_rate,
-                tobi_count=tobi_map.get(bid, 0),
-            )
-            for grp in ("attack", "defense", "speed"):
-                gdict = cs.get(grp) or {}
-                for mk in metric_buckets:
-                    if mk in gdict and gdict[mk] is not None:
-                        metric_buckets[mk].append(float(gdict[mk]))
 
         ranks: dict[str, dict[str, int]] = {}
         for mk, my_val in target_vals.items():
-            vals = metric_buckets.get(mk) or []
+            vals = [float(bv[mk]) for bv in bot_vals.values() if bv.get(mk) is not None]
             if not vals:
                 continue
             low_better = bool(CAREER_STAT_LOWER_IS_BETTER.get(mk, False))
             better = sum(1 for v in vals if (v < my_val - 1e-9 if low_better else v > my_val + 1e-9))
             ranks[mk] = {"rank": better + 1, "total": len(vals)}
-        return ranks, len(rows)
+        style_pool = sum(1 for b in agg_pack["bots"].values() if int(b["kyokus"]) > 0)
+        return ranks, style_pool
 
     def _query_style_totals_locked(
         self,
@@ -2859,39 +2728,12 @@ class ArenaStore:
         with_opponent_id: str | None = None,
     ) -> tuple[MatchSeatStyleStats, int]:
         if with_opponent_id is None:
+            sel = _style_agg_select_sql()
             row = self._conn.execute(
-                """
+                f"""
                 SELECT
                     COUNT(DISTINCT match_id) AS matches_cnt,
-                    COALESCE(SUM(kyokus), 0) AS kyokus,
-                    COALESCE(SUM(discards), 0) AS discards,
-                    COALESCE(SUM(tedashi), 0) AS tedashi,
-                    COALESCE(SUM(open_hands), 0) AS open_hands,
-                    COALESCE(SUM(open_melds), 0) AS open_melds,
-                    COALESCE(SUM(riichi), 0) AS riichi,
-                    COALESCE(SUM(facing_riichi), 0) AS facing_riichi,
-                    COALESCE(SUM(pushes), 0) AS pushes,
-                    COALESCE(SUM(folds), 0) AS folds,
-                    COALESCE(SUM(wins), 0) AS wins,
-                    COALESCE(SUM(win_pts_sum), 0) AS win_pts_sum,
-                    COALESCE(SUM(deal_ins), 0) AS deal_ins,
-                    COALESCE(SUM(deal_in_pts_sum), 0) AS deal_in_pts_sum,
-                    COALESCE(SUM(tenpai_kyokus), 0) AS tenpai_kyokus,
-                    COALESCE(SUM(mangan_wins), 0) AS mangan_wins,
-                    COALESCE(SUM(tsumo_wins), 0) AS tsumo_wins,
-                    COALESCE(SUM(dama_wins), 0) AS dama_wins,
-                    COALESCE(SUM(riichi_wins), 0) AS riichi_wins,
-                    COALESCE(SUM(open_wins), 0) AS open_wins,
-                    COALESCE(SUM(win_turn_sum), 0) AS win_turn_sum,
-                    COALESCE(SUM(riichi_turn_sum), 0) AS riichi_turn_sum,
-                    COALESCE(SUM(first_riichi), 0) AS first_riichi,
-                    COALESCE(SUM(ryukyoku_kyokus), 0) AS ryukyoku_kyokus,
-                    COALESCE(SUM(ryukyoku_tenpai), 0) AS ryukyoku_tenpai,
-                    COALESCE(SUM(deal_in_after_riichi), 0) AS deal_in_after_riichi,
-                    COALESCE(SUM(deal_in_while_open), 0) AS deal_in_while_open,
-                    COALESCE(MAX(max_win_pts), 0) AS max_win_pts,
-                    COALESCE(SUM(haneman_wins), 0) AS haneman_wins,
-                    COALESCE(SUM(yakuman_wins), 0) AS yakuman_wins
+                    {sel}
                 FROM bot_match_styles
                 WHERE bot_id = ? AND mode = ?
                   AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
@@ -2899,39 +2741,12 @@ class ArenaStore:
                 (bot_id, mode),
             ).fetchone()
         else:
+            sel = _style_agg_select_sql("s")
             row = self._conn.execute(
-                """
+                f"""
                 SELECT
                     COUNT(DISTINCT s.match_id) AS matches_cnt,
-                    COALESCE(SUM(s.kyokus), 0) AS kyokus,
-                    COALESCE(SUM(s.discards), 0) AS discards,
-                    COALESCE(SUM(s.tedashi), 0) AS tedashi,
-                    COALESCE(SUM(s.open_hands), 0) AS open_hands,
-                    COALESCE(SUM(s.open_melds), 0) AS open_melds,
-                    COALESCE(SUM(s.riichi), 0) AS riichi,
-                    COALESCE(SUM(s.facing_riichi), 0) AS facing_riichi,
-                    COALESCE(SUM(s.pushes), 0) AS pushes,
-                    COALESCE(SUM(s.folds), 0) AS folds,
-                    COALESCE(SUM(s.wins), 0) AS wins,
-                    COALESCE(SUM(s.win_pts_sum), 0) AS win_pts_sum,
-                    COALESCE(SUM(s.deal_ins), 0) AS deal_ins,
-                    COALESCE(SUM(s.deal_in_pts_sum), 0) AS deal_in_pts_sum,
-                    COALESCE(SUM(s.tenpai_kyokus), 0) AS tenpai_kyokus,
-                    COALESCE(SUM(s.mangan_wins), 0) AS mangan_wins,
-                    COALESCE(SUM(s.tsumo_wins), 0) AS tsumo_wins,
-                    COALESCE(SUM(s.dama_wins), 0) AS dama_wins,
-                    COALESCE(SUM(s.riichi_wins), 0) AS riichi_wins,
-                    COALESCE(SUM(s.open_wins), 0) AS open_wins,
-                    COALESCE(SUM(s.win_turn_sum), 0) AS win_turn_sum,
-                    COALESCE(SUM(s.riichi_turn_sum), 0) AS riichi_turn_sum,
-                    COALESCE(SUM(s.first_riichi), 0) AS first_riichi,
-                    COALESCE(SUM(s.ryukyoku_kyokus), 0) AS ryukyoku_kyokus,
-                    COALESCE(SUM(s.ryukyoku_tenpai), 0) AS ryukyoku_tenpai,
-                    COALESCE(SUM(s.deal_in_after_riichi), 0) AS deal_in_after_riichi,
-                    COALESCE(SUM(s.deal_in_while_open), 0) AS deal_in_while_open,
-                    COALESCE(MAX(s.max_win_pts), 0) AS max_win_pts,
-                    COALESCE(SUM(s.haneman_wins), 0) AS haneman_wins,
-                    COALESCE(SUM(s.yakuman_wins), 0) AS yakuman_wins
+                    {sel}
                 FROM bot_match_styles s
                 WHERE s.bot_id = ? AND s.mode = ?
                   AND (? = 'pro_00' OR ? = 'pro_00' OR s.match_id NOT LIKE '%-avg-s%')
@@ -2946,38 +2761,7 @@ class ArenaStore:
                 """,
                 (bot_id, mode, bot_id, with_opponent_id, with_opponent_id),
             ).fetchone()
-        st = MatchSeatStyleStats(
-            kyokus=int(row["kyokus"]),
-            discards=int(row["discards"]),
-            tedashi=int(row["tedashi"]),
-            open_hands=int(row["open_hands"]),
-            open_melds=int(row["open_melds"]),
-            riichi=int(row["riichi"]),
-            facing_riichi=int(row["facing_riichi"]),
-            pushes=int(row["pushes"]),
-            folds=int(row["folds"]),
-            wins=int(row["wins"]),
-            win_pts_sum=int(row["win_pts_sum"]),
-            deal_ins=int(row["deal_ins"]),
-            deal_in_pts_sum=int(row["deal_in_pts_sum"]),
-            tenpai_kyokus=int(row["tenpai_kyokus"]),
-            mangan_wins=int(row["mangan_wins"]),
-            tsumo_wins=int(row["tsumo_wins"]),
-            dama_wins=int(row["dama_wins"]),
-            riichi_wins=int(row["riichi_wins"]),
-            open_wins=int(row["open_wins"]),
-            win_turn_sum=int(row["win_turn_sum"]),
-            riichi_turn_sum=int(row["riichi_turn_sum"]),
-            first_riichi=int(row["first_riichi"]),
-            ryukyoku_kyokus=int(row["ryukyoku_kyokus"]),
-            ryukyoku_tenpai=int(row["ryukyoku_tenpai"]),
-            deal_in_after_riichi=int(row["deal_in_after_riichi"]),
-            deal_in_while_open=int(row["deal_in_while_open"]),
-            max_win_pts=int(row["max_win_pts"]),
-            haneman_wins=int(row["haneman_wins"]),
-            yakuman_wins=int(row["yakuman_wins"]),
-        )
-        return st, int(row["matches_cnt"])
+        return _style_stats_from_row(row), int(row["matches_cnt"])
 
     @staticmethod
     def _compact_bot_meta(prof: BotProfile) -> dict[str, Any]:
@@ -3554,4 +3338,349 @@ class ArenaStore:
             "seats": seat_records_out,
             "matrix": matrix,
             "matchDealIns": match_deal_ins,
+        }
+
+    def _resolve_period_bounds_locked(
+        self,
+        mode: str,
+        period: str,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> tuple[str, int | None, int | None, str | None, str | None, list[dict[str, str]]]:
+        from datetime import datetime, timezone
+
+        rng = self._conn.execute(
+            "SELECT MIN(ended_at_ms) AS mn, MAX(ended_at_ms) AS mx FROM bot_match_participants WHERE mode = ?",
+            (mode,),
+        ).fetchone()
+        mn_ms = int(rng["mn"]) if (rng and rng["mn"] is not None) else None
+        mx_ms = int(rng["mx"]) if (rng and rng["mx"] is not None) else None
+
+        seasons: list[dict[str, str]] = []
+        if mn_ms is not None and mx_ms is not None:
+            dt_min = datetime.fromtimestamp(mn_ms / 1000.0, tz=timezone.utc)
+            dt_max = datetime.fromtimestamp(mx_ms / 1000.0, tz=timezone.utc)
+            s_start = dt_min.year if dt_min.month >= 9 else dt_min.year - 1
+            s_end = dt_max.year if dt_max.month >= 9 else dt_max.year - 1
+            for sy in range(s_end, max(s_start - 1, s_end - 8), -1):
+                seasons.append({"id": f"s{sy}", "label": f"{sy}-{str(sy + 1)[-2:]}"})
+
+        available = [
+            {"id": "all", "kind": "preset"},
+            {"id": "7d", "kind": "rolling"},
+            {"id": "30d", "kind": "rolling"},
+            {"id": "90d", "kind": "rolling"},
+            {"id": "365d", "kind": "rolling"},
+            *[{"id": s["id"], "kind": "season", "label": s["label"]} for s in seasons],
+        ]
+
+        def _parse_iso_day(raw: str | None, *, end_of_day: bool) -> tuple[int | None, str | None]:
+            s = str(raw or "").strip()
+            if len(s) != 10:
+                return None, None
+            try:
+                dt = datetime.strptime(s, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            except ValueError:
+                return None, None
+            ms = int(dt.timestamp() * 1000)
+            if end_of_day:
+                ms += 86_400_000 - 1
+            return ms, s
+
+        sd_ms, sd_iso = _parse_iso_day(start_date, end_of_day=False)
+        ed_ms, ed_iso = _parse_iso_day(end_date, end_of_day=True)
+        if sd_ms is not None or ed_ms is not None:
+            return "custom", sd_ms, ed_ms, sd_iso, ed_iso, available
+
+        p = str(period or "all").strip().lower()
+        ref_ms = mx_ms if mx_ms is not None else int(time.time() * 1000)
+        rolling_days = {"7d": 7, "30d": 30, "90d": 90, "365d": 365}
+        if p in rolling_days:
+            lo = ref_ms - rolling_days[p] * 86_400_000
+            return (
+                p,
+                lo,
+                ref_ms,
+                datetime.fromtimestamp(lo / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d"),
+                datetime.fromtimestamp(ref_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d"),
+                available,
+            )
+        if len(p) == 5 and p.startswith("s") and p[1:].isdigit():
+            sy = int(p[1:])
+            lo_dt = datetime(sy, 9, 1, tzinfo=timezone.utc)
+            hi_dt = datetime(sy + 1, 9, 1, tzinfo=timezone.utc)
+            return (
+                p,
+                int(lo_dt.timestamp() * 1000),
+                int(hi_dt.timestamp() * 1000) - 1,
+                f"{sy}-09-01",
+                f"{sy + 1}-08-31",
+                available,
+            )
+        return "all", None, None, None, None, available
+
+    def _aggregate_bots_metrics_for_period(
+        self,
+        *,
+        mode: str,
+        period: str = "all",
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> dict[str, Any]:
+        m = normalize_mode(mode)
+        sel = _style_agg_select_sql("s")
+        with self._lock:
+            norm_p, start_ms, end_ms, start_iso, end_iso, available = self._resolve_period_bounds_locked(
+                m, period, start_date, end_date
+            )
+            t_conds_p: list[str] = ["p.mode = ?", "(p.bot_id = 'pro_00' OR p.match_id NOT LIKE '%-avg-s%')"]
+            t_params_p: list[Any] = [m]
+            t_conds_s: list[str] = ["s.mode = ?", "(s.bot_id = 'pro_00' OR s.match_id NOT LIKE '%-avg-s%')"]
+            t_params_s: list[Any] = [m]
+            if start_ms is not None:
+                t_conds_p.append("p.ended_at_ms >= ?")
+                t_params_p.append(int(start_ms))
+                t_conds_s.append("s.ended_at_ms >= ?")
+                t_params_s.append(int(start_ms))
+            if end_ms is not None:
+                t_conds_p.append("p.ended_at_ms <= ?")
+                t_params_p.append(int(end_ms))
+                t_conds_s.append("s.ended_at_ms <= ?")
+                t_params_s.append(int(end_ms))
+
+            p_rows = self._conn.execute(
+                f"""
+                SELECT
+                    p.bot_id AS bot_id,
+                    b.name AS name,
+                    b.names_json AS names_json,
+                    b.model_id AS model_id,
+                    b.is_anchor AS is_anchor,
+                    b.is_official AS is_official,
+                    b.is_ml_model AS is_ml_model,
+                    b.is_foundation AS is_foundation,
+                    COUNT(*) AS games,
+                    SUM(CASE WHEN p.rank = 1 THEN 1 ELSE 0 END) AS r1,
+                    SUM(CASE WHEN p.rank = 2 THEN 1 ELSE 0 END) AS r2,
+                    SUM(CASE WHEN p.rank = 3 THEN 1 ELSE 0 END) AS r3,
+                    SUM(CASE WHEN p.rank = 4 THEN 1 ELSE 0 END) AS r4,
+                    MAX(p.score) AS max_score,
+                    SUM(CASE WHEN p.score < 0 THEN 1 ELSE 0 END) AS tobi_cnt
+                FROM bot_match_participants p
+                JOIN bots b ON b.bot_id = p.bot_id
+                WHERE {' AND '.join(t_conds_p)}
+                GROUP BY p.bot_id
+                HAVING games > 0
+                """,
+                t_params_p,
+            ).fetchall()
+
+            s_rows = self._conn.execute(
+                f"""
+                SELECT
+                    s.bot_id AS bot_id,
+                    COUNT(DISTINCT s.match_id) AS style_matches,
+                    {sel}
+                FROM bot_match_styles s
+                WHERE {' AND '.join(t_conds_s)}
+                GROUP BY s.bot_id
+                HAVING kyokus > 0
+                """,
+                t_params_s,
+            ).fetchall()
+
+        style_by_bot: dict[str, tuple[MatchSeatStyleStats, int]] = {
+            str(r["bot_id"]): (_style_stats_from_row(r), int(r["style_matches"] or 0))
+            for r in s_rows
+        }
+        bots_meta: dict[str, dict[str, Any]] = {}
+        values_by_bot: dict[str, dict[str, float | int | None]] = {}
+        samples_by_bot: dict[str, dict[str, int]] = {}
+        for r in p_rows:
+            bid = str(r["bot_id"])
+            st_pair = style_by_bot.get(bid)
+            st = st_pair[0] if st_pair is not None else MatchSeatStyleStats()
+            names_parsed: dict[str, str] | None = None
+            if r["names_json"]:
+                try:
+                    ld = json.loads(str(r["names_json"]))
+                    if isinstance(ld, dict):
+                        names_parsed = {str(k): str(v) for k, v in ld.items() if v}
+                except ValueError:
+                    names_parsed = None
+            g_cnt = int(r["games"] or 0)
+            style_m = st_pair[1] if st_pair is not None else 0
+            bots_meta[bid] = {
+                "botId": bid,
+                "name": str(r["name"]),
+                **({"names": names_parsed} if names_parsed else {}),
+                **({"modelId": str(r["model_id"])} if r["model_id"] else {}),
+                "isAnchor": bool(r["is_anchor"]),
+                "isOfficial": bool(r["is_official"] or r["is_anchor"]),
+                "isMlModel": bool(r["is_ml_model"]),
+                "isFoundation": bool(r["is_foundation"]),
+                "games": g_cnt,
+                "styleMatches": style_m,
+                "kyokus": int(st.kyokus),
+            }
+            vals, samps = compute_flat_ranking_metrics(
+                st,
+                games=g_cnt,
+                r1=int(r["r1"] or 0),
+                r2=int(r["r2"] or 0),
+                r3=int(r["r3"] or 0),
+                r4=int(r["r4"] or 0),
+                max_match_score=int(r["max_score"]) if r["max_score"] is not None else None,
+                tobi_count=int(r["tobi_cnt"] or 0),
+                mode=m,
+            )
+            values_by_bot[bid] = vals
+            samples_by_bot[bid] = samps
+
+        attach_luck_deviation_scores(values_by_bot)
+        return {
+            "mode": m,
+            "period": norm_p,
+            "startDate": start_iso,
+            "endDate": end_iso,
+            "availablePeriods": available,
+            "bots": bots_meta,
+            "values": values_by_bot,
+            "samples": samples_by_bot,
+        }
+
+    def _rank_single_metric(
+        self,
+        metric_key: str,
+        agg_pack: dict[str, Any],
+        style_map: dict[str, BotStyleProfile],
+        *,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        spec = RANKING_METRICS[metric_key]
+        low_better = bool(spec["lowerIsBetter"])
+        unit = str(spec["sampleUnit"])
+        bots_meta = agg_pack["bots"]
+        values_by_bot = agg_pack["values"]
+        samples_by_bot = agg_pack["samples"]
+        is_placement = spec["category"] == "placement"
+
+        items: list[tuple[float, int, str]] = []
+        for bid, vals in values_by_bot.items():
+            v = vals.get(metric_key)
+            if v is None:
+                continue
+            fv = float(v)
+            sort_k = fv if low_better else -fv
+            samp = int(samples_by_bot[bid].get(unit, 0))
+            items.append((sort_k, -samp, bid))
+        items.sort()
+
+        ranked: list[dict[str, Any]] = []
+        prev_val: float | None = None
+        cur_rank = 0
+        for idx, (_sk, neg_samp, bid) in enumerate(items, start=1):
+            raw_v = values_by_bot[bid][metric_key]
+            fv = float(raw_v)  # type: ignore[arg-type]
+            if prev_val is None or abs(fv - prev_val) > 1e-9:
+                cur_rank = idx
+                prev_val = fv
+            if len(ranked) >= limit:
+                break
+            bm = bots_meta[bid]
+            st_p = style_map.get(bid)
+            ranked.append(
+                {
+                    "rank": cur_rank,
+                    "botId": bid,
+                    "name": bm["name"],
+                    **({"names": bm["names"]} if "names" in bm else {}),
+                    **({"modelId": bm["modelId"]} if "modelId" in bm else {}),
+                    "isAnchor": bm["isAnchor"],
+                    "isOfficial": bm["isOfficial"],
+                    "isMlModel": bm["isMlModel"],
+                    "isFoundation": bm["isFoundation"],
+                    "guardianKey": st_p.guardian_key if st_p is not None else None,
+                    "tone": st_p.tone if st_p is not None else "style-observing",
+                    "value": raw_v,
+                    "matches": bm["games"] if is_placement else (bm["styleMatches"] or bm["games"]),
+                    "sample": -neg_samp,
+                    "sampleUnit": unit,
+                }
+            )
+        return ranked
+
+    def get_metric_rankings_overview(
+        self,
+        *,
+        mode: str = "yonma",
+        period: str = "all",
+        start_date: str | None = None,
+        end_date: str | None = None,
+        top_override: int | None = None,
+    ) -> dict[str, Any]:
+        """Return categorized top-N leader cards across all placement, hand, calling, push/fold,
+        control, and luck metrics for the requested mode and time window.
+        """
+        agg = self._aggregate_bots_metrics_for_period(
+            mode=mode, period=period, start_date=start_date, end_date=end_date
+        )
+        style_map = self.get_bot_styles_batch(list(agg["bots"].keys()), mode=agg["mode"])
+        leaders: dict[str, list[dict[str, Any]]] = {}
+        totals: dict[str, int] = {}
+        for cat in RANKING_CATEGORIES:
+            lim = int(top_override) if top_override is not None else int(cat["defaultTop"])
+            for mk in cat["metrics"]:
+                leaders[mk] = self._rank_single_metric(mk, agg, style_map, limit=lim)
+                totals[mk] = sum(1 for bv in agg["values"].values() if bv.get(mk) is not None)
+        return {
+            "mode": agg["mode"],
+            "period": agg["period"],
+            "startDate": agg["startDate"],
+            "endDate": agg["endDate"],
+            "availablePeriods": agg["availablePeriods"],
+            "poolSize": len(agg["bots"]),
+            "categories": [
+                {"id": c["id"], "defaultTop": c["defaultTop"], "metrics": list(c["metrics"])}
+                for c in RANKING_CATEGORIES
+            ],
+            "metrics": {k: {"key": k, **v} for k, v in RANKING_METRICS.items()},
+            "metricPoolSizes": totals,
+            "leaders": leaders,
+        }
+
+    def get_single_metric_ranking(
+        self,
+        metric_key: str,
+        *,
+        mode: str = "yonma",
+        period: str = "all",
+        start_date: str | None = None,
+        end_date: str | None = None,
+        limit: int = 200,
+    ) -> dict[str, Any] | None:
+        """Return full site-wide sorted ranking for one metric over the requested mode and period."""
+        spec = RANKING_METRICS.get(metric_key)
+        if spec is None:
+            return None
+        agg = self._aggregate_bots_metrics_for_period(
+            mode=mode, period=period, start_date=start_date, end_date=end_date
+        )
+        style_map = self.get_bot_styles_batch(list(agg["bots"].keys()), mode=agg["mode"])
+        rows = self._rank_single_metric(metric_key, agg, style_map, limit=max(1, min(500, int(limit))))
+        total_eligible = sum(1 for bv in agg["values"].values() if bv.get(metric_key) is not None)
+        return {
+            "mode": agg["mode"],
+            "period": agg["period"],
+            "startDate": agg["startDate"],
+            "endDate": agg["endDate"],
+            "availablePeriods": agg["availablePeriods"],
+            "metric": {"key": metric_key, **spec},
+            "categories": [
+                {"id": c["id"], "defaultTop": c["defaultTop"], "metrics": list(c["metrics"])}
+                for c in RANKING_CATEGORIES
+            ],
+            "metrics": {k: {"key": k, **v} for k, v in RANKING_METRICS.items()},
+            "total": total_eligible,
+            "rows": rows,
         }

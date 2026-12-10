@@ -722,7 +722,11 @@ def create_arena_app(
                 {
                     "botId": prof.bot_id,
                     "name": prof.name,
+                    **({"names": dict(prof.names)} if prof.names else {}),
                     "isAnchor": prof.is_anchor,
+                    "isOfficial": prof.is_official or prof.is_anchor,
+                    "isMlModel": prof.is_ml_model,
+                    "isFoundation": prof.is_foundation,
                     "rank": rank_val,
                     "rating": round(prof.rating, 2),
                     "games": prof.games_played,
@@ -740,6 +744,49 @@ def create_arena_app(
             },
             "bots": entries,
         }
+
+    @app.get("/api/rankings/metrics")
+    async def get_metric_rankings_overview(
+        mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
+        period: str = Query(default="all", max_length=24),
+        start_date: str | None = Query(default=None, max_length=16),
+        end_date: str | None = Query(default=None, max_length=16),
+        top: int | None = Query(default=None, ge=1, le=50),
+    ) -> dict[str, Any]:
+        arena_mode = normalize_mode(mode, default=cfg.mode)
+        return await asyncio.to_thread(
+            lambda: store.get_metric_rankings_overview(
+                mode=arena_mode,
+                period=period,
+                start_date=start_date,
+                end_date=end_date,
+                top_override=top,
+            )
+        )
+
+    @app.get("/api/rankings/metrics/{metric_key}")
+    async def get_single_metric_ranking(
+        metric_key: str,
+        mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
+        period: str = Query(default="all", max_length=24),
+        start_date: str | None = Query(default=None, max_length=16),
+        end_date: str | None = Query(default=None, max_length=16),
+        limit: int = Query(default=200, ge=1, le=500),
+    ) -> dict[str, Any]:
+        arena_mode = normalize_mode(mode, default=cfg.mode)
+        data = await asyncio.to_thread(
+            lambda: store.get_single_metric_ranking(
+                metric_key,
+                mode=arena_mode,
+                period=period,
+                start_date=start_date,
+                end_date=end_date,
+                limit=limit,
+            )
+        )
+        if data is None:
+            raise HTTPException(status_code=404, detail=f"Unknown ranking metric: {metric_key}")
+        return data
 
     @app.get("/api/bots/official")
     async def list_official_bots(

@@ -877,3 +877,117 @@ def test_foundation_counterfactual_analytics_isolated_from_pros(tmp_path: Path) 
         store.close()
 
     asyncio.run(_run())
+
+
+def test_extended_mjai_luck_and_metric_rankings_api(tmp_path: Path) -> None:
+    from bakkai_arena.server import extract_match_analytics_from_mjai
+
+    # Synthetic 1-kyoku S4 (All-Last) hand: seat 0 deals opening 5mr + 2x 2m (ind 1m -> dora 2m) = 3 dora,
+    # riichis first, seat 1 chases riichi (riichi battle) and pushes, seat 0 wins ippatsu tsumo hitting ura (ind 8p -> 9p)!
+    t0 = ["2m", "2m", "5mr", "3m", "4m", "6m", "7m", "8m", "9m", "9p", "9p", "2s", "3s"]
+    t1 = ["1p"] * 13
+    t2 = ["2p"] * 13
+    t3 = ["3p"] * 13
+    evs = [
+        {"type": "start_game"},
+        {
+            "type": "start_kyoku",
+            "bakaze": "S",
+            "kyoku": 4,
+            "honba": 0,
+            "kyotaku": 0,
+            "oya": 0,
+            "scores": [22000, 26000, 26000, 26000],
+            "dora_marker": "1m",
+            "tehais": [t0, t1, t2, t3],
+        },
+        {"type": "reach", "actor": 0},
+        {"type": "dahai", "actor": 0, "pai": "9m", "tsumogiri": False},
+        {"type": "reach_accepted", "actor": 0},
+        {"type": "reach", "actor": 1},
+        {"type": "dahai", "actor": 1, "pai": "1p", "tsumogiri": False},
+        {"type": "reach_accepted", "actor": 1},
+        {"type": "tsumo", "actor": 0, "pai": "4s"},
+        {"type": "hora", "actor": 0, "target": 0, "tsumo": True, "deltas": [13000, -4000, -4000, -4000], "ura_markers": ["8p"]},
+        {"type": "end_kyoku"},
+        {"type": "end_game"},
+    ]
+    st, _pairs = extract_match_analytics_from_mjai(evs, num_players=4)
+    assert st[0].haipai_dora_sum == 3 and st[0].haipai_dora3_plus == 1
+    assert st[0].first_riichi == 1 and st[0].chase_riichi == 0
+    assert st[1].first_riichi == 0 and st[1].chase_riichi == 1
+    assert st[0].riichi_battles == 1 and st[0].riichi_battle_wins == 1
+    assert st[1].riichi_battles == 1 and st[1].riichi_battle_wins == 0
+    assert st[0].ippatsu_wins == 1 and st[0].ippatsu_tsumo_wins == 1
+    assert st[0].ura_eligible_wins == 1 and st[0].ura_hit_wins == 1 and st[0].ura_dora_sum == 2
+    assert st[0].oya_kyokus == 1 and st[0].oya_wins == 1
+    assert st[1].tsumo_hit_count == 1 and st[1].tsumo_hit_pts_sum == 4000
+    assert st[0].oras_games == 1 and st[0].oras_rank_ups == 1
+
+    app = create_arena_app(tmp_path / "arena", ArenaServerConfig(mode="yonma", allow_open_registration=True))
+    store: ArenaStore = app.state.store
+    bots = [store.register_bot(f"RankBot-{i}")[0] for i in range(4)]
+    sids = [b.bot_id for b in bots]
+    # 2 matches in distinct dates so period filter can isolate them
+    store.record_finished_match(
+        match_id="m-rk-old",
+        mode="yonma",
+        round_mode="south",
+        rule_preset="mleague",
+        seed_hex="01",
+        started_at_ms=1_730_000_000_000,  # 2024-10-27
+        ended_at_ms=1_730_003_600_000,
+        total_steps=10,
+        seat_bot_ids=sids,
+        scores=[35000, 21000, 22000, 22000],
+        ranks_1based=[1, 4, 2, 3],
+        payoffs_pt=[55000, -39000, 2000, -18000],
+        seat_timeouts=[0, 0, 0, 0],
+        bkr_bytes=b"x",
+        seat_style_stats=st,
+    )
+    store.record_finished_match(
+        match_id="m-rk-new",
+        mode="yonma",
+        round_mode="south",
+        rule_preset="mleague",
+        seed_hex="02",
+        started_at_ms=1_796_000_000_000,  # 2026-11-30
+        ended_at_ms=1_796_003_600_000,
+        total_steps=10,
+        seat_bot_ids=list(reversed(sids)),
+        scores=[40000, 20000, 20000, 20000],
+        ranks_1based=[1, 2, 3, 4],
+        payoffs_pt=[60000, 0, -20000, -40000],
+        seat_timeouts=[0, 0, 0, 0],
+        bkr_bytes=b"x",
+        seat_style_stats=st,
+    )
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            ov = (await client.get("/api/rankings/metrics?mode=yonma&period=all")).json()
+            assert [c["id"] for c in ov["categories"]] == ["placement", "hand", "calling", "pushfold", "control", "luck"]
+            assert ov["poolSize"] == 4
+            assert ov["leaders"]["maxMatchScore"][0]["value"] == 40000
+            assert ov["leaders"]["uraHitRate"][0]["value"] == 1.0
+            assert any(p["id"] == "s2026" for p in ov["availablePeriods"])
+
+            # Time filter 30d keeps only m-rk-new (where bots[3] is seat 0 and scored 40000)
+            s_new = (await client.get("/api/rankings/metrics/top1Count?mode=yonma&period=30d")).json()
+            assert s_new["period"] == "30d"
+            assert s_new["rows"][0]["botId"] == bots[3].bot_id
+            assert s_new["rows"][0]["value"] == 1
+            assert s_new["rows"][0]["matches"] == 1
+
+            # Season filter s2024 keeps only m-rk-old (where bots[0] is seat 0)
+            s_old = (await client.get("/api/rankings/metrics/avgHaipaiDora?mode=yonma&period=s2024")).json()
+            assert s_old["rows"][0]["botId"] == bots[0].bot_id
+            assert s_old["rows"][0]["value"] == 3.0
+
+            assert (await client.get("/api/rankings/metrics/noSuchMetric")).status_code == 404
+
+        store.close()
+
+    asyncio.run(_run())
