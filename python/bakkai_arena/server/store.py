@@ -305,7 +305,7 @@ class BotProfile:
 
 BUILTIN_ANCHORS: tuple[tuple[str, str, float, float, bool], ...] = (
     # (bot_id, display_name, initial_mu, initial_sigma, pinned_rating)
-    ("anchor-fast-shanten", "Anchor-FastShanten", ANCHOR_PINNED_MU, ANCHOR_PINNED_SIGMA, True),
+    ("anchor-fast-shanten", "Anchor-FastShanten", ANCHOR_PINNED_MU, ANCHOR_PINNED_SIGMA, False),
     ("anchor-shanten-dama", "Anchor-ShantenDama", 23.0, 4.0, False),
     ("anchor-tsumogiri", "Anchor-Tsumogiri", 18.0, 4.0, False),
 )
@@ -621,7 +621,8 @@ class ArenaStore:
                         protocol_hint, mode_hint, created_at_ms, last_seen_ms
                     ) VALUES (?, ?, NULL, 1, 1, 0, 0, ?, 'builtin', 'both', ?, ?)
                     ON CONFLICT(bot_id) DO UPDATE SET
-                        is_official = 1
+                        is_official = 1,
+                        pinned_rating = excluded.pinned_rating
                     """,
                     (bid, name, int(pinned), now, now),
                 )

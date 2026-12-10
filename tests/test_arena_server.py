@@ -76,7 +76,7 @@ def test_arena_server_bap1_mjai_anchor_ladder_spectate_and_timeout(tmp_path: Pat
                 assert anchor_map["anchor-fast-shanten"]["mu"] == 25.0
                 assert anchor_map["anchor-fast-shanten"]["sigma"] == 2.5
                 assert anchor_map["anchor-fast-shanten"]["ordinal"] == 17.5
-                assert anchor_map["anchor-fast-shanten"]["pinnedRating"] is True
+                assert anchor_map["anchor-fast-shanten"]["pinnedRating"] is False
 
                 # 2. Admin token guard works on registration
                 unauth = await http.post("/api/bots/register", json={"name": "RogueBot"})
@@ -155,9 +155,12 @@ def test_arena_server_bap1_mjai_anchor_ladder_spectate_and_timeout(tmp_path: Pat
 
                 # 4. Verify SQLite WAL OpenSkill leaderboard ratings & downloadable `.bkr` / `.mjai` archives!
                 lb1 = {b["name"]: b for b in (await http.get("/api/leaderboard")).json()["bots"]}
-                assert lb1["Anchor-FastShanten"]["mu"] == 25.0  # Strictly pinned!
-                assert lb1["Anchor-FastShanten"]["sigma"] == 2.5
-                assert lb1["Anchor-FastShanten"]["ordinal"] == 17.5
+                assert lb1["Anchor-FastShanten"]["pinnedRating"] is False
+                assert lb1["Anchor-FastShanten"]["games"] == 1
+                assert (
+                    lb1["Anchor-FastShanten"]["mu"] != 25.0
+                    or lb1["Anchor-FastShanten"]["sigma"] != 2.5
+                )
                 assert lb1["MyGPU-BAP1-v1"]["games"] == 1
                 assert lb1["Mortal-MJAI-v1"]["games"] == 1
 
@@ -1464,8 +1467,18 @@ def test_dual_yonma_and_sanma_arenas_and_openskill_ratings(tmp_path: Path) -> No
         # DualBot won in Yonma (mu > 25) and lost in Sanma (mu < 25), 1 game each!
         assert lb_y["DualBot"]["games"] == 1 and lb_y["DualBot"]["mu"] > 25.0
         assert lb_s["DualBot"]["games"] == 1 and lb_s["DualBot"]["mu"] < 25.0
-        # Anchor-FastShanten remains strictly pinned in both arenas
-        assert lb_y["Anchor-FastShanten"]["mu"] == 25.0 and lb_s["Anchor-FastShanten"]["mu"] == 25.0
+        # Anchor-FastShanten floats independently via OpenSkill in both arenas
+        assert lb_y["Anchor-FastShanten"]["pinnedRating"] is False
+        assert lb_s["Anchor-FastShanten"]["pinnedRating"] is False
+        assert lb_y["Anchor-FastShanten"]["games"] == 1 and lb_s["Anchor-FastShanten"]["games"] == 1
+        assert (
+            lb_y["Anchor-FastShanten"]["mu"] != 25.0
+            or lb_y["Anchor-FastShanten"]["sigma"] != 2.5
+        )
+        assert (
+            lb_s["Anchor-FastShanten"]["mu"] != 25.0
+            or lb_s["Anchor-FastShanten"]["sigma"] != 2.5
+        )
         # Match history strictly separated by mode
         y_matches = client.get("/api/matches?mode=yonma").json()["matches"]
         s_matches = client.get("/api/matches?mode=sanma").json()["matches"]
