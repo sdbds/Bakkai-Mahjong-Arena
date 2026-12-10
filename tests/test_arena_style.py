@@ -58,7 +58,7 @@ def test_four_quadrants_align_with_reviewer_mleague_centroids() -> None:
     # Exact 4-guardian M-League career centroids from Bakkai replay reviewer (`mleague_db.py`)
     cases = [
         ("open_speed", "open_attack", "青龙", "dragon", "副露速攻", 0.2929, 0.2215, 0.2122, 0.1128, 0.355, 6506),
-        ("balanced", "open_defense", "朱雀", "phoenix", "攻守均衡", 0.2359, 0.2073, 0.2018, 0.1026, 0.295, 6424),
+        ("balanced", "open_defense", "朱雀", "phoenix", "鸣牌控局", 0.2359, 0.2073, 0.2018, 0.1026, 0.295, 6424),
         ("riichi_attack", "menzen_attack", "白虎", "tiger", "立直强攻", 0.2323, 0.2395, 0.2022, 0.1180, 0.375, 6568),
         ("menzen_power", "menzen_defense", "玄武", "tortoise", "门清重炮", 0.1774, 0.2217, 0.1855, 0.1081, 0.320, 7066),
     ]

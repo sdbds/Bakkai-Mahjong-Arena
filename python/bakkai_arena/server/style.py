@@ -8,7 +8,7 @@ across two orthogonal axes and four explicit dimensions:
 
 Four quadrants:
 - `x >= 0, y >= 0` (`open_attack`):    `open_speed`    · 副露速攻 · **青龙** (`dragon`)
-- `x >= 0, y <  0` (`open_defense`):   `balanced`      · 攻守均衡 · **朱雀** (`phoenix`)
+- `x >= 0, y <  0` (`open_defense`):   `balanced`      · 鸣牌控局 · **朱雀** (`phoenix`)
 - `x <  0, y >= 0` (`menzen_attack`):  `riichi_attack` · 立直强攻 · **白虎** (`tiger`)
 - `x <  0, y <  0` (`menzen_defense`): `menzen_power`  · 门清重炮 · **玄武** (`tortoise`)
 
@@ -107,7 +107,7 @@ STYLE_QUADRANT_SPECS: dict[str, dict[str, Any]] = {
     "open_defense": {
         "quadrant": "open_defense",
         "archetype": "balanced",
-        "label": "攻守均衡",
+        "label": "鸣牌控局",
         "guardian": "朱雀",
         "guardianKey": "phoenix",
         "tone": "style-phoenix",
