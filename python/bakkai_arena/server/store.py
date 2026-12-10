@@ -2131,6 +2131,7 @@ class ArenaStore:
                     SELECT *
                     FROM bot_match_styles
                     WHERE bot_id = ? AND mode = ?
+                      AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
                     ORDER BY ended_at_ms DESC, match_id DESC
                     LIMIT ?
                 )
@@ -2193,6 +2194,7 @@ class ArenaStore:
                             ) AS rn
                         FROM bot_match_styles
                         WHERE mode = ? AND bot_id IN ({placeholders})
+                          AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
                     )
                     SELECT
                         bot_id,
@@ -2532,7 +2534,8 @@ class ArenaStore:
                 m = normalize_mode(mode)
                 total = int(
                     self._conn.execute(
-                        "SELECT COUNT(DISTINCT match_id) FROM bot_match_participants WHERE bot_id = ? AND mode = ?",
+                        "SELECT COUNT(DISTINCT match_id) FROM bot_match_participants "
+                        "WHERE bot_id = ? AND mode = ? AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')",
                         (canon_id, m),
                     ).fetchone()[0]
                 )
@@ -2544,6 +2547,7 @@ class ArenaStore:
                         SELECT match_id, MAX(ended_at_ms) AS ended_at_ms
                         FROM bot_match_participants
                         WHERE bot_id = ? AND mode = ?
+                          AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
                         GROUP BY match_id
                         ORDER BY ended_at_ms DESC, match_id DESC
                         LIMIT ? OFFSET ?
@@ -2555,7 +2559,8 @@ class ArenaStore:
             else:
                 total = int(
                     self._conn.execute(
-                        "SELECT COUNT(DISTINCT match_id) FROM bot_match_participants WHERE bot_id = ?",
+                        "SELECT COUNT(DISTINCT match_id) FROM bot_match_participants "
+                        "WHERE bot_id = ? AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')",
                         (canon_id,),
                     ).fetchone()[0]
                 )
@@ -2567,6 +2572,7 @@ class ArenaStore:
                         SELECT match_id, MAX(ended_at_ms) AS ended_at_ms
                         FROM bot_match_participants
                         WHERE bot_id = ?
+                          AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
                         GROUP BY match_id
                         ORDER BY ended_at_ms DESC, match_id DESC
                         LIMIT ? OFFSET ?
@@ -2602,6 +2608,7 @@ class ArenaStore:
                 SELECT match_id, ended_at_ms, rank, score, payoff_pt, ordinal_after, ordinal_delta
                 FROM bot_match_participants
                 WHERE bot_id = ? AND mode = ?
+                  AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
                 ORDER BY ended_at_ms DESC, match_id DESC
                 LIMIT ?
                 """,
@@ -2687,6 +2694,7 @@ class ArenaStore:
                 """
                 SELECT COUNT(*) FROM bot_match_participants
                 WHERE bot_id = ? AND mode = ? AND score < 0
+                  AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
                 """,
                 (canon_id, m),
             ).fetchone()
@@ -2764,6 +2772,7 @@ class ArenaStore:
                 FROM bot_match_styles s
                 LEFT JOIN bot_ratings r ON r.bot_id = s.bot_id AND r.mode = s.mode
                 WHERE s.mode = ?
+                  AND (s.bot_id = 'pro_00' OR s.match_id NOT LIKE '%-avg-s%')
                 GROUP BY s.bot_id
                 HAVING kyokus > 0
                 """,
@@ -2774,6 +2783,7 @@ class ArenaStore:
                 SELECT bot_id, COUNT(*) AS cnt
                 FROM bot_match_participants
                 WHERE mode = ? AND score < 0
+                  AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
                 GROUP BY bot_id
                 """,
                 (m,),
@@ -2884,6 +2894,7 @@ class ArenaStore:
                     COALESCE(SUM(yakuman_wins), 0) AS yakuman_wins
                 FROM bot_match_styles
                 WHERE bot_id = ? AND mode = ?
+                  AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
                 """,
                 (bot_id, mode),
             ).fetchone()
@@ -2923,6 +2934,7 @@ class ArenaStore:
                     COALESCE(SUM(s.yakuman_wins), 0) AS yakuman_wins
                 FROM bot_match_styles s
                 WHERE s.bot_id = ? AND s.mode = ?
+                  AND (? = 'pro_00' OR ? = 'pro_00' OR s.match_id NOT LIKE '%-avg-s%')
                   AND EXISTS (
                       SELECT 1
                       FROM bot_match_participants opp
@@ -2932,7 +2944,7 @@ class ArenaStore:
                         AND opp.seat != s.seat
                   )
                 """,
-                (bot_id, mode, with_opponent_id),
+                (bot_id, mode, bot_id, with_opponent_id, with_opponent_id),
             ).fetchone()
         st = MatchSeatStyleStats(
             kyokus=int(row["kyokus"]),
@@ -3030,6 +3042,7 @@ class ArenaStore:
                  AND a.bot_id != b.bot_id
                 JOIN bots ob ON ob.bot_id = b.bot_id
                 WHERE a.bot_id = ? AND a.mode = ?
+                  AND (a.bot_id = 'pro_00' OR b.bot_id = 'pro_00' OR a.match_id NOT LIKE '%-avg-s%')
                 GROUP BY b.bot_id
                 ORDER BY games DESC, wins DESC, diff_raw_sum DESC, b.bot_id ASC
                 LIMIT ?
@@ -3044,6 +3057,7 @@ class ArenaStore:
                        COALESCE(SUM(deal_in_pts_sum), 0) AS pts
                 FROM bot_match_pair_events
                 WHERE mode = ? AND loser_bot_id = ?
+                  AND (loser_bot_id = 'pro_00' OR winner_bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
                 GROUP BY winner_bot_id
                 """,
                 (m, canon_id),
@@ -3055,6 +3069,7 @@ class ArenaStore:
                        COALESCE(SUM(deal_in_pts_sum), 0) AS pts
                 FROM bot_match_pair_events
                 WHERE mode = ? AND winner_bot_id = ?
+                  AND (loser_bot_id = 'pro_00' OR winner_bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
                 GROUP BY loser_bot_id
                 """,
                 (m, canon_id),
@@ -3156,8 +3171,11 @@ class ArenaStore:
             if self_prof is None or opp_prof is None:
                 return None
 
+            include_cf = self_id == "pro_00" or opp_id == "pro_00"
+            cf_a = "" if include_cf else " AND a.match_id NOT LIKE '%-avg-s%'"
+            cf_m = "" if include_cf else " AND match_id NOT LIKE '%-avg-s%'"
             agg = self._conn.execute(
-                """
+                f"""
                 SELECT
                     COUNT(*) AS games,
                     SUM(CASE WHEN a.rank < b.rank THEN 1 ELSE 0 END) AS wins,
@@ -3174,26 +3192,26 @@ class ArenaStore:
                   ON a.match_id = b.match_id
                  AND a.mode = b.mode
                  AND a.seat != b.seat
-                WHERE a.bot_id = ? AND b.bot_id = ? AND a.mode = ?
+                WHERE a.bot_id = ? AND b.bot_id = ? AND a.mode = ?{cf_a}
                 """,
                 (self_id, opp_id, m),
             ).fetchone()
 
             fwd = self._conn.execute(
-                """
+                f"""
                 SELECT COALESCE(SUM(deal_in_count), 0) AS cnt,
                        COALESCE(SUM(deal_in_pts_sum), 0) AS pts
                 FROM bot_match_pair_events
-                WHERE mode = ? AND loser_bot_id = ? AND winner_bot_id = ?
+                WHERE mode = ? AND loser_bot_id = ? AND winner_bot_id = ?{cf_m}
                 """,
                 (m, self_id, opp_id),
             ).fetchone()
             rev = self._conn.execute(
-                """
+                f"""
                 SELECT COALESCE(SUM(deal_in_count), 0) AS cnt,
                        COALESCE(SUM(deal_in_pts_sum), 0) AS pts
                 FROM bot_match_pair_events
-                WHERE mode = ? AND loser_bot_id = ? AND winner_bot_id = ?
+                WHERE mode = ? AND loser_bot_id = ? AND winner_bot_id = ?{cf_m}
                 """,
                 (m, opp_id, self_id),
             ).fetchone()
@@ -3208,7 +3226,7 @@ class ArenaStore:
             )
 
             match_rows = self._conn.execute(
-                """
+                f"""
                 SELECT m.*
                 FROM matches m
                 JOIN (
@@ -3218,7 +3236,7 @@ class ArenaStore:
                       ON a.match_id = b.match_id
                      AND a.mode = b.mode
                      AND a.seat != b.seat
-                    WHERE a.bot_id = ? AND b.bot_id = ? AND a.mode = ?
+                    WHERE a.bot_id = ? AND b.bot_id = ? AND a.mode = ?{cf_a}
                     GROUP BY a.match_id
                     ORDER BY ended_at_ms DESC, a.match_id DESC
                     LIMIT ?
@@ -3368,6 +3386,7 @@ class ArenaStore:
                         AVG(CAST(rank AS REAL)) AS avg_rk
                     FROM bot_match_participants
                     WHERE bot_id = ? AND mode = ? AND seat = ?
+                      AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
                     """,
                     (bid, m, seat_num),
                 ).fetchone()
@@ -3446,6 +3465,7 @@ class ArenaStore:
                     WHERE a.mode = ?
                       AND a.bot_id IN ({ph})
                       AND b.bot_id IN ({ph})
+                      AND (a.bot_id = 'pro_00' OR b.bot_id = 'pro_00' OR a.match_id NOT LIKE '%-avg-s%')
                     GROUP BY a.bot_id, b.bot_id
                     """,
                     (m, *uniq_ids, *uniq_ids),
@@ -3462,6 +3482,7 @@ class ArenaStore:
                     WHERE mode = ?
                       AND loser_bot_id IN ({ph})
                       AND winner_bot_id IN ({ph})
+                      AND (loser_bot_id = 'pro_00' OR winner_bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
                     GROUP BY loser_bot_id, winner_bot_id
                     """,
                     (m, *uniq_ids, *uniq_ids),

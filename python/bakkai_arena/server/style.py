@@ -224,6 +224,73 @@ class MatchSeatStyleStats:
         self.haneman_wins += other.haneman_wins
         self.yakuman_wins += other.yakuman_wins
 
+    def to_raw_dict(self) -> dict[str, int]:
+        return {
+            "kyokus": int(self.kyokus),
+            "discards": int(self.discards),
+            "tedashi": int(self.tedashi),
+            "open_hands": int(self.open_hands),
+            "open_melds": int(self.open_melds),
+            "riichi": int(self.riichi),
+            "facing_riichi": int(self.facing_riichi),
+            "pushes": int(self.pushes),
+            "folds": int(self.folds),
+            "wins": int(self.wins),
+            "win_pts_sum": int(self.win_pts_sum),
+            "deal_ins": int(self.deal_ins),
+            "deal_in_pts_sum": int(self.deal_in_pts_sum),
+            "tenpai_kyokus": int(self.tenpai_kyokus),
+            "mangan_wins": int(self.mangan_wins),
+            "tsumo_wins": int(self.tsumo_wins),
+            "dama_wins": int(self.dama_wins),
+            "riichi_wins": int(self.riichi_wins),
+            "open_wins": int(self.open_wins),
+            "win_turn_sum": int(self.win_turn_sum),
+            "riichi_turn_sum": int(self.riichi_turn_sum),
+            "first_riichi": int(self.first_riichi),
+            "ryukyoku_kyokus": int(self.ryukyoku_kyokus),
+            "ryukyoku_tenpai": int(self.ryukyoku_tenpai),
+            "deal_in_after_riichi": int(self.deal_in_after_riichi),
+            "deal_in_while_open": int(self.deal_in_while_open),
+            "max_win_pts": int(self.max_win_pts),
+            "haneman_wins": int(self.haneman_wins),
+            "yakuman_wins": int(self.yakuman_wins),
+        }
+
+    @classmethod
+    def from_raw_dict(cls, raw: dict[str, Any]) -> MatchSeatStyleStats:
+        return cls(
+            kyokus=int(raw.get("kyokus") or 0),
+            discards=int(raw.get("discards") or 0),
+            tedashi=int(raw.get("tedashi") or 0),
+            open_hands=int(raw.get("open_hands") or 0),
+            open_melds=int(raw.get("open_melds") or 0),
+            riichi=int(raw.get("riichi") or 0),
+            facing_riichi=int(raw.get("facing_riichi") or 0),
+            pushes=int(raw.get("pushes") or 0),
+            folds=int(raw.get("folds") or 0),
+            wins=int(raw.get("wins") or 0),
+            win_pts_sum=int(raw.get("win_pts_sum") or 0),
+            deal_ins=int(raw.get("deal_ins") or 0),
+            deal_in_pts_sum=int(raw.get("deal_in_pts_sum") or 0),
+            tenpai_kyokus=int(raw.get("tenpai_kyokus") or 0),
+            mangan_wins=int(raw.get("mangan_wins") or 0),
+            tsumo_wins=int(raw.get("tsumo_wins") or 0),
+            dama_wins=int(raw.get("dama_wins") or 0),
+            riichi_wins=int(raw.get("riichi_wins") or 0),
+            open_wins=int(raw.get("open_wins") or 0),
+            win_turn_sum=int(raw.get("win_turn_sum") or 0),
+            riichi_turn_sum=int(raw.get("riichi_turn_sum") or 0),
+            first_riichi=int(raw.get("first_riichi") or 0),
+            ryukyoku_kyokus=int(raw.get("ryukyoku_kyokus") or 0),
+            ryukyoku_tenpai=int(raw.get("ryukyoku_tenpai") or 0),
+            deal_in_after_riichi=int(raw.get("deal_in_after_riichi") or 0),
+            deal_in_while_open=int(raw.get("deal_in_while_open") or 0),
+            max_win_pts=int(raw.get("max_win_pts") or 0),
+            haneman_wins=int(raw.get("haneman_wins") or 0),
+            yakuman_wins=int(raw.get("yakuman_wins") or 0),
+        )
+
     def to_dict(self) -> dict[str, int]:
         return {
             "kyokus": int(self.kyokus),

@@ -765,3 +765,115 @@ def test_head_to_head_wilson_ci_deal_ins_and_mlai_bundle_backfill(tmp_path: Path
         store.close()
 
     asyncio.run(_run())
+
+
+def test_foundation_counterfactual_analytics_isolated_from_pros(tmp_path: Path) -> None:
+    import gzip
+    import json
+
+    from bakkai_arena.server.mlai_sync import (
+        import_foundation_analytics_jsonl,
+        sync_mleague_simulations_to_store,
+    )
+
+    sim_dir = tmp_path / "sims"
+    gdir = sim_dir / "L001_CF_01"
+    gdir.mkdir(parents=True)
+    rot_seats = [
+        {"seat": 0, "model_id": "pro_22", "score": 38000, "rank": 1, "points": 58.0},
+        {"seat": 1, "model_id": "pro_13", "score": 28000, "rank": 2, "points": 8.0},
+        {"seat": 2, "model_id": "pro_01", "score": 20000, "rank": 3, "points": -20.0},
+        {"seat": 3, "model_id": "pro_02", "score": 14000, "rank": 4, "points": -46.0},
+    ]
+    bundle = {
+        "schema_version": 1,
+        "generated_at": "2026-12-09T12:00:00Z",
+        "game": {"code": "L001_CF_01", "date": "2026-12-09", "day_game_number": 1, "wall_fingerprint": "11223344"},
+        "model_bundle": {"rule_preset": "mleague", "preset": "V6.8-Test"},
+        "players": [
+            {"seat": 0, "model_id": "pro_22", "avg_ai": {"model_id": "foundation", "score": 41000, "rank": 1, "points": 61.0, "kyokus": 8}},
+            {"seat": 1, "model_id": "pro_13"},
+            {"seat": 2, "model_id": "pro_01"},
+            {"seat": 3, "model_id": "pro_02"},
+        ],
+        "rotations": [
+            {
+                "rotation": 0,
+                "sim_id": "L001_CF_01-r0",
+                "kyokus": 1,
+                "seats": rot_seats,
+                "mjai_events": [
+                    {"type": "start_game"},
+                    {"type": "start_kyoku", "oya": 0, "scores": [25000, 25000, 25000, 25000]},
+                    {"type": "tsumo", "actor": 0, "pai": "1m"},
+                    {"type": "hora", "actor": 0, "target": 0, "deltas": [6000, -2000, -2000, -2000]},
+                    {"type": "end_kyoku"},
+                    {"type": "end_game"},
+                ],
+            }
+        ],
+    }
+    (gdir / "bundle.json.gz").write_bytes(gzip.compress(json.dumps(bundle).encode("utf-8")))
+
+    app = create_arena_app(tmp_path / "arena", ArenaServerConfig(mode="yonma"))
+    store: ArenaStore = app.state.store
+    sync_mleague_simulations_to_store(store, sim_dir, bundle_preset="V6.8-Test")
+
+    # Import full 4-seat analytics for pro_00's counterfactual game L001_CF_01-avg-s0
+    cf_style_self = MatchSeatStyleStats(kyokus=8, discards=88, tedashi=48, wins=3, win_pts_sum=21000, riichi=2, open_hands=2).to_raw_dict()
+    cf_style_opp = MatchSeatStyleStats(kyokus=8, discards=88, tedashi=50, wins=1, win_pts_sum=4000, deal_ins=2, deal_in_pts_sum=12000).to_raw_dict()
+    jsonl_gz = tmp_path / "cf.jsonl.gz"
+    rec = {
+        "match_id": "L001_CF_01-avg-s0",
+        "target_seat": 0,
+        "seats": [
+            {"seat": 0, "model_id": "foundation", "score": 41000, "rank": 1, "points": 61.0},
+            {"seat": 1, "model_id": "pro_13", "score": 26000, "rank": 2, "points": 6.0},
+            {"seat": 2, "model_id": "pro_01", "score": 19000, "rank": 3, "points": -21.0},
+            {"seat": 3, "model_id": "pro_02", "score": 14000, "rank": 4, "points": -46.0},
+        ],
+        "seat_styles": [cf_style_self, cf_style_opp, cf_style_opp, cf_style_opp],
+        "pair_deal_ins": [[1, 0, 1, 8000], [2, 1, 1, 3900]],
+    }
+    jsonl_gz.write_bytes(gzip.compress((json.dumps(rec) + "\n").encode("utf-8")))
+    imp = import_foundation_analytics_jsonl(store, jsonl_gz)
+    assert imp == {"updated": 1, "missing": 0, "invalid": 0}
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            f0 = (await client.get("/api/bots/pro_00?mode=yonma")).json()
+            assert f0["careerStats"]["kyokus"] == 8
+            assert f0["careerStats"]["wins"] == 3
+            assert f0["careerStats"]["rankedPoolSize"] == 5
+            assert f0["style"]["tsumogiriRate"] == pytest.approx(round(40 / 88, 4))
+            assert f0["recentMatches"][0]["hasFoundationAnalytics"] is True
+            assert f0["recentMatches"][0]["seats"][1]["score"] == 26000
+
+            f0_h2h = (await client.get("/api/bots/pro_00/head-to-head?mode=yonma")).json()
+            by_opp = {o["botId"]: o for o in f0_h2h["opponents"]}
+            assert set(by_opp.keys()) == {"pro_13", "pro_01", "pro_02"}
+            assert by_opp["pro_13"]["oppToSelfDealIns"] == 1 and by_opp["pro_13"]["oppToSelfDealInPts"] == 8000
+
+            md = (await client.get("/api/matches/L001_CF_01-avg-s0/detail")).json()
+            assert md["seats"][0]["botId"] == "pro_00"
+            assert md["seats"][0]["matchStats"]["wins"] == 3
+            assert md["matrix"][0][1]["wins"] == 1
+
+            # Pro bot's own matches, career kyokus, and pro-vs-pro H2H remain strictly isolated!
+            p13 = (await client.get("/api/bots/pro_13?mode=yonma")).json()
+            assert p13["totalMatches"] == 1
+            assert p13["careerStats"]["kyokus"] == 1
+            assert p13["careerStats"]["dealIns"] == 0
+            p13_vs_p01 = (await client.get("/api/bots/pro_13/head-to-head/pro_01?mode=yonma")).json()
+            assert p13_vs_p01["summary"]["games"] == 1
+            assert p13_vs_p01["directDealIns"]["oppToSelfCount"] == 0
+            # Pro bot vs pro_00 H2H works cleanly against pro_13's pure overall baseline
+            p13_vs_f0 = (await client.get("/api/bots/pro_13/head-to-head/pro_00?mode=yonma")).json()
+            assert p13_vs_f0["summary"]["games"] == 1
+            assert p13_vs_f0["selfComparison"]["overall"]["kyokus"] == 1
+            assert p13_vs_f0["selfComparison"]["headToHead"]["kyokus"] == 8
+
+        store.close()
+
+    asyncio.run(_run())

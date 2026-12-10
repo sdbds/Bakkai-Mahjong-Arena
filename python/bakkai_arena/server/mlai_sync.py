@@ -23,7 +23,7 @@ from typing import Any
 from .mlai_roster import OFFICIAL_MLAI_BY_ID, resolve_official_bot_id
 from .openskill import MU_DEFAULT, SIGMA_DEFAULT, OpenSkillRating, rate_ffa
 from .store import PT_SCALE, ArenaStore
-from .style import extract_match_analytics_from_mjai
+from .style import MatchSeatStyleStats, extract_match_analytics_from_mjai
 
 DEFAULT_REVIEWER_BASE = "https://aisdim.xyz/mahjong/"
 
@@ -63,6 +63,195 @@ def _seat_bot_id(seat: dict[str, Any]) -> str:
     raw = str(seat.get("model_id") or seat.get("botId") or "").strip()
     canon = resolve_official_bot_id(raw)
     return canon if canon in OFFICIAL_MLAI_BY_ID else "pro_00"
+
+
+def _parse_cf_pair_deal_ins(raw_pairs: Any) -> dict[tuple[int, int], tuple[int, int]]:
+    out: dict[tuple[int, int], tuple[int, int]] = {}
+    if not isinstance(raw_pairs, list):
+        return out
+    for item in raw_pairs:
+        if isinstance(item, dict):
+            ls = int(item.get("loser_seat", item.get("loser", -1)))
+            ws = int(item.get("winner_seat", item.get("winner", -1)))
+            cnt = int(item.get("count", 0))
+            pts = int(item.get("pts_sum", item.get("pts", 0)))
+        elif isinstance(item, (list, tuple)) and len(item) >= 4:
+            ls, ws, cnt, pts = int(item[0]), int(item[1]), int(item[2]), int(item[3])
+        else:
+            continue
+        if 0 <= ls < 4 and 0 <= ws < 4 and ls != ws and cnt > 0:
+            prev = out.get((ls, ws))
+            out[(ls, ws)] = (cnt, pts) if prev is None else (prev[0] + cnt, prev[1] + pts)
+    return out
+
+
+def _apply_foundation_cf_analytics_locked(
+    store: ArenaStore,
+    cf_id: str,
+    *,
+    target_seat: int,
+    ended_at_ms: int,
+    seats_raw: list[dict[str, Any]],
+    seat_styles_raw: list[dict[str, Any]],
+    pair_deal_ins_raw: Any,
+    existing_seats_json: str | None = None,
+    existing_meta_json: str | None = None,
+) -> bool:
+    """Attach full 4-seat counterfactual scores, styles, and direct Ron events to an existing
+    `{code}-avg-s{seat}` row without touching any bot's OpenSkill rating (`bot_ratings`).
+    """
+    if len(seats_raw) != 4 or len(seat_styles_raw) != 4:
+        return False
+    prev_by_seat: dict[int, dict[str, Any]] = {}
+    if existing_seats_json:
+        try:
+            for s in json.loads(existing_seats_json):
+                if isinstance(s, dict) and s.get("seat") is not None:
+                    prev_by_seat[int(s["seat"])] = s
+        except ValueError:
+            prev_by_seat = {}
+
+    ordered_seats = sorted(seats_raw, key=lambda s: int(s.get("seat", 0)))
+    seat_bot_ids: list[str] = []
+    seat_records: list[dict[str, Any]] = []
+    opp_rows: list[tuple[Any, ...]] = []
+    for idx, sr in enumerate(ordered_seats):
+        s_num = int(sr.get("seat", idx))
+        bid = "pro_00" if s_num == target_seat else _seat_bot_id(sr)
+        spec = OFFICIAL_MLAI_BY_ID.get(bid)
+        score_val = int(sr.get("score") or 0)
+        rk = int(sr.get("rank") or (idx + 1))
+        pt_val = float(sr.get("points") if sr.get("points") is not None else sr.get("pt") or 0.0)
+        pt_raw = int(round(pt_val * PT_SCALE))
+        prev = prev_by_seat.get(s_num) or {}
+        rec: dict[str, Any] = {
+            "seat": s_num,
+            "botId": bid,
+            "modelId": bid,
+            "name": spec.name if spec else bid,
+            "names": dict(spec.names) if spec else None,
+            "isAnchor": False,
+            "isOfficial": True,
+            "isMlModel": True,
+            "score": score_val,
+            "rank": rk,
+            "payoffPt": pt_raw,
+            "payoffRawPoints": pt_raw,
+            "payoffPtUnit": "raw_points",
+            "pt": round(pt_raw / PT_SCALE, 1),
+            "ptUnit": "pt",
+            "ptScale": int(PT_SCALE),
+        }
+        if bid == "pro_00":
+            rec["isFoundation"] = True
+            for k in ("ordinalBefore", "ordinalAfter", "ordinalDelta"):
+                if k in prev:
+                    rec[k] = prev[k]
+        else:
+            opp_rows.append((cf_id, s_num, bid, int(ended_at_ms), score_val, rk, pt_raw))
+        seat_bot_ids.append(bid)
+        seat_records.append(rec)
+
+    meta: dict[str, Any] = {}
+    if existing_meta_json:
+        try:
+            loaded_meta = json.loads(existing_meta_json)
+            if isinstance(loaded_meta, dict):
+                meta = loaded_meta
+        except ValueError:
+            meta = {}
+    meta["hasFoundationAnalytics"] = True
+    styles = [MatchSeatStyleStats.from_raw_dict(x) for x in seat_styles_raw]
+    if styles and styles[0].kyokus > 0:
+        meta["kyokus"] = int(styles[0].kyokus)
+    pair_deal_ins = _parse_cf_pair_deal_ins(pair_deal_ins_raw)
+
+    store._conn.execute(
+        "UPDATE matches SET seats_json = ?, meta_json = ? WHERE match_id = ?",
+        (
+            json.dumps(seat_records, ensure_ascii=False),
+            json.dumps(meta, ensure_ascii=False, separators=(",", ":")),
+            cf_id,
+        ),
+    )
+    if opp_rows:
+        store._conn.executemany(
+            """
+            INSERT OR REPLACE INTO bot_match_participants (
+                match_id, seat, bot_id, mode, ended_at_ms,
+                score, rank, payoff_pt, ordinal_after, ordinal_delta, timeouts
+            ) VALUES (?, ?, ?, 'yonma', ?, ?, ?, ?, NULL, NULL, 0)
+            """,
+            opp_rows,
+        )
+    store._insert_match_styles_locked(
+        match_id=cf_id,
+        mode="yonma",
+        ended_at_ms=ended_at_ms,
+        seat_bot_ids=seat_bot_ids,
+        seat_styles=styles,
+    )
+    store._conn.execute("DELETE FROM bot_match_pair_events WHERE match_id = ?", (cf_id,))
+    if pair_deal_ins:
+        store._insert_match_pair_events_locked(
+            match_id=cf_id,
+            mode="yonma",
+            ended_at_ms=ended_at_ms,
+            seat_bot_ids=seat_bot_ids,
+            pair_deal_ins=pair_deal_ins,
+        )
+    return True
+
+
+def import_foundation_analytics_jsonl(
+    store: ArenaStore,
+    jsonl_path: Path,
+) -> dict[str, int]:
+    """Import precomputed foundation counterfactual 4-seat analytics from a `.jsonl` or `.jsonl.gz` file."""
+    opener = gzip.open if str(jsonl_path).endswith(".gz") else open
+    updated = 0
+    missing = 0
+    invalid = 0
+    with store._lock:
+        existing_map = {
+            str(r["match_id"]): (int(r["ended_at_ms"]), str(r["seats_json"] or ""), str(r["meta_json"] or ""))
+            for r in store._conn.execute(
+                "SELECT match_id, ended_at_ms, seats_json, meta_json FROM matches "
+                "WHERE mode = 'yonma' AND match_id LIKE '%-avg-s%'"
+            ).fetchall()
+        }
+    with opener(jsonl_path, "rt", encoding="utf-8") as fh:
+        with store._lock, store._conn:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except ValueError:
+                    invalid += 1
+                    continue
+                cf_id = str(rec.get("match_id") or "")
+                if not cf_id or cf_id not in existing_map:
+                    missing += 1
+                    continue
+                ts_ms, prev_seats_json, prev_meta_json = existing_map[cf_id]
+                ok = _apply_foundation_cf_analytics_locked(
+                    store,
+                    cf_id,
+                    target_seat=int(rec.get("target_seat", rec.get("seat", 0))),
+                    ended_at_ms=ts_ms,
+                    seats_raw=rec.get("seats") or [],
+                    seat_styles_raw=rec.get("seat_styles") or [],
+                    pair_deal_ins_raw=rec.get("pair_deal_ins") or [],
+                    existing_seats_json=prev_seats_json,
+                    existing_meta_json=prev_meta_json,
+                )
+                if ok:
+                    updated += 1
+                else:
+                    invalid += 1
+    return {"updated": updated, "missing": missing, "invalid": invalid}
 
 
 def _step_foundation_rating(
@@ -311,7 +500,28 @@ def sync_mleague_simulations_to_store(
                     continue
                 seat_num = int(p.get("seat", p_idx))
                 cf_id = f"{code}-avg-s{seat_num}"
+                has_avg_analytics = isinstance(avg.get("seats"), list) and isinstance(avg.get("seat_styles"), list)
                 if cf_id in existing_ids:
+                    if refresh_styles and has_avg_analytics:
+                        ts_ms = _match_timestamp_ms(game, 10 + seat_num, gen_at)
+                        with store._lock, store._conn:
+                            prev_row = store._conn.execute(
+                                "SELECT seats_json, meta_json FROM matches WHERE match_id = ?",
+                                (cf_id,),
+                            ).fetchone()
+                            if prev_row is not None:
+                                _apply_foundation_cf_analytics_locked(
+                                    store,
+                                    cf_id,
+                                    target_seat=seat_num,
+                                    ended_at_ms=ts_ms,
+                                    seats_raw=avg["seats"],
+                                    seat_styles_raw=avg["seat_styles"],
+                                    pair_deal_ins_raw=avg.get("pair_deal_ins") or [],
+                                    existing_seats_json=str(prev_row["seats_json"] or ""),
+                                    existing_meta_json=str(prev_row["meta_json"] or ""),
+                                )
+                                foundation_cf_imported += 1
                     continue
                 opp_ids = [
                     _seat_bot_id(q)
@@ -422,6 +632,18 @@ def sync_mleague_simulations_to_store(
                             round(ord_after - ord_before, 4),
                         ),
                     )
+                    if has_avg_analytics:
+                        _apply_foundation_cf_analytics_locked(
+                            store,
+                            cf_id,
+                            target_seat=seat_num,
+                            ended_at_ms=ts_ms,
+                            seats_raw=avg["seats"],
+                            seat_styles_raw=avg["seat_styles"],
+                            pair_deal_ins_raw=avg.get("pair_deal_ins") or [],
+                            existing_seats_json=json.dumps(seat_records, ensure_ascii=False),
+                            existing_meta_json=json.dumps(cf_meta, ensure_ascii=False, separators=(",", ":")),
+                        )
                 existing_ids.add(cf_id)
                 foundation_cf_imported += 1
 
@@ -450,7 +672,8 @@ def sync_mleague_simulations_to_store(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Backfill/sync M-League 4-rotation simulations into ArenaStore")
     parser.add_argument("--data-dir", required=True, help="ArenaStore data directory containing arena.db")
-    parser.add_argument("--sim-dir", required=True, help="Directory holding <game_code>/bundle.json.gz")
+    parser.add_argument("--sim-dir", default="", help="Directory holding <game_code>/bundle.json.gz")
+    parser.add_argument("--foundation-analytics", default="", help="Optional .jsonl or .jsonl.gz of foundation counterfactual 4-seat analytics")
     parser.add_argument("--web-mleague-dir", default="", help="Optional public mleague-sim directory (leaderboard.json + replays/)")
     parser.add_argument("--bundle-preset", default=None, help="Optional model bundle preset filter (defaults to leaderboard.json bundlePreset)")
     parser.add_argument("--all-presets", action="store_true", help="Import all bundle presets without filtering")
@@ -460,15 +683,23 @@ def main(argv: list[str] | None = None) -> int:
 
     store = ArenaStore(args.data_dir)
     try:
-        res = sync_mleague_simulations_to_store(
-            store,
-            Path(args.sim_dir),
-            web_mleague_dir=Path(args.web_mleague_dir) if args.web_mleague_dir else None,
-            bundle_preset="" if args.all_presets else args.bundle_preset,
-            reset_mlai=bool(args.reset_mlai),
-            refresh_styles=bool(args.refresh_styles),
-        )
-        print(json.dumps(res, ensure_ascii=False))
+        out: dict[str, Any] = {}
+        if args.sim_dir:
+            out = sync_mleague_simulations_to_store(
+                store,
+                Path(args.sim_dir),
+                web_mleague_dir=Path(args.web_mleague_dir) if args.web_mleague_dir else None,
+                bundle_preset="" if args.all_presets else args.bundle_preset,
+                reset_mlai=bool(args.reset_mlai),
+                refresh_styles=bool(args.refresh_styles),
+            )
+        if args.foundation_analytics:
+            out["foundationAnalyticsImport"] = import_foundation_analytics_jsonl(
+                store, Path(args.foundation_analytics)
+            )
+        if not args.sim_dir and not args.foundation_analytics:
+            parser.error("Either --sim-dir or --foundation-analytics is required")
+        print(json.dumps(out, ensure_ascii=False))
     finally:
         store.close()
     return 0
