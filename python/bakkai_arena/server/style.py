@@ -177,6 +177,20 @@ class MatchSeatStyleStats:
     deal_in_pts_sum: int = 0
     tenpai_kyokus: int = 0
     mangan_wins: int = 0
+    tsumo_wins: int = 0
+    dama_wins: int = 0
+    riichi_wins: int = 0
+    open_wins: int = 0
+    win_turn_sum: int = 0
+    riichi_turn_sum: int = 0
+    first_riichi: int = 0
+    ryukyoku_kyokus: int = 0
+    ryukyoku_tenpai: int = 0
+    deal_in_after_riichi: int = 0
+    deal_in_while_open: int = 0
+    max_win_pts: int = 0
+    haneman_wins: int = 0
+    yakuman_wins: int = 0
 
     def add_inplace(self, other: MatchSeatStyleStats) -> None:
         self.kyokus += other.kyokus
@@ -194,6 +208,21 @@ class MatchSeatStyleStats:
         self.deal_in_pts_sum += other.deal_in_pts_sum
         self.tenpai_kyokus += other.tenpai_kyokus
         self.mangan_wins += other.mangan_wins
+        self.tsumo_wins += other.tsumo_wins
+        self.dama_wins += other.dama_wins
+        self.riichi_wins += other.riichi_wins
+        self.open_wins += other.open_wins
+        self.win_turn_sum += other.win_turn_sum
+        self.riichi_turn_sum += other.riichi_turn_sum
+        self.first_riichi += other.first_riichi
+        self.ryukyoku_kyokus += other.ryukyoku_kyokus
+        self.ryukyoku_tenpai += other.ryukyoku_tenpai
+        self.deal_in_after_riichi += other.deal_in_after_riichi
+        self.deal_in_while_open += other.deal_in_while_open
+        if other.max_win_pts > self.max_win_pts:
+            self.max_win_pts = other.max_win_pts
+        self.haneman_wins += other.haneman_wins
+        self.yakuman_wins += other.yakuman_wins
 
     def to_dict(self) -> dict[str, int]:
         return {
@@ -212,6 +241,20 @@ class MatchSeatStyleStats:
             "dealInPtsSum": int(self.deal_in_pts_sum),
             "tenpaiKyokus": int(self.tenpai_kyokus),
             "manganWins": int(self.mangan_wins),
+            "tsumoWins": int(self.tsumo_wins),
+            "damaWins": int(self.dama_wins),
+            "riichiWins": int(self.riichi_wins),
+            "openWins": int(self.open_wins),
+            "winTurnSum": int(self.win_turn_sum),
+            "riichiTurnSum": int(self.riichi_turn_sum),
+            "firstRiichi": int(self.first_riichi),
+            "ryukyokuKyokus": int(self.ryukyoku_kyokus),
+            "ryukyokuTenpai": int(self.ryukyoku_tenpai),
+            "dealInAfterRiichi": int(self.deal_in_after_riichi),
+            "dealInWhileOpen": int(self.deal_in_while_open),
+            "maxWinPts": int(self.max_win_pts),
+            "hanemanWins": int(self.haneman_wins),
+            "yakumanWins": int(self.yakuman_wins),
         }
 
 
@@ -286,6 +329,78 @@ def summarize_matchup_metrics(stats: MatchSeatStyleStats, matches_count: int) ->
     }
 
 
+def summarize_career_stats(
+    stats: MatchSeatStyleStats,
+    *,
+    matches_analyzed: int,
+    total_games: int,
+    last_place_rate: float | None,
+    tobi_count: int,
+) -> dict[str, Any]:
+    """Compute categorized Attack / Defense / Speed career telemetry for a bot's profile."""
+    k = max(0, int(stats.kyokus))
+    disc = max(0, int(stats.discards))
+    ted = max(0, int(stats.tedashi))
+    oh = max(0, min(k, int(stats.open_hands))) if k > 0 else max(0, int(stats.open_hands))
+    rch = max(0, int(stats.riichi))
+    fr = max(0, int(stats.facing_riichi))
+    psh = max(0, min(fr, int(stats.pushes))) if fr > 0 else 0
+    fld = max(0, min(fr, int(stats.folds))) if fr > 0 else 0
+    wins = max(0, int(stats.wins))
+    win_pts = max(0, int(stats.win_pts_sum))
+    di = max(0, int(stats.deal_ins))
+    di_pts = max(0, int(stats.deal_in_pts_sum))
+    rk_k = max(0, int(stats.ryukyoku_kyokus))
+    rk_tp = max(0, min(rk_k, int(stats.ryukyoku_tenpai))) if rk_k > 0 else 0
+    g_tot = max(0, int(total_games))
+    m_cnt = max(0, int(matches_analyzed))
+
+    return {
+        "matchesAnalyzed": m_cnt,
+        "kyokus": k,
+        "wins": wins,
+        "dealIns": di,
+        "riichi": rch,
+        "openHands": oh,
+        "ryukyokuKyokus": rk_k,
+        "tobiCount": max(0, int(tobi_count)),
+        "hanemanWins": max(0, int(stats.haneman_wins)),
+        "yakumanWins": max(0, int(stats.yakuman_wins)),
+        "attack": {
+            "agariRate": round(wins / k, 4) if k > 0 else None,
+            "avgWinPts": int(round(win_pts / wins)) if wins > 0 else None,
+            "riichiRate": round(rch / k, 4) if k > 0 else None,
+            "tsumoRate": round(stats.tsumo_wins / wins, 4) if wins > 0 else None,
+            "damaRate": round(stats.dama_wins / wins, 4) if wins > 0 else None,
+            "riichiWinRate": round(stats.riichi_wins / rch, 4) if rch > 0 else None,
+            "manganRate": round(stats.mangan_wins / wins, 4) if wins > 0 else None,
+            "maxWinPts": int(stats.max_win_pts) if stats.max_win_pts > 0 else None,
+        },
+        "defense": {
+            "dealinRate": round(di / k, 4) if k > 0 else None,
+            "avgDealinPts": int(round(di_pts / di)) if di > 0 else None,
+            "avoidLastRate": round(max(0.0, 1.0 - float(last_place_rate)), 4)
+            if (g_tot > 0 and last_place_rate is not None)
+            else None,
+            "foldRate": round(fld / fr, 4) if fr > 0 else None,
+            "pushRate": round(psh / fr, 4) if fr > 0 else None,
+            "ryukyokuRate": round(rk_k / k, 4) if k > 0 else None,
+            "dealinAfterRiichiRate": round(stats.deal_in_after_riichi / rch, 4) if rch > 0 else None,
+            "tobiRate": round(max(0, int(tobi_count)) / m_cnt, 4) if m_cnt > 0 else None,
+        },
+        "speed": {
+            "avgWinTurn": round(stats.win_turn_sum / wins, 2) if wins > 0 and stats.win_turn_sum > 0 else None,
+            "avgRiichiTurn": round(stats.riichi_turn_sum / rch, 2) if rch > 0 and stats.riichi_turn_sum > 0 else None,
+            "firstRiichiRate": round(stats.first_riichi / rch, 4) if rch > 0 else None,
+            "furoRate": round(oh / k, 4) if k > 0 else None,
+            "openWinRate": round(stats.open_wins / oh, 4) if oh > 0 else None,
+            "menzenRate": round(max(0.0, 1.0 - oh / k), 4) if k > 0 else None,
+            "ryukyokuTenpaiRate": round(rk_tp / rk_k, 4) if rk_k > 0 else None,
+            "tedashiRate": round(ted / disc, 4) if disc > 0 else None,
+        },
+    }
+
+
 def extract_match_analytics_from_mjai(
     events: Iterable[dict[str, Any]],
     *,
@@ -301,6 +416,8 @@ def extract_match_analytics_from_mjai(
     oya = 0
     honba = 0
     kyotaku_pts = 0
+    any_riichi_accepted = False
+    discards_in_kyoku = [0] * np_cnt
     hand_opened = [False] * np_cnt
     riichi_abs = [False] * np_cnt
     riichi_active = [False] * np_cnt
@@ -321,6 +438,8 @@ def extract_match_analytics_from_mjai(
             oya = int(raw_oya) if isinstance(raw_oya, int) and 0 <= raw_oya < np_cnt else 0
             honba = max(0, int(ev.get("honba") or 0))
             kyotaku_pts = max(0, int(ev.get("kyotaku") or 0)) * 1000
+            any_riichi_accepted = False
+            discards_in_kyoku = [0] * np_cnt
             hand_opened = [False] * np_cnt
             riichi_abs = [False] * np_cnt
             riichi_active = [False] * np_cnt
@@ -343,6 +462,10 @@ def extract_match_analytics_from_mjai(
                 if not riichi_recorded[actor]:
                     riichi_recorded[actor] = True
                     stats[actor].riichi += 1
+                    stats[actor].riichi_turn_sum += max(1, discards_in_kyoku[actor])
+                    if not any_riichi_accepted:
+                        stats[actor].first_riichi += 1
+                any_riichi_accepted = True
         elif typ == "dahai":
             actor = ev.get("actor")
             if not (isinstance(actor, int) and 0 <= actor < np_cnt):
@@ -367,6 +490,7 @@ def extract_match_analytics_from_mjai(
 
             st = stats[actor]
             st.discards += 1
+            discards_in_kyoku[actor] += 1
             if not tsumogiri:
                 st.tedashi += 1
             if facing and not own:
@@ -394,13 +518,25 @@ def extract_match_analytics_from_mjai(
             target = ev.get("target", actor)
             deltas = ev.get("deltas")
             if isinstance(actor, int) and 0 <= actor < np_cnt:
+                is_tsumo = (target == actor) or bool(ev.get("tsumo", False))
                 stats[actor].wins += 1
+                stats[actor].win_turn_sum += (discards_in_kyoku[actor] + 1) if is_tsumo else max(1, discards_in_kyoku[actor])
+                if is_tsumo:
+                    stats[actor].tsumo_wins += 1
+                if riichi_active[actor]:
+                    stats[actor].riichi_wins += 1
+                elif hand_opened[actor]:
+                    stats[actor].open_wins += 1
+                else:
+                    stats[actor].dama_wins += 1
                 if not tenpai_recorded[actor]:
                     tenpai_recorded[actor] = True
                     stats[actor].tenpai_kyokus += 1
                 if isinstance(deltas, list) and actor < len(deltas):
                     gain = max(0, int(deltas[actor]))
                     stats[actor].win_pts_sum += gain
+                    if gain > stats[actor].max_win_pts:
+                        stats[actor].max_win_pts = gain
                     honba_bonus = honba * (np_cnt - 1) * 100
                     # Subtract kyotaku & honba sticks to classify base hand value accurately (consumed on first win).
                     if isinstance(target, int) and target != actor and target < len(deltas):
@@ -410,8 +546,14 @@ def extract_match_analytics_from_mjai(
                         base_hand_pts = max(0, gain - kyotaku_pts - honba_bonus)
                     kyotaku_pts = 0
                     mangan_floor = 12_000 if actor == oya else 8_000
+                    haneman_floor = 18_000 if actor == oya else 12_000
+                    yakuman_floor = 48_000 if actor == oya else 32_000
                     if base_hand_pts >= mangan_floor:
                         stats[actor].mangan_wins += 1
+                    if base_hand_pts >= haneman_floor:
+                        stats[actor].haneman_wins += 1
+                    if base_hand_pts >= yakuman_floor:
+                        stats[actor].yakuman_wins += 1
             if (
                 isinstance(target, int)
                 and 0 <= target < np_cnt
@@ -422,6 +564,10 @@ def extract_match_analytics_from_mjai(
                 loss = max(0, -int(deltas[target])) if (isinstance(deltas, list) and target < len(deltas)) else 0
                 stats[target].deal_ins += 1
                 stats[target].deal_in_pts_sum += loss
+                if riichi_active[target]:
+                    stats[target].deal_in_after_riichi += 1
+                if hand_opened[target]:
+                    stats[target].deal_in_while_open += 1
                 bucket = pair_deal_ins.get((target, actor))
                 if bucket is None:
                     pair_deal_ins[(target, actor)] = [1, loss]
@@ -431,14 +577,16 @@ def extract_match_analytics_from_mjai(
         elif typ == "ryukyoku":
             reason = str(ev.get("reason") or "exhaustive_draw").strip().lower()
             deltas = ev.get("deltas")
+            for s in range(np_cnt):
+                stats[s].ryukyoku_kyokus += 1
             if reason in ("exhaustive_draw", "fanpai", ""):
                 for s in range(np_cnt):
-                    if tenpai_recorded[s]:
-                        continue
                     paid_tenpai = isinstance(deltas, list) and s < len(deltas) and int(deltas[s]) > 0
                     if paid_tenpai or riichi_active[s]:
-                        tenpai_recorded[s] = True
-                        stats[s].tenpai_kyokus += 1
+                        stats[s].ryukyoku_tenpai += 1
+                        if not tenpai_recorded[s]:
+                            tenpai_recorded[s] = True
+                            stats[s].tenpai_kyokus += 1
 
     frozen_pairs = {k: (v[0], v[1]) for k, v in pair_deal_ins.items()}
     return stats, frozen_pairs
@@ -746,6 +894,7 @@ __all__ = [
     "extract_match_style_stats_from_bkr",
     "extract_match_style_stats_from_mjai",
     "style_quadrant_schema",
+    "summarize_career_stats",
     "summarize_matchup_metrics",
     "wilson_ci95",
 ]

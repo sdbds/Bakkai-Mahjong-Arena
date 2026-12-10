@@ -709,6 +709,33 @@ def test_head_to_head_wilson_ci_deal_ins_and_mlai_bundle_backfill(tmp_path: Path
             assert by_opp["pro_13"]["games"] == 1 and by_opp["pro_13"]["wins"] == 1
             assert by_opp["pro_13"]["oppToSelfDealIns"] == 1 and by_opp["pro_13"]["oppToSelfDealInPts"] == 9900
             assert 0.0 < by_opp["pro_01"]["winRateCi95Low"] < by_opp["pro_01"]["winRateCi95High"] <= 1.0
+            assert "style" in by_opp["pro_01"]
+
+            # Career Attack / Defense / Speed telemetry on /api/bots/{id}
+            p13 = (await client.get("/api/bots/pro_13?mode=yonma")).json()
+            cs = p13["careerStats"]
+            assert cs["kyokus"] == 3 and cs["wins"] == 1
+            assert cs["attack"]["manganRate"] == 1.0
+            assert cs["attack"]["maxWinPts"] == 8000
+            assert cs["defense"]["ryukyokuRate"] == round(1 / 3, 4)
+            assert cs["speed"]["openWinRate"] == 1.0
+            assert cs["speed"]["avgWinTurn"] >= 1.0
+
+            # Match detail cross-matchup table + seat-wind records
+            md = (await client.get("/api/matches/L001_TEST_01-r0/detail")).json()
+            assert md["match"]["matchId"] == "L001_TEST_01-r0"
+            assert len(md["seats"]) == 4 and len(md["matrix"]) == 4
+            assert md["seats"][0]["botId"] == "pro_22"
+            assert md["seats"][0]["seatRecord"]["seat"] == 0
+            assert md["seats"][0]["seatRecord"]["games"] == 2
+            assert md["seats"][0]["seatRecord"]["rankCounts"] == [2, 0, 0, 0]
+            assert md["matrix"][0][0] is None
+            assert md["matrix"][0][1]["botId"] == "pro_22"
+            assert md["matrix"][0][1]["opponentId"] == "pro_13"
+            assert md["matrix"][0][1]["wins"] == 1 and md["matrix"][0][1]["ptDiffTotal"] == 50.0
+            assert md["matrix"][0][1]["takeDealIns"] == 1 and md["matrix"][0][1]["takeDealInPts"] == 9900
+            assert len(md["matchDealIns"]) == 2
+            assert (await client.get("/api/matches/missing-match/detail")).status_code == 404
 
             det = (await client.get("/api/bots/mleague-ml-pro_22/head-to-head/pro_13?mode=yonma")).json()
             assert det["bot"]["botId"] == "pro_22" and det["opponent"]["botId"] == "pro_13"

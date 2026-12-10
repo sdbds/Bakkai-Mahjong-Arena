@@ -88,6 +88,7 @@ def sync_mleague_simulations_to_store(
     web_mleague_dir: Path | None = None,
     bundle_preset: str | None = None,
     reset_mlai: bool = False,
+    refresh_styles: bool = False,
     sync_foundation_from_leaderboard: bool = True,
     reviewer_base: str = DEFAULT_REVIEWER_BASE,
 ) -> dict[str, Any]:
@@ -177,7 +178,7 @@ def sync_mleague_simulations_to_store(
                         if isinstance(p.get("avg_ai"), dict) and p["avg_ai"].get("rank") is not None
                     ]
                     cf_done = all(cid in existing_ids for cid in cf_ids)
-                    if rots_done and cf_done:
+                    if not refresh_styles and rots_done and cf_done:
                         continue
                 except (OSError, ValueError):
                     pass
@@ -221,7 +222,34 @@ def sync_mleague_simulations_to_store(
             r_idx = int(rot.get("rotation") or 0)
             sim_id = str(rot.get("sim_id") or f"{code}-r{r_idx}")
             if sim_id in existing_ids:
-                hanchans_skipped += 1
+                if refresh_styles:
+                    raw_seats = sorted(rot.get("seats") or [], key=lambda s: int(s.get("seat") or 0))
+                    events = rot.get("mjai_events") or []
+                    if len(raw_seats) == 4 and events:
+                        seat_bot_ids = [_seat_bot_id(s) for s in raw_seats]
+                        seat_styles, pair_deal_ins = extract_match_analytics_from_mjai(events, num_players=4)
+                        ts_ms = _match_timestamp_ms(game, r_idx, gen_at)
+                        with store._lock, store._conn:
+                            store._insert_match_styles_locked(
+                                match_id=sim_id,
+                                mode="yonma",
+                                ended_at_ms=ts_ms,
+                                seat_bot_ids=seat_bot_ids,
+                                seat_styles=seat_styles,
+                            )
+                            if pair_deal_ins:
+                                store._insert_match_pair_events_locked(
+                                    match_id=sim_id,
+                                    mode="yonma",
+                                    ended_at_ms=ts_ms,
+                                    seat_bot_ids=seat_bot_ids,
+                                    pair_deal_ins=pair_deal_ins,
+                                )
+                        hanchans_imported += 1
+                    else:
+                        hanchans_skipped += 1
+                else:
+                    hanchans_skipped += 1
                 continue
             raw_seats = sorted(rot.get("seats") or [], key=lambda s: int(s.get("seat") or 0))
             if len(raw_seats) != 4:
@@ -427,6 +455,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bundle-preset", default=None, help="Optional model bundle preset filter (defaults to leaderboard.json bundlePreset)")
     parser.add_argument("--all-presets", action="store_true", help="Import all bundle presets without filtering")
     parser.add_argument("--reset-mlai", action="store_true", help="Clear previously imported MLAI shadow sim matches before rebuilding")
+    parser.add_argument("--refresh-styles", action="store_true", help="Re-extract extended style counters and pair deal-ins for already imported matches")
     args = parser.parse_args(argv)
 
     store = ArenaStore(args.data_dir)
@@ -437,6 +466,7 @@ def main(argv: list[str] | None = None) -> int:
             web_mleague_dir=Path(args.web_mleague_dir) if args.web_mleague_dir else None,
             bundle_preset="" if args.all_presets else args.bundle_preset,
             reset_mlai=bool(args.reset_mlai),
+            refresh_styles=bool(args.refresh_styles),
         )
         print(json.dumps(res, ensure_ascii=False))
     finally:

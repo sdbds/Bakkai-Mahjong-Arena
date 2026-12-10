@@ -1069,6 +1069,13 @@ def create_arena_app(
             "matches": matches,
         }
 
+    @app.get("/api/matches/{match_id}/detail")
+    async def get_match_detail(match_id: str) -> dict[str, Any]:
+        detail = await asyncio.to_thread(store.get_match_detail, match_id)
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"match {match_id!r} not found")
+        return detail
+
     @app.get("/api/matches/{match_id}/bkr")
     async def download_match_bkr(match_id: str) -> Response:
         try:

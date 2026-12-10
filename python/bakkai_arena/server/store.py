@@ -41,6 +41,7 @@ from .style import (
     extract_match_analytics_from_bkr,
     extract_match_style_stats_from_bkr,
     style_quadrant_schema,
+    summarize_career_stats,
     summarize_matchup_metrics,
     wilson_ci95,
 )
@@ -388,6 +389,20 @@ class ArenaStore:
                     deal_in_pts_sum INTEGER NOT NULL DEFAULT 0,
                     tenpai_kyokus INTEGER NOT NULL DEFAULT 0,
                     mangan_wins INTEGER NOT NULL DEFAULT 0,
+                    tsumo_wins INTEGER NOT NULL DEFAULT 0,
+                    dama_wins INTEGER NOT NULL DEFAULT 0,
+                    riichi_wins INTEGER NOT NULL DEFAULT 0,
+                    open_wins INTEGER NOT NULL DEFAULT 0,
+                    win_turn_sum INTEGER NOT NULL DEFAULT 0,
+                    riichi_turn_sum INTEGER NOT NULL DEFAULT 0,
+                    first_riichi INTEGER NOT NULL DEFAULT 0,
+                    ryukyoku_kyokus INTEGER NOT NULL DEFAULT 0,
+                    ryukyoku_tenpai INTEGER NOT NULL DEFAULT 0,
+                    deal_in_after_riichi INTEGER NOT NULL DEFAULT 0,
+                    deal_in_while_open INTEGER NOT NULL DEFAULT 0,
+                    max_win_pts INTEGER NOT NULL DEFAULT 0,
+                    haneman_wins INTEGER NOT NULL DEFAULT 0,
+                    yakuman_wins INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (match_id, seat),
                     FOREIGN KEY (match_id) REFERENCES matches(match_id) ON DELETE CASCADE,
                     FOREIGN KEY (bot_id) REFERENCES bots(bot_id) ON DELETE CASCADE
@@ -433,6 +448,8 @@ class ArenaStore:
                     ON bot_match_participants(bot_id, mode, ended_at_ms DESC, match_id DESC);
                 CREATE INDEX IF NOT EXISTS idx_bot_match_participants_match
                     ON bot_match_participants(mode, match_id, bot_id);
+                CREATE INDEX IF NOT EXISTS idx_bot_match_participants_seat
+                    ON bot_match_participants(bot_id, mode, seat);
                 CREATE INDEX IF NOT EXISTS idx_bot_match_pair_fwd
                     ON bot_match_pair_events(mode, loser_bot_id, winner_bot_id);
                 CREATE INDEX IF NOT EXISTS idx_bot_match_pair_rev
@@ -457,10 +474,28 @@ class ArenaStore:
                 str(r["name"])
                 for r in self._conn.execute("PRAGMA table_info(bot_match_styles)").fetchall()
             }
-            if "tenpai_kyokus" not in style_cols:
-                self._conn.execute("ALTER TABLE bot_match_styles ADD COLUMN tenpai_kyokus INTEGER NOT NULL DEFAULT 0")
-            if "mangan_wins" not in style_cols:
-                self._conn.execute("ALTER TABLE bot_match_styles ADD COLUMN mangan_wins INTEGER NOT NULL DEFAULT 0")
+            for extra_col in (
+                "tenpai_kyokus",
+                "mangan_wins",
+                "tsumo_wins",
+                "dama_wins",
+                "riichi_wins",
+                "open_wins",
+                "win_turn_sum",
+                "riichi_turn_sum",
+                "first_riichi",
+                "ryukyoku_kyokus",
+                "ryukyoku_tenpai",
+                "deal_in_after_riichi",
+                "deal_in_while_open",
+                "max_win_pts",
+                "haneman_wins",
+                "yakuman_wins",
+            ):
+                if extra_col not in style_cols:
+                    self._conn.execute(
+                        f"ALTER TABLE bot_match_styles ADD COLUMN {extra_col} INTEGER NOT NULL DEFAULT 0"
+                    )
 
             bot_cols = {
                 str(r["name"])
@@ -1970,18 +2005,48 @@ class ArenaStore:
                 int(st.deal_in_pts_sum),
                 int(st.tenpai_kyokus),
                 int(st.mangan_wins),
+                int(st.tsumo_wins),
+                int(st.dama_wins),
+                int(st.riichi_wins),
+                int(st.open_wins),
+                int(st.win_turn_sum),
+                int(st.riichi_turn_sum),
+                int(st.first_riichi),
+                int(st.ryukyoku_kyokus),
+                int(st.ryukyoku_tenpai),
+                int(st.deal_in_after_riichi),
+                int(st.deal_in_while_open),
+                int(st.max_win_pts),
+                int(st.haneman_wins),
+                int(st.yakuman_wins),
             )
             for seat_idx, st in enumerate(seat_styles)
         ]
         self._conn.executemany(
             """
-            INSERT OR IGNORE INTO bot_match_styles (
+            INSERT OR REPLACE INTO bot_match_styles (
                 match_id, seat, bot_id, mode, ended_at_ms,
                 kyokus, discards, tedashi, open_hands, open_melds,
                 riichi, facing_riichi, pushes, folds,
                 wins, win_pts_sum, deal_ins, deal_in_pts_sum,
-                tenpai_kyokus, mangan_wins
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                tenpai_kyokus, mangan_wins,
+                tsumo_wins, dama_wins, riichi_wins, open_wins,
+                win_turn_sum, riichi_turn_sum, first_riichi,
+                ryukyoku_kyokus, ryukyoku_tenpai,
+                deal_in_after_riichi, deal_in_while_open,
+                max_win_pts, haneman_wins, yakuman_wins
+            ) VALUES (
+                ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?,
+                ?, ?,
+                ?, ?,
+                ?, ?, ?
+            )
             """,
             rows,
         )
@@ -2615,6 +2680,23 @@ class ArenaStore:
             offset=match_offset,
         )
         rating_history = self.get_bot_rating_history(canon_id, mode=m, limit=history_limit)
+        with self._lock:
+            career_raw, career_n = self._query_style_totals_locked(canon_id, mode=m)
+            tobi_row = self._conn.execute(
+                """
+                SELECT COUNT(*) FROM bot_match_participants
+                WHERE bot_id = ? AND mode = ? AND score < 0
+                """,
+                (canon_id, m),
+            ).fetchone()
+            tobi_cnt = int(tobi_row[0] or 0) if tobi_row else 0
+        career_stats = summarize_career_stats(
+            career_raw,
+            matches_analyzed=career_n,
+            total_games=primary.games_played,
+            last_place_rate=primary_dict.get("lastPlaceRate"),
+            tobi_count=tobi_cnt,
+        )
 
         return {
             "bot": primary_dict,
@@ -2624,6 +2706,7 @@ class ArenaStore:
             "style": primary_style.to_dict() if primary_style is not None else None,
             "styleWindowMatches": int(style_window),
             "styleQuadrants": style_quadrant_schema(),
+            "careerStats": career_stats,
             "ratingHistory": rating_history,
             "recentMatches": matches,
             "totalMatches": total_matches,
@@ -2655,7 +2738,21 @@ class ArenaStore:
                     COALESCE(SUM(deal_ins), 0) AS deal_ins,
                     COALESCE(SUM(deal_in_pts_sum), 0) AS deal_in_pts_sum,
                     COALESCE(SUM(tenpai_kyokus), 0) AS tenpai_kyokus,
-                    COALESCE(SUM(mangan_wins), 0) AS mangan_wins
+                    COALESCE(SUM(mangan_wins), 0) AS mangan_wins,
+                    COALESCE(SUM(tsumo_wins), 0) AS tsumo_wins,
+                    COALESCE(SUM(dama_wins), 0) AS dama_wins,
+                    COALESCE(SUM(riichi_wins), 0) AS riichi_wins,
+                    COALESCE(SUM(open_wins), 0) AS open_wins,
+                    COALESCE(SUM(win_turn_sum), 0) AS win_turn_sum,
+                    COALESCE(SUM(riichi_turn_sum), 0) AS riichi_turn_sum,
+                    COALESCE(SUM(first_riichi), 0) AS first_riichi,
+                    COALESCE(SUM(ryukyoku_kyokus), 0) AS ryukyoku_kyokus,
+                    COALESCE(SUM(ryukyoku_tenpai), 0) AS ryukyoku_tenpai,
+                    COALESCE(SUM(deal_in_after_riichi), 0) AS deal_in_after_riichi,
+                    COALESCE(SUM(deal_in_while_open), 0) AS deal_in_while_open,
+                    COALESCE(MAX(max_win_pts), 0) AS max_win_pts,
+                    COALESCE(SUM(haneman_wins), 0) AS haneman_wins,
+                    COALESCE(SUM(yakuman_wins), 0) AS yakuman_wins
                 FROM bot_match_styles
                 WHERE bot_id = ? AND mode = ?
                 """,
@@ -2680,7 +2777,21 @@ class ArenaStore:
                     COALESCE(SUM(s.deal_ins), 0) AS deal_ins,
                     COALESCE(SUM(s.deal_in_pts_sum), 0) AS deal_in_pts_sum,
                     COALESCE(SUM(s.tenpai_kyokus), 0) AS tenpai_kyokus,
-                    COALESCE(SUM(s.mangan_wins), 0) AS mangan_wins
+                    COALESCE(SUM(s.mangan_wins), 0) AS mangan_wins,
+                    COALESCE(SUM(s.tsumo_wins), 0) AS tsumo_wins,
+                    COALESCE(SUM(s.dama_wins), 0) AS dama_wins,
+                    COALESCE(SUM(s.riichi_wins), 0) AS riichi_wins,
+                    COALESCE(SUM(s.open_wins), 0) AS open_wins,
+                    COALESCE(SUM(s.win_turn_sum), 0) AS win_turn_sum,
+                    COALESCE(SUM(s.riichi_turn_sum), 0) AS riichi_turn_sum,
+                    COALESCE(SUM(s.first_riichi), 0) AS first_riichi,
+                    COALESCE(SUM(s.ryukyoku_kyokus), 0) AS ryukyoku_kyokus,
+                    COALESCE(SUM(s.ryukyoku_tenpai), 0) AS ryukyoku_tenpai,
+                    COALESCE(SUM(s.deal_in_after_riichi), 0) AS deal_in_after_riichi,
+                    COALESCE(SUM(s.deal_in_while_open), 0) AS deal_in_while_open,
+                    COALESCE(MAX(s.max_win_pts), 0) AS max_win_pts,
+                    COALESCE(SUM(s.haneman_wins), 0) AS haneman_wins,
+                    COALESCE(SUM(s.yakuman_wins), 0) AS yakuman_wins
                 FROM bot_match_styles s
                 WHERE s.bot_id = ? AND s.mode = ?
                   AND EXISTS (
@@ -2710,6 +2821,20 @@ class ArenaStore:
             deal_in_pts_sum=int(row["deal_in_pts_sum"]),
             tenpai_kyokus=int(row["tenpai_kyokus"]),
             mangan_wins=int(row["mangan_wins"]),
+            tsumo_wins=int(row["tsumo_wins"]),
+            dama_wins=int(row["dama_wins"]),
+            riichi_wins=int(row["riichi_wins"]),
+            open_wins=int(row["open_wins"]),
+            win_turn_sum=int(row["win_turn_sum"]),
+            riichi_turn_sum=int(row["riichi_turn_sum"]),
+            first_riichi=int(row["first_riichi"]),
+            ryukyoku_kyokus=int(row["ryukyoku_kyokus"]),
+            ryukyoku_tenpai=int(row["ryukyoku_tenpai"]),
+            deal_in_after_riichi=int(row["deal_in_after_riichi"]),
+            deal_in_while_open=int(row["deal_in_while_open"]),
+            max_win_pts=int(row["max_win_pts"]),
+            haneman_wins=int(row["haneman_wins"]),
+            yakuman_wins=int(row["yakuman_wins"]),
         )
         return st, int(row["matches_cnt"])
 
@@ -2867,6 +2992,12 @@ class ArenaStore:
                 entry["names"] = names_parsed
             opponents.append(entry)
 
+        style_map = self.get_bot_styles_batch([o["botId"] for o in opponents], mode=m)
+        for o in opponents:
+            st_p = style_map.get(o["botId"])
+            if st_p is not None:
+                o["style"] = st_p.to_dict()
+
         return {
             "bot": self._compact_bot_meta(self_prof),
             "mode": m,
@@ -2995,9 +3126,17 @@ class ArenaStore:
                 summary["opponentSeat"] = o_seat
             recent_matches.append(summary)
 
+        pair_styles = self.get_bot_styles_batch([self_id, opp_id], mode=m)
+        self_meta = self._compact_bot_meta(self_prof)
+        opp_meta = self._compact_bot_meta(opp_prof)
+        if self_id in pair_styles:
+            self_meta["style"] = pair_styles[self_id].to_dict()
+        if opp_id in pair_styles:
+            opp_meta["style"] = pair_styles[opp_id].to_dict()
+
         return {
-            "bot": self._compact_bot_meta(self_prof),
-            "opponent": self._compact_bot_meta(opp_prof),
+            "bot": self_meta,
+            "opponent": opp_meta,
             "mode": m,
             "ciMethod": "wilson-95",
             "summary": {
@@ -3032,4 +3171,237 @@ class ArenaStore:
                 "headToHead": summarize_matchup_metrics(opp_h2h_st, opp_h2h_n),
             },
             "recentMatches": recent_matches,
+        }
+
+    def get_match_detail(self, match_id: str) -> dict[str, Any] | None:
+        """Return enriched match detail including each opening seat's match telemetry,
+        lifetime seat-wind record (席順成績), the N×N historical direct head-to-head
+        cross-table matrix, and in-match directed Ron deal-ins.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM matches WHERE match_id = ?",
+                (match_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            summary = self._match_row_to_summary(row)
+            m = normalize_mode(summary["mode"])
+            seats_sorted = sorted(summary["seats"], key=lambda s: int(s.get("seat", 0)))
+            np_cnt = len(seats_sorted)
+            seat_ids = [resolve_official_bot_id(str(s.get("botId") or "")) for s in seats_sorted]
+
+            # Per-match style/event stats for each seat
+            ms_rows = self._conn.execute(
+                """
+                SELECT seat, kyokus, wins, tsumo_wins, mangan_wins, deal_ins,
+                       win_pts_sum, deal_in_pts_sum, riichi, open_hands, open_melds,
+                       tenpai_kyokus, max_win_pts
+                FROM bot_match_styles
+                WHERE match_id = ?
+                """,
+                (match_id,),
+            ).fetchall()
+            ms_by_seat = {int(r["seat"]): dict(r) for r in ms_rows}
+
+            # In-match directed Ron deal-ins
+            mdi_rows = self._conn.execute(
+                """
+                SELECT loser_bot_id, winner_bot_id, deal_in_count, deal_in_pts_sum
+                FROM bot_match_pair_events
+                WHERE match_id = ?
+                ORDER BY deal_in_pts_sum DESC, deal_in_count DESC
+                """,
+                (match_id,),
+            ).fetchall()
+
+            # Bot profiles + lifetime opening seat-wind stats (excluding counterfactual records for pro_01..pro_56)
+            seat_records_out: list[dict[str, Any]] = []
+            profiles_by_id: dict[str, BotProfile] = {}
+            for idx, raw_s in enumerate(seats_sorted):
+                bid = seat_ids[idx]
+                seat_num = int(raw_s.get("seat", idx))
+                prof = profiles_by_id.get(bid)
+                if prof is None and bid:
+                    fetched = self._get_bot_locked(bid, m)
+                    if fetched is not None:
+                        profiles_by_id[bid] = fetched
+                        prof = fetched
+                sr_row = self._conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS games,
+                        SUM(CASE WHEN rank = 1 THEN 1 ELSE 0 END) AS r1,
+                        SUM(CASE WHEN rank = 2 THEN 1 ELSE 0 END) AS r2,
+                        SUM(CASE WHEN rank = 3 THEN 1 ELSE 0 END) AS r3,
+                        SUM(CASE WHEN rank = 4 THEN 1 ELSE 0 END) AS r4,
+                        COALESCE(SUM(CAST(payoff_pt AS REAL)), 0.0) AS tot_raw,
+                        AVG(CAST(rank AS REAL)) AS avg_rk
+                    FROM bot_match_participants
+                    WHERE bot_id = ? AND mode = ? AND seat = ?
+                    """,
+                    (bid, m, seat_num),
+                ).fetchone()
+                sg = int(sr_row["games"] or 0) if sr_row else 0
+                rc = [
+                    int(sr_row["r1"] or 0),
+                    int(sr_row["r2"] or 0),
+                    int(sr_row["r3"] or 0),
+                    int(sr_row["r4"] or 0),
+                ] if sr_row else [0, 0, 0, 0]
+                seat_wind_rec = {
+                    "seat": seat_num,
+                    "games": sg,
+                    "rankCounts": rc[: (3 if m == "sanma" else 4)],
+                    "totalPt": round(float(sr_row["tot_raw"] or 0.0) / PT_SCALE, 1) if sr_row else 0.0,
+                    "avgRank": round(float(sr_row["avg_rk"] or 0.0), 3) if sg > 0 else 0.0,
+                    "top1Rate": round(rc[0] / sg, 4) if sg > 0 else 0.0,
+                }
+                ms = ms_by_seat.get(seat_num)
+                match_stats = (
+                    {
+                        "kyokus": int(ms["kyokus"]),
+                        "wins": int(ms["wins"]),
+                        "tsumoWins": int(ms["tsumo_wins"]),
+                        "manganWins": int(ms["mangan_wins"]),
+                        "dealIns": int(ms["deal_ins"]),
+                        "winPtsSum": int(ms["win_pts_sum"]),
+                        "dealInPtsSum": int(ms["deal_in_pts_sum"]),
+                        "riichi": int(ms["riichi"]),
+                        "openHands": int(ms["open_hands"]),
+                        "openMelds": int(ms["open_melds"]),
+                        "tenpaiKyokus": int(ms["tenpai_kyokus"]),
+                        "maxWinPts": int(ms["max_win_pts"]),
+                    }
+                    if ms
+                    else None
+                )
+                entry = dict(raw_s)
+                entry["botId"] = bid
+                if prof is not None:
+                    entry["name"] = prof.name
+                    if prof.names:
+                        entry["names"] = dict(prof.names)
+                    if prof.model_id:
+                        entry["modelId"] = prof.model_id
+                    entry["displayRating"] = round(1500.0 + 20.0 * prof.ordinal)
+                    entry["isOfficial"] = prof.is_official or prof.is_anchor
+                    entry["isMlModel"] = prof.is_ml_model
+                    entry["isFoundation"] = prof.is_foundation
+                entry["matchStats"] = match_stats
+                entry["seatRecord"] = seat_wind_rec
+                seat_records_out.append(entry)
+
+            # Historical pairwise H2H across the unique bots seated in this match
+            uniq_ids = [u for u in dict.fromkeys(seat_ids) if u]
+            pair_h2h: dict[tuple[str, str], dict[str, Any]] = {}
+            pair_rons: dict[tuple[str, str], tuple[int, int]] = {}
+            if len(uniq_ids) >= 2:
+                ph = ",".join("?" for _ in uniq_ids)
+                h_rows = self._conn.execute(
+                    f"""
+                    SELECT
+                        a.bot_id AS aid,
+                        b.bot_id AS bid,
+                        COUNT(*) AS games,
+                        SUM(CASE WHEN a.rank < b.rank THEN 1 ELSE 0 END) AS wins,
+                        SUM(CASE WHEN a.rank > b.rank THEN 1 ELSE 0 END) AS losses,
+                        SUM(CASE WHEN a.rank = b.rank THEN 1 ELSE 0 END) AS ties,
+                        SUM(CAST(a.payoff_pt - b.payoff_pt AS REAL)) AS diff_raw_sum
+                    FROM bot_match_participants a
+                    JOIN bot_match_participants b
+                      ON a.match_id = b.match_id
+                     AND a.mode = b.mode
+                     AND a.seat != b.seat
+                     AND a.bot_id != b.bot_id
+                    WHERE a.mode = ?
+                      AND a.bot_id IN ({ph})
+                      AND b.bot_id IN ({ph})
+                    GROUP BY a.bot_id, b.bot_id
+                    """,
+                    (m, *uniq_ids, *uniq_ids),
+                ).fetchall()
+                for hr in h_rows:
+                    pair_h2h[(str(hr["aid"]), str(hr["bid"]))] = dict(hr)
+
+                r_rows = self._conn.execute(
+                    f"""
+                    SELECT loser_bot_id, winner_bot_id,
+                           COALESCE(SUM(deal_in_count), 0) AS cnt,
+                           COALESCE(SUM(deal_in_pts_sum), 0) AS pts
+                    FROM bot_match_pair_events
+                    WHERE mode = ?
+                      AND loser_bot_id IN ({ph})
+                      AND winner_bot_id IN ({ph})
+                    GROUP BY loser_bot_id, winner_bot_id
+                    """,
+                    (m, *uniq_ids, *uniq_ids),
+                ).fetchall()
+                for rr in r_rows:
+                    pair_rons[(str(rr["loser_bot_id"]), str(rr["winner_bot_id"]))] = (
+                        int(rr["cnt"]),
+                        int(rr["pts"]),
+                    )
+
+        styles_map = self.get_bot_styles_batch(uniq_ids, mode=m)
+        for s_entry in seat_records_out:
+            st_p = styles_map.get(s_entry["botId"])
+            if st_p is not None:
+                s_entry["style"] = st_p.to_dict()
+
+        matrix: list[list[dict[str, Any] | None]] = []
+        for i in range(np_cnt):
+            aid = seat_ids[i]
+            row_cells: list[dict[str, Any] | None] = []
+            for j in range(np_cnt):
+                bid = seat_ids[j]
+                if i == j or not aid or not bid or aid == bid:
+                    row_cells.append(None)
+                    continue
+                hr = pair_h2h.get((aid, bid))
+                g = int(hr["games"]) if hr else 0
+                w = int(hr["wins"]) if hr else 0
+                lo = int(hr["losses"]) if hr else 0
+                ti = int(hr["ties"]) if hr else 0
+                diff_pt = round(float(hr["diff_raw_sum"] or 0.0) / PT_SCALE, 1) if hr else 0.0
+                rate, ci_lo, ci_hi = wilson_ci95(w + 0.5 * ti, g)
+                give_cnt, give_pts = pair_rons.get((aid, bid), (0, 0))
+                take_cnt, take_pts = pair_rons.get((bid, aid), (0, 0))
+                row_cells.append(
+                    {
+                        "botId": aid,
+                        "opponentId": bid,
+                        "games": g,
+                        "wins": w,
+                        "ties": ti,
+                        "losses": lo,
+                        "leadDiff": w - lo,
+                        "winRate": rate,
+                        "winRateCi95Low": ci_lo,
+                        "winRateCi95High": ci_hi,
+                        "ptDiffTotal": diff_pt,
+                        "giveDealIns": give_cnt,
+                        "giveDealInPts": give_pts,
+                        "takeDealIns": take_cnt,
+                        "takeDealInPts": take_pts,
+                    }
+                )
+            matrix.append(row_cells)
+
+        match_deal_ins = [
+            {
+                "loserBotId": str(r["loser_bot_id"]),
+                "winnerBotId": str(r["winner_bot_id"]),
+                "count": int(r["deal_in_count"]),
+                "pts": int(r["deal_in_pts_sum"]),
+            }
+            for r in mdi_rows
+        ]
+
+        return {
+            "match": summary,
+            "mode": m,
+            "seats": seat_records_out,
+            "matrix": matrix,
+            "matchDealIns": match_deal_ins,
         }
