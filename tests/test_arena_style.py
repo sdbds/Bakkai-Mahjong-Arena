@@ -1182,7 +1182,8 @@ def test_patch_auth_me_updates_display_name_and_survives_oauth_login(tmp_path: P
             assert me["user"]["displayName"] == "雀圣 小白"
             dev = (await client.get(f"/api/bots/{bot.bot_id}?mode=yonma")).json()["developer"]
             assert dev["displayName"] == "雀圣 小白"
-            assert dev["username"] == user.username
+            assert dev["username"] is None
+            assert dev["identities"][0]["username"] == ""
 
             # Re-signing in via Google OAuth must not overwrite the user's chosen nickname
             oauth_updated = OAuthProfile(
@@ -1234,3 +1235,151 @@ def test_register_bot_http_sets_explicit_user_agent(monkeypatch: pytest.MonkeyPa
 
     register_bot_http("https://bakkai-mahjong.com/arena", "TestBot", user_agent="custom-bot/2.0")
     assert captured[1].get_header("User-agent") == "custom-bot/2.0"
+
+
+
+def test_privacy_anonymous_bot_bio_and_per_mode_quota(tmp_path: Path) -> None:
+    from bakkai_arena.server.app import _SESSION_COOKIE_NAME
+    from bakkai_arena.server.oauth import OAuthProfile
+
+    async def _run() -> None:
+        cfg = ArenaServerConfig(mode="yonma", round_mode="south", rule_preset="tenhou", allow_open_registration=True)
+        app = create_arena_app(data_dir=tmp_path / "arena_data", config=cfg)
+        store: ArenaStore = app.state.store
+
+        # Simulated legacy Google OAuth user whose email prefix was captured into username/provider_username
+        g_prof = OAuthProfile(
+            provider="google",
+            provider_user_id="g-leak-1",
+            username="secret.gmail.prefix",
+            display_name="Public Alias",
+            email="secret.gmail.prefix@gmail.com",
+            avatar_url="https://example.com/g.png",
+        )
+        g_user, g_token, _ = store.upsert_oauth_user(g_prof)
+        other_user, other_token, _ = store.upsert_oauth_user(
+            OAuthProfile(
+                provider="github",
+                provider_user_id="gh-other-2",
+                username="other_dev",
+                display_name="Other Dev",
+                email="",
+                avatar_url="",
+            )
+        )
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # Unauthenticated /api/auth/me advertises new defaults
+            anon_me = (await client.get("/api/auth/me")).json()
+            assert anon_me["maxBotsPerUser"] == 2
+            assert anon_me["maxBotsPerMode"] == 1
+            assert (await client.patch("/api/bots/bot-missing", json={"name": "Nope"})).status_code == 401
+
+            client.cookies.set(_SESSION_COOKIE_NAME, g_token)
+            # Empty PATCH rejected
+            assert (await client.patch("/api/auth/me", json={})).status_code == 400
+
+            # Register 1 yonma bot with description
+            r_y = await client.post(
+                "/api/bots/register",
+                json={"name": "YonmaAlpha", "modeHint": "yonma", "description": "Line 1\nLine 2 雀魂"},
+            )
+            assert r_y.status_code == 200
+            y_bot = r_y.json()["bot"]
+            assert y_bot["description"] == "Line 1\nLine 2 雀魂"
+
+            # Google provider_username & !oauth-only username are redacted even when NOT anonymous
+            me = (await client.get("/api/auth/me")).json()
+            assert me["user"]["isAnonymous"] is False
+            assert me["identities"][0]["provider"] == "google"
+            assert me["identities"][0]["username"] == ""
+
+            detail = (await client.get(f"/api/bots/{y_bot['botId']}?mode=yonma")).json()
+            assert detail["bot"]["description"] == "Line 1\nLine 2 雀魂"
+            assert detail["bot"]["ownerUsername"] is None
+            assert detail["developer"]["type"] == "user"
+            assert detail["developer"]["displayName"] == "Public Alias"
+            assert detail["developer"]["username"] is None
+            assert detail["developer"]["identities"][0]["username"] == ""
+
+            lb = (await client.get("/api/leaderboard?mode=yonma")).json()["bots"]
+            y_entry = next(e for e in lb if e["botId"] == y_bot["botId"])
+            assert y_entry["ownerUsername"] is None
+
+            # Toggle anonymous mode ON
+            r_on = await client.patch("/api/auth/me", json={"isAnonymous": True})
+            assert r_on.status_code == 200
+            assert r_on.json()["user"]["isAnonymous"] is True
+
+            detail_anon = (await client.get(f"/api/bots/{y_bot['botId']}?mode=yonma")).json()
+            assert detail_anon["bot"]["ownerUserId"] is None
+            assert detail_anon["bot"]["ownerUsername"] is None
+            assert detail_anon["developer"] == {
+                "type": "anonymous",
+                "userId": None,
+                "username": None,
+                "displayName": "Anonymous Developer",
+                "avatarUrl": "",
+                "joinedAtMs": None,
+                "botCount": None,
+                "identities": [],
+            }
+            lb_anon = (await client.get("/api/leaderboard?mode=yonma")).json()["bots"]
+            y_entry_anon = next(e for e in lb_anon if e["botId"] == y_bot["botId"])
+            assert y_entry_anon["ownerUserId"] is None
+            assert y_entry_anon["ownerUsername"] is None
+
+            # Owner's private /api/auth/me still includes their bot & ownerUserId
+            me_anon = (await client.get("/api/auth/me")).json()
+            assert me_anon["user"]["isAnonymous"] is True
+            assert me_anon["bots"][0]["ownerUserId"] == g_user.user_id
+
+            # Toggle anonymous mode OFF restores public displayName
+            assert (await client.patch("/api/auth/me", json={"isAnonymous": False})).status_code == 200
+            detail_back = (await client.get(f"/api/bots/{y_bot['botId']}?mode=yonma")).json()
+            assert detail_back["developer"]["type"] == "user"
+            assert detail_back["developer"]["displayName"] == "Public Alias"
+            assert detail_back["developer"]["username"] is None
+
+            # Per-mode quota: 2nd yonma rejected (409), both rejected (409), 1st sanma allowed (200)
+            assert (await client.post("/api/bots/register", json={"name": "YonmaBeta", "modeHint": "yonma"})).status_code == 409
+            assert (await client.post("/api/bots/register", json={"name": "DualBot", "modeHint": "both"})).status_code == 409
+            r_s = await client.post("/api/bots/register", json={"name": "SanmaAlpha", "modeHint": "sanma"})
+            assert r_s.status_code == 200
+            s_bot = r_s.json()["bot"]
+            assert (await client.post("/api/bots/register", json={"name": "SanmaBeta", "modeHint": "sanma"})).status_code == 409
+
+            # PATCH /api/bots/{bot_id}: rename, update & clear bio, validation & collision
+            assert (await client.patch(f"/api/bots/{y_bot['botId']}", json={})).status_code == 400
+            assert (await client.patch(f"/api/bots/{y_bot['botId']}", json={"description": "bad\u202ebio"})).status_code == 400
+            assert (await client.patch(f"/api/bots/{y_bot['botId']}", json={"description": "x" * 501})).status_code == 400
+            assert (await client.patch(f"/api/bots/{y_bot['botId']}", json={"name": "SanmaAlpha"})).status_code == 409
+
+            r_upd = await client.patch(
+                f"/api/bots/{y_bot['botId']}",
+                json={"name": "YonmaPrime", "description": "Updated\nbio"},
+            )
+            assert r_upd.status_code == 200
+            assert r_upd.json()["bot"]["name"] == "YonmaPrime"
+            assert r_upd.json()["bot"]["description"] == "Updated\nbio"
+
+            r_clr = await client.patch(f"/api/bots/{y_bot['botId']}", json={"description": "   "})
+            assert r_clr.status_code == 200
+            assert r_clr.json()["bot"]["description"] == ""
+
+            # Switch to another user: 403 editing someone else's bot; `both` occupies both slots
+            client.cookies.set(_SESSION_COOKIE_NAME, other_token)
+            assert (await client.patch(f"/api/bots/{s_bot['botId']}", json={"name": "Hijack"})).status_code == 403
+            r_both = await client.post("/api/bots/register", json={"name": "OtherBoth", "modeHint": "both"})
+            assert r_both.status_code == 200
+            assert (await client.post("/api/bots/register", json={"name": "OtherY", "modeHint": "yonma"})).status_code == 409
+            assert (await client.post("/api/bots/register", json={"name": "OtherS", "modeHint": "sanma"})).status_code == 409
+            me_other = (await client.get("/api/auth/me")).json()
+            assert me_other["modeQuota"]["yonma"]["used"] == 1
+            assert me_other["modeQuota"]["sanma"]["used"] == 1
+            assert me_other["user"]["userId"] == other_user.user_id
+
+        store.close()
+
+    asyncio.run(_run())
