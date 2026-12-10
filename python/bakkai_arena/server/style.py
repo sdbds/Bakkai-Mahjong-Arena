@@ -19,10 +19,25 @@ Evaluated over each bot's most recent `STYLE_WINDOW_MATCHES = 300` matches per a
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import math
 from typing import Any, Iterable
 
 from ..bkr import BkrReplay
+
+try:
+    import orjson as _orjson
+except Exception:  # pragma: no cover - optional fast JSON serializer
+    _orjson = None  # type: ignore[assignment]
+
+try:
+    from .._native import (
+        extract_match_analytics_bkr as _native_extract_analytics_bkr,
+        extract_match_analytics_mjai as _native_extract_analytics_mjai,
+    )
+except Exception:  # pragma: no cover - standalone import without compiled extension
+    _native_extract_analytics_bkr = None
+    _native_extract_analytics_mjai = None
 
 STYLE_WINDOW_MATCHES = 300
 MIN_STYLE_KYOKUS = 3
@@ -239,6 +254,28 @@ EXTENDED_STYLE_COLUMNS: tuple[str, ...] = (
     "ura_eligible_wins",
     "ura_hit_wins",
     "ura_dora_sum",
+    "v3_kyokus",
+    "haipai_shanten_sum",
+    "good_haipai_count",
+    "bad_haipai_count",
+    "draw_eff_trials",
+    "draw_eff_hits",
+    "draw_eff_exp_x10000",
+    "shanten_eval_discards",
+    "shanten_backtracks",
+    "six_block_kyokus",
+    "six_block_kept",
+    "tenpai_shape_samples",
+    "good_wait_tenpai",
+    "yaku_tenpai_kyokus",
+    "dama_tenpai_kyokus",
+    "dama_to_riichi_kyokus",
+    "yaku_eval_wins",
+    "pinfu_wins",
+    "tanpin_wins",
+    "musuji_pushes",
+    "musuji_deal_ins",
+    "riichi_battle_exp_wins_x10000",
 )
 
 
@@ -297,6 +334,28 @@ class MatchSeatStyleStats:
     ura_eligible_wins: int = 0
     ura_hit_wins: int = 0
     ura_dora_sum: int = 0
+    v3_kyokus: int = 0
+    haipai_shanten_sum: int = 0
+    good_haipai_count: int = 0
+    bad_haipai_count: int = 0
+    draw_eff_trials: int = 0
+    draw_eff_hits: int = 0
+    draw_eff_exp_x10000: int = 0
+    shanten_eval_discards: int = 0
+    shanten_backtracks: int = 0
+    six_block_kyokus: int = 0
+    six_block_kept: int = 0
+    tenpai_shape_samples: int = 0
+    good_wait_tenpai: int = 0
+    yaku_tenpai_kyokus: int = 0
+    dama_tenpai_kyokus: int = 0
+    dama_to_riichi_kyokus: int = 0
+    yaku_eval_wins: int = 0
+    pinfu_wins: int = 0
+    tanpin_wins: int = 0
+    musuji_pushes: int = 0
+    musuji_deal_ins: int = 0
+    riichi_battle_exp_wins_x10000: int = 0
 
     def add_inplace(self, other: MatchSeatStyleStats) -> None:
         for fname in _STYLE_STAT_SUM_FIELDS:
@@ -434,6 +493,20 @@ def summarize_career_stats(
     rk_tp = max(0, min(rk_k, int(stats.ryukyoku_tenpai))) if rk_k > 0 else 0
     g_tot = max(0, int(total_games))
     m_cnt = max(0, int(matches_analyzed))
+    v3k = max(0, int(stats.v3_kyokus))
+    has_v3 = v3k > 0
+    rb = max(0, int(stats.riichi_battles))
+    rb_exp_rate = (
+        round((stats.riichi_battle_exp_wins_x10000 / 10_000.0) / rb, 4)
+        if rb > 0 and has_v3 and stats.riichi_battle_exp_wins_x10000 > 0
+        else None
+    )
+    rb_act_rate = round(stats.riichi_battle_wins / rb, 4) if rb > 0 else None
+    rb_luck = (
+        round((rb_act_rate - rb_exp_rate) * 100.0, 1)
+        if rb_act_rate is not None and rb_exp_rate is not None
+        else None
+    )
 
     return {
         "matchesAnalyzed": m_cnt,
@@ -452,14 +525,28 @@ def summarize_career_stats(
             "riichiRate": round(rch / k, 4) if k > 0 else None,
             "tsumoRate": round(stats.tsumo_wins / wins, 4) if wins > 0 else None,
             "damaRate": round(stats.dama_wins / wins, 4) if wins > 0 else None,
+            "damaTenpaiRate": round(stats.dama_tenpai_kyokus / stats.yaku_tenpai_kyokus, 4)
+            if stats.yaku_tenpai_kyokus > 0
+            else None,
+            "damaToRiichiRate": round(stats.dama_to_riichi_kyokus / stats.dama_tenpai_kyokus, 4)
+            if stats.dama_tenpai_kyokus > 0
+            else None,
             "riichiWinRate": round(stats.riichi_wins / rch, 4) if rch > 0 else None,
             "avgRiichiWinPts": int(round(stats.riichi_win_pts_sum / stats.riichi_wins))
             if stats.riichi_wins > 0 and stats.riichi_win_pts_sum > 0
             else None,
-            "riichiBattleWinRate": round(stats.riichi_battle_wins / stats.riichi_battles, 4)
-            if stats.riichi_battles > 0
-            else None,
+            "riichiBattleWinRate": rb_act_rate,
+            "riichiBattleExpectedWinRate": rb_exp_rate,
             "chaseRiichiRate": round(stats.chase_riichi / rch, 4) if rch > 0 else None,
+            "goodWaitRate": round(stats.good_wait_tenpai / stats.tenpai_shape_samples, 4)
+            if stats.tenpai_shape_samples > 0
+            else None,
+            "pinfuRate": round(stats.pinfu_wins / stats.yaku_eval_wins, 4)
+            if stats.yaku_eval_wins > 0
+            else None,
+            "tanpinRate": round(stats.tanpin_wins / stats.yaku_eval_wins, 4)
+            if stats.yaku_eval_wins > 0
+            else None,
             "manganRate": round(stats.mangan_wins / wins, 4) if wins > 0 else None,
             "oyaWinRate": round(stats.oya_wins / stats.oya_kyokus, 4) if stats.oya_kyokus > 0 else None,
             "maxWinPts": int(stats.max_win_pts) if stats.max_win_pts > 0 else None,
@@ -475,6 +562,10 @@ def summarize_career_stats(
             "pushRate": round(psh / fr, 4) if fr > 0 else None,
             "pushDealinRate": round(stats.push_deal_ins / psh, 4)
             if psh > 0 and (stats.haipai_dora_sum > 0 or stats.oya_kyokus > 0 or stats.tsumo_hit_count > 0)
+            else None,
+            "musujiPushRate": round(stats.musuji_pushes / fr, 4) if fr > 0 and has_v3 else None,
+            "musujiPushDealinRate": round(stats.musuji_deal_ins / stats.musuji_pushes, 4)
+            if stats.musuji_pushes > 0 and has_v3
             else None,
             "dealinWhileOpenRate": round(stats.deal_in_while_open / oh, 4) if oh > 0 else None,
             "ryukyokuRate": round(rk_k / k, 4) if k > 0 else None,
@@ -501,6 +592,12 @@ def summarize_career_stats(
             "ponRate": round(stats.pon_count / k, 4) if k > 0 else None,
             "kanRate": round(stats.kan_count / k, 4) if k > 0 else None,
             "menzenRate": round(max(0.0, 1.0 - oh / k), 4) if k > 0 else None,
+            "shantenBacktrackRate": round(stats.shanten_backtracks / stats.shanten_eval_discards, 4)
+            if stats.shanten_eval_discards > 0
+            else None,
+            "sixBlockRate": round(stats.six_block_kept / stats.six_block_kyokus, 4)
+            if stats.six_block_kyokus > 0
+            else None,
             "tenpaiRate": round(stats.tenpai_kyokus / k, 4) if k > 0 else None,
             "ryukyokuTenpaiRate": round(rk_tp / rk_k, 4) if rk_k > 0 else None,
             "orasRankUpRate": round(stats.oras_rank_ups / stats.oras_games, 4)
@@ -510,8 +607,14 @@ def summarize_career_stats(
             "tsumogiriRate": round(max(0, disc - ted) / disc, 4) if disc > 0 else None,
         },
         "luck": {
+            "avgHaipaiShanten": round(stats.haipai_shanten_sum / v3k, 2) if has_v3 else None,
+            "goodHaipaiRate": round(stats.good_haipai_count / v3k, 4) if has_v3 else None,
+            "badHaipaiRate": round(stats.bad_haipai_count / v3k, 4) if has_v3 else None,
             "avgHaipaiDora": round(stats.haipai_dora_sum / k, 2) if k > 0 and stats.haipai_dora_sum > 0 else None,
             "haipaiDoraBurstRate": round(stats.haipai_dora3_plus / k, 4) if k > 0 and stats.haipai_dora_sum > 0 else None,
+            "drawEfficiencyRatio": round(stats.draw_eff_hits / (stats.draw_eff_exp_x10000 / 10_000.0), 2)
+            if stats.draw_eff_trials > 0 and stats.draw_eff_exp_x10000 > 0
+            else None,
             "ippatsuRate": round(stats.ippatsu_wins / rch, 4)
             if rch > 0 and (stats.haipai_dora_sum > 0 or stats.oya_kyokus > 0 or stats.tsumo_hit_count > 0)
             else None,
@@ -524,6 +627,7 @@ def summarize_career_stats(
             "avgUraDora": round(stats.ura_dora_sum / stats.ura_hit_wins, 2)
             if stats.ura_hit_wins > 0
             else None,
+            "riichiBattleLuck": rb_luck,
             "hanemanCount": max(0, int(stats.haneman_wins)) if k > 0 else None,
             "yakumanCount": max(0, int(stats.yakuman_wins)) if k > 0 else None,
         },
@@ -538,11 +642,14 @@ CAREER_STAT_LOWER_IS_BETTER: dict[str, bool] = {
     "dealinAfterRiichiRate": True,
     "dealinWhileOpenRate": True,
     "pushDealinRate": True,
+    "musujiPushDealinRate": True,
     "tsumoHitRate": True,
     "avgTsumoHitPts": True,
     "tobiRate": True,
     "avgWinTurn": True,
     "avgRiichiTurn": True,
+    "avgHaipaiShanten": True,
+    "badHaipaiRate": True,
 }
 
 
@@ -559,6 +666,12 @@ RANKING_CATEGORIES: tuple[dict[str, Any], ...] = (
             "agariRate",
             "tsumoRate",
             "avgWinPts",
+            "avgRiichiTurn",
+            "goodWaitRate",
+            "pinfuRate",
+            "tanpinRate",
+            "shantenBacktrackRate",
+            "sixBlockRate",
             "manganRate",
             "avgRiichiWinPts",
             "avgWinTurn",
@@ -588,8 +701,14 @@ RANKING_CATEGORIES: tuple[dict[str, Any], ...] = (
             "riichiRate",
             "riichiWinRate",
             "riichiBattleWinRate",
+            "riichiBattleExpectedWinRate",
             "firstRiichiRate",
             "chaseRiichiRate",
+            "musujiPushRate",
+            "musujiPushDealinRate",
+            "damaTenpaiRate",
+            "damaToRiichiRate",
+            "orasRankUpRate",
             "pushRate",
             "foldRate",
             "pushDealinRate",
@@ -603,13 +722,11 @@ RANKING_CATEGORIES: tuple[dict[str, Any], ...] = (
         "id": "control",
         "defaultTop": 3,
         "metrics": (
-            "avgRiichiTurn",
             "tenpaiRate",
             "ryukyokuRate",
             "ryukyokuTenpaiRate",
             "tsumogiriRate",
             "oyaWinRate",
-            "orasRankUpRate",
             "tobiRate",
             "attackDefenseIndex",
         ),
@@ -619,17 +736,23 @@ RANKING_CATEGORIES: tuple[dict[str, Any], ...] = (
         "defaultTop": 3,
         "metrics": (
             "overallLuckScore",
+            "luckAdjustedRankDelta",
             "haipaiLuckScore",
             "drawLuckScore",
             "avoidLuckScore",
             "avgHaipaiDora",
+            "avgHaipaiShanten",
+            "badHaipaiRate",
             "haipaiDoraBurstRate",
+            "goodHaipaiRate",
+            "drawEfficiencyRatio",
             "ippatsuRate",
-            "ippatsuTsumoRate",
             "uraHitRate",
             "avgUraDora",
+            "ippatsuTsumoRate",
             "tsumoHitRate",
             "avgTsumoHitPts",
+            "riichiBattleLuck",
         ),
     },
 )
@@ -650,6 +773,11 @@ RANKING_METRICS: dict[str, dict[str, Any]] = {
     "manganRate": {"category": "hand", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "wins"},
     "avgRiichiWinPts": {"category": "hand", "fmt": "pts", "lowerIsBetter": False, "sampleUnit": "riichiWins"},
     "avgWinTurn": {"category": "hand", "fmt": "turn", "lowerIsBetter": True, "sampleUnit": "wins"},
+    "goodWaitRate": {"category": "hand", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "tenpai"},
+    "pinfuRate": {"category": "hand", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "wins"},
+    "tanpinRate": {"category": "hand", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "wins"},
+    "shantenBacktrackRate": {"category": "hand", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "evalDiscards"},
+    "sixBlockRate": {"category": "hand", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "blockKyokus"},
     "maxWinPts": {"category": "hand", "fmt": "pts", "lowerIsBetter": False, "sampleUnit": "wins"},
     "hanemanCount": {"category": "hand", "fmt": "count", "lowerIsBetter": False, "sampleUnit": "kyokus"},
     "yakumanCount": {"category": "hand", "fmt": "count", "lowerIsBetter": False, "sampleUnit": "kyokus"},
@@ -666,8 +794,13 @@ RANKING_METRICS: dict[str, dict[str, Any]] = {
     "riichiRate": {"category": "pushfold", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "kyokus"},
     "riichiWinRate": {"category": "pushfold", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "riichi"},
     "riichiBattleWinRate": {"category": "pushfold", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "battles"},
+    "riichiBattleExpectedWinRate": {"category": "pushfold", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "battles"},
     "firstRiichiRate": {"category": "pushfold", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "riichi"},
     "chaseRiichiRate": {"category": "pushfold", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "riichi"},
+    "musujiPushRate": {"category": "pushfold", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "facingRiichi"},
+    "musujiPushDealinRate": {"category": "pushfold", "fmt": "pct", "lowerIsBetter": True, "sampleUnit": "musujiPushes"},
+    "damaTenpaiRate": {"category": "pushfold", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "yakuTenpai"},
+    "damaToRiichiRate": {"category": "pushfold", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "damaKyokus"},
     "pushRate": {"category": "pushfold", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "facingRiichi"},
     "foldRate": {"category": "pushfold", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "facingRiichi"},
     "pushDealinRate": {"category": "pushfold", "fmt": "pct", "lowerIsBetter": True, "sampleUnit": "pushes"},
@@ -676,28 +809,34 @@ RANKING_METRICS: dict[str, dict[str, Any]] = {
     "avgDealinPts": {"category": "pushfold", "fmt": "pts", "lowerIsBetter": True, "sampleUnit": "dealIns"},
     "dealinAfterRiichiRate": {"category": "pushfold", "fmt": "pct", "lowerIsBetter": True, "sampleUnit": "riichi"},
     # Control
-    "avgRiichiTurn": {"category": "control", "fmt": "turn", "lowerIsBetter": True, "sampleUnit": "riichi"},
+    "avgRiichiTurn": {"category": "hand", "fmt": "turn", "lowerIsBetter": True, "sampleUnit": "riichi"},
     "tenpaiRate": {"category": "control", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "kyokus"},
     "ryukyokuRate": {"category": "control", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "kyokus"},
     "ryukyokuTenpaiRate": {"category": "control", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "ryukyoku"},
     "tsumogiriRate": {"category": "control", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "discards"},
     "oyaWinRate": {"category": "control", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "oyaKyokus"},
-    "orasRankUpRate": {"category": "control", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "orasGames"},
+    "orasRankUpRate": {"category": "pushfold", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "orasGames"},
     "tobiRate": {"category": "control", "fmt": "pct", "lowerIsBetter": True, "sampleUnit": "games"},
     "attackDefenseIndex": {"category": "control", "fmt": "pts_signed", "lowerIsBetter": False, "sampleUnit": "kyokus"},
     # Luck
     "overallLuckScore": {"category": "luck", "fmt": "dev", "lowerIsBetter": False, "sampleUnit": "kyokus"},
+    "luckAdjustedRankDelta": {"category": "luck", "fmt": "rank_signed", "lowerIsBetter": False, "sampleUnit": "games"},
     "haipaiLuckScore": {"category": "luck", "fmt": "dev", "lowerIsBetter": False, "sampleUnit": "kyokus"},
-    "drawLuckScore": {"category": "luck", "fmt": "dev", "lowerIsBetter": False, "sampleUnit": "riichi"},
+    "drawLuckScore": {"category": "luck", "fmt": "dev", "lowerIsBetter": False, "sampleUnit": "draws"},
     "avoidLuckScore": {"category": "luck", "fmt": "dev", "lowerIsBetter": False, "sampleUnit": "kyokus"},
     "avgHaipaiDora": {"category": "luck", "fmt": "dora", "lowerIsBetter": False, "sampleUnit": "kyokus"},
+    "avgHaipaiShanten": {"category": "luck", "fmt": "float2", "lowerIsBetter": True, "sampleUnit": "kyokus"},
+    "goodHaipaiRate": {"category": "luck", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "kyokus"},
+    "badHaipaiRate": {"category": "luck", "fmt": "pct", "lowerIsBetter": True, "sampleUnit": "kyokus"},
     "haipaiDoraBurstRate": {"category": "luck", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "kyokus"},
+    "drawEfficiencyRatio": {"category": "luck", "fmt": "float2", "lowerIsBetter": False, "sampleUnit": "draws"},
     "ippatsuRate": {"category": "luck", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "riichi"},
     "ippatsuTsumoRate": {"category": "luck", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "riichi"},
     "uraHitRate": {"category": "luck", "fmt": "pct", "lowerIsBetter": False, "sampleUnit": "uraWins"},
     "avgUraDora": {"category": "luck", "fmt": "dora", "lowerIsBetter": False, "sampleUnit": "uraHits"},
     "tsumoHitRate": {"category": "luck", "fmt": "pct", "lowerIsBetter": True, "sampleUnit": "kyokus"},
     "avgTsumoHitPts": {"category": "luck", "fmt": "pts", "lowerIsBetter": True, "sampleUnit": "tsumoHits"},
+    "riichiBattleLuck": {"category": "luck", "fmt": "pt_signed", "lowerIsBetter": False, "sampleUnit": "battles"},
 }
 
 
@@ -732,6 +871,16 @@ def compute_flat_ranking_metrics(
     rk_tp = max(0, min(rk_k, int(st.ryukyoku_tenpai))) if rk_k > 0 else 0
     has_v2 = (st.haipai_dora_sum > 0) or (st.oya_kyokus > 0) or (st.tsumo_hit_count > 0)
     has_haipai = k > 0 and st.haipai_dora_sum > 0
+    v3k = max(0, int(st.v3_kyokus))
+    has_v3 = v3k > 0
+    rb = max(0, int(st.riichi_battles))
+    rb_act = round(st.riichi_battle_wins / rb, 4) if rb > 0 else None
+    rb_exp = (
+        round((st.riichi_battle_exp_wins_x10000 / 10_000.0) / rb, 4)
+        if rb > 0 and has_v3 and st.riichi_battle_exp_wins_x10000 > 0
+        else None
+    )
+    rb_luck = round((rb_act - rb_exp) * 100.0, 1) if rb_act is not None and rb_exp is not None else None
 
     vals: dict[str, float | int | None] = {
         "avgRank": round(rank_sum / g, 2) if g > 0 else None,
@@ -748,6 +897,11 @@ def compute_flat_ranking_metrics(
         if st.riichi_wins > 0 and st.riichi_win_pts_sum > 0
         else None,
         "avgWinTurn": round(st.win_turn_sum / wins, 2) if wins > 0 and st.win_turn_sum > 0 else None,
+        "goodWaitRate": round(st.good_wait_tenpai / st.tenpai_shape_samples, 4) if st.tenpai_shape_samples > 0 else None,
+        "pinfuRate": round(st.pinfu_wins / st.yaku_eval_wins, 4) if st.yaku_eval_wins > 0 else None,
+        "tanpinRate": round(st.tanpin_wins / st.yaku_eval_wins, 4) if st.yaku_eval_wins > 0 else None,
+        "shantenBacktrackRate": round(st.shanten_backtracks / st.shanten_eval_discards, 4) if st.shanten_eval_discards > 0 else None,
+        "sixBlockRate": round(st.six_block_kept / st.six_block_kyokus, 4) if st.six_block_kyokus > 0 else None,
         "maxWinPts": int(st.max_win_pts) if st.max_win_pts > 0 else None,
         "hanemanCount": int(st.haneman_wins) if k > 0 else None,
         "yakumanCount": int(st.yakuman_wins) if k > 0 else None,
@@ -763,9 +917,14 @@ def compute_flat_ranking_metrics(
         "dealinWhileOpenRate": round(st.deal_in_while_open / oh, 4) if oh > 0 else None,
         "riichiRate": round(rch / k, 4) if k > 0 else None,
         "riichiWinRate": round(st.riichi_wins / rch, 4) if rch > 0 else None,
-        "riichiBattleWinRate": round(st.riichi_battle_wins / st.riichi_battles, 4) if st.riichi_battles > 0 else None,
+        "riichiBattleWinRate": rb_act,
+        "riichiBattleExpectedWinRate": rb_exp,
         "firstRiichiRate": round(st.first_riichi / rch, 4) if rch > 0 else None,
         "chaseRiichiRate": round(st.chase_riichi / rch, 4) if rch > 0 and (st.chase_riichi > 0 or st.first_riichi == rch) else None,
+        "musujiPushRate": round(st.musuji_pushes / fr, 4) if fr > 0 and has_v3 else None,
+        "musujiPushDealinRate": round(st.musuji_deal_ins / st.musuji_pushes, 4) if st.musuji_pushes > 0 and has_v3 else None,
+        "damaTenpaiRate": round(st.dama_tenpai_kyokus / st.yaku_tenpai_kyokus, 4) if st.yaku_tenpai_kyokus > 0 else None,
+        "damaToRiichiRate": round(st.dama_to_riichi_kyokus / st.dama_tenpai_kyokus, 4) if st.dama_tenpai_kyokus > 0 else None,
         "pushRate": round(psh / fr, 4) if fr > 0 else None,
         "foldRate": round(fld / fr, 4) if fr > 0 else None,
         "pushDealinRate": round(st.push_deal_ins / psh, 4) if psh > 0 and has_v2 else None,
@@ -783,14 +942,22 @@ def compute_flat_ranking_metrics(
         "tobiRate": round(max(0, int(tobi_count)) / g, 4) if g > 0 else None,
         "attackDefenseIndex": int(round((st.win_pts_sum - st.deal_in_pts_sum) / k)) if k > 0 else None,
         "avgHaipaiDora": round(st.haipai_dora_sum / k, 2) if has_haipai else None,
+        "avgHaipaiShanten": round(st.haipai_shanten_sum / v3k, 2) if has_v3 else None,
+        "goodHaipaiRate": round(st.good_haipai_count / v3k, 4) if has_v3 else None,
+        "badHaipaiRate": round(st.bad_haipai_count / v3k, 4) if has_v3 else None,
         "haipaiDoraBurstRate": round(st.haipai_dora3_plus / k, 4) if has_haipai else None,
+        "drawEfficiencyRatio": round(st.draw_eff_hits / (st.draw_eff_exp_x10000 / 10_000.0), 2)
+        if st.draw_eff_trials > 0 and st.draw_eff_exp_x10000 > 0
+        else None,
         "ippatsuRate": round(st.ippatsu_wins / rch, 4) if rch > 0 and has_haipai else None,
         "ippatsuTsumoRate": round(st.ippatsu_tsumo_wins / rch, 4) if rch > 0 and has_haipai else None,
         "uraHitRate": round(st.ura_hit_wins / st.ura_eligible_wins, 4) if st.ura_eligible_wins > 0 else None,
         "avgUraDora": round(st.ura_dora_sum / st.ura_hit_wins, 2) if st.ura_hit_wins > 0 else None,
         "tsumoHitRate": round(st.tsumo_hit_count / k, 4) if k > 0 and has_v2 else None,
         "avgTsumoHitPts": int(round(st.tsumo_hit_pts_sum / st.tsumo_hit_count)) if st.tsumo_hit_count > 0 else None,
+        "riichiBattleLuck": rb_luck,
         "overallLuckScore": None,
+        "luckAdjustedRankDelta": None,
         "haipaiLuckScore": None,
         "drawLuckScore": None,
         "avoidLuckScore": None,
@@ -803,12 +970,19 @@ def compute_flat_ranking_metrics(
         "riichiWins": int(st.riichi_wins),
         "openHands": oh,
         "openWins": int(st.open_wins),
-        "battles": int(st.riichi_battles),
+        "battles": rb,
         "facingRiichi": fr,
         "pushes": psh,
+        "musujiPushes": int(st.musuji_pushes),
         "dealIns": di,
         "ryukyoku": rk_k,
         "discards": disc,
+        "evalDiscards": int(st.shanten_eval_discards),
+        "blockKyokus": int(st.six_block_kyokus),
+        "tenpai": int(st.tenpai_shape_samples),
+        "yakuTenpai": int(st.yaku_tenpai_kyokus),
+        "damaKyokus": int(st.dama_tenpai_kyokus),
+        "draws": int(st.draw_eff_trials) if st.draw_eff_trials > 0 else rch,
         "oyaKyokus": int(st.oya_kyokus),
         "orasGames": int(st.oras_games),
         "uraWins": int(st.ura_eligible_wins),
@@ -820,8 +994,10 @@ def compute_flat_ranking_metrics(
 
 def attach_luck_deviation_scores(
     bot_values: dict[str, dict[str, float | int | None]],
+    *,
+    mode: str = "yonma",
 ) -> None:
-    """Populate 50+10z deviation scores for haipai/draw/avoid/overall luck across eligible bots."""
+    """Populate 50+10z deviation scores and shrunk-OLS luck-adjusted rank delta across eligible bots."""
 
     def _zmap(metric: str, *, invert: bool = False) -> dict[str, float]:
         pts = [(bid, float(v[metric])) for bid, v in bot_values.items() if v.get(metric) is not None]
@@ -836,15 +1012,21 @@ def attach_luck_deviation_scores(
 
     z_hdora = _zmap("avgHaipaiDora")
     z_hburst = _zmap("haipaiDoraBurstRate")
+    z_hsh = _zmap("avgHaipaiShanten", invert=True)
+    z_hgood = _zmap("goodHaipaiRate")
+    z_hbad = _zmap("badHaipaiRate", invert=True)
+    z_deff = _zmap("drawEfficiencyRatio")
     z_ipp = _zmap("ippatsuRate")
     z_ura = _zmap("uraHitRate")
     z_thit = _zmap("tsumoHitRate", invert=True)
     z_tpts = _zmap("avgTsumoHitPts", invert=True)
+    z_rbl = _zmap("riichiBattleLuck")
 
+    overall_zs: dict[str, float] = {}
     for bid, v in bot_values.items():
-        hp_parts = [z[bid] for z in (z_hdora, z_hburst) if bid in z]
-        dr_parts = [z[bid] for z in (z_ipp, z_ura) if bid in z]
-        av_parts = [z[bid] for z in (z_thit, z_tpts) if bid in z]
+        hp_parts = [z[bid] for z in (z_hdora, z_hburst, z_hsh, z_hgood, z_hbad) if bid in z]
+        dr_parts = [z[bid] for z in (z_deff, z_ipp, z_ura) if bid in z]
+        av_parts = [z[bid] for z in (z_thit, z_tpts, z_rbl) if bid in z]
         hp_z = (sum(hp_parts) / len(hp_parts)) if hp_parts else None
         dr_z = (sum(dr_parts) / len(dr_parts)) if dr_parts else None
         av_z = (sum(av_parts) / len(av_parts)) if av_parts else None
@@ -856,7 +1038,39 @@ def attach_luck_deviation_scores(
             v["avoidLuckScore"] = round(50.0 + 10.0 * av_z, 1)
         all_parts = [x for x in (hp_z, dr_z, av_z) if x is not None]
         if all_parts:
-            v["overallLuckScore"] = round(50.0 + 10.0 * (sum(all_parts) / len(all_parts)), 1)
+            oz = sum(all_parts) / len(all_parts)
+            overall_zs[bid] = oz
+            v["overallLuckScore"] = round(50.0 + 10.0 * oz, 1)
+
+    reg_pairs = [
+        (overall_zs[bid], float(v["avgRank"]))
+        for bid, v in bot_values.items()
+        if bid in overall_zs and v.get("avgRank") is not None
+    ]
+    if len(reg_pairs) >= 2:
+        zm = sum(z for z, _ in reg_pairs) / len(reg_pairs)
+        rm = sum(r for _, r in reg_pairs) / len(reg_pairs)
+        cov = sum((z - zm) * (r - rm) for z, r in reg_pairs)
+        var = sum((z - zm) ** 2 for z, _ in reg_pairs)
+        # Shrink empirical slope toward -0.08 rank per 1 SD luck so tiny rolling windows stay stable.
+        slope = (cov + 20.0 * (-0.08)) / (var + 20.0)
+        gain_per_sd = max(0.02, min(0.25, -slope))
+        baseline = 2.0 if mode == "sanma" else 2.5
+        for bid, oz in overall_zs.items():
+            avg_r = bot_values[bid].get("avgRank")
+            if avg_r is not None:
+                luck_adjusted_rank = float(avg_r) + gain_per_sd * oz
+                bot_values[bid]["luckAdjustedRankDelta"] = round(baseline - luck_adjusted_rank, 2)
+
+
+def _serialize_mjai_jsonl(events: Iterable[dict[str, Any]]) -> str:
+    if _orjson is not None:
+        return b"\n".join(_orjson.dumps(ev) for ev in events if isinstance(ev, dict)).decode("utf-8")
+    return "\n".join(
+        json.dumps(ev, ensure_ascii=False, separators=(",", ":"))
+        for ev in events
+        if isinstance(ev, dict)
+    )
 
 
 def extract_match_analytics_from_mjai(
@@ -864,9 +1078,28 @@ def extract_match_analytics_from_mjai(
     *,
     num_players: int = 4,
 ) -> tuple[list[MatchSeatStyleStats], dict[tuple[int, int], tuple[int, int]]]:
-    """Extract per-seat causal style tallies (including tenpai kyokus and mangan+ wins)
-    plus directed Ron deal-in totals ``{(loser_seat, winner_seat): (count, pts_sum)}``.
+    """Extract per-seat causal style tallies (using the compiled Rust `_native` operator when
+    available, with a pure-Python fallback) plus directed Ron deal-in totals
+    ``{(loser_seat, winner_seat): (count, pts_sum)}``.
     """
+    np_cnt = 3 if int(num_players) == 3 else 4
+    if _native_extract_analytics_mjai is not None:
+        jsonl = _serialize_mjai_jsonl(events)
+        if not jsonl:
+            return [MatchSeatStyleStats() for _ in range(np_cnt)], {}
+        raw_stats, raw_pairs = _native_extract_analytics_mjai(jsonl, np_cnt)
+        stats_out = [MatchSeatStyleStats.from_raw_dict(r) for r in raw_stats]
+        pairs_out = {(int(l), int(w)): (int(c), int(p)) for l, w, c, p in raw_pairs}
+        return stats_out, pairs_out
+    return _extract_match_analytics_from_mjai_py(events, num_players=np_cnt)
+
+
+def _extract_match_analytics_from_mjai_py(
+    events: Iterable[dict[str, Any]],
+    *,
+    num_players: int = 4,
+) -> tuple[list[MatchSeatStyleStats], dict[tuple[int, int], tuple[int, int]]]:
+    """Pure-Python fallback extractor used when the compiled Rust extension is unavailable."""
     np_cnt = 3 if int(num_players) == 3 else 4
     stats = [MatchSeatStyleStats() for _ in range(np_cnt)]
     pair_deal_ins: dict[tuple[int, int], list[int]] = {}
@@ -1218,11 +1451,22 @@ def extract_match_analytics_from_bkr(
     """Decode a `.bkr` replay and return ``(seat_stats, pair_deal_ins)``, or ``None`` if invalid."""
     if not bkr_bytes:
         return None
+    np_cnt = 3 if int(num_players) == 3 else 4
+    if _native_extract_analytics_bkr is not None:
+        try:
+            raw_stats, raw_pairs = _native_extract_analytics_bkr(bytes(bkr_bytes), np_cnt)
+            stats = [MatchSeatStyleStats.from_raw_dict(r) for r in raw_stats]
+            pairs = {(int(l), int(w)): (int(c), int(p)) for l, w, c, p in raw_pairs}
+        except Exception:
+            return None
+        if all(s.kyokus == 0 and s.discards == 0 for s in stats):
+            return None
+        return stats, pairs
     try:
         events = BkrReplay(bkr_bytes).to_mjai()
     except Exception:
         return None
-    stats, pairs = extract_match_analytics_from_mjai(events, num_players=num_players)
+    stats, pairs = extract_match_analytics_from_mjai(events, num_players=np_cnt)
     if all(s.kyokus == 0 and s.discards == 0 for s in stats):
         return None
     return stats, pairs

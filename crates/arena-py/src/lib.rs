@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod duel;
+pub mod py_analytics;
 pub mod py_obs;
 pub mod py_replay;
 pub mod py_types;
@@ -1504,5 +1505,18 @@ fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tenhou_sanma_xml_to_bkr_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(export_bkr_sanma_dtb5, m)?)?;
     m.add_function(wrap_pyfunction!(export_xml_sanma_dtb5, m)?)?;
+
+    // Native replay analytics & hand-structure operators
+    m.add_function(wrap_pyfunction!(py_analytics::count_hand_blocks, m)?)?;
+    m.add_function(wrap_pyfunction!(py_analytics::classify_wait_shape, m)?)?;
+    m.add_function(wrap_pyfunction!(py_analytics::classify_suji_danger, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        py_analytics::extract_match_analytics_mjai,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        py_analytics::extract_match_analytics_bkr,
+        m
+    )?)?;
     Ok(())
 }

@@ -991,3 +991,108 @@ def test_extended_mjai_luck_and_metric_rankings_api(tmp_path: Path) -> None:
         store.close()
 
     asyncio.run(_run())
+
+
+def test_v3_metrics_guard_and_luck_adjusted_rank() -> None:
+    from bakkai_arena.server.style import (
+        RANKING_CATEGORIES,
+        RANKING_METRICS,
+        MatchSeatStyleStats,
+        attach_luck_deviation_scores,
+        compute_flat_ranking_metrics,
+    )
+
+    cat_keys = [mk for c in RANKING_CATEGORIES for mk in c["metrics"]]
+    assert len(cat_keys) == len(set(cat_keys)) == len(RANKING_METRICS) == 72
+
+    # Legacy pre-v3 row (v3_kyokus=0) keeps all v3 hand-evaluation fields as None.
+    legacy = MatchSeatStyleStats(kyokus=100, discards=1200, riichi=20, facing_riichi=50, pushes=20, wins=22)
+    lv, _ = compute_flat_ranking_metrics(
+        legacy, games=10, r1=3, r2=2, r3=3, r4=2, max_match_score=41000, tobi_count=0, mode="yonma"
+    )
+    for k in (
+        "goodWaitRate",
+        "pinfuRate",
+        "tanpinRate",
+        "shantenBacktrackRate",
+        "sixBlockRate",
+        "riichiBattleExpectedWinRate",
+        "musujiPushRate",
+        "musujiPushDealinRate",
+        "damaTenpaiRate",
+        "damaToRiichiRate",
+        "avgHaipaiShanten",
+        "goodHaipaiRate",
+        "badHaipaiRate",
+        "drawEfficiencyRatio",
+        "riichiBattleLuck",
+    ):
+        assert lv[k] is None, f"expected None for legacy metric {k}, got {lv[k]}"
+
+    rich_a = MatchSeatStyleStats(
+        kyokus=100,
+        discards=1200,
+        riichi=22,
+        riichi_battles=10,
+        riichi_battle_wins=6,
+        facing_riichi=50,
+        pushes=20,
+        wins=25,
+        oya_kyokus=25,
+        haipai_dora_sum=80,
+        haipai_dora3_plus=5,
+        v3_kyokus=100,
+        haipai_shanten_sum=330,
+        good_haipai_count=15,
+        bad_haipai_count=8,
+        draw_eff_trials=1000,
+        draw_eff_hits=165,
+        draw_eff_exp_x10000=1_500_000,
+        shanten_eval_discards=1000,
+        shanten_backtracks=82,
+        six_block_kyokus=80,
+        six_block_kept=36,
+        tenpai_shape_samples=44,
+        good_wait_tenpai=30,
+        yaku_tenpai_kyokus=20,
+        dama_tenpai_kyokus=8,
+        dama_to_riichi_kyokus=3,
+        yaku_eval_wins=25,
+        pinfu_wins=9,
+        tanpin_wins=4,
+        musuji_pushes=10,
+        musuji_deal_ins=1,
+        riichi_battle_exp_wins_x10000=45_000,
+    )
+    rich_b = MatchSeatStyleStats.from_raw_dict(rich_a.to_raw_dict())
+    rich_b.haipai_dora_sum = 40
+    rich_b.haipai_shanten_sum = 390
+    rich_b.draw_eff_hits = 135
+    rich_b.riichi_battle_wins = 3
+
+    va, _ = compute_flat_ranking_metrics(
+        rich_a, games=20, r1=6, r2=5, r3=5, r4=4, max_match_score=55000, tobi_count=0, mode="yonma"
+    )
+    vb, _ = compute_flat_ranking_metrics(
+        rich_b, games=20, r1=6, r2=5, r3=5, r4=4, max_match_score=52000, tobi_count=0, mode="yonma"
+    )
+    assert va["goodWaitRate"] == round(30 / 44, 4)
+    assert va["pinfuRate"] == 0.36
+    assert va["tanpinRate"] == 0.16
+    assert va["shantenBacktrackRate"] == 0.082
+    assert va["sixBlockRate"] == 0.45
+    assert va["damaTenpaiRate"] == 0.4
+    assert va["damaToRiichiRate"] == 0.375
+    assert va["musujiPushRate"] == 0.2
+    assert va["musujiPushDealinRate"] == 0.1
+    assert va["avgHaipaiShanten"] == 3.3
+    assert va["drawEfficiencyRatio"] == 1.1
+    assert va["riichiBattleExpectedWinRate"] == 0.45
+    assert va["riichiBattleLuck"] == 15.0
+
+    pool = {"a": va, "b": vb}
+    attach_luck_deviation_scores(pool, mode="yonma")
+    assert pool["a"]["overallLuckScore"] > pool["b"]["overallLuckScore"]
+    # Same raw avgRank, so the unluckier bot earns a higher luck-adjusted rank delta.
+    assert pool["b"]["luckAdjustedRankDelta"] > pool["a"]["luckAdjustedRankDelta"]
+

@@ -2697,7 +2697,7 @@ class ArenaStore:
         my_flat = bot_vals.get(bot_id)
         if my_flat is not None:
             luck_blk = target_career.setdefault("luck", {})
-            for lk in ("overallLuckScore", "haipaiLuckScore", "drawLuckScore", "avoidLuckScore"):
+            for lk in ("overallLuckScore", "luckAdjustedRankDelta", "haipaiLuckScore", "drawLuckScore", "avoidLuckScore"):
                 luck_blk[lk] = my_flat.get(lk)
             plc_blk = target_career.setdefault("placement", {})
             for pk in ("avgRank", "top1Rate", "top1Count", "maxMatchScore", "avoidLastRate", "top2Rate"):
@@ -3537,7 +3537,7 @@ class ArenaStore:
             values_by_bot[bid] = vals
             samples_by_bot[bid] = samps
 
-        attach_luck_deviation_scores(values_by_bot)
+        attach_luck_deviation_scores(values_by_bot, mode=m)
         return {
             "mode": m,
             "period": norm_p,
