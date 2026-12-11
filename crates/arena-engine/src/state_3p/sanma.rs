@@ -2,7 +2,6 @@
 
 use arena_lut::action::{Action, ActionType, Phase};
 use arena_lut::evaluator::evaluate_from_tiles_and_codes;
-use arena_lut::lut::luts;
 use arena_lut::types::{Conditions, Wind};
 
 use crate::event::EngineEvent;
@@ -84,7 +83,7 @@ impl GameState3P {
             return (None, false);
         }
         let tile_class = tile / 4;
-        let wmask = luts().wait_mask_34_3p(&p.counts34, &p.base5_codes, p.melds.len(), &p.counts34);
+        let wmask = p.wait_mask(crate::TileSet::Sanma);
         if (wmask & (1u64 << tile_class)) == 0 || (wmask & p.discard_mask34) != 0 {
             return (None, false);
         }

@@ -1030,9 +1030,9 @@ fn feldman_rejects_threshold_downgrade_in_escrow_and_reshare() {
     // 3. End-to-end MentalDeckPeer::receive_and_verify_escrow rejects threshold-downgraded escrow
     //    even when Stage B DLEQ for c_vec[0] passes and the share matches the constant polynomial!
     let humans = vec![0u8, 1u8, 2u8];
-    let mut peer0 = MentalDeckPeer::new(0, 3, humans.clone(), &mut rng);
-    let mut peer1 = MentalDeckPeer::new(1, 3, humans.clone(), &mut rng);
-    let mut peer2 = MentalDeckPeer::new(2, 3, humans.clone(), &mut rng);
+    let mut peer0 = MentalDeckPeer::try_new(0, 3, humans.clone(), &mut rng).unwrap();
+    let mut peer1 = MentalDeckPeer::try_new(1, 3, humans.clone(), &mut rng).unwrap();
+    let mut peer2 = MentalDeckPeer::try_new(2, 3, humans.clone(), &mut rng).unwrap();
 
     let basis = initial_basis_deck(3);
     let stage_a = peer0

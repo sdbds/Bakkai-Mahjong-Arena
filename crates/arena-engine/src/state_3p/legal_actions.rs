@@ -2,7 +2,7 @@
 
 use arena_lut::action::{Action, ActionType, Phase};
 use arena_lut::evaluator::evaluate_from_tiles_and_codes;
-use arena_lut::lut::{POW34, luts};
+use arena_lut::lut::luts;
 use arena_lut::types::{Conditions, MeldType, Wind, is_terminal_tile};
 
 use super::GameState3P;
@@ -86,20 +86,9 @@ impl GameState3PLegalActions for GameState3P {
                     ));
                 }
             } else if p.riichi_stage {
-                let mut tenpai_kind = [false; 34];
-                for k in 0..34 {
-                    if p.counts34[k] == 0 {
-                        continue;
-                    }
-                    let mut c_sub = p.counts34;
-                    c_sub[k] -= 1;
-                    let mut codes_sub = p.base5_codes;
-                    codes_sub[(k / 9).min(3)] -= POW34[k];
-                    tenpai_kind[k] = lut.wait_mask_34_3p(&c_sub, &codes_sub, n_meld, &c_sub) != 0;
-                }
+                let mask = p.riichi_discard_mask(crate::TileSet::Sanma);
                 for &t in &p.hand {
-                    let is_forbidden = p.forbidden_discards.iter().any(|&f| f / 4 == t / 4);
-                    if !is_forbidden && tenpai_kind[usize::from(t / 4)] {
+                    if mask & (1u64 << (t / 4)) != 0 {
                         legals.push(Action::new(ActionType::Discard, Some(t), vec![], Some(pid)));
                     }
                 }
@@ -119,24 +108,11 @@ impl GameState3PLegalActions for GameState3P {
                 if p.score >= 1000
                     && self.wall.drawable_count >= min_riichi_draws
                     && p.melds.iter().all(|m| !m.opened)
+                    && p.riichi_discard_kinds(crate::TileSet::Sanma)
+                        .next()
+                        .is_some()
                 {
-                    let mut can_riichi = false;
-                    for k in 0..34 {
-                        if p.counts34[k] == 0 {
-                            continue;
-                        }
-                        let mut c_sub = p.counts34;
-                        c_sub[k] -= 1;
-                        let mut codes_sub = p.base5_codes;
-                        codes_sub[(k / 9).min(3)] -= POW34[k];
-                        if lut.wait_mask_34_3p(&c_sub, &codes_sub, n_meld, &c_sub) != 0 {
-                            can_riichi = true;
-                            break;
-                        }
-                    }
-                    if can_riichi {
-                        legals.push(Action::new(ActionType::Riichi, None, vec![], Some(pid)));
-                    }
+                    legals.push(Action::new(ActionType::Riichi, None, vec![], Some(pid)));
                 }
             }
 
@@ -176,7 +152,14 @@ impl GameState3PLegalActions for GameState3P {
                     && let Some(t) = self.drawn_tile
                 {
                     let t34 = t / 4;
-                    if lut.can_post_riichi_ankan(&p.counts34, &p.base5_codes, t34, n_meld, true) {
+                    if lut.can_post_riichi_ankan_with_full_counts(
+                        &p.counts34,
+                        &p.base5_codes,
+                        &p.owned_counts(),
+                        t34,
+                        n_meld,
+                        true,
+                    ) {
                         let lowest = t34 * 4;
                         legals.push(Action::new(
                             ActionType::Ankan,
@@ -234,14 +217,13 @@ impl GameState3PLegalActions for GameState3P {
         let melds = &p.melds;
         let np: u8 = 3;
         let tile_class = tile / 4;
-        let lut = luts();
 
         // 1. Ron — O(1) wait_mask + bitmask furiten
         let in_discards = (p.discard_mask34 & (1u64 << tile_class)) != 0;
         let in_missed = p.missed_agari_doujun || (p.riichi_declared && p.missed_agari_riichi);
 
         if !in_discards && !in_missed {
-            let wmask = lut.wait_mask_34_3p(&p.counts34, &p.base5_codes, melds.len(), &p.counts34);
+            let wmask = p.wait_mask(crate::TileSet::Sanma);
             if (wmask & (1u64 << tile_class)) != 0 {
                 let is_furiten = (wmask & p.discard_mask34) != 0
                     || p.missed_agari_riichi

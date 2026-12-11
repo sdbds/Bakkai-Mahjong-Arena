@@ -12,6 +12,13 @@ use crate::state_3p::legal_actions::GameState3PLegalActions;
 use crate::state_4p::GameState;
 use crate::state_4p::legal_actions::GameStateLegalActions;
 
+/// Tile availability for queries on a seat shared by the two table variants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileSet {
+    Yonma,
+    Sanma,
+}
+
 #[derive(Debug, Clone)]
 pub enum GameStateVariant {
     FourPlayer(Box<GameState>),
@@ -115,8 +122,16 @@ impl GameStateVariant {
     }
 
     #[inline]
+    pub fn tile_set(&self) -> TileSet {
+        match self {
+            Self::FourPlayer(_) => TileSet::Yonma,
+            Self::ThreePlayer(_) => TileSet::Sanma,
+        }
+    }
+
+    #[inline]
     pub fn is_three_player(&self) -> bool {
-        matches!(self, Self::ThreePlayer(_))
+        self.tile_set() == TileSet::Sanma
     }
 
     #[inline]

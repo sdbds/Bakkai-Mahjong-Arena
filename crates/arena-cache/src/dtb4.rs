@@ -697,7 +697,10 @@ pub fn write_compact_v4_packet<W: Write>(
 }
 
 /// Export one MJAI game log directly into a `DTB4` packet byte buffer.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "preserve the public MJAI export signature shared with the Python bindings"
+)]
 pub fn export_mjai_game_dtb4_bytes(
     game_id: &str,
     mjai_jsonl: &str,
@@ -732,7 +735,10 @@ pub fn export_mjai_game_dtb4_bytes(
 }
 
 /// Export a binary `.bkr` (`BKR1`) replay buffer directly into `DTB4` (`CompactV4`) bytes with zero JSON text roundtrip.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keep BKR sampling and packet options in the same order as the MJAI exporter"
+)]
 pub fn export_bkr_game_dtb4_bytes(
     game_id: &str,
     bkr_bytes: &[u8],
@@ -763,7 +769,10 @@ pub fn export_bkr_game_dtb4_bytes(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "share the same public sampling and packet options across both DTB4 input formats"
+)]
 pub fn export_events_game_dtb4_bytes(
     game_id: &str,
     events: &[Value],

@@ -1708,7 +1708,10 @@ impl TenMatch {
             },
         }
     }
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "apply a phase A call with explicit river source, consumed tiles and discard restrictions"
+    )]
     fn claim_phase_a_meld(
         &mut self,
         claimer: DuelSeat,

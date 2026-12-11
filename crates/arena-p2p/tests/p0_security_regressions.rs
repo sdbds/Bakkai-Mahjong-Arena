@@ -68,8 +68,8 @@ fn p0_mldsa87_mlkem1024_and_scalar384_reject_forgeries_and_non_canonical_inputs(
 fn p0_stage_b_dleq_rejects_tampering_and_sanma_rejects_manzu_2_to_8() {
     let mut rng = StdRng::seed_from_u64(0x2026_1202_0001);
     let seats = vec![0u8, 1u8];
-    let mut p0 = MentalDeckPeer::new(0, 3, seats.clone(), &mut rng);
-    let mut p1 = MentalDeckPeer::new(1, 3, seats, &mut rng);
+    let mut p0 = MentalDeckPeer::try_new(0, 3, seats.clone(), &mut rng).unwrap();
+    let mut p1 = MentalDeckPeer::try_new(1, 3, seats, &mut rng).unwrap();
 
     let init_deck: Vec<P384PointBytes> = arena_p2p::mental_deck::canonical_tile_ids(3)
         .into_iter()
@@ -857,6 +857,7 @@ fn regression_h7_canonical_hash_m13_dleq_context_m14_riichi_and_l15_l16() {
     assert!(reshare_generate_subshares(1, Scalar384::ONE, &[1, 2], 0, &[1, 2], &mut rng).is_none());
     assert!(reshare_generate_subshares(1, Scalar384::ONE, &[1, 2], 1, &[0, 2], &mut rng).is_none());
     assert!(MentalDeckPeer::try_new(0, 4, vec![0, 0], &mut rng).is_err());
+    assert!(MentalDeckPeer::new(0, 4, vec![0, 0], &mut rng).is_err());
     assert!(
         P2pMatchSession::new_table(
             "dup",

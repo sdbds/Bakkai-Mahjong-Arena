@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::vec_env::{
     ArenaBatch, ArenaEnvConfig, EncodedChoice, PackedRow, SeatDecision, advance_until_decision,
-    assemble_batch, build_seat_decisions, compute_ranks_and_payoffs, is_variant_done,
-    pack_single_row, step_variant,
+    assemble_batch, automatic_wins, build_seat_decisions, compute_ranks_and_payoffs,
+    is_variant_done, pack_single_row, step_variant,
 };
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -476,6 +476,30 @@ impl ArenaRolloutPool {
             ));
         }
 
+        // Rollouts neither replay past events nor append new ones. Strip the history
+        // once before fan-out; resetting the whole state would rewind preset walls.
+        let mut template;
+        let root = if specs.len() > 1 && !root.events().is_empty() {
+            template = root.clone();
+            match &mut template {
+                GameStateVariant::FourPlayer(s) => {
+                    s.events.clear();
+                    s.event_words.clear();
+                    s.player_event_counts.fill(0);
+                    s.kyoku_start_event_counts.fill(0);
+                }
+                GameStateVariant::ThreePlayer(s) => {
+                    s.events.clear();
+                    s.event_words.clear();
+                    s.player_event_counts.fill(0);
+                    s.kyoku_start_event_counts.fill(0);
+                }
+            }
+            &template
+        } else {
+            root
+        };
+
         let branches: Result<Vec<BranchSlot>, String> = specs
             .par_iter()
             .enumerate()
@@ -496,19 +520,19 @@ impl ArenaRolloutPool {
                 let init_decs = build_seat_decisions(&variant, &config);
                 let mut viewer_choice: Option<EncodedChoice> = None;
                 let mut other_pending: Vec<SeatDecision> = Vec::new();
-                for d in init_decs {
+                for mut d in init_decs {
                     if d.seat == spec.viewer_seat {
                         let chosen = d
                             .actions_by_id
-                            .get(spec.root_action_id as usize)
-                            .and_then(Option::as_ref)
+                            .get_mut(spec.root_action_id as usize)
+                            .and_then(Option::take)
                             .ok_or_else(|| {
                                 format!(
                                     "branch {b_idx}: root_action_id {} is illegal for seat {}",
                                     spec.root_action_id, spec.viewer_seat
                                 )
                             })?;
-                        viewer_choice = Some(chosen.clone());
+                        viewer_choice = Some(chosen);
                     } else {
                         other_pending.push(d);
                     }
@@ -523,7 +547,9 @@ impl ArenaRolloutPool {
                 // In multi-responder WaitResponse roots, stage the viewer's chosen root action
                 // and let the other waiting seats choose actions on the first `step()` instead
                 // of forcing them to `Pass`.
-                if !other_pending.is_empty() {
+                let mut root_map = automatic_wins(&other_pending, &config);
+                let viewer_takes_win = matches!(&viewer_choice, EncodedChoice::Single(a) if a.action_type == ActionType::Ron);
+                if !other_pending.is_empty() && root_map.is_empty() && !(config.auto_win && viewer_takes_win) {
                     return Ok(BranchSlot {
                         spec,
                         initial_viewer_score,
@@ -535,7 +561,6 @@ impl ArenaRolloutPool {
                     });
                 }
 
-                let mut root_map: HashMap<u8, Action> = HashMap::with_capacity(1);
                 let mut follow_up: Option<(u8, Action)> = None;
                 match viewer_choice {
                     EncodedChoice::Single(a) => {
@@ -840,6 +865,68 @@ mod tests {
     use super::*;
     use crate::vec_env::ArenaVecEnv;
     use arena_lut::rule::GameRule;
+
+    #[test]
+    fn rollout_fanout_omits_history_but_matches_a_single_branch() {
+        for (game_mode, rule) in [
+            (1, GameRule::default_tenhou()),
+            (4, GameRule::default_sanma_tenhou()),
+        ] {
+            let cfg = ArenaEnvConfig {
+                game_mode,
+                rule,
+                record_events: true,
+                ..Default::default()
+            };
+            let walls = if game_mode == 1 {
+                vec![(0..136).collect(), (0..136).rev().collect()]
+            } else {
+                Vec::new()
+            };
+            let env = ArenaVecEnv::new_with_seeds_and_walls(&[42], cfg, walls).unwrap();
+            let root = env.variant(0).unwrap();
+            let batch = env.observe();
+            let spec = RolloutSpec {
+                viewer_seat: batch.rows[0].seat,
+                root_action_id: batch.legal_mask.iter().position(|&v| v).unwrap() as u16,
+                determinization_seed: 1000,
+                stop_at_kyoku_end: true,
+            };
+            let mut single = ArenaRolloutPool::spawn(root, cfg, &[spec]).unwrap();
+            let mut multi = ArenaRolloutPool::spawn(root, cfg, &[spec; 2]).unwrap();
+            assert!(!root.events().is_empty() && !root.event_words().is_empty());
+            for branch in &multi.branches {
+                assert!(branch.variant.events().is_empty());
+                assert!(branch.variant.event_words().is_empty());
+                if let GameStateVariant::FourPlayer(s) = &branch.variant {
+                    let mut wall = s.wall.clone();
+                    wall.shuffle();
+                    assert_eq!(wall.tiles, (0..136).collect::<Vec<_>>());
+                }
+            }
+            for _ in 0..200 {
+                if single.all_done() {
+                    break;
+                }
+                let b = single.observe();
+                let m = multi.observe();
+                assert_eq!(m.legal_mask, b.legal_mask.repeat(2));
+                assert_eq!(m.concealed_tids, b.concealed_tids.repeat(2));
+                let actions: Vec<_> = b
+                    .legal_mask
+                    .chunks_exact(b.action_space)
+                    .map(|mask| mask.iter().position(|&v| v).unwrap() as u16)
+                    .collect();
+                single.step(&actions).unwrap();
+                multi.step(&actions.repeat(2)).unwrap();
+            }
+            assert!(single.all_done() && multi.all_done());
+            let expected = single.outcomes().pop().unwrap().unwrap();
+            for outcome in multi.outcomes() {
+                assert_eq!(outcome.unwrap().scores, expected.scores);
+            }
+        }
+    }
 
     #[test]
     fn rollout_pool_determinizes_cleanly_and_runs_to_kyoku_end() {

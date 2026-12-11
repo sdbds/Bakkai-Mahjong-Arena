@@ -1407,7 +1407,10 @@ pub fn fast_wait_shapes(
 
 /// Zero-allocation exact Tenhou/M-League single-yakuman scorer matching `bakkai_rules::hand_analysis::score_hand_with_rule`
 /// for `reader_teacher` (`ippatsu=false, haitei=false, houtei=false, rinshan=false, chankan=false, ura=[]`).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "preserve the public scorer signature for callers with cached base-5 hand codes"
+)]
 pub fn fast_score_14(
     luts: &MahjaxLuts,
     counts13: &[u8; 34],
@@ -1445,7 +1448,10 @@ pub fn fast_score_14(
 
 /// Variant of [`fast_score_14`] where `double_wind_4fu` selects standard (`true`, 4 fu) vs
 /// M-League (`false`, 2 fu) for a double-wind pair (e.g. East pair for East seat in East round).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirror fast_score_14 plus the double-wind pair override"
+)]
 pub fn fast_score_14_with_double_wind(
     luts: &MahjaxLuts,
     counts13: &[u8; 34],
@@ -1487,7 +1493,10 @@ pub fn fast_score_14_with_double_wind(
 /// Variant of [`fast_score_14`] accepting situational yaku han (`extra_yaku_han`, e.g. Ippatsu,
 /// Houtei, Haitei, Rinshan, Chankan — valid as standalone yaku!) and extra dora han
 /// (`extra_dora_han`, e.g. particle-sampled Ura Dora) BEFORE decomposition optimization.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "extend the cached scoring API with separate situational yaku and dora inputs"
+)]
 pub fn fast_score_14_with_bonus(
     luts: &MahjaxLuts,
     counts13: &[u8; 34],
@@ -2174,7 +2183,10 @@ fn yakuman_outcome_from_mask(yakuman_mask: u64) -> FastScoreOutcome {
 /// (and optionally `dora_han - 1` when `eval_minus1_dora && concealed_reds > 0`).
 /// Guaranteed 0-ULP bit-exact against independent [`fast_score_14_with_bonus`] calls on every hand
 /// (including Suuankou shanpon Tsumo vs non-yakuman Ron and cap-tied multi-decomposition hands).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "share the same precomputed hand inputs between paired tsumo and ron scoring"
+)]
 pub fn fast_score_14_tsumo_ron_pair(
     luts: &MahjaxLuts,
     counts13: &[u8; 34],

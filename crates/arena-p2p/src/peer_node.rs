@@ -136,7 +136,10 @@ fn decode_unlock_share_plaintext(
     Some((slot, target_human_seat, kind, scalar))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Compare each acknowledgement to one expected transcript and signer set."
+)]
 fn verify_all_acks(
     phase: CommitmentPhase,
     match_id: &str,
@@ -1196,7 +1199,10 @@ impl P2pPeerNode {
     /// Verify unanimous peer echo ACKs for `broadcast`, match `bundle`'s canonical digest,
     /// authenticate & decrypt `sealed_pkg`, verify Stage B DLEQ + Feldman commitments, and install
     /// `owner_seat`'s escrow state inside `staged`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Installation needs the staged deck, both deck snapshots and peer messages together."
+    )]
     pub fn install_stage_b_escrow(
         &self,
         staged: &mut StagedKyokuDeck,
@@ -2138,7 +2144,10 @@ impl P2pPeerNode {
 
     /// Generate a sender-signed [`ReshareCommitmentBroadcast`] and per-survivor authenticated
     /// [`SignedPqSealedEnvelope`]s reducing `offline_seat`'s threshold on unopened slots to `new_threshold`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the previous quorum and surviving membership separate during an epoch change."
+    )]
     pub fn produce_proactive_reshare(
         &self,
         crashed_seat: u8,
@@ -2237,7 +2246,10 @@ impl P2pPeerNode {
         Ok((broadcast, sealed))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Check the broadcast against the certified transition and local slot set."
+    )]
     fn verify_reshare_broadcast_inner(
         &self,
         crashed_seat: u8,
@@ -2296,7 +2308,10 @@ impl P2pPeerNode {
     /// caller-supplied expected parameters (never trusting `packages[0]`), reject equivocation
     /// against committed and in-flight staged digests without mutating `self.reshare_commit_digests`,
     /// and emit this survivor's signed echo ACK.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Stage verified digests separately from committed peer state."
+    )]
     pub(crate) fn verify_and_stage_reshare_broadcast(
         &self,
         staged_digests: &mut BTreeMap<ReshareDigestKey, StateHash>,
@@ -2344,7 +2359,10 @@ impl P2pPeerNode {
     /// Verify a [`ReshareCommitmentBroadcast`] against a verified [`EpochChangeCert`] and
     /// caller-supplied expected parameters (never trusting `packages[0]`), reject equivocation
     /// across conflicting digests, pin the digest locally, and emit this survivor's signed echo ACK.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Expose the same expected transition fields as the staging path."
+    )]
     pub fn verify_and_record_reshare_broadcast(
         &mut self,
         crashed_seat: u8,
@@ -2383,7 +2401,10 @@ impl P2pPeerNode {
     /// digests, open every sender-signed reshare envelope addressed to `self.seat`, and apply the
     /// reshare onto a staged `MentalDeckPeer` copy without modifying live escrow state or
     /// `reshare_commit_digests` until [`Self::apply_epoch_change_cert`] commits.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Staging combines the prior state, certified transition and received share packages."
+    )]
     pub fn stage_proactive_reshare(
         &self,
         base: Option<StagedReshare>,

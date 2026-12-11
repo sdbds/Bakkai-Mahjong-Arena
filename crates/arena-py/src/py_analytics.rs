@@ -1261,16 +1261,17 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
                         }
                     }
                     if post_sh == 0 {
-                        if !tenpai_recorded[actor] {
-                            tenpai_recorded[actor] = true;
-                            stats[actor].tenpai_kyokus += 1;
-                        }
                         let ws = classify_wait_shape_core(
                             &closed_counts[actor],
                             n_melds[actor],
                             &owned_counts[actor],
                             is_sanma,
                         );
+                        // A structural wait can require a fifth copy already in our melds.
+                        if !tenpai_recorded[actor] && ws.wait_mask != 0 {
+                            tenpai_recorded[actor] = true;
+                            stats[actor].tenpai_kyokus += 1;
+                        }
                         if !tenpai_shape_recorded[actor] && ws.wait_kinds > 0 {
                             tenpai_shape_recorded[actor] = true;
                             stats[actor].tenpai_shape_samples += 1;
@@ -1846,7 +1847,13 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
                             && closed_tids[s].len() == expected_13
                             && {
                                 let codes = encode34(&closed_counts[s]);
-                                luts().is_tenpai(&closed_counts[s], &codes, n_melds[s], is_sanma)
+                                calc_wait_mask(
+                                    &closed_counts[s],
+                                    &codes,
+                                    n_melds[s],
+                                    &owned_counts[s],
+                                    is_sanma,
+                                ) != 0
                             };
                         if paid_tenpai || riichi_active[s] || tenpai_on_zero_delta {
                             stats[s].ryukyoku_tenpai += 1;
@@ -2235,10 +2242,13 @@ mod tests {
             "2m", "3m", "4m", "5m", "6m", "7m", "2p", "3p", "4p", "6s", "7s", "8p", "8p",
         ];
         let noten = [
+            "1m", "9m", "1p", "9p", "1s", "5s", "E", "S", "W", "N", "P", "F", "C",
+        ];
+        let kokushi = [
             "1m", "9m", "1p", "9p", "1s", "9s", "E", "S", "W", "N", "P", "F", "C",
         ];
         let masked = ["?"; 13];
-        // Without opponent pon on 5s (seat 0 waits on 5s/8s: 8 unseen out of 123).
+        // After the discard of 5s (seat 0 waits on 5s/8s: 7 unseen out of 122).
         let base_evs = vec![
             serde_json::json!({"type": "start_kyoku", "oya": 0, "scores": [25000, 25000, 25000, 25000], "tehais": [tenpai, masked, noten, masked]}),
             serde_json::json!({"type": "dahai", "actor": 2, "pai": "5s", "tsumogiri": false}),
@@ -2257,7 +2267,7 @@ mod tests {
 
         // Zero-delta exhaustive draw counts visible non-riichi tenpai seat, skips noten seat.
         let draw_evs = vec![
-            serde_json::json!({"type": "start_kyoku", "oya": 0, "scores": [25000, 25000, 25000, 25000], "tehais": [tenpai, masked, noten, masked]}),
+            serde_json::json!({"type": "start_kyoku", "oya": 0, "scores": [25000, 25000, 25000, 25000], "tehais": [tenpai, masked, noten, kokushi]}),
             serde_json::json!({"type": "ryukyoku", "reason": "exhaustive_draw", "deltas": [0, 0, 0, 0]}),
         ];
         let (st_draw, _) = extract_match_analytics_core(&draw_evs, 4);
@@ -2265,5 +2275,7 @@ mod tests {
         assert_eq!(st_draw[0].tenpai_kyokus, 1);
         assert_eq!(st_draw[2].ryukyoku_tenpai, 0);
         assert_eq!(st_draw[2].tenpai_kyokus, 0);
+        assert_eq!(st_draw[3].ryukyoku_tenpai, 1);
+        assert_eq!(st_draw[3].tenpai_kyokus, 1);
     }
 }

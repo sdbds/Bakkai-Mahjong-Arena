@@ -1,6 +1,5 @@
 use arena_lut::action::{Action, ActionType, Phase};
 use arena_lut::evaluator::evaluate_from_tiles_and_codes;
-use arena_lut::lut::luts;
 use arena_lut::parser::mjai_to_tid;
 use arena_lut::rule::GameRule;
 use arena_lut::types::{Conditions, INITIAL_HAND_SIZE, Meld, MeldType, TILES_4P, Wind};
@@ -524,7 +523,6 @@ impl GameStateEventHandler for GameState {
                     && let Some(&tile) = tiles.first()
                 {
                     let np = self.players.len() as u8;
-                    let lut = luts();
                     let tile_class = tile / 4;
                     for i in 0..np {
                         if i == actor as u8 {
@@ -534,12 +532,7 @@ impl GameStateEventHandler for GameState {
                         if p.missed_agari_riichi || p.missed_agari_doujun {
                             continue;
                         }
-                        let wmask = lut.wait_mask_34(
-                            &p.counts34,
-                            &p.base5_codes,
-                            p.melds.len(),
-                            &p.counts34,
-                        );
+                        let wmask = p.wait_mask(crate::TileSet::Yonma);
                         if (wmask & (1u64 << tile_class)) == 0 || (wmask & p.discard_mask34) != 0 {
                             continue;
                         }
@@ -624,7 +617,6 @@ impl GameStateEventHandler for GameState {
                 // R4-11: Evaluate opponent Chankan (robbing a kan) Ron claims with `chankan: true`.
                 let np = self.players.len() as u8;
                 let tile_class = tile / 4;
-                let lut = luts();
                 self.current_claims.clear();
                 self.active_players.clear();
                 let mut chankan_ronners = Vec::new();
@@ -636,8 +628,7 @@ impl GameStateEventHandler for GameState {
                     if p.missed_agari_riichi || p.missed_agari_doujun {
                         continue;
                     }
-                    let wmask =
-                        lut.wait_mask_34(&p.counts34, &p.base5_codes, p.melds.len(), &p.counts34);
+                    let wmask = p.wait_mask(crate::TileSet::Yonma);
                     if (wmask & (1u64 << tile_class)) == 0 || (wmask & p.discard_mask34) != 0 {
                         continue;
                     }
@@ -1178,23 +1169,13 @@ impl GameStateEventHandler for GameState {
                         }
                     }
                 } else {
-                    let lut = luts();
-                    let mut tenpai = [false; 4];
-                    for (i, p) in self.players.iter().enumerate() {
-                        if i < 4 {
-                            tenpai[i] =
-                                lut.is_tenpai(&p.counts34, &p.base5_codes, p.melds.len(), false);
-                        }
-                    }
-                    let num_tp = tenpai.iter().filter(|&&t| t).count();
-                    if num_tp > 0 && num_tp < 4 {
-                        let pool = self.rule.effective_tenpai_pool(np as u8);
-                        let pk = pool / num_tp as i32;
-                        let pn = pool / (4 - num_tp) as i32;
-                        for (i, tp) in tenpai.iter().enumerate() {
-                            let delta = if *tp { pk } else { -pn };
-                            self.players[i].score += delta;
-                        }
+                    let tenpai = self
+                        .players
+                        .each_ref()
+                        .map(|p| p.wait_mask(crate::TileSet::Yonma) != 0);
+                    let deltas = self.rule.distribute_tenpai_pool(&tenpai);
+                    for (p, delta) in self.players.iter_mut().zip(deltas) {
+                        p.score += delta;
                     }
                 }
                 self.is_done = true;

@@ -13,4 +13,4 @@ pub use event::EngineEvent;
 pub use replay_types::{HuleData, LogAction, MjaiEvent};
 pub use state_3p::GameState3P;
 pub use state_4p::GameState;
-pub use variant::GameStateVariant;
+pub use variant::{GameStateVariant, TileSet};

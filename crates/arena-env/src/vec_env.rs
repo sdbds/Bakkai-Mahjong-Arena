@@ -11,7 +11,7 @@ use arena_engine::variant::GameStateVariant;
 use arena_lut::action::{
     ACTION_SPACE_3P, ACTION_SPACE_3P_AKA, ACTION_SPACE_4P, Action, ActionEncoder, ActionType, Phase,
 };
-use arena_lut::lut::{POW34, luts};
+use arena_lut::lut::luts;
 use arena_lut::rule::GameRule;
 use arena_obs::mjai_select::{ParsedMjai, select_action as select_mjai_action};
 use arena_obs::v5_tracker::{OnlineV5Tracker, V5DecisionPayload, V5Features};
@@ -548,50 +548,20 @@ fn aka_exposure_cost(act: &Action, rule: &GameRule) -> usize {
     disc_aka + cons_aka
 }
 
-fn riichi_discard_tids_for_seat(variant: &GameStateVariant, seat: u8) -> Vec<u8> {
-    let mahjax = luts();
-    match variant {
-        GameStateVariant::FourPlayer(s) => {
-            let p = &s.players[seat as usize];
-            let n_meld = p.melds.len();
-            let mut counts = p.counts34;
-            let mut codes = p.base5_codes;
-            let mut out = Vec::new();
-            for &tid in &p.hand {
-                let k = usize::from(tid / 4);
-                let g = (k / 9).min(3);
-                counts[k] -= 1;
-                codes[g] -= POW34[k];
-                let sh = mahjax.shanten(&counts, &codes, n_meld);
-                counts[k] += 1;
-                codes[g] += POW34[k];
-                if sh == 0 {
-                    out.push(tid);
-                }
-            }
-            out
-        }
-        GameStateVariant::ThreePlayer(s) => {
-            let p = &s.players[seat as usize];
-            let n_meld = p.melds.len();
-            let mut counts = p.counts34;
-            let mut codes = p.base5_codes;
-            let mut out = Vec::new();
-            for &tid in &p.hand {
-                let k = usize::from(tid / 4);
-                let g = (k / 9).min(3);
-                counts[k] -= 1;
-                codes[g] -= POW34[k];
-                let sh = mahjax.shanten_3p(&counts, &codes, n_meld);
-                counts[k] += 1;
-                codes[g] += POW34[k];
-                if sh == 0 {
-                    out.push(tid);
-                }
-            }
-            out
-        }
-    }
+fn riichi_discard_tids_for_seat(
+    variant: &GameStateVariant,
+    seat: u8,
+) -> impl Iterator<Item = u8> + '_ {
+    let player = match variant {
+        GameStateVariant::FourPlayer(s) => &s.players[usize::from(seat)],
+        GameStateVariant::ThreePlayer(s) => &s.players[usize::from(seat)],
+    };
+    let mask = player.riichi_discard_mask(variant.tile_set());
+    player
+        .hand
+        .iter()
+        .copied()
+        .filter(move |tid| mask & (1 << (tid / 4)) != 0)
 }
 
 pub(crate) fn build_seat_decisions(
@@ -705,6 +675,25 @@ pub(crate) fn build_seat_decisions(
     out
 }
 
+pub(crate) fn automatic_wins(
+    decisions: &[SeatDecision],
+    config: &ArenaEnvConfig,
+) -> HashMap<u8, Action> {
+    let mut wins = HashMap::new();
+    if config.auto_win {
+        for d in decisions {
+            if let Some(win) = d
+                .raw_legals
+                .iter()
+                .find(|a| matches!(a.action_type, ActionType::Tsumo | ActionType::Ron))
+            {
+                wins.insert(d.seat, win.clone());
+            }
+        }
+    }
+    wins
+}
+
 pub(crate) fn advance_until_decision(variant: &mut GameStateVariant, config: &ArenaEnvConfig) {
     for _ in 0..512 {
         if is_variant_done(variant) {
@@ -728,36 +717,22 @@ pub(crate) fn advance_until_decision(variant: &mut GameStateVariant, config: &Ar
             return;
         }
 
-        let mut auto_map: HashMap<u8, Action> = HashMap::new();
-        let mut all_auto = true;
-        for d in &decisions {
-            let valid: Vec<&EncodedChoice> =
-                d.actions_by_id.iter().filter_map(Option::as_ref).collect();
-            let win_act = if config.auto_win {
-                d.raw_legals
-                    .iter()
-                    .find(|a| matches!(a.action_type, ActionType::Tsumo | ActionType::Ron))
-            } else {
-                None
-            };
-            if let Some(w) = win_act {
-                auto_map.insert(d.seat, w.clone());
-            } else if config.skip_single_action && valid.len() == 1 {
-                if let EncodedChoice::Single(a) = valid[0] {
-                    auto_map.insert(d.seat, a.clone());
-                } else {
-                    all_auto = false;
-                }
-            } else {
-                all_auto = false;
+        // Ron takes precedence over every meld. Submit all winners together so the
+        // referee can apply head-bump, multiple-ron and abortive-draw rules.
+        let mut auto_map = automatic_wins(&decisions, config);
+        if auto_map.is_empty() {
+            if !config.skip_single_action {
+                return;
+            }
+            for d in &decisions {
+                let mut valid = d.actions_by_id.iter().flatten();
+                let (Some(EncodedChoice::Single(act)), None) = (valid.next(), valid.next()) else {
+                    return;
+                };
+                auto_map.insert(d.seat, act.clone());
             }
         }
-
-        if all_auto && !auto_map.is_empty() {
-            step_variant(variant, &auto_map);
-        } else {
-            return;
-        }
+        step_variant(variant, &auto_map);
     }
 }
 
@@ -876,7 +851,6 @@ pub(crate) fn pack_single_row(
 
             let vp = &s.players[viewer];
             hand_counts = vp.counts34;
-            let mut owned = vp.counts34;
             for (ci, &t) in vp.hand.iter().take(MAX_CONCEALED).enumerate() {
                 concealed_tids[ci] = i16::from(t);
                 if s.rule.is_aka_tile(t) {
@@ -885,14 +859,6 @@ pub(crate) fn pack_single_row(
                         13 => hand_aka[1] += 1,
                         22 => hand_aka[2] += 1,
                         _ => {}
-                    }
-                }
-            }
-            for m in &vp.melds {
-                for &t in &m.tiles {
-                    let k = usize::from(t / 4);
-                    if k < 34 {
-                        owned[k] = owned[k].saturating_add(1).min(4);
                     }
                 }
             }
@@ -914,12 +880,7 @@ pub(crate) fn pack_single_row(
             };
             let hand_sum: usize = vp.hand.len();
             if hand_sum + n_meld * 3 == 13 && shanten <= 0 {
-                let wmask = if $is_3p {
-                    mahjax.wait_mask_34_3p(&vp.counts34, &vp.base5_codes, n_meld, &owned)
-                } else {
-                    mahjax.wait_mask_34(&vp.counts34, &vp.base5_codes, n_meld, &owned)
-                };
-                let mut rem = wmask;
+                let mut rem = vp.wait_mask(variant.tile_set());
                 while rem != 0 {
                     let k = rem.trailing_zeros() as usize;
                     wait_mask[k] = true;
@@ -1496,8 +1457,13 @@ impl ArenaVecEnv {
             .collect()
     }
 
+    /// Borrow a referee state, e.g. for synchronous rollout generation.
+    pub fn variant(&self, env: usize) -> Option<&GameStateVariant> {
+        self.slots.get(env).map(|s| &s.variant)
+    }
+
     pub fn clone_variant(&self, env: usize) -> Option<GameStateVariant> {
-        self.slots.get(env).map(|s| s.variant.clone())
+        self.variant(env).cloned()
     }
 
     /// Drain incremental `EventWord32`s (`u32`) per env since the previous call.

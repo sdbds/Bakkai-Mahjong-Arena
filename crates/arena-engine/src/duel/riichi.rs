@@ -208,7 +208,10 @@ impl RiichiHand {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "open a hand from a supplied wall and explicit starting match state for replay"
+    )]
     pub fn open(
         rules: RiichiDuelRules,
         wall: Wall136,
@@ -1168,7 +1171,10 @@ impl RiichiHand {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "resolve the discard using the captured response window rather than re-reading mutable state"
+    )]
     fn handle_discard_response(
         &mut self,
         responder: DuelSeat,
@@ -1317,7 +1323,10 @@ impl RiichiHand {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "apply one meld with explicit tile ownership, kuikae restrictions and public event output"
+    )]
     fn claim_discard_into_meld(
         &mut self,
         claimer: DuelSeat,
@@ -1372,7 +1381,10 @@ impl RiichiHand {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "use the kan window's saved wait and ron eligibility when resolving the response"
+    )]
     fn handle_chankan_response(
         &mut self,
         responder: DuelSeat,

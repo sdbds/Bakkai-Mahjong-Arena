@@ -199,3 +199,43 @@ def test_manual_reset_keeps_an_undelivered_opening_win() -> None:
     assert [(m.game_id, m.seed) for m in finished] == [(0, 101521)]
     assert env.games_finished == 1
     assert set(env.observe().game_id) == {1}  # The replacement must not be auto-reset a second time.
+
+
+@pytest.mark.parametrize("rule, winners", [("tenhou", [1, 2]), ("mleague", [1])])
+def test_auto_win_resolves_all_ron_before_pon(rule, winners):
+    # Two kokushi waits on 1m and a pon in the same response window.
+    missing_1m = [32, 36, 68, 72, 104, 108, 112, 116, 120, 124, 128, 132]
+    hands = [
+        [4, 8, 12, 24, 28, 40, 64, 84, 99, 100, 114, 118, 126],
+        [*missing_1m, 110],
+        [t + 1 for t in missing_1m] + [115],
+        [1, 2, 5, 9, 16, 25, 41, 60, 76, 89, 97, 101, 119],
+    ]
+    wall = [t for i in (0, 4, 8, 12) for hand in hands for t in hand[i:i+4]] + [0]
+    wall.extend(sorted(set(range(136)) - set(wall)))
+    opts = dict(game_mode="4p-red-single", rule=rule, walls=[wall], stop_on_done=True, record_mjai_log=True)
+    manual = ba.VecEnv(1, **opts)
+    assert manual.step([0]) == []
+    b = manual.observe()
+    assert b.seat.tolist() == [1, 2, 3]
+    assert b.legal_mask[0, 79] and b.legal_mask[1, 79] and b.legal_mask[2, 41]
+    expected, = manual.step([79, 79, 81])
+
+    auto = ba.VecEnv(1, auto_win=True, **opts)
+    finished, = auto.step([0])
+    assert finished.scores == expected.scores
+    events = [json.loads(line) for line in finished.mjai_log]
+    assert [e["actor"] for e in events if e["type"] == "hora"] == winners
+
+
+def test_fused_riichi_cannot_wait_on_own_closed_kan():
+    slots = [0, 1, 2, 3, 16, 17, 18, 19, 32, 33, 34, 35, 48, 52, 135]
+    tiles = [44, 45, 46, 47, 36, 40, 72, 76, 80, 84, 88, 92, 108, 109, 124]
+    fixed = dict(zip(slots, tiles, strict=True))
+    rest = iter(sorted(set(range(136)) - set(tiles), reverse=True))
+    wall = [fixed[i] if i in fixed else next(rest) for i in range(136)]
+    env = ba.VecEnv(1, game_mode="4p-red-single", walls=[wall], fuse_riichi_discard=True)
+    env.step([53])  # Ankan 3p, then draw white. Discarding white would require a fifth 3p.
+    b = env.observe()
+    assert b.drawn_tile[0] == 124
+    assert not b.legal_mask[0, 82:].any()

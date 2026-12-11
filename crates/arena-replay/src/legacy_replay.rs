@@ -1700,7 +1700,10 @@ struct KyokuBuilder {
 }
 
 impl KyokuBuilder {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "map start_kyoku fields directly into the legacy replay builder with its matching rule"
+    )]
     fn new(
         bakaze: String,
         kyoku: u8,

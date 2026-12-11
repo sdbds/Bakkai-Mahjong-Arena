@@ -611,7 +611,10 @@ pub(crate) fn escrow_broadcast_signing_payload(
     v
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The reshare transcript binds the seat set, slot list and digest separately."
+)]
 pub(crate) fn reshare_broadcast_signing_payload(
     match_id: &str,
     epoch: u32,
@@ -639,7 +642,10 @@ pub(crate) fn reshare_broadcast_signing_payload(
     v
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The signed acknowledgement distinguishes owner, sender and acknowledger."
+)]
 pub(crate) fn commitment_ack_signing_payload(
     phase: CommitmentPhase,
     match_id: &str,
@@ -661,7 +667,10 @@ pub(crate) fn commitment_ack_signing_payload(
     v
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Associated data must include the slot, target and both endpoints."
+)]
 pub(crate) fn private_unlock_share_aad(
     match_id: &str,
     epoch: u32,
@@ -682,7 +691,10 @@ pub(crate) fn private_unlock_share_aad(
     v
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Arguments follow the canonical public share transcript."
+)]
 pub(crate) fn public_slot_share_signing_payload(
     match_id: &str,
     epoch: u32,
@@ -1141,7 +1153,10 @@ pub fn verify_escrow_commitment_broadcast(
 }
 
 /// Verify a sender-signed [`ReshareCommitmentBroadcast`] against expected reshare parameters.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Expected membership and slots come from local state, not the received broadcast."
+)]
 pub fn verify_reshare_commitment_broadcast(
     match_id: &str,
     identities: &[SeatIdentity],
@@ -1196,7 +1211,10 @@ pub fn verify_reshare_commitment_broadcast(
 }
 
 /// Verify a peer's signed [`CommitmentBroadcastAck`] echoing `expected_digest`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep expected identities and digest independent of the received acknowledgement."
+)]
 pub fn verify_commitment_broadcast_ack(
     phase: CommitmentPhase,
     match_id: &str,
@@ -1363,8 +1381,6 @@ struct WallSlotLayout {
     live_end: usize,
     dora_slots: [usize; 5],
     ura_slots: [usize; 5],
-    #[allow(dead_code)]
-    rinshan_slots: Vec<usize>,
 }
 
 impl WallSlotLayout {
@@ -1393,7 +1409,6 @@ impl WallSlotLayout {
                 live_end: 94,
                 dora_slots: [99, 97, 95, 93, 91],
                 ura_slots: [98, 96, 94, 92, 90],
-                rinshan_slots: (100..=107).rev().collect(),
             }
         } else {
             Self {
@@ -1402,7 +1417,6 @@ impl WallSlotLayout {
                 live_end: 122,
                 dora_slots: [131, 129, 127, 125, 123],
                 ura_slots: [130, 128, 126, 124, 122],
-                rinshan_slots: vec![135, 134, 133, 132],
             }
         }
     }
@@ -1482,7 +1496,10 @@ pub struct PublicKyokuBoard {
 }
 
 impl PublicKyokuBoard {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Opening scores, counters and seating are explicit before the first deal."
+    )]
     fn new_empty(
         num_players: u8,
         completed_kyokus_len: u32,
@@ -1986,7 +2003,10 @@ impl P2pMatchSession {
 
     /// Stage the complete 2-round Mental-Mahjong shuffle and opening deal via authenticated wire
     /// messages without modifying live `self.board` or `self.peers` state until commit.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Stage the next hand without changing the current board or its counters."
+    )]
     fn stage_kyoku_shuffle_and_deal(
         &mut self,
         kyoku_index: u32,
@@ -3816,8 +3836,8 @@ impl P2pMatchSession {
 
             let np = self.num_players as usize;
             let mut tenpai_mask = 0u8;
-            let mut tenpai_seats = Vec::new();
-            for s in 0..np {
+            let mut tenpai = [false; 4];
+            for (s, is_tenpai) in tenpai.iter_mut().enumerate().take(np) {
                 let hand = self.public_unlock_unspent_hand_slots(&cand_board, s as u8)?;
                 let mut counts = [0u8; 34];
                 for &(_, tid, _) in &hand {
@@ -3835,29 +3855,13 @@ impl P2pMatchSession {
                 };
                 if sh <= 0 {
                     tenpai_mask |= 1u8 << s;
-                    tenpai_seats.push(s);
+                    *is_tenpai = true;
                 }
             }
 
-            let mut deltas = [0i32; 4];
-            if !tenpai_seats.is_empty() && tenpai_seats.len() < np {
-                let pool = self.rule.effective_tenpai_pool(self.num_players);
-                let gain = pool / (tenpai_seats.len() as i32);
-                let loss = pool / ((np - tenpai_seats.len()) as i32);
-                for (s, (delta, score)) in deltas
-                    .iter_mut()
-                    .zip(cand_board.scores.iter_mut())
-                    .enumerate()
-                    .take(np)
-                {
-                    if tenpai_seats.contains(&s) {
-                        *delta = gain;
-                        *score += gain;
-                    } else {
-                        *delta = -loss;
-                        *score -= loss;
-                    }
-                }
+            let deltas = self.rule.distribute_tenpai_pool(&tenpai[..np]);
+            for (score, delta) in cand_board.scores.iter_mut().zip(deltas) {
+                *score += delta;
             }
 
             cand_board
@@ -3872,7 +3876,7 @@ impl P2pMatchSession {
             };
             let bkr_kyoku =
                 self.build_completed_kyoku(&cand_board, vec![KyokuSettlement::Draw(draw_rec)])?;
-            let oya_tenpai = tenpai_seats.contains(&(cand_board.oya as usize));
+            let oya_tenpai = tenpai[cand_board.oya as usize];
             Ok((bkr_kyoku, oya_tenpai))
         })();
         self.set_peers_kyoku_audit_open(false);
@@ -3896,24 +3900,15 @@ impl P2pMatchSession {
         is_draw: bool,
         rng: &mut impl CryptoRng,
     ) -> Result<QuorumCertificate, P2pError> {
-        let tobi = self.rule.tobi_ends_game && settled_board.scores.iter().any(|&s| s < 0);
-        let max_wind = if self.round_mode == "east" { 0 } else { 1 };
-        let mut next_oya = settled_board.oya;
-        let mut next_wind = settled_board.round_wind;
-        // M15: Preserve incremented `honba` on exhaustive draw even when `!renchan`.
-        let next_honba = if renchan || is_draw {
-            settled_board.honba.saturating_add(1)
-        } else {
-            0
-        };
-        if !renchan {
-            next_oya += 1;
-            if next_oya >= self.num_players {
-                next_oya = 0;
-                next_wind += 1;
-            }
-        }
-        let match_ends = tobi || self.round_mode == "single" || next_wind > max_wind;
+        let next_hand = self.rule.next_dealer_and_wind(
+            self.game_mode_id(),
+            &settled_board.scores,
+            settled_board.oya,
+            settled_board.round_wind,
+            renchan,
+            false,
+        );
+        let match_ends = next_hand.is_none();
 
         if match_ends && settled_board.riichi_sticks > 0 {
             let deposit_deltas = self
@@ -3933,9 +3928,12 @@ impl P2pMatchSession {
             .ok_or(P2pError::InvalidTransition("revision counter overflow"))?;
         let end_qc = self.collect_and_verify_qc(self.epoch, end_rev, &settled_board)?;
 
-        let next_transition = if match_ends {
-            None
-        } else {
+        let next_transition = if let Some((next_oya, next_wind)) = next_hand {
+            let next_honba = if renchan || is_draw {
+                settled_board.honba.saturating_add(1)
+            } else {
+                0
+            };
             let next_rev = end_rev
                 .checked_add(1)
                 .ok_or(P2pError::InvalidTransition("revision counter overflow"))?;
@@ -3953,6 +3951,8 @@ impl P2pMatchSession {
             )?;
             let next_qc = self.collect_and_verify_qc(self.epoch, next_rev, &staged_next.board)?;
             Some((staged_next, next_qc))
+        } else {
+            None
         };
 
         // Commit ending kyoku QC across every online peer and session state.
@@ -4183,18 +4183,22 @@ impl P2pMatchSession {
         })
     }
 
-    /// Export the cryptographically verified `.bkr` (`BKR1`) binary replay document,
-    /// recording `"p2pIntegrity"` (`"cryptographic_quorum_verified"` vs `"single_survivor_unrated"`),
-    /// `"epochHistoryCount"`, and Steam seat bindings in `.bkr` metadata.
-    pub fn export_bkr_document(&self) -> Result<BkrDocument, String> {
-        let gm = match (self.num_players, self.round_mode.as_str()) {
+    fn game_mode_id(&self) -> u8 {
+        match (self.num_players, self.round_mode.as_str()) {
             (4, "single") => 0,
             (4, "east") => 1,
             (4, _) => 2,
             (3, "single") => 3,
             (3, "east") => 4,
             _ => 5,
-        };
+        }
+    }
+
+    /// Export the cryptographically verified `.bkr` (`BKR1`) binary replay document,
+    /// recording `"p2pIntegrity"` (`"cryptographic_quorum_verified"` vs `"single_survivor_unrated"`),
+    /// `"epochHistoryCount"`, and Steam seat bindings in `.bkr` metadata.
+    pub fn export_bkr_document(&self) -> Result<BkrDocument, String> {
+        let gm = self.game_mode_id();
         let meta = serde_json::json!({
             "matchId": self.match_id,
             "p2pIntegrity": self.integrity_mode.as_str(),

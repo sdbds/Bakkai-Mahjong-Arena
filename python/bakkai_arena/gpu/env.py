@@ -18,7 +18,7 @@ Action space (`38` discrete actions):
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from ..rules import GameRule, preset_rule
@@ -38,7 +38,11 @@ ACT_PASS = 37
 
 @dataclass(frozen=True)
 class GpuObservation:
-    """VRAM-resident observation views for all `B` vectorized tables."""
+    """VRAM-resident observation views for all `B` vectorized tables.
+
+    On an auto-reset step, `done` flags ended games and `terminal_scores[done]`
+    holds their final scores. The other fields already describe the new games.
+    """
 
     active_seat: torch.Tensor       # [B] int64 (seat currently acting)
     phase: torch.Tensor             # [B] uint8 (0=WaitAct, 1=WaitResponse)
@@ -51,6 +55,7 @@ class GpuObservation:
     wall_remaining: torch.Tensor    # [B] int32 (0..70)
     legal_mask: torch.Tensor        # [B, 38] bool
     done: torch.Tensor              # [B] bool
+    terminal_scores: torch.Tensor | None = None  # [B, 4] int32 when auto-reset ran
 
 
 class GpuMahjaxEnv:
@@ -105,6 +110,8 @@ class GpuMahjaxEnv:
         self.done = torch.zeros((b,), dtype=torch.bool, device=self.device)
 
         self._env_idx = torch.arange(b, dtype=torch.long, device=self.device)
+        self._seat_bits = torch.tensor([1, 2, 4, 8], device=self.device)
+        self._tenpai_pool: int | None = None
         self._tile34_grid = torch.arange(34, dtype=torch.long, device=self.device).unsqueeze(0)
         self._dora_next = torch.tensor(
             [
@@ -466,7 +473,10 @@ class GpuMahjaxEnv:
                 self._advance_to_next_draw(no_r_sub)
 
         if self.auto_reset and self.done.any():
-            self._reset_subset(self.done)
+            ended = self.done.clone()
+            terminal_scores = self.scores.clone()
+            self._reset_subset(ended)
+            return replace(self.observe(), done=ended, terminal_scores=terminal_scores)
 
         return self.observe()
 
@@ -492,16 +502,13 @@ class GpuMahjaxEnv:
             # Exhaustive draw tenpai settlement (`effective_tenpai_pool(4)`)
             flat_hands = self.hands[ex_rows].reshape(-1, 34)
             tp = (self.evaluator.batch_shanten(flat_hands) == 0).reshape(-1, 4)
-            num_tp = tp.sum(dim=1)
             pool = int(self.rule.effective_tenpai_pool(4))
-            valid_split = (num_tp > 0) & (num_tp < 4)
-            if valid_split.any():
-                v_rows = ex_rows[valid_split]
-                v_tp = tp[valid_split]
-                v_num = num_tp[valid_split].to(torch.int32).unsqueeze(1)
-                gain = pool // v_num
-                loss = -(pool // (4 - v_num))
-                self.scores[v_rows] += torch.where(v_tp, gain, loss)
+            if pool != self._tenpai_pool:
+                self._tenpai_table = torch.tensor(
+                    self.rule._tenpai_deltas_4p(), dtype=torch.int32, device=self.device
+                )
+                self._tenpai_pool = pool
+            self.scores[ex_rows] += self._tenpai_table[(tp * self._seat_bits).sum(dim=1)]
             self.done[ex_rows] = True
 
         cont = env_rows[~exhausted]

@@ -131,33 +131,38 @@ pub fn validate_mjai_game(events: &[Value], rule: Option<GameRule>) -> Result<us
     Ok(events.len())
 }
 
-/// Mask private opponent hands and draws in a full-information MJAI stream for `viewer_seat`.
+/// Mask the deal seed, private opponent hands and draws for `viewer_seat`.
 pub fn mask_events_for_seat(events: &[Value], viewer_seat: usize) -> Vec<Value> {
-    events
-        .iter()
-        .map(|ev| match ev["type"].as_str() {
-            Some("start_kyoku") => {
-                let mut copy = ev.clone();
-                if let Some(tehais) = copy.get_mut("tehais").and_then(Value::as_array_mut) {
-                    for (seat, hand) in tehais.iter_mut().enumerate() {
-                        if seat != viewer_seat {
-                            let len = hand.as_array().map_or(13, Vec::len);
-                            *hand = json!(vec!["?"; len]);
-                        }
+    let mut masked = events.to_vec();
+    for event in &mut masked {
+        mask_event_for_seat(event, viewer_seat);
+    }
+    masked
+}
+
+/// Project one disposable event without cloning its metadata.
+pub fn mask_event_for_seat(ev: &mut Value, viewer_seat: usize) {
+    match ev["type"].as_str() {
+        Some("start_game") => {
+            if let Some(obj) = ev.as_object_mut() {
+                obj.remove("seed");
+            }
+        }
+        Some("start_kyoku") => {
+            if let Some(tehais) = ev.get_mut("tehais").and_then(Value::as_array_mut) {
+                for (seat, hand) in tehais.iter_mut().enumerate() {
+                    if seat != viewer_seat {
+                        let len = hand.as_array().map_or(13, Vec::len);
+                        *hand = json!(vec!["?"; len]);
                     }
                 }
-                copy
             }
-            Some("tsumo") if ev["actor"].as_u64() != Some(viewer_seat as u64) => {
-                let mut copy = ev.clone();
-                if let Some(obj) = copy.as_object_mut() {
-                    obj.insert("pai".to_owned(), Value::String("?".to_owned()));
-                }
-                copy
-            }
-            _ => ev.clone(),
-        })
-        .collect()
+        }
+        Some("tsumo") if ev["actor"].as_u64() != Some(viewer_seat as u64) => {
+            ev["pai"] = Value::String("?".to_owned());
+        }
+        _ => {}
+    }
 }
 
 fn canonical_tile_str(pai: &str) -> String {

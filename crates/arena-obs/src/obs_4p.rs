@@ -56,7 +56,10 @@ pub struct Observation {
 }
 
 impl Observation {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "preserve the four-seat observation constructor used by Rust callers"
+    )]
     pub fn new(
         player_id: u8,
         hands: [Vec<u8>; 4],
@@ -104,7 +107,10 @@ impl Observation {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirror Observation::new with one explicit rule override"
+    )]
     pub fn new_with_rule(
         player_id: u8,
         hands: [Vec<u8>; 4],
@@ -1107,7 +1113,7 @@ pub fn build_observation_4p(state: &mut GameState, player_id: u8) -> Observation
 
     let p = &state.players[pid];
     let wmask = if p.hand.len() + p.melds.len() * 3 == 13 {
-        luts().wait_mask_34(&p.counts34, &p.base5_codes, p.melds.len(), &p.counts34)
+        p.wait_mask(arena_engine::TileSet::Yonma)
     } else {
         0
     };

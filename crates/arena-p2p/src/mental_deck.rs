@@ -469,7 +469,10 @@ impl Drop for ProactiveResharePackage {
 
 /// Compute the canonical SHA-384 broadcast digest pinning a sender's proactive reshare
 /// parameters and full `sub_commits[0..new_threshold]` vectors across all `unopened_slots`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Parameters mirror the ordered fields of the commitment transcript."
+)]
 pub fn reshare_commitment_digest(
     match_id: &str,
     epoch: u32,
@@ -709,7 +712,10 @@ impl ProactiveResharePackage {
     }
 
     /// Decapsulate, authenticate, and decode a `ProactiveResharePackage` bound to `kyoku_index`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The caller supplies the expected hand and seat identities independently of the envelope."
+    )]
     pub fn open_from_envelope_in_kyoku(
         match_id: &str,
         new_epoch: u32,
@@ -777,7 +783,10 @@ impl ProactiveResharePackage {
 
     /// Verify the sender `ML-DSA-87` signature first, then decapsulate and decode a
     /// `ProactiveResharePackage` bound to `(match_id, new_epoch, kyoku_index)`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The signed envelope requires both endpoint keys in addition to the expected hand context."
+    )]
     pub fn open_authenticated_from_envelope(
         match_id: &str,
         new_epoch: u32,
@@ -1000,13 +1009,14 @@ impl MentalDeckPeer {
         })
     }
 
-    /// Construct a `MentalDeckPeer`.
-    ///
-    /// # Panics
-    /// Panics if `num_players`, `seat`, or `human_seats` violate [`Self::try_new`] invariants.
-    pub fn new(seat: u8, num_players: u8, human_seats: Vec<u8>, rng: &mut impl CryptoRng) -> Self {
+    /// Like [`Self::try_new`], return invalid seat configurations to the caller.
+    pub fn new(
+        seat: u8,
+        num_players: u8,
+        human_seats: Vec<u8>,
+        rng: &mut impl CryptoRng,
+    ) -> Result<Self, MentalDeckError> {
         Self::try_new(seat, num_players, human_seats, rng)
-            .expect("MentalDeckPeer::new requires valid num_players, seat, and unique human_seats")
     }
 
     /// Return the pre-Stage-B public commitment `Q_common = common_lock * G`.
@@ -1205,7 +1215,10 @@ impl MentalDeckPeer {
     /// (`stage_b_in_deck[slot] -> stage_b_out_deck[slot]`), optional pre-Stage-B `common_lock_commit`,
     /// and our private Shamir share package. Rejects unknown owners, malformed/duplicate deck elements,
     /// and attempts to silently overwrite an already-installed escrow bundle.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Verification needs both deck snapshots and the previous commitment alongside the share."
+    )]
     pub fn receive_and_verify_escrow_with_context(
         &mut self,
         match_id: &str,

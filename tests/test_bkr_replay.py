@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import numpy as np
@@ -139,6 +140,85 @@ def test_bkr_optional_sidecar_alignment_and_zero_copy_bitmasks() -> None:
     first_rec = batch_inline.records[0]
     seeked = compact.seek(int(first_rec["kyoku_idx"]), int(first_rec["event_idx"]))
     assert np.array_equal(np.asarray(seeked["handsBase5"], dtype=np.uint32), first_rec["hands_base5"])
+
+
+def test_legacy_self_draw_without_hora_pai_uses_only_the_current_draw() -> None:
+    env = ba.RiichiEnv("4p-red-single", seed=101521)
+    env.step({0: ba.Action(ba.ActionType.Tsumo)})
+    events = env.mjai_log
+    draw, win = events[-4:-2]
+    assert win["tsumo"] and draw["pai"] == win["pai"] == "5sr"
+    current = BkrReplay.from_mjai(events)
+    del win["pai"]
+    assert BkrReplay.from_mjai(events).to_bytes() == current.to_bytes()
+    win["target"] = win["actor"] = 1
+    with pytest.raises(ValueError, match="missing pai"):
+        BkrReplay.from_mjai(events)
+
+
+def _kokushi_start() -> list[dict]:
+    def pairs(suit: str) -> list[str]:
+        return [f"{k}{suit}" for k in range(2, 8) for _ in range(2)] + ["8" + suit]
+
+    waits_on_1m = "9m 1s 9s 1p 9p E S W N P F C".split()
+    return [
+        {"type": "start_game"},
+        {
+            "type": "start_kyoku", "bakaze": "E", "kyoku": 1, "oya": 0, "dora_marker": "8s",
+            "kyotaku": 1, "scores": [24000, 25000, 25000, 25000],
+            "tehais": [pairs("m"), waits_on_1m + ["E"], waits_on_1m + ["S"], pairs("p")],
+        },
+    ]
+
+
+def test_double_ron_sidecars_share_the_same_decision_prefix_and_settle_once() -> None:
+    events = _kokushi_start() + [
+        {"type": "tsumo", "actor": 0, "pai": "1m"},
+        {"type": "dahai", "actor": 0, "pai": "1m", "tsumogiri": True},
+        {"type": "hora", "actor": 1, "target": 0, "pai": "1m", "deltas": [-32000, 33000, 0, 0]},
+        {"type": "hora", "actor": 2, "target": 0, "pai": "1m", "deltas": [-32000, 0, 32000, 0]},
+        {"type": "end_kyoku"},
+        {"type": "end_game"},
+    ]
+    replay = BkrReplay.from_mjai(events, include_sidecar=True)
+    rows = replay.extract_sidecar().records
+    wins = rows[rows["chosen_action_id"] == 79]
+    assert wins["actor_seat"].tolist() == [1, 2]
+    assert wins["event_idx"].tolist() == [2, 2]
+    assert wins["scores"].tolist() == [events[1]["scores"]] * 2
+    assert wins["riichi_sticks"].tolist() == [1, 1]
+    assert replay.seek(0, 4)["scores"] == [-40000, 58000, 57000, 25000]
+
+    # Recreate a sealed 1.0 sidecar with the old post-first-ron values.
+    legacy = bytearray(replay.to_bytes())
+    legacy[5] = 0
+    cached = np.frombuffer(legacy, dtype=SIDECAR_DTYPE, count=len(rows), offset=replay.sidecar_offset)
+    cached[-1]["scores"] = [-8000, 58000, 25000, 25000]
+    cached[-1]["riichi_sticks"] = 0
+    legacy[-32:] = hashlib.sha256(legacy[:-32]).digest()
+    old = BkrReplay(legacy)
+    assert np.array_equal(old.extract_sidecar().records, rows)
+    assert np.array_equal(batch_extract_bkr_sidecars([old]).records, rows)
+    assert old.with_sidecar().to_bytes() == replay.to_bytes()
+
+
+@pytest.mark.parametrize("reason, expected", [("yao9", 80), ("exhaustive_draw", 19)])
+def test_draw_sidecar_only_records_a_player_decision(reason: str, expected: int) -> None:
+    events = _kokushi_start() + [
+        {"type": "tsumo", "actor": 0, "pai": "1p"},
+        {"type": "dahai", "actor": 0, "pai": "1p", "tsumogiri": True},
+        {"type": "tsumo", "actor": 1, "pai": "2s"},
+    ]
+    if reason == "exhaustive_draw":
+        events.append({"type": "dahai", "actor": 1, "pai": "2s", "tsumogiri": True})
+    events += [
+        {"type": "ryukyoku", "reason": reason, "deltas": [0] * 4},
+        {"type": "end_kyoku"},
+        {"type": "end_game"},
+    ]
+    rows = BkrReplay.from_mjai(events).extract_sidecar().records
+    assert rows["actor_seat"].tolist() == [0, 1]
+    assert rows["chosen_action_id"][1] == expected  # 80 = nine terminals, 19 = discard 2s
 
 
 def test_bkr_sanma_mjai_tenhou_and_dtb4_cache_pipeline() -> None:

@@ -9,8 +9,8 @@ use arena_engine::state_4p::legal_actions::GameStateLegalActions;
 use arena_engine::variant::GameStateVariant;
 use arena_lut::action::{Action, ActionEncoder, Phase};
 use arena_lut::rule::GameRule;
-use arena_lut::types::Meld;
 use arena_obs::{build_observation_3p, build_observation_4p};
+use arena_replay::mjai::mask_event_for_seat;
 use pyo3::IntoPyObject;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -98,10 +98,9 @@ macro_rules! with_variant_mut {
 #[derive(Debug, Clone)]
 pub struct RiichiEnv {
     pub variant: GameStateVariant,
-    /// Optional raw MJAI event log used only when driving `apply_event` / `observe_event`.
+    /// Preserve Python integer metadata exactly; only seat projections need a JSON tree.
     external_mjai_log: Vec<String>,
     external_mjai_cursors: [usize; 4],
-    using_external_events: bool,
 }
 
 #[pymethods]
@@ -183,7 +182,6 @@ impl RiichiEnv {
             .map_err(PyValueError::new_err)?,
             external_mjai_log: Vec::new(),
             external_mjai_cursors: [0; 4],
-            using_external_events: false,
         })
     }
 
@@ -933,12 +931,14 @@ impl RiichiEnv {
         let json = py.import("json")?;
         let loads = json.getattr("loads")?;
         let list = PyList::empty(py);
-        let log: Vec<String> = if self.using_external_events {
-            self.external_mjai_log.clone()
+        let rendered;
+        let log = if self.external_mjai_log.is_empty() {
+            rendered = self.variant.render_mjai_log();
+            &rendered
         } else {
-            self.variant.render_mjai_log()
+            &self.external_mjai_log
         };
-        for s in &log {
+        for s in log {
             list.append(loads.call1((s,))?)?;
         }
         Ok(list.unbind().into())
@@ -967,10 +967,16 @@ impl RiichiEnv {
                 "player_id {player_id} out of range for {np}-player environment"
             )));
         }
-        let ext_delta = if self.using_external_events {
-            let pid = usize::from(player_id).min(3);
-            let start = self.external_mjai_cursors[pid].min(self.external_mjai_log.len());
-            let delta = self.external_mjai_log[start..].to_vec();
+        let ext_delta = if !self.external_mjai_log.is_empty() {
+            let pid = usize::from(player_id);
+            let start = self.external_mjai_cursors[pid];
+            let mut delta = Vec::with_capacity(self.external_mjai_log.len() - start);
+            for line in &self.external_mjai_log[start..] {
+                let mut event = serde_json::from_str(line)
+                    .map_err(|e| PyValueError::new_err(format!("JSON Parse Error: {e}")))?;
+                mask_event_for_seat(&mut event, pid);
+                delta.push(event.to_string());
+            }
             self.external_mjai_cursors[pid] = self.external_mjai_log.len();
             Some(delta)
         } else {
@@ -1007,7 +1013,10 @@ impl RiichiEnv {
     }
 
     #[pyo3(signature = (oya=None, wall=None, round_wind=None, scores=None, honba=None, kyotaku=None, seed=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Python reset accepts independent round overrides and an optional wall"
+    )]
     pub fn reset<'py>(
         &mut self,
         py: Python<'py>,
@@ -1048,7 +1057,6 @@ impl RiichiEnv {
 
         self.external_mjai_log.clear();
         self.external_mjai_cursors = [0; 4];
-        self.using_external_events = false;
 
         with_variant_mut!(self, |s| {
             if let Some(sd) = seed {
@@ -1102,17 +1110,7 @@ impl RiichiEnv {
     }
 
     pub fn apply_event(&mut self, py: Python<'_>, event: Py<PyAny>) -> PyResult<()> {
-        let (ev, json_str) = Self::parse_mjai_event(py, event)?;
-        let is_start_game = matches!(ev, MjaiEvent::StartGame { .. });
-        if is_start_game {
-            with_variant_mut!(self, |s| s.reset());
-            self.external_mjai_log.clear();
-            self.external_mjai_cursors = [0; 4];
-        }
-        self.using_external_events = true;
-        self.external_mjai_log.push(json_str);
-        with_variant_mut!(self, |s| s.apply_mjai_event(ev));
-        Ok(())
+        self.apply_external_event(py, event).map(|_| ())
     }
 
     #[pyo3(signature = (event, player_id))]
@@ -1128,8 +1126,29 @@ impl RiichiEnv {
                 "player_id {player_id} out of range for {np}-player environment"
             )));
         }
-        let (ev, json_str) = Self::parse_mjai_event(py, event)?;
-        let skip_check = matches!(
+        if !self.apply_external_event(py, event)?
+            || self.variant.legal_actions(player_id).is_empty()
+        {
+            return Ok(None);
+        }
+        let obs = self.get_observation(py, player_id)?;
+        Ok(Some(obs))
+    }
+}
+
+impl RiichiEnv {
+    /// Returns whether this event can open a decision window.
+    fn apply_external_event(&mut self, py: Python<'_>, event: Py<PyAny>) -> PyResult<bool> {
+        let json = py.import("json")?;
+        let json_str: String = json.call_method1("dumps", (event,))?.extract()?;
+        let ev: MjaiEvent = serde_json::from_str(&json_str)
+            .map_err(|e| PyValueError::new_err(format!("JSON Parse Error: {e}")))?;
+        if matches!(ev, MjaiEvent::StartGame { .. }) {
+            with_variant_mut!(self, |s| s.reset());
+            self.external_mjai_log.clear();
+            self.external_mjai_cursors = [0; 4];
+        }
+        let may_act = !matches!(
             ev,
             MjaiEvent::StartGame { .. }
                 | MjaiEvent::StartKyoku { .. }
@@ -1141,39 +1160,8 @@ impl RiichiEnv {
                 | MjaiEvent::EndGame { .. }
                 | MjaiEvent::Other
         );
-
-        let is_start_game = matches!(ev, MjaiEvent::StartGame { .. });
-        if is_start_game {
-            with_variant_mut!(self, |s| s.reset());
-            self.external_mjai_log.clear();
-            self.external_mjai_cursors = [0; 4];
-        }
-        self.using_external_events = true;
         self.external_mjai_log.push(json_str);
         with_variant_mut!(self, |s| s.apply_mjai_event(ev));
-
-        if skip_check {
-            return Ok(None);
-        }
-
-        let has_legals = !self.variant.legal_actions(player_id).is_empty();
-        if !has_legals {
-            return Ok(None);
-        }
-        let obs = self.get_observation(py, player_id)?;
-        Ok(Some(obs))
+        Ok(may_act)
     }
 }
-
-impl RiichiEnv {
-    fn parse_mjai_event(py: Python<'_>, event: Py<PyAny>) -> PyResult<(MjaiEvent, String)> {
-        let json = py.import("json")?;
-        let json_str: String = json.call_method1("dumps", (event,))?.extract()?;
-        let ev: MjaiEvent = serde_json::from_str(&json_str)
-            .map_err(|e| PyValueError::new_err(format!("JSON Parse Error: {e}")))?;
-        Ok((ev, json_str))
-    }
-}
-
-#[allow(dead_code)]
-fn _assert_meld_reexport(_: Meld) {}

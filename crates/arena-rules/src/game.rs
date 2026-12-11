@@ -5,7 +5,6 @@ use arena_engine::state_3p::legal_actions::GameState3PLegalActions;
 use arena_engine::state_4p::legal_actions::GameStateLegalActions;
 use arena_engine::variant::GameStateVariant;
 use arena_lut::action::{Action, ActionType, Phase};
-use arena_lut::lut::{POW34, luts};
 use arena_lut::rule::GameRule;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -255,31 +254,13 @@ impl Game {
 
     /// O(1) LUT-driven riichi-discard candidates for `seat` — ZERO `GameStateVariant::clone()`.
     fn riichi_discard_actions(&self, seat: u8) -> Vec<Action> {
-        let lut = luts();
-        let is_sanma = self.state.is_three_player();
+        let tiles = self.state.tile_set();
         with_state!(self, s, {
             let p = &s.players[seat as usize];
-            let n_meld = p.melds.len();
-            let mut tenpai_kind = [false; 34];
-            for k in 0..34 {
-                if p.counts34[k] == 0 {
-                    continue;
-                }
-                let mut c_sub = p.counts34;
-                c_sub[k] -= 1;
-                let mut codes_sub = p.base5_codes;
-                codes_sub[(k / 9).min(3)] -= POW34[k];
-                let wmask = if is_sanma {
-                    lut.wait_mask_34_3p(&c_sub, &codes_sub, n_meld, &c_sub)
-                } else {
-                    lut.wait_mask_34(&c_sub, &codes_sub, n_meld, &c_sub)
-                };
-                tenpai_kind[k] = wmask != 0;
-            }
+            let mask = p.riichi_discard_mask(tiles);
             let mut out = Vec::new();
             for &t in &p.hand {
-                let is_forbidden = p.forbidden_discards.iter().any(|&f| f / 4 == t / 4);
-                if !is_forbidden && tenpai_kind[usize::from(t / 4)] {
+                if mask & (1u64 << (t / 4)) != 0 {
                     out.push(Action::new(
                         ActionType::Discard,
                         Some(t),

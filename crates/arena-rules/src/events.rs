@@ -1,9 +1,7 @@
 use std::collections::HashMap;
 
 use arena_engine::event::EngineEvent;
-use arena_engine::variant::GameStateVariant;
 use arena_lut::action::{Action, Phase};
-use arena_lut::lut::luts;
 use serde_json::{Value, json};
 
 use crate::bitpack::{EventWord32, MeldKindCompact, MeldPack32};
@@ -526,27 +524,16 @@ fn win_result(
 fn draw_result(game: &Game, reason: &str, deltas: &[i32]) -> Value {
     let is_exhaustive = reason == "exhaustive_draw";
     let tenpai: Vec<usize> = if is_exhaustive {
-        let lut = luts();
-        match &game.state {
-            GameStateVariant::FourPlayer(s) => s
-                .players
+        let tiles = game.state.tile_set();
+        with_state!(
+            game,
+            s,
+            s.players
                 .iter()
                 .enumerate()
-                .filter_map(|(seat, p)| {
-                    lut.is_tenpai(&p.counts34, &p.base5_codes, p.melds.len(), false)
-                        .then_some(seat)
-                })
-                .collect(),
-            GameStateVariant::ThreePlayer(s) => s
-                .players
-                .iter()
-                .enumerate()
-                .filter_map(|(seat, p)| {
-                    lut.is_tenpai(&p.counts34, &p.base5_codes, p.melds.len(), true)
-                        .then_some(seat)
-                })
-                .collect(),
-        }
+                .filter_map(|(seat, p)| (p.wait_mask(tiles) != 0).then_some(seat))
+                .collect()
+        )
     } else {
         Vec::new()
     };

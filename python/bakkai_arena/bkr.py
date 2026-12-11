@@ -44,6 +44,7 @@ def _read_gzip_limited(path: Path, *, max_bytes: int = MAX_GZIP_DECOMPRESSED_BYT
 BKR_HEADER_BYTES = 128
 KYOKU_KEYFRAME_BYTES = 256
 SIDECAR_FRAME_BYTES = 384
+BKR_SIDECAR_VERSION_MINOR = 1
 BKR_FOOTER_BYTES = 64
 
 SIDECAR_DTYPE = np.dtype(
@@ -345,7 +346,13 @@ class BkrReplay:
     def extract_sidecar(self, *, preserve_aka_actions: bool = False) -> BkrSidecarBatch:
         """Extract all decision-point ``SidecarFrame``s (zero-copy view when inline sidecar matches!)."""
         want_aka = bool(preserve_aka_actions)
-        if self.has_sidecar and self.sidecar_frame_count > 0 and self.sidecar_preserves_aka == want_aka:
+        # BKR 1.0 sidecars must be reconstructed by the native reader before use.
+        if (
+            self.has_sidecar
+            and self._bytes[5] >= BKR_SIDECAR_VERSION_MINOR
+            and self.sidecar_frame_count > 0
+            and self.sidecar_preserves_aka == want_aka
+        ):
             # Verify cryptographic SHA-256 seal once, then slice directly into `self._bytes` with zero copy!
             if self._decoded_cache is None:
                 self._decoded_cache = json.loads(_native.bkr_decode_json(self._bytes))
@@ -407,7 +414,7 @@ class BkrReplay:
         seed: int = 42,
         format_tag: str = "compact-v5-sanma",
     ) -> bytes:
-        """Export this 3P ``.bkr`` replay directly into ``CompactV5-Sanma`` (``DTB5``) bytes (zero JSON)."""
+        """Export to DTB5, which requires open tanyao and one red five each in pinzu and souzu."""
         return bytes(
             _native.export_bkr_sanma_dtb5(
                 str(game_id),

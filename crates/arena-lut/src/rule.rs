@@ -319,6 +319,59 @@ impl GameRule {
         }
     }
 
+    /// Schedule the next hand from settled scores, before leftover deposits are awarded.
+    /// Returns (dealer, round wind), or None when the match ends.
+    pub fn next_dealer_and_wind(
+        &self,
+        game_mode: u8,
+        scores: &[i32],
+        dealer: u8,
+        wind: u8,
+        renchan: bool,
+        abortive_draw: bool,
+    ) -> Option<(u8, u8)> {
+        let last_wind = match game_mode {
+            1 | 4 => 0,       // East only
+            2 | 5 => 1,       // Hanchan
+            _ => return None, // Single hand
+        };
+        if self.tobi_ends_game && scores.iter().any(|&score| score < 0) {
+            return None;
+        }
+        if abortive_draw {
+            return Some((dealer, wind));
+        }
+
+        let np = scores.len() as u8;
+        let target = self.effective_min_win_score(np);
+        let last_dealer = dealer + 1 == np;
+        if renchan {
+            let all_last = wind > last_wind || (wind == last_wind && last_dealer);
+            if all_last && self.agari_yame {
+                // Earlier starting seat wins a tie, just as in the main referee.
+                let (leader, &score) = scores
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|&(seat, &score)| (score, std::cmp::Reverse(seat)))?;
+                if leader == usize::from(dealer) && score >= target {
+                    return None;
+                }
+            }
+            return Some((dealer, wind));
+        }
+
+        let next_wind = wind.saturating_add(u8::from(last_dealer));
+        // At most one extension wind; a non-repeating hand can end it mid-wind.
+        if next_wind > last_wind
+            && (!self.sudden_death
+                || next_wind > last_wind + 1
+                || scores.iter().any(|&score| score >= target))
+        {
+            return None;
+        }
+        Some((if last_dealer { 0 } else { dealer + 1 }, next_wind))
+    }
+
     #[inline]
     pub const fn effective_tenpai_pool(&self, num_players: u8) -> i32 {
         if self.tenpai_pool > 0 {
@@ -328,6 +381,34 @@ impl GameRule {
         } else {
             3_000
         }
+    }
+
+    /// Keep equal shares whenever possible. Otherwise split in hundreds (or
+    /// single points for custom pools), with the remainder in seat order.
+    pub fn distribute_tenpai_pool(&self, tenpai: &[bool]) -> [i32; 4] {
+        let mut deltas = [0; 4];
+        let winners = tenpai.iter().filter(|&&tp| tp).count();
+        if winners == 0 || winners == tenpai.len() {
+            return deltas;
+        }
+        let pool = self.effective_tenpai_pool(tenpai.len() as u8);
+        let sizes = [(tenpai.len() - winners) as i32, winners as i32];
+        let mut indices = [0, 0];
+        for (&tp, delta) in tenpai.iter().zip(&mut deltas) {
+            let group = usize::from(tp);
+            let size = sizes[group];
+            let unit = if pool % size != 0 && pool % 100 == 0 {
+                100
+            } else {
+                1
+            };
+            let units = pool / unit;
+            let extra = i32::from(indices[group] < units % size);
+            indices[group] += 1;
+            let share = (units / size + extra) * unit;
+            *delta = if tp { share } else { -share };
+        }
+        deltas
     }
 
     #[inline]

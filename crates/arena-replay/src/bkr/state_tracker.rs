@@ -670,25 +670,21 @@ pub fn encode_event_action_id(
                 Action::new(ActionType::Discard, Some(tid), vec![], Some(word.actor()))
             }
         }
-        EventOpcode::Chi => {
-            let mp = MeldPack32::from_payload18(MeldKindCompact::Chi, word.payload18(), rule, 0);
-            let (tids, len, called) = mp.unpack_tids();
+        EventOpcode::Chi | EventOpcode::Pon | EventOpcode::Kakan => {
+            let (kind, action) = match word.opcode() {
+                EventOpcode::Chi => (MeldKindCompact::Chi, ActionType::Chi),
+                EventOpcode::Pon => (MeldKindCompact::Pon, ActionType::Pon),
+                _ => (MeldKindCompact::Kakan, ActionType::Kakan),
+            };
+            let mp = MeldPack32::from_payload18(kind, word.payload18(), rule, 0);
+            let (tids, len, primary) = mp.unpack_tids();
             if len < 3 {
                 return 0xFF;
             }
-            let c = called.unwrap_or(tid);
-            let cons: Vec<u8> = tids[..3].iter().copied().filter(|&x| x != c).collect();
-            Action::new(ActionType::Chi, Some(c), cons, Some(word.actor()))
-        }
-        EventOpcode::Pon => {
-            let mp = MeldPack32::from_payload18(MeldKindCompact::Pon, word.payload18(), rule, 0);
-            let (tids, len, called) = mp.unpack_tids();
-            if len < 3 {
-                return 0xFF;
-            }
-            let c = called.unwrap_or(tid);
-            let cons: Vec<u8> = tids[..3].iter().copied().filter(|&x| x != c).collect();
-            Action::new(ActionType::Pon, Some(c), cons, Some(word.actor()))
+            // For Kakan the primary is the added tile and the remaining three are the original Pon.
+            let c = primary.unwrap_or(tid);
+            let cons = tids[..len].iter().copied().filter(|&x| x != c).collect();
+            Action::new(action, Some(c), cons, Some(word.actor()))
         }
         EventOpcode::Daiminkan => {
             Action::new(ActionType::Daiminkan, Some(tid), vec![], Some(word.actor()))
@@ -696,7 +692,6 @@ pub fn encode_event_action_id(
         EventOpcode::Ankan => {
             Action::new(ActionType::Ankan, Some(tid), vec![tid], Some(word.actor()))
         }
-        EventOpcode::Kakan => Action::new(ActionType::Kakan, Some(tid), vec![], Some(word.actor())),
         EventOpcode::Kita => Action::new(ActionType::Kita, Some(tid), vec![], Some(word.actor())),
         EventOpcode::Hora => {
             let idx = (word.payload18() & 0xFF) as usize;

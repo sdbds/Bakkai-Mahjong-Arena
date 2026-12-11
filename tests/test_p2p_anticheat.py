@@ -10,6 +10,21 @@ import pytest
 import bakkai_arena as ba
 
 
+@pytest.mark.parametrize("players, rule", [(3, "sanma_tenhou"), (4, "tenhou")])
+def test_p2p_east_match_extends_when_no_player_has_reached_target(players, rule):
+    # This seed exhausts East at starting scores. Use a local single-peer session.
+    game = ba.P2pSession("season", num_players=players, round_mode="east",
+                         seed=1, human_seats=[0], rule=rule)
+    for _ in range(1200):
+        if game.done():
+            break
+        game.step_default()
+    assert game.done()
+    starts = [e for e in game.export_bkr().to_mjai() if e["type"] == "start_kyoku"]
+    assert starts[players]["bakaze"] == "S" and starts[players]["kyoku"] == 1
+    assert all(e["bakaze"] in ("E", "S") for e in starts)
+
+
 def test_p2p_4p_zero_plaintext_wall_split_brain_guard_and_4_to_3_to_2_failover() -> None:
     sess = ba.P2pSession(
         "steam-4p-hanchan",

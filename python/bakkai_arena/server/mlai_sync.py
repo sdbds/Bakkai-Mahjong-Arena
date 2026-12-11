@@ -13,11 +13,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 from datetime import datetime, timezone
 import gzip
 import hashlib
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from ..bkr import _read_gzip_limited
@@ -282,6 +284,119 @@ def _step_foundation_rating(
     return post[0]
 
 
+def _rerate_yonma_locked(store: ArenaStore) -> None:
+    """Replay affected matches in chronological order, excluding unrated counterfactuals."""
+    conn = store._conn
+    matches = conn.execute(
+        """
+        SELECT match_id, ended_at_ms, seats_json FROM matches
+        WHERE mode = 'yonma' AND meta_json NOT LIKE '%"isFoundationCounterfactual":true%'
+          AND match_id IN (
+              SELECT match_id FROM bot_match_participants
+              WHERE mode = 'yonma' AND bot_id IN (SELECT bot_id FROM affected_bots)
+          )
+        ORDER BY ended_at_ms, match_id
+        """
+    )
+    for match in matches:
+        seats = json.loads(match["seats_json"])
+        _, history = store._rate_match_locked(
+            "yonma", match["ended_at_ms"], [s["botId"] for s in seats],
+            [int(s["rank"]) for s in seats],
+            [int(s.get("payoffRawPoints", s.get("payoffPt", 0))) for s in seats],
+            [int(s.get("timeouts", 0)) for s in seats],
+        )
+        for seat, rating in zip(seats, history):
+            seat.update(rating)
+        conn.execute("UPDATE matches SET seats_json = ? WHERE match_id = ?",
+                     (json.dumps(seats, ensure_ascii=False), match["match_id"]))
+        conn.executemany(
+            """UPDATE bot_match_participants SET ordinal_after = ?, ordinal_delta = ?
+               WHERE match_id = ? AND seat = ?""",
+            [(s["ordinalAfter"], s["ordinalDelta"], match["match_id"], s["seat"]) for s in seats],
+        )
+
+
+def _publish_simulations(store: ArenaStore, staged_db: Path, result: dict[str, Any]) -> None:
+    """Publish a complete replacement in a single transaction without replacing the live DB."""
+    with store._lock:
+        conn = store._conn
+        conn.execute("ATTACH DATABASE ? AS staged", (str(staged_db),))
+        try:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                # Include both departing and arriving models, then all opponents whose
+                # ratings depend on theirs. Unconnected live matches stay untouched.
+                sims = """mode = 'yonma' AND bkr_relpath = '' AND meta_json LIKE '%"isMlSim":true%'"""
+                rated = """meta_json NOT LIKE '%"isFoundationCounterfactual":true%'"""
+                conn.execute(f"""
+                    CREATE TEMP TABLE affected_bots AS
+                    WITH RECURSIVE linked(bot_id) AS (
+                        SELECT bot_id FROM staged.bot_match_participants
+                        WHERE match_id IN (SELECT match_id FROM staged.matches WHERE {rated})
+                        UNION
+                        SELECT bot_id FROM bot_match_participants
+                        WHERE match_id IN (SELECT match_id FROM matches WHERE {sims} AND {rated})
+                        UNION
+                        SELECT other.bot_id FROM linked
+                        JOIN bot_match_participants p ON p.bot_id = linked.bot_id AND p.mode = 'yonma'
+                        JOIN matches m ON m.match_id = p.match_id AND {rated}
+                        JOIN bot_match_participants other ON other.match_id = p.match_id
+                    )
+                    SELECT bot_id FROM linked
+                """)
+                if result["foundationSynced"] and conn.execute(f"""
+                    SELECT 1 FROM bot_match_participants WHERE mode = 'yonma' AND bot_id = 'pro_00'
+                    AND match_id NOT IN (SELECT match_id FROM matches WHERE {sims}) LIMIT 1
+                """).fetchone():
+                    result["foundationSynced"] = False
+                # External rating snapshots are not reconstructible from a partial history.
+                # Only a fresh foundation snapshot can replace that model's missing baseline.
+                mismatch = conn.execute(f"""
+                    SELECT r.bot_id FROM bot_ratings r
+                    WHERE r.mode = 'yonma' AND r.bot_id IN (SELECT bot_id FROM affected_bots)
+                    AND NOT (? AND r.bot_id = 'pro_00')
+                    AND r.games_played != (
+                        SELECT COUNT(*) FROM bot_match_participants p JOIN matches m USING(match_id)
+                        WHERE p.mode = 'yonma' AND p.bot_id = r.bot_id AND {rated}
+                    ) LIMIT 1
+                """, (result["foundationSynced"],)).fetchone()
+                if mismatch:
+                    raise ValueError(f"Cannot rebuild incomplete rating history for {mismatch[0]}")
+                # The participant, style and pair rows cascade with their match.
+                conn.execute(f"DELETE FROM matches WHERE {sims}")
+                has_live = conn.execute("""
+                    SELECT 1 FROM bot_match_participants
+                    WHERE mode = 'yonma' AND bot_id IN (SELECT bot_id FROM affected_bots)
+                    LIMIT 1
+                """).fetchone() is not None
+                for table in ("matches", "bot_match_participants", "bot_match_styles", "bot_match_pair_events"):
+                    # Earlier database versions may have added columns in a different order.
+                    columns = ",".join(r["name"] for r in conn.execute(f"PRAGMA staged.table_info({table})"))
+                    conn.execute(f"INSERT INTO main.{table} ({columns}) SELECT {columns} FROM staged.{table}")
+                conn.execute("""
+                    DELETE FROM bot_ratings WHERE mode = 'yonma' AND bot_id IN (SELECT bot_id FROM affected_bots)
+                """)
+                if has_live:
+                    _rerate_yonma_locked(store)
+                if not has_live or result["foundationSynced"]:
+                    conn.execute("""
+                        INSERT OR REPLACE INTO bot_ratings (
+                            bot_id, mode, mu, sigma, games_played, total_pt, sum_sq_pt,
+                            rank1, rank2, rank3, rank4, timeouts, last_seen_ms
+                        )
+                        SELECT bot_id, mode, mu, sigma, games_played, total_pt, sum_sq_pt,
+                               rank1, rank2, rank3, rank4, timeouts, last_seen_ms
+                        FROM staged.bot_ratings WHERE mode = 'yonma' AND (
+                            (? AND bot_id IN (SELECT bot_id FROM affected_bots)) OR (? AND bot_id = 'pro_00')
+                        )
+                    """, (not has_live, result["foundationSynced"]))
+                conn.execute("DROP TABLE affected_bots")
+            store._write_gen += 1
+        finally:
+            conn.execute("DETACH DATABASE staged")
+
+
 def sync_mleague_simulations_to_store(
     store: ArenaStore,
     sim_dir: Path,
@@ -294,6 +409,21 @@ def sync_mleague_simulations_to_store(
     reviewer_base: str = DEFAULT_REVIEWER_BASE,
 ) -> dict[str, Any]:
     """Import M-League 4-rotation shadow simulation bundles chronologically into `store`."""
+    if reset_mlai:
+        if not sim_dir.is_dir():
+            raise NotADirectoryError(sim_dir)
+        with TemporaryDirectory(prefix="mlai-rebuild-") as work:
+            with closing(ArenaStore(work)) as staged:
+                result = sync_mleague_simulations_to_store(
+                    staged, sim_dir, web_mleague_dir=web_mleague_dir, bundle_preset=bundle_preset,
+                    sync_foundation_from_leaderboard=sync_foundation_from_leaderboard,
+                    reviewer_base=reviewer_base,
+                )
+            if not result["hanchansImported"] or result["errors"] or result["hanchansSkipped"]:
+                raise ValueError(f"Refusing to replace simulations from an empty or incomplete import: {result}")
+            _publish_simulations(store, staged.db_path, result)
+            return result
+
     lb_payload: dict[str, Any] | None = None
     replays_dir: Path | None = None
     if web_mleague_dir is not None:
@@ -311,32 +441,6 @@ def sync_mleague_simulations_to_store(
     if target_preset is None and isinstance(lb_payload, dict) and lb_payload.get("bundlePreset"):
         target_preset = str(lb_payload["bundlePreset"])
 
-    if reset_mlai:
-        ml_ids = tuple(OFFICIAL_MLAI_BY_ID.keys())
-        placeholders = ",".join("?" for _ in ml_ids)
-        with store._lock, store._conn:
-            # Remove only imported MLAI shadow simulation matches (preserve live Arena matches).
-            ml_match_subq = (
-                "SELECT match_id FROM matches "
-                "WHERE mode = 'yonma' AND bkr_relpath = '' AND meta_json LIKE '%\"isMlSim\":true%'"
-            )
-            store._conn.execute(f"DELETE FROM bot_match_pair_events WHERE match_id IN ({ml_match_subq})")
-            store._conn.execute(f"DELETE FROM bot_match_styles WHERE match_id IN ({ml_match_subq})")
-            store._conn.execute(f"DELETE FROM bot_match_participants WHERE match_id IN ({ml_match_subq})")
-            store._conn.execute(f"DELETE FROM matches WHERE match_id IN ({ml_match_subq})")
-            store._conn.execute(
-                f"""
-                DELETE FROM bot_ratings
-                WHERE mode = 'yonma'
-                  AND bot_id IN ({placeholders})
-                  AND NOT EXISTS (
-                      SELECT 1 FROM bot_match_participants p
-                      WHERE p.bot_id = bot_ratings.bot_id AND p.mode = 'yonma'
-                  )
-                """,
-                ml_ids,
-            )
-
     with store._lock:
         existing_ids = {
             str(r[0])
@@ -349,9 +453,10 @@ def sync_mleague_simulations_to_store(
             if not game_dir.is_dir():
                 continue
             bundle_gz = game_dir / "bundle.json.gz"
-            if not bundle_gz.is_file():
-                continue
             summary_file = game_dir / "summary.json"
+            # A summary without its bundle is an incomplete game, not an unrelated directory.
+            if not bundle_gz.is_file() and not summary_file.is_file():
+                continue
             date_s = ""
             day_num = 0
             code = game_dir.name
@@ -395,7 +500,7 @@ def sync_mleague_simulations_to_store(
     f_prof0 = store.get_bot("pro_00", mode="yonma")
     f_rating = (
         OpenSkillRating(mu=f_prof0.mu, sigma=f_prof0.sigma)
-        if f_prof0 is not None and not reset_mlai and f_prof0.games_played > 0
+        if f_prof0 is not None and f_prof0.games_played > 0
         else OpenSkillRating(mu=MU_DEFAULT, sigma=SIGMA_DEFAULT)
     )
     f_spec = OFFICIAL_MLAI_BY_ID["pro_00"]
@@ -419,6 +524,9 @@ def sync_mleague_simulations_to_store(
         date_str = str(game.get("date") or "")
 
         rotations = sorted(doc.get("rotations") or [], key=lambda r: int(r.get("rotation") or 0))
+        if not rotations:
+            errors += 1
+            continue
         for rot in rotations:
             r_idx = int(rot.get("rotation") or 0)
             sim_id = str(rot.get("sim_id") or f"{code}-r{r_idx}")

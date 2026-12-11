@@ -406,11 +406,11 @@ impl EngineEvent {
             Self::Hora {
                 actor,
                 target,
+                win_tile,
                 tsumo,
                 deltas,
                 ura_markers,
                 num_players,
-                ..
             } => {
                 let np = usize::from(*num_players);
                 let _ = write!(s, "{{\"actor\":{actor},\"deltas\":[");
@@ -420,7 +420,8 @@ impl EngineEvent {
                     }
                     let _ = write!(s, "{d}");
                 }
-                let _ = write!(s, "],\"target\":{target},");
+                let pai = tid_to_mjai_with_rule(*win_tile, rule);
+                let _ = write!(s, "],\"pai\":\"{pai}\",\"target\":{target},");
                 if *tsumo {
                     s.push_str("\"tsumo\":true,");
                 }

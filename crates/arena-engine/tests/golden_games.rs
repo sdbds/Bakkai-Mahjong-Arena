@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use arena_engine::GameStateVariant;
 use arena_engine::state_3p::GameState3P;
 use arena_engine::state_3p::legal_actions::GameState3PLegalActions;
 use arena_engine::state_4p::GameState as GameState4P;
@@ -270,6 +271,105 @@ fn mleague_allows_riichi_with_1_to_3_draws_left_and_splits_tied_top_deposit() {
 }
 
 #[test]
+fn kan_tiles_are_not_available_as_fifth_copy_waits() {
+    use arena_lut::types::{Meld, MeldType};
+
+    for (mode, rule) in [
+        (0, GameRule::default_tenhou()),
+        (3, GameRule::default_sanma_tenhou()),
+    ] {
+        let mut st = GameStateVariant::new(mode, false, Some(7), 0, rule);
+        let tiles = st.tile_set();
+        let players: &mut [PlayerState] = match &mut st {
+            GameStateVariant::FourPlayer(s) => &mut s.players,
+            GameStateVariant::ThreePlayer(s) => &mut s.players,
+        };
+        for p in players.iter_mut() {
+            p.nagashi_eligible = false;
+            p.hand = vec![0, 32, 36, 48, 60, 72, 84, 96, 108, 112, 116, 120, 124];
+            p.sync_cache();
+        }
+        let p = &mut players[0];
+        p.melds.push(Meld::new(
+            MeldType::Ankan,
+            vec![44, 45, 46, 47],
+            false,
+            -1,
+            None,
+        ));
+        // 12p 123456s EE: sole structural wait 3p is already in our ankan.
+        p.hand = vec![36, 40, 72, 76, 80, 84, 88, 92, 108, 109];
+        p.sync_cache();
+        assert_eq!(p.wait_mask(tiles), 0);
+        p.add_hand_tile(124);
+        assert_eq!(p.riichi_discard_mask(tiles), 0);
+        assert!(
+            !st.legal_actions(0)
+                .iter()
+                .any(|a| a.action_type == ActionType::Riichi)
+        );
+
+        let before = st.scores();
+        match &mut st {
+            GameStateVariant::FourPlayer(s) => {
+                s.players[0].remove_hand_tile(124);
+                s._trigger_ryukyoku("exhaustive_draw");
+            }
+            GameStateVariant::ThreePlayer(s) => {
+                s.players[0].remove_hand_tile(124);
+                s._trigger_ryukyoku("exhaustive_draw");
+            }
+        }
+        assert_eq!(st.scores(), before);
+    }
+}
+
+#[test]
+fn ankan_uses_the_canonical_tile_and_preserves_illegal_step_errors() {
+    for (mode, rule) in [
+        (1, GameRule::default_mjsoul()),
+        (4, GameRule::default_sanma_mjsoul()),
+    ] {
+        let mut st = GameStateVariant::new(mode, false, Some(1), 0, rule);
+        let players: &mut [PlayerState] = match &mut st {
+            GameStateVariant::FourPlayer(s) => &mut s.players,
+            GameStateVariant::ThreePlayer(s) => &mut s.players,
+        };
+        players[0].hand = vec![0, 1, 2, 3, 40, 41, 48, 49, 50, 60, 61, 62, 64, 65];
+        players[1].hand = vec![32, 36, 68, 72, 104, 108, 112, 116, 120, 124, 128, 132, 133];
+        players[0].sync_cache();
+        players[1].sync_cache();
+        let ankan = |tile| {
+            HashMap::from([(
+                0,
+                Action::new(ActionType::Ankan, tile, vec![0, 1, 2, 3], Some(0)),
+            )])
+        };
+        for tile in [None, Some(0), Some(3)] {
+            let mut valid = st.clone();
+            valid.step(&ankan(tile));
+            assert!(valid.last_error().is_none());
+            assert!(
+                valid
+                    .legal_actions(1)
+                    .iter()
+                    .any(|a| a.action_type == ActionType::Ron)
+            );
+        }
+        st.step(&ankan(Some(40)));
+        assert_eq!(st.last_error(), Some("Error: Illegal Action by Player 0"));
+        assert!(!st.is_done());
+        let discard = st
+            .legal_actions(0)
+            .into_iter()
+            .find(|a| a.action_type == ActionType::Discard)
+            .unwrap();
+        st.step(&HashMap::from([(0, discard)]));
+        assert!(st.last_error().is_none());
+    }
+}
+
+#[test]
 fn p0_hora_event_word_preserves_win_tile_and_kuikae_disabled_avoids_deadlock() {
     use arena_lut::bitpack::EventOpcode;
     use arena_lut::types::{Meld, MeldType};
@@ -300,6 +400,13 @@ fn p0_hora_event_word_preserves_win_tile_and_kuikae_disabled_avoids_deadlock() {
         88,
         "EventWord32::Hora must record exact win_tile=88, not 0"
     );
+    let hora = st
+        .render_mjai_log()
+        .iter()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|event| event["type"] == "hora")
+        .unwrap();
+    assert_eq!(hora["pai"], "5sr");
 
     // 2. P0-07: With kuikae_forbidden = false, Chi leaving only swap/suji tiles must NOT deadlock
     let mut rule_no_kuikae = GameRule::default_tenhou();

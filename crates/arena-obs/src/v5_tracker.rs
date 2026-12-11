@@ -68,12 +68,15 @@ impl PubMeldKind {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum DiscardOrigin {
     Hand = 0,
     Draw = 1,
+    #[expect(
+        dead_code,
+        reason = "V5 reserves origin code 2 for unknown discards; live events use hand or draw"
+    )]
     Unknown = 2,
 }
 
@@ -1276,6 +1279,7 @@ impl OnlineV5Tracker {
         }
         let (cur_sh, eff) = compute_efficiency_channels_lut(
             &self.counts34,
+            &own_meld_cnt,
             &unseen,
             &dora_mult,
             &legal_disc34,
@@ -2104,6 +2108,7 @@ fn compute_suji(genbutsu: &[bool; 34]) -> [f32; 34] {
 
 fn compute_efficiency_channels_lut(
     counts34: &[u8; 34],
+    meld_counts: &[u8; 34],
     unseen34: &[u8; 34],
     dora_mult: &[u8; 34],
     legal_disc34: &[bool; 34],
@@ -2116,6 +2121,7 @@ fn compute_efficiency_channels_lut(
     let n_meld = 4usize.saturating_sub(n_tiles / 3);
     let base_codes = encode34(counts34);
     let cur_sh = lut.shanten(counts34, &base_codes, n_meld);
+    let mut owned = std::array::from_fn(|k| counts34[k] + meld_counts[k]);
 
     if n_tiles % 3 == 2 {
         let mut post_sh = [99i8; 34];
@@ -2179,7 +2185,9 @@ fn compute_efficiency_channels_lut(
                     max_uk_at_best = uk;
                 }
                 if can_riichi && base_sh == 0 {
-                    riichi_ok[t] = true;
+                    owned[t] -= 1;
+                    riichi_ok[t] = lut.wait_mask_34(&c_work, &codes_work, n_meld, &owned) != 0;
+                    owned[t] += 1;
                 }
                 c_work[t] += 1;
                 codes_work[st] += POW34[t];
@@ -2201,7 +2209,7 @@ fn compute_efficiency_channels_lut(
             }
         }
     } else if cur_sh == 0 {
-        let wmask = lut.wait_mask_34(counts34, &base_codes, n_meld, counts34);
+        let wmask = lut.wait_mask_34(counts34, &base_codes, n_meld, &owned);
         let mut rem = wmask;
         while rem != 0 {
             let draw_t = rem.trailing_zeros() as usize;

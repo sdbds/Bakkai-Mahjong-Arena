@@ -81,14 +81,12 @@ pub(crate) struct WallSourceCheckpoint {
 /// Deterministic wall source owned exclusively by `DuelCore`.
 /// Records every materialized 136-tile wall actually consumed for auditability.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(crate) struct WallSource {
     feed: WallFeedState,
     consumed: Vec<Wall136>,
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 enum WallFeedState {
     Fixed {
         walls: Vec<Wall136>,
@@ -101,7 +99,6 @@ enum WallFeedState {
 
 /// Platform-independent SplitMix64 generator for deterministic `WallFeed::Seeded`.
 #[inline]
-#[allow(dead_code)]
 fn splitmix64_next(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut z = *state;
@@ -135,7 +132,6 @@ impl WallSource {
         })
     }
 
-    #[allow(dead_code)]
     pub(crate) fn next_wall(&mut self) -> Result<Wall136, DuelError> {
         let wall = match &mut self.feed {
             WallFeedState::Fixed { walls, next_idx } => {

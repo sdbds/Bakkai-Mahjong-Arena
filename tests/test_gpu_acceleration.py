@@ -57,6 +57,24 @@ def test_gpu_mahjax_env_cpu_fallback_rollout() -> None:
     assert int(obs.done.sum()) > 0
 
 
+def test_auto_reset_returns_terminal_scores_and_preserves_ongoing_tables() -> None:
+    env = GpuMahjaxEnv(2, device="cpu", rule=ba.GameRule(tenpai_pool=2000), auto_reset=True)
+    obs = env.reset(seed=123)
+    # Seat 0 discards 5m and keeps a thirteen-sided wait. Only table 0 is exhausted.
+    env.wall_ptr[0] = 122
+    env.hands[0, 0] = torch.from_numpy(ba.convert.mpsz_to_counts34("159m19p19s1234567z"))
+    env.hands[0, 1:] = torch.from_numpy(ba.convert.mpsz_to_counts34("12m19p19s1234567z"))
+    obs = env.step([4, int(obs.legal_mask[1].int().argmax())])
+    assert obs.done.tolist() == [True, False]
+    assert obs.terminal_scores[0].tolist() == [27000, 24300, 24300, 24400]
+    assert obs.scores[0].tolist() == [25000] * 4
+    assert obs.wall_remaining.tolist() == [69, 68]
+    assert not env.observe().done.any()
+    next_obs = env.step(obs.legal_mask.int().argmax(dim=1))
+    assert not next_obs.done.any() and next_obs.terminal_scores is None
+    assert obs.done.tolist() == [True, False]
+
+
 @pytest.mark.cuda
 def test_cuda_rawkernel_and_gpu_mahjax_env_parity() -> None:
     if not torch.cuda.is_available():

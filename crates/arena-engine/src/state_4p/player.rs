@@ -2,8 +2,10 @@
 
 use std::collections::HashMap;
 
-use arena_lut::lut::{POW34, SUIT_SIZE, encode34};
+use arena_lut::lut::{POW34, SUIT_SIZE, encode34, luts};
 use arena_lut::types::Meld;
+
+use crate::TileSet;
 
 #[derive(Debug, Clone)]
 pub struct PlayerState {
@@ -55,6 +57,63 @@ impl PlayerState {
             forbidden_discards: Vec::new(),
             kita_tiles: Vec::new(),
         }
+    }
+
+    /// Melds count toward the four-copy limit, but not the concealed-hand LUT codes.
+    pub fn owned_counts(&self) -> [u8; 34] {
+        let mut owned = self.counts34;
+        for meld in &self.melds {
+            for &tid in &meld.tiles {
+                if let Some(n) = owned.get_mut(usize::from(tid / 4)) {
+                    *n = n.saturating_add(1);
+                }
+            }
+        }
+        owned
+    }
+
+    pub fn wait_mask(&self, tiles: TileSet) -> u64 {
+        let owned = self.owned_counts();
+        let n_meld = self.melds.len();
+        if tiles == TileSet::Sanma {
+            luts().wait_mask_34_3p(&self.counts34, &self.base5_codes, n_meld, &owned)
+        } else {
+            luts().wait_mask_34(&self.counts34, &self.base5_codes, n_meld, &owned)
+        }
+    }
+
+    // Keep this lazy: offering riichi only needs the first valid discard.
+    pub(crate) fn riichi_discard_kinds(&self, tiles: TileSet) -> impl Iterator<Item = usize> {
+        let lut = luts();
+        let mut owned = self.owned_counts();
+        let n_meld = self.melds.len();
+        (0..34).filter(move |&k| {
+            if self.counts34[k] == 0
+                || self
+                    .forbidden_discards
+                    .iter()
+                    .any(|&t| usize::from(t / 4) == k)
+            {
+                return false;
+            }
+            let mut counts = self.counts34;
+            let mut codes = self.base5_codes;
+            counts[k] -= 1;
+            codes[(k / 9).min(3)] -= POW34[k];
+            owned[k] -= 1;
+            let waits = if tiles == TileSet::Sanma {
+                lut.wait_mask_34_3p(&counts, &codes, n_meld, &owned)
+            } else {
+                lut.wait_mask_34(&counts, &codes, n_meld, &owned)
+            };
+            owned[k] += 1;
+            waits != 0
+        })
+    }
+
+    pub fn riichi_discard_mask(&self, tiles: TileSet) -> u64 {
+        self.riichi_discard_kinds(tiles)
+            .fold(0, |mask, k| mask | (1u64 << k))
     }
 
     #[inline]

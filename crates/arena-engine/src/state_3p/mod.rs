@@ -3,7 +3,6 @@ use std::collections::HashMap;
 use arena_lut::action::{Action, ActionType, Phase};
 use arena_lut::bitpack::{DrawReason, EventWord32};
 use arena_lut::evaluator::evaluate_from_tiles_and_codes;
-use arena_lut::lut::luts;
 use arena_lut::rule::GameRule;
 use arena_lut::types::{Conditions, Meld, MeldType, WinResult, Wind};
 
@@ -194,6 +193,7 @@ impl GameState3P {
         if self.is_done {
             return;
         }
+        self.last_error = None;
 
         if self.needs_initialize_next_round {
             self._initialize_next_round(self.pending_oya_won, self.pending_is_draw);
@@ -201,7 +201,7 @@ impl GameState3P {
         }
 
         // Validation
-        let mut normalized_kakan = None;
+        let mut normalized_kan = None;
         for pid in 0..NP {
             if let Some(act) = actions.get(&(pid as u8)) {
                 let legals = self._get_legal_actions_internal(pid as u8);
@@ -211,8 +211,8 @@ impl GameState3P {
                     }
 
                     if act.action_type == ActionType::Kakan {
-                        normalized_kakan = act.resolve_kakan(l);
-                        return normalized_kakan.is_some();
+                        normalized_kan = act.resolve_kakan(l);
+                        return normalized_kan.is_some();
                     }
 
                     let tiles_match = l.tile == act.tile;
@@ -237,7 +237,12 @@ impl GameState3P {
                     }
 
                     if consumes_match && l.action_type == ActionType::Ankan {
-                        return true;
+                        // An omitted or equivalent physical copy denotes the same kan.
+                        normalized_kan = act
+                            .tile
+                            .is_none_or(|t| l.consume_tiles.contains(&t))
+                            .then(|| l.clone());
+                        return normalized_kan.is_some();
                     }
 
                     if act.tile.is_none() {
@@ -255,8 +260,9 @@ impl GameState3P {
 
                 if !is_valid {
                     let reason = format!("Error: Illegal Action by Player {}", pid);
-                    self.last_error = Some(reason.clone());
                     self._trigger_ryukyoku(&reason);
+                    // Starting another hand resets the state, not the outcome of this step.
+                    self.last_error = Some(reason);
                     return;
                 }
             }
@@ -265,7 +271,7 @@ impl GameState3P {
         if self.phase == Phase::WaitAct {
             let pid = self.current_player;
             if let Some(act) = actions.get(&pid) {
-                let act = normalized_kakan.as_ref().unwrap_or(act);
+                let act = normalized_kan.as_ref().unwrap_or(act);
                 match act.action_type {
                     ActionType::Discard => {
                         if let Some(tile) = act.tile {
@@ -1101,7 +1107,7 @@ impl GameState3P {
             return None;
         }
         let tile_class = tile / 4;
-        let wmask = luts().wait_mask_34_3p(&p.counts34, &p.base5_codes, p.melds.len(), &p.counts34);
+        let wmask = p.wait_mask(crate::TileSet::Sanma);
         if (wmask & (1u64 << tile_class)) == 0 || (wmask & p.discard_mask34) != 0 {
             return None;
         }
@@ -1142,7 +1148,7 @@ impl GameState3P {
             return None;
         }
         let tile_class = tile / 4;
-        let wmask = luts().wait_mask_34_3p(&p.counts34, &p.base5_codes, p.melds.len(), &p.counts34);
+        let wmask = p.wait_mask(crate::TileSet::Sanma);
         if (wmask & (1u64 << tile_class)) == 0 || (wmask & p.discard_mask34) != 0 {
             return None;
         }
@@ -1425,98 +1431,24 @@ impl GameState3P {
             return;
         }
 
-        let np: u8 = NP as u8;
-        let min_win = self.rule.effective_min_win_score(np);
-
-        if self.rule.tobi_ends_game && self.players.iter().any(|p| p.score < 0) {
+        let next_scores = self.players.each_ref().map(|p| p.score);
+        let Some((next_oya, next_round_wind)) = self.rule.next_dealer_and_wind(
+            self.game_mode,
+            &next_scores,
+            self.oya,
+            self.round_wind,
+            is_renchan,
+            is_abortive_draw,
+        ) else {
             self._process_end_game();
             return;
-        }
-
-        let dealer_score = self.players[self.oya as usize].score;
-        let dealer_is_top = self.players.iter().enumerate().all(|(seat, player)| {
-            seat == self.oya as usize
-                || dealer_score > player.score
-                || (dealer_score == player.score && self.oya as usize <= seat)
-        });
-        let is_all_last_or_later = match self.game_mode {
-            4 => self.round_wind > 0 || self.oya == np - 1,
-            5 => self.round_wind > 1 || (self.round_wind == 1 && self.oya == np - 1),
-            _ => false,
         };
-        // Abortive draws repeat without applying agari-yame or tenpai-yame.
-        if self.rule.agari_yame
-            && !is_abortive_draw
-            && is_renchan
-            && is_all_last_or_later
-            && dealer_is_top
-            && dealer_score >= min_win
-        {
-            self._process_end_game();
-            return;
-        }
-
-        let mut next_honba = self.honba;
-        let mut next_oya = self.oya;
-        let mut next_round_wind = self.round_wind;
-
-        if is_renchan {
-            next_honba = next_honba.saturating_add(1);
-        } else if is_draw {
-            next_honba = next_honba.saturating_add(1);
-            next_oya = (next_oya + 1) % np;
-            if next_oya == 0 {
-                next_round_wind += 1;
-            }
+        let next_honba = if is_renchan || is_draw {
+            self.honba.saturating_add(1)
         } else {
-            next_honba = 0;
-            next_oya = (next_oya + 1) % np;
-            if next_oya == 0 {
-                next_round_wind += 1;
-            }
-        }
-
-        match self.game_mode {
-            4 => {
-                // 3p-red-east
-                let max_score = self.players.iter().map(|p| p.score).max().unwrap_or(0);
-                if !is_abortive_draw
-                    && !is_renchan
-                    && next_round_wind >= 1
-                    && (!self.rule.sudden_death || max_score >= min_win || next_round_wind > 1)
-                {
-                    self._process_end_game();
-                    return;
-                }
-            }
-            5 => {
-                // 3p-red-half
-                let max_score = self.players.iter().map(|p| p.score).max().unwrap_or(0);
-                if !is_abortive_draw
-                    && !is_renchan
-                    && next_round_wind >= 2
-                    && (!self.rule.sudden_death || max_score >= min_win || next_round_wind > 2)
-                {
-                    self._process_end_game();
-                    return;
-                }
-            }
-            3 => {
-                // 3p-red-single
-                self._process_end_game();
-                return;
-            }
-            _ => {
-                if next_round_wind >= 1 {
-                    self._process_end_game();
-                    return;
-                }
-            }
-        }
-
+            0
+        };
         self.push_event(EngineEvent::EndKyoku);
-
-        let next_scores: Vec<i32> = self.players.iter().map(|p| p.score).collect();
         let next_sticks = self.riichi_sticks;
         self._initialize_round(
             next_oya,
@@ -1524,7 +1456,7 @@ impl GameState3P {
             next_honba,
             next_sticks,
             None,
-            Some(next_scores),
+            Some(next_scores.to_vec()),
         );
     }
 
@@ -1666,11 +1598,8 @@ impl GameState3P {
         let mut ryukyoku_deltas = [0i32; NP];
 
         if reason == "exhaustive_draw" {
-            let lut = luts();
             for (i, p) in self.players.iter().enumerate() {
-                if lut.is_tenpai(&p.counts34, &p.base5_codes, p.melds.len(), true) {
-                    tenpai[i] = true;
-                }
+                tenpai[i] = p.wait_mask(crate::TileSet::Sanma) != 0;
             }
             if self.rule.nagashi_mangan {
                 for (i, p) in self.players.iter().enumerate() {
@@ -1718,17 +1647,11 @@ impl GameState3P {
                     }
                 }
             } else {
-                let tenpai_pool = self.rule.effective_tenpai_pool(NP as u8);
-                let num_tp = tenpai.iter().filter(|&&t| t).count();
-                if num_tp > 0 && num_tp < NP {
-                    let pk = tenpai_pool / num_tp as i32;
-                    let pn = tenpai_pool / (NP - num_tp) as i32;
-                    for (i, tp) in tenpai.iter().enumerate() {
-                        let delta = if *tp { pk } else { -pn };
-                        self.players[i].score += delta;
-                        self.players[i].score_delta += delta;
-                        ryukyoku_deltas[i] = delta;
-                    }
+                let deltas = self.rule.distribute_tenpai_pool(&tenpai);
+                for (i, p) in self.players.iter_mut().enumerate() {
+                    p.score += deltas[i];
+                    p.score_delta += deltas[i];
+                    ryukyoku_deltas[i] = deltas[i];
                 }
             }
         } else if let Some(stripped) = reason.strip_prefix("Error: Illegal Action by Player ")

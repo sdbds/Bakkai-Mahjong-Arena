@@ -361,7 +361,10 @@ pub struct WinResult {
 }
 
 impl WinResult {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "WinResult::new preserves the public ordering of payment and yaku fields"
+    )]
     pub fn new(
         is_win: bool,
         yakuman: bool,

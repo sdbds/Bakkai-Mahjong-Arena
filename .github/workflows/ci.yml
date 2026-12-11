@@ -13,6 +13,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  audit:
+    name: Rust incremental audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check out the pinned ohmyrust scanner
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: agnogad/ohmyrust
+          ref: cef2cfad6eb46ae067082b5cf0d89f9810903cf9
+          path: target/ohmyrust
+          persist-credentials: false
+
+      - name: Check for new Rust findings
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          node --test .ohmyrust/check.test.mjs
+          base="$RUNNER_TEMP/audit-base"
+          mkdir "$base"
+          if [[ "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]; then
+            git archive "$BASE_SHA" | tar -x -C "$base"
+          fi
+          node .ohmyrust/check.mjs target/ohmyrust/skills/ohmyrust/scripts/audit.mjs "$base"
+
   rust:
     name: Rust clippy & tests
     runs-on: ubuntu-latest
@@ -33,7 +63,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run cargo clippy
-        run: cargo clippy --workspace --exclude arena-py --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings -D clippy::allow_attributes_without_reason
 
       - name: Run Rust workspace tests
         run: cargo test --workspace --exclude arena-py --locked
@@ -60,6 +90,10 @@ jobs:
           toolchain: 1.92.0
 
       - uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust tests for Python bindings
+        if: matrix.python-version == '3.11'
+        run: cargo test -p arena-py --lib --locked
 
       - name: Build wheel and install package with arena & dev extras
         run: |

@@ -691,7 +691,23 @@ pub fn mjai_to_bkr(
                         parse_mjai_seat(&ev["target"], np, "hora invalid target")?
                     };
                     let is_tsumo = winner == target;
-                    let win_tid = if is_tsumo {
+                    let win_tid = if is_tsumo && ev["pai"].is_null() {
+                        // Legacy referee logs omitted hora.pai. Only the winner's still-active
+                        // draw is unambiguous; never look through a discard or a call.
+                        words
+                            .iter()
+                            .rev()
+                            .find(|w| w.opcode() != EventOpcode::Dora)
+                            .filter(|w| {
+                                w.actor() == winner
+                                    && matches!(
+                                        w.opcode(),
+                                        EventOpcode::Tsumo | EventOpcode::RinshanTsumo
+                                    )
+                            })
+                            .ok_or("tsumo hora missing pai and matching draw")?
+                            .tid()
+                    } else if is_tsumo {
                         let pai = ev["pai"].as_str().ok_or("tsumo hora missing pai")?;
                         let (t34, want_aka) = parse_mjai_tile_spec(pai)?;
                         *hands[winner as usize]

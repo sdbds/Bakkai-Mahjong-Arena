@@ -34,6 +34,15 @@ SAMPLE_SANMA_XML = r"""<mjloggm ver="2.3">
 </mjloggm>"""
 
 
+@pytest.mark.parametrize("go_type", [186, 188])
+def test_generic_sanma_bkr_with_incompatible_teacher_rules_cannot_export_dtb5(go_type):
+    xml = SAMPLE_SANMA_XML.replace('type="184"', f'type="{go_type}"')
+    replay = BkrReplay.from_tenhou_xml(xml)
+    assert replay.kyoku_count == 1
+    with pytest.raises(ValueError, match="DTB5 requires"):
+        replay.export_sanma_dtb5("non-standard")
+
+
 def test_sanma_xml_bkr_dtb5_roundtrip_and_numpy_decode():
     bkr = BkrReplay.from_tenhou_sanma_xml(SAMPLE_SANMA_XML)
     assert bkr.kyoku_count == 1
@@ -147,6 +156,14 @@ SAMPLE_SANMA_KAKAN_XML = (
     'sc="350,-60,350,90,350,-30,0,0" owari="290,-16.0,440,34.0,320,-18.0"/>\n'
     '</mjloggm>'
 )
+
+
+def test_sanma_kakan_sidecar_encodes_the_added_five_as_a_kan_not_a_pass():
+    replay = BkrReplay.from_tenhou_xml(SAMPLE_SANMA_KAKAN_XML)
+    rows = replay.extract_sidecar().records
+    added = rows[rows["chosen_tid"] == 52]
+    assert added["actor_seat"].tolist() == [1]
+    assert added["chosen_action_id"].tolist() == [35]  # 29 + 6 (compact 5p)
 
 
 @pytest.fixture

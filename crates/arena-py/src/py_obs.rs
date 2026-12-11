@@ -217,7 +217,10 @@ impl From<Observation> for PyObservation {
 #[pymethods]
 impl PyObservation {
     #[new]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Python callers reconstruct observations from the individual seat and table fields"
+    )]
     #[pyo3(signature = (player_id, hands, melds, discards, dora_indicators, scores, riichi_declared, legal_actions, events, honba, riichi_sticks, round_wind, oya, kyoku_index, waits, is_tenpai, riichi_sutehais, last_tedashis, last_discard, drawn_tile=None, forced_tedashi=false, rule=None))]
     pub fn py_new(
         player_id: u8,

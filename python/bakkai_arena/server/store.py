@@ -2160,6 +2160,108 @@ class ArenaStore:
             tmp_path.unlink(missing_ok=True)
         return True
 
+    def _rate_match_locked(
+        self, arena_mode: str, ended_at_ms: int, seat_bot_ids: list[str],
+        ranks_1based: list[int], payoffs_pt: list[int], seat_timeouts: list[int],
+    ) -> tuple[list[BotProfile], list[dict[str, float]]]:
+        """Apply one rated result inside the caller's transaction, including all seat statistics."""
+        profiles: list[BotProfile] = []
+        for raw_bid in seat_bot_ids:
+            bid = resolve_official_bot_id(raw_bid)
+            exists_row = self._conn.execute("SELECT bot_id FROM bots WHERE bot_id = ?", (bid,)).fetchone()
+            if exists_row is None:
+                raise ValueError(f"unknown bot_id {raw_bid!r} in match result")
+            self._ensure_rating_row_locked(bid, arena_mode, ended_at_ms)
+            prof = self._get_bot_locked(bid, arena_mode)
+            assert prof is not None
+            profiles.append(prof)
+
+        # OpenSkill Plackett-Luce FFA multiplayer update (4P Yonma or 3P Sanma)
+        pre_ratings = [OpenSkillRating(mu=p.mu, sigma=p.sigma) for p in profiles]
+        pin_flags = [p.pinned_rating for p in profiles]
+        post_ratings = rate_ffa(pre_ratings, ranks_1based, pinned=pin_flags)
+
+        # Aggregate updates when the same canonical bot_id occupies multiple seats.
+        seats_by_bot: dict[str, list[int]] = {}
+        for s, p in enumerate(profiles):
+            seats_by_bot.setdefault(p.bot_id, []).append(s)
+        sigma_floor = math.sqrt(KAPPA_DEFAULT)
+        final_ratings: dict[str, OpenSkillRating] = {}
+        for bid, idxs in seats_by_bot.items():
+            if len(idxs) == 1:
+                final_ratings[bid] = post_ratings[idxs[0]]
+            else:
+                s0 = idxs[0]
+                pre = pre_ratings[s0]
+                if pin_flags[s0]:
+                    final_ratings[bid] = pre
+                else:
+                    mu_new = pre.mu + sum(post_ratings[s].mu - pre.mu for s in idxs)
+                    pre_var = pre.sigma ** 2
+                    var_new = pre_var + sum((post_ratings[s].sigma ** 2) - pre_var for s in idxs)
+                    sigma_new = max(sigma_floor, math.sqrt(max(1e-12, var_new)))
+                    if sigma_new > pre.sigma:
+                        sigma_new = pre.sigma
+                    final_ratings[bid] = OpenSkillRating(mu=mu_new, sigma=sigma_new)
+
+        history = []
+        for s, p in enumerate(profiles):
+            rk = int(ranks_1based[s])
+            pt = float(payoffs_pt[s])
+            rk_inc = [1 if rk == idx else 0 for idx in (1, 2, 3, 4)]
+            agg_rating = final_ratings[p.bot_id]
+            self._conn.execute(
+                """
+                UPDATE bot_ratings SET
+                    mu = ?,
+                    sigma = ?,
+                    games_played = games_played + 1,
+                    total_pt = total_pt + ?,
+                    sum_sq_pt = sum_sq_pt + ?,
+                    rank1 = rank1 + ?,
+                    rank2 = rank2 + ?,
+                    rank3 = rank3 + ?,
+                    rank4 = rank4 + ?,
+                    timeouts = timeouts + ?,
+                    last_seen_ms = ?
+                WHERE bot_id = ? AND mode = ?
+                """,
+                (
+                    agg_rating.mu,
+                    agg_rating.sigma,
+                    pt,
+                    pt * pt,
+                    rk_inc[0],
+                    rk_inc[1],
+                    rk_inc[2],
+                    rk_inc[3],
+                    int(seat_timeouts[s]),
+                    ended_at_ms,
+                    p.bot_id,
+                    arena_mode,
+                ),
+            )
+            self._conn.execute(
+                "UPDATE bots SET last_seen_ms = MAX(last_seen_ms, ?) WHERE bot_id = ?",
+                (ended_at_ms, p.bot_id),
+            )
+
+            ord_before = pre_ratings[s].ordinal
+            ord_after = agg_rating.ordinal
+            history.append({
+                "muBefore": round(pre_ratings[s].mu, 2),
+                "sigmaBefore": round(pre_ratings[s].sigma, 2),
+                "ordinalBefore": round(ord_before, 2),
+                "muAfter": round(agg_rating.mu, 2),
+                "sigmaAfter": round(agg_rating.sigma, 2),
+                "ordinalAfter": round(ord_after, 2),
+                "ordinalDelta": round(ord_after - ord_before, 2),
+                "ratingBefore": round(ord_before, 2),
+                "ratingAfter": round(ord_after, 2),
+                "ratingDelta": round(ord_after - ord_before, 2),
+            })
+        return profiles, history
+
     def record_finished_match(
         self,
         *,
@@ -2245,52 +2347,14 @@ class ArenaStore:
                         in_tx = False
                         return self._match_row_to_summary(existing)
 
-                    profiles: list[BotProfile] = []
-                    for raw_bid in seat_bot_ids:
-                        bid = resolve_official_bot_id(raw_bid)
-                        exists_row = self._conn.execute("SELECT bot_id FROM bots WHERE bot_id = ?", (bid,)).fetchone()
-                        if exists_row is None:
-                            raise ValueError(f"unknown bot_id {raw_bid!r} in match result")
-                        self._ensure_rating_row_locked(bid, arena_mode, ended_at_ms)
-                        prof = self._get_bot_locked(bid, arena_mode)
-                        assert prof is not None
-                        profiles.append(prof)
-
-                    # OpenSkill Plackett-Luce FFA multiplayer update (4P Yonma or 3P Sanma)
-                    pre_ratings = [OpenSkillRating(mu=p.mu, sigma=p.sigma) for p in profiles]
-                    pin_flags = [p.pinned_rating for p in profiles]
-                    post_ratings = rate_ffa(pre_ratings, ranks_1based, pinned=pin_flags)
-
-                    # Aggregate updates when the same canonical bot_id occupies multiple seats.
-                    seats_by_bot: dict[str, list[int]] = {}
-                    for s, p in enumerate(profiles):
-                        seats_by_bot.setdefault(p.bot_id, []).append(s)
-                    sigma_floor = math.sqrt(KAPPA_DEFAULT)
-                    final_ratings: dict[str, OpenSkillRating] = {}
-                    for bid, idxs in seats_by_bot.items():
-                        if len(idxs) == 1:
-                            final_ratings[bid] = post_ratings[idxs[0]]
-                        else:
-                            s0 = idxs[0]
-                            pre = pre_ratings[s0]
-                            if pin_flags[s0]:
-                                final_ratings[bid] = pre
-                            else:
-                                mu_new = pre.mu + sum(post_ratings[s].mu - pre.mu for s in idxs)
-                                pre_var = pre.sigma ** 2
-                                var_new = pre_var + sum((post_ratings[s].sigma ** 2) - pre_var for s in idxs)
-                                sigma_new = max(sigma_floor, math.sqrt(max(1e-12, var_new)))
-                                if sigma_new > pre.sigma:
-                                    sigma_new = pre.sigma
-                                final_ratings[bid] = OpenSkillRating(mu=mu_new, sigma=sigma_new)
-
+                    profiles, history = self._rate_match_locked(
+                        arena_mode, ended_at_ms, seat_bot_ids, ranks_1based, payoffs_pt, seat_timeouts
+                    )
                     seat_records = []
                     for s in range(np_cnt):
                         p = profiles[s]
                         rk = int(ranks_1based[s])
                         raw_payoff = int(payoffs_pt[s])
-                        ord_before = pre_ratings[s].ordinal
-                        ord_after = post_ratings[s].ordinal
                         seat_entry: dict[str, Any] = {
                             "seat": s,
                             "botId": p.bot_id,
@@ -2306,16 +2370,7 @@ class ArenaStore:
                             "pt": round(raw_payoff / PT_SCALE, 1),
                             "ptUnit": "pt",
                             "ptScale": int(PT_SCALE),
-                            "muBefore": round(pre_ratings[s].mu, 2),
-                            "sigmaBefore": round(pre_ratings[s].sigma, 2),
-                            "ordinalBefore": round(ord_before, 2),
-                            "muAfter": round(post_ratings[s].mu, 2),
-                            "sigmaAfter": round(post_ratings[s].sigma, 2),
-                            "ordinalAfter": round(ord_after, 2),
-                            "ordinalDelta": round(ord_after - ord_before, 2),
-                            "ratingBefore": round(ord_before, 2),
-                            "ratingAfter": round(ord_after, 2),
-                            "ratingDelta": round(ord_after - ord_before, 2),
+                            **history[s],
                             "timeouts": int(seat_timeouts[s]),
                         }
                         if p.model_id:
@@ -2348,48 +2403,6 @@ class ArenaStore:
                             meta_blob,
                         ),
                     )
-
-                    for s in range(np_cnt):
-                        p = profiles[s]
-                        rk = int(ranks_1based[s])
-                        pt = float(payoffs_pt[s])
-                        rk_inc = [1 if rk == idx else 0 for idx in (1, 2, 3, 4)]
-                        agg_rating = final_ratings[p.bot_id]
-                        self._conn.execute(
-                            """
-                            UPDATE bot_ratings SET
-                                mu = ?,
-                                sigma = ?,
-                                games_played = games_played + 1,
-                                total_pt = total_pt + ?,
-                                sum_sq_pt = sum_sq_pt + ?,
-                                rank1 = rank1 + ?,
-                                rank2 = rank2 + ?,
-                                rank3 = rank3 + ?,
-                                rank4 = rank4 + ?,
-                                timeouts = timeouts + ?,
-                                last_seen_ms = ?
-                            WHERE bot_id = ? AND mode = ?
-                            """,
-                            (
-                                agg_rating.mu,
-                                agg_rating.sigma,
-                                pt,
-                                pt * pt,
-                                rk_inc[0],
-                                rk_inc[1],
-                                rk_inc[2],
-                                rk_inc[3],
-                                int(seat_timeouts[s]),
-                                ended_at_ms,
-                                p.bot_id,
-                                arena_mode,
-                            ),
-                        )
-                        self._conn.execute(
-                            "UPDATE bots SET last_seen_ms = ? WHERE bot_id = ?",
-                            (ended_at_ms, p.bot_id),
-                        )
 
                     self._insert_match_participants_locked(
                         match_id=match_id,
@@ -2474,23 +2487,21 @@ class ArenaStore:
             **(meta if isinstance(meta, dict) else {}),
         }
 
-    def _unlink_replay_relpath(self, rel_path: str) -> tuple[bool, int]:
-        if not rel_path:
-            return False, 0
+    def _unlink_replay_relpath(self, rel_path: str) -> tuple[bool, int] | None:
+        """Return (removed, bytes) for a resolved deletion, or None to keep the reference."""
         try:
             path = self._resolve_replay_path(rel_path)
         except ValueError:
             logger.warning("skipping replay path outside replays directory: %r", rel_path)
-            return False, 0
-        removed = False
-        freed = 0
+            return None
         try:
-            if path.is_file():
-                freed = int(path.stat().st_size)
-                path.unlink(missing_ok=True)
-                removed = True
+            freed = int(path.stat().st_size)
+            path.unlink()
+        except FileNotFoundError:
+            return False, 0
         except OSError:
             logger.warning("failed to remove expired replay file %s", path, exc_info=True)
+            return None
         root = self.replays_dir.resolve()
         parent = path.parent.resolve()
         try:
@@ -2498,7 +2509,7 @@ class ArenaStore:
                 parent.rmdir()
         except OSError:
             pass
-        return removed, freed
+        return True, freed
 
     def prune_replays(
         self,
@@ -2543,7 +2554,10 @@ class ArenaStore:
             ]
             pruned_ids: list[str] = []
             for mid, rel_p in age_targets:
-                removed, f_bytes = self._unlink_replay_relpath(rel_p)
+                outcome = self._unlink_replay_relpath(rel_p)
+                if outcome is None:
+                    continue
+                removed, f_bytes = outcome
                 if removed:
                     deleted_files += 1
                     freed_bytes += f_bytes
@@ -2585,7 +2599,10 @@ class ArenaStore:
         if size_targets:
             pruned_ids = []
             for mid, rel_p in size_targets:
-                removed, f_bytes = self._unlink_replay_relpath(rel_p)
+                outcome = self._unlink_replay_relpath(rel_p)
+                if outcome is None:
+                    continue
+                removed, f_bytes = outcome
                 if removed:
                     deleted_files += 1
                     freed_bytes += f_bytes
@@ -3348,9 +3365,11 @@ class ArenaStore:
             rows = self._conn.execute(
                 """
                 SELECT match_id, ended_at_ms, rank, score, payoff_pt, ordinal_after, ordinal_delta
-                FROM bot_match_participants
+                FROM bot_match_participants p
                 WHERE bot_id = ? AND mode = ?
                   AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
+                  AND seat = (SELECT MIN(q.seat) FROM bot_match_participants q
+                              WHERE q.match_id = p.match_id AND q.bot_id = p.bot_id)
                 ORDER BY ended_at_ms DESC, match_id DESC
                 LIMIT ?
                 """,

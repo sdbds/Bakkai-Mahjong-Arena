@@ -372,7 +372,10 @@ impl NativeVecEnv {
         track_kyoku_stats=true,
         walls=None
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "VecEnv exposes independent simulation and batching options to Python callers"
+    )]
     pub fn new(
         py: Python<'_>,
         num_envs: usize,
@@ -603,7 +606,7 @@ impl NativeVecEnv {
         }
         let variant = self
             .inner
-            .clone_variant(env_idx)
+            .variant(env_idx)
             .ok_or_else(|| val_err(format!("env_idx {env_idx} out of range")))?;
         let specs: Vec<RolloutSpec> = (0..viewer_seats.len())
             .map(|i| RolloutSpec {
@@ -619,7 +622,7 @@ impl NativeVecEnv {
             .build()
             .map_err(val_err)?;
         let rollout = py
-            .detach(|| pool.install(|| ArenaRolloutPool::spawn(&variant, config, &specs)))
+            .detach(|| pool.install(|| ArenaRolloutPool::spawn(variant, config, &specs)))
             .map_err(val_err)?;
         Ok(NativeRolloutPool {
             inner: rollout,
@@ -638,7 +641,10 @@ pub struct NativeRolloutPool {
 impl NativeRolloutPool {
     #[staticmethod]
     #[pyo3(signature = (env, viewer_seats, root_action_ids, seeds, skip_single_action=true, auto_win=true, stop_at_kyoku_end=true, threads=0, preserve_aka_actions=false))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Python supplies per-branch arrays separately from rollout policy options"
+    )]
     pub fn from_riichi_env(
         py: Python<'_>,
         env: &RiichiEnv,
@@ -681,13 +687,13 @@ impl NativeRolloutPool {
                 stop_at_kyoku_end,
             })
             .collect();
-        let variant = env.variant.clone();
+        let variant = &env.variant;
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
             .map_err(val_err)?;
         let inner = py
-            .detach(|| pool.install(|| ArenaRolloutPool::spawn(&variant, config, &specs)))
+            .detach(|| pool.install(|| ArenaRolloutPool::spawn(variant, config, &specs)))
             .map_err(val_err)?;
         Ok(Self { inner, pool })
     }

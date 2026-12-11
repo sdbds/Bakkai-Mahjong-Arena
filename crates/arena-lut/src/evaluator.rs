@@ -374,7 +374,10 @@ impl HandEvaluator3P {
 }
 
 /// Direct evaluation from pre-maintained `PlayerState` counts & Base-5 codes without building a `HandEvaluator`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "accept cached physical tiles, counts and codes without reconstructing a HandEvaluator"
+)]
 pub fn evaluate_from_tiles_and_codes(
     concealed_136: &[u8],
     concealed_counts: &[u8; 34],
@@ -462,7 +465,10 @@ pub fn evaluate_from_tiles_and_codes(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "share cached concealed and full hand counts between three- and four-seat evaluators"
+)]
 fn evaluate_hand_core(
     concealed_counts: &[u8; 34],
     full_counts: &[u8; 34],
@@ -697,7 +703,10 @@ impl ExtendedYakuOptions {
 }
 
 /// Pure LUT-based full yaku & fu evaluator (exact parity with `riichienv-core::yaku` / `yaku_3p`).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "preserve the public LUT entry point for callers with precomputed winning shapes"
+)]
 pub fn calculate_yaku_lut(
     c14: &[u8; 34],
     full14: &[u8; 34],
@@ -723,7 +732,10 @@ pub fn calculate_yaku_lut(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keep the shape flags and cached hand data shared with the standard LUT entry point"
+)]
 pub(crate) fn calculate_yaku_lut_extended(
     c14: &[u8; 34],
     full14: &[u8; 34],

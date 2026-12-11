@@ -461,7 +461,10 @@ pub struct DecompPack32(pub u32);
 
 impl DecompPack32 {
     #[inline]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each parameter maps to a field of the public 32-bit decomposition format"
+    )]
     pub const fn pack(
         head: u8,
         chow_mask: u8,

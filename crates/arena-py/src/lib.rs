@@ -43,7 +43,10 @@ fn to_json_str(value: &impl Serialize) -> PyResult<String> {
 
 #[pyfunction]
 #[pyo3(name = "calculate_score", signature = (han, fu, is_oya, is_tsumo, honba, num_players=4, kiriage_mangan=false, honba_unit=100))]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "calculate_score exposes scoring inputs and optional rule overrides as Python arguments"
+)]
 fn calculate_score_py(
     han: u8,
     fu: u8,
@@ -203,7 +206,10 @@ impl NativeArenaGame {
         include_sidecar=false,
         saki_table_variant=false,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "ArenaGame keeps match setup and recording options as named Python arguments"
+    )]
     fn new(
         py: Python<'_>,
         mode: &str,
@@ -777,7 +783,10 @@ fn parse_split_str(split: &str) -> PyResult<arena_cache::labels::Split> {
     chunk_size=128,
     format_tag="compact-v4",
 ))]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "MJAI and BKR exporters share the same Python DTB4 sampling options"
+)]
 fn export_mjai_game_dtb4<'py>(
     py: Python<'py>,
     game_id: &str,
@@ -1073,7 +1082,10 @@ fn bkr_batch_extract_sidecar_bytes<'py>(
     chunk_size=128,
     format_tag="compact-v4",
 ))]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "MJAI and BKR exporters share the same Python DTB4 sampling options"
+)]
 fn export_bkr_game_dtb4<'py>(
     py: Python<'py>,
     game_id: &str,
@@ -1148,7 +1160,10 @@ fn tenhou_sanma_xml_to_bkr_bytes<'py>(
     seed=42,
     format_tag="compact-v5-sanma"
 ))]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "BKR and XML exporters share the same Python DTB5 sampling options"
+)]
 fn export_bkr_sanma_dtb5<'py>(
     py: Python<'py>,
     game_id: &str,
@@ -1193,7 +1208,10 @@ fn export_bkr_sanma_dtb5<'py>(
     seed=42,
     format_tag="compact-v5-sanma"
 ))]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "BKR and XML exporters share the same Python DTB5 sampling options"
+)]
 fn export_xml_sanma_dtb5<'py>(
     py: Python<'py>,
     game_id: &str,

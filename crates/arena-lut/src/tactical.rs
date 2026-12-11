@@ -910,7 +910,10 @@ fn total_dora(
     tot
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reuse precomputed visibility and dora tables across standing hand evaluations"
+)]
 fn eval_standing_hand(
     c_hand: &[u8; 34],
     aka_h: [bool; 3],
@@ -953,7 +956,10 @@ fn eval_standing_hand(
     (post_sh, uk, oy, live_waits, max_pts, dtot)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reuse shared scoring tables while varying the post-call hand and kuikae mask"
+)]
 fn eval_call_with_discard(
     c_after: &[u8; 34],
     aka_after: [bool; 3],

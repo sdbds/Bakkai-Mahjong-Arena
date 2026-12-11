@@ -22,7 +22,10 @@ pub fn calculate_score(
     calculate_score_with_options(han, fu, is_oya, is_tsumo, honba, num_players, false, 100)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "extend the public score inputs with kiriage and honba overrides"
+)]
 pub fn calculate_score_with_options(
     han: u8,
     fu: u8,

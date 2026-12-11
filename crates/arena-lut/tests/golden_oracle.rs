@@ -16,6 +16,75 @@ use rand::prelude::*;
 use rand::rngs::StdRng;
 
 #[test]
+fn match_schedule_honors_dealer_lead_and_extension_limits() {
+    for (mode, rule, np, wind) in [
+        (1, GameRule::default_tenhou(), 4, 0),
+        (2, GameRule::default_tenhou(), 4, 1),
+        (4, GameRule::default_sanma_tenhou(), 3, 0),
+        (5, GameRule::default_sanma_tenhou(), 3, 1),
+    ] {
+        let last = np - 1;
+        let mut scores = vec![rule.effective_starting_score(np); usize::from(np)];
+        let next = |s: &[i32], dealer, w, repeat, abortive| {
+            rule.next_dealer_and_wind(mode, s, dealer, w, repeat, abortive)
+        };
+        assert_eq!(next(&scores, last, wind, false, false), Some((0, wind + 1)));
+        assert_eq!(next(&scores, last, wind + 1, false, false), None);
+        scores[usize::from(last)] = rule.effective_min_win_score(np);
+        assert_eq!(next(&scores, last, wind, true, false), None);
+        assert_eq!(next(&scores, last, wind, true, true), Some((last, wind)));
+        assert_eq!(next(&scores, 0, wind + 1, false, false), None);
+        scores[0] = scores[usize::from(last)];
+        assert_eq!(next(&scores, last, wind, true, false), Some((last, wind)));
+        assert_eq!(next(&scores, 0, wind + 1, true, false), None);
+    }
+    let fixed = GameRule::default_mleague();
+    assert_eq!(
+        fixed.next_dealer_and_wind(1, &[25000; 4], 3, 0, false, false),
+        None
+    );
+    assert_eq!(
+        fixed.next_dealer_and_wind(1, &[20000, 20000, 20000, 40000], 3, 0, true, false),
+        Some((3, 0))
+    );
+}
+
+#[test]
+fn exhaustive_draw_splits_custom_pools_without_creating_points() {
+    let mut rule = GameRule::default_tenhou();
+    rule.tenpai_pool = 2000;
+    assert_eq!(
+        rule.distribute_tenpai_pool(&[true, false, false, false]),
+        [2000, -700, -700, -600]
+    );
+    rule.tenpai_pool = 1500;
+    assert_eq!(
+        rule.distribute_tenpai_pool(&[true, false, true, false]),
+        [750, -750, 750, -750]
+    );
+    rule.tenpai_pool = 2003;
+    assert_eq!(
+        rule.distribute_tenpai_pool(&[false, true, true, true]),
+        [-2003, 668, 668, 667]
+    );
+    for np in [3, 4] {
+        for pool in [1, 100, 1500, 2000, 2003, 3000, 6000] {
+            rule.tenpai_pool = pool;
+            for mask in 0..(1 << np) {
+                let tenpai: Vec<_> = (0..np).map(|i| mask & (1 << i) != 0).collect();
+                let deltas = rule.distribute_tenpai_pool(&tenpai);
+                assert_eq!(deltas.iter().sum::<i32>(), 0);
+                if tenpai.contains(&true) && tenpai.contains(&false) {
+                    assert_eq!(deltas.iter().filter(|&&d| d > 0).sum::<i32>(), pool);
+                } else {
+                    assert_eq!(deltas, [0; 4]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn regression_4p_shanten_waits_and_scoring() {
     let mut rng = StdRng::seed_from_u64(0x2026_1201_0004);
     let mut deck: Vec<u8> = (0..136u8).collect();

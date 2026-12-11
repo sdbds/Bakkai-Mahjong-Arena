@@ -404,7 +404,10 @@ impl From<Conditions> for PyConditions {
 #[pymethods]
 impl PyConditions {
     #[new]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Python callers override individual win conditions by name"
+    )]
     #[pyo3(signature = (
         tsumo=false,
         riichi=false,
@@ -671,7 +674,10 @@ impl From<WinResult> for PyWinResult {
 #[pymethods]
 impl PyWinResult {
     #[new]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Python WinResult constructor mirrors the public score and yaku fields"
+    )]
     #[pyo3(signature = (is_win, yakuman=false, ron_agari=0, tsumo_agari_oya=0, tsumo_agari_ko=0, yaku=vec![], han=0, fu=0, pao_payer=None, has_win_shape=false))]
     pub fn py_new(
         is_win: bool,
@@ -810,7 +816,10 @@ impl From<GameRule> for PyGameRule {
 #[pymethods]
 impl PyGameRule {
     #[new]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "GameRule exposes each rule switch as a Python keyword with its own default"
+    )]
     #[pyo3(signature = (
         allows_ron_on_ankan_for_kokushi_musou=false,
         is_kokushi_musou_13machi_double=false,
@@ -1016,6 +1025,14 @@ impl PyGameRule {
             )));
         }
         Ok(self.inner.effective_tenpai_pool(num_players))
+    }
+
+    /// Index by the four seat bits so the GPU sandbox uses the referee's rounding.
+    fn _tenpai_deltas_4p(&self) -> [[i32; 4]; 16] {
+        std::array::from_fn(|mask| {
+            let tenpai: [bool; 4] = std::array::from_fn(|seat| mask & (1 << seat) != 0);
+            self.inner.distribute_tenpai_pool(&tenpai)
+        })
     }
 
     pub fn compute_ranks_and_payoffs(&self, scores: Vec<i32>) -> PyResult<(Vec<usize>, Vec<i32>)> {
@@ -1915,7 +1932,10 @@ fn parse_tactical_melds(melds: &Bound<'_, PyList>) -> PyResult<Vec<TacticalMeld>
 }
 
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 accepts the feature arrays separately before constructing DeepSelfInput"
+)]
 #[pyo3(name = "compute_deep_self_features", signature = (
     counts_34,
     aka_hand,
@@ -2017,7 +2037,10 @@ pub fn compute_deep_self_features_py<'py>(
 }
 
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 accepts the call context and feature arrays before constructing CallLookaheadInput"
+)]
 #[pyo3(name = "compute_call_lookahead", signature = (
     counts_34,
     aka_hand,

@@ -161,7 +161,10 @@ fn meld_pack_to_reader_meld(mp: MeldPack32) -> Result<ReaderMeld> {
 
 /// Build viewer-perspective `PublicObservationSanma`, concealed count targets, Ron targets, and
 /// `ReaderLabelsSanma` at the exact current `BkrTableState` snapshot.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "project one seat from borrowed replay and pending-call state without copying the table"
+)]
 fn build_decision_row(
     decision_id: String,
     group: String,
@@ -716,6 +719,13 @@ pub fn export_bkr_sanma_rows(
             "export_bkr_sanma_rows requires 3P BKR document, got {}P",
             doc.num_players()
         )));
+    }
+    // TileFace29 reserves tids 52 and 88 for red fives, and StandardSanma scores open tanyao.
+    // A generic BKR (unlike the strict XML importer) can carry incompatible rules.
+    if doc.rule.aka_pin != 1 || doc.rule.aka_sou != 1 || !doc.rule.kuitan_allowed {
+        return Err(CacheError(
+            "DTB5 requires one red 5p, one red 5s and open tanyao (kuitan)".into(),
+        ));
     }
     stats.games_processed += 1;
     let mut tracker = StyleTallyTrackerSanma::new();

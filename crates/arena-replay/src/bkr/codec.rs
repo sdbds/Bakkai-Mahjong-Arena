@@ -12,12 +12,13 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::format::{
-    BKR_FOOTER_BYTES, BKR_HEADER_BYTES, BKR_VERSION_MAJOR, BKR_VERSION_MINOR, BkrFooterSeal,
-    BkrHeader, BkrRecorderConfig, BkrStatus, EventOpcode, EventWord32, FLAG_HAS_METADATA,
-    FLAG_HAS_SIDECAR, FLAG_RECORD_PASS_META, FLAG_SAKI_TABLE, FLAG_SIDECAR_PRESERVE_AKA,
-    KYOKU_KEYFRAME_BYTES, KyokuKeyframe, KyokuSettlement, SETTLEMENT_DRAW_BYTES,
-    SETTLEMENT_WIN_BYTES, SIDECAR_FRAME_BYTES, SettlementDraw, SettlementWin, SidecarFrame,
-    binary_rule_hash, compute_haipai_base5_and_aka, crc32_ieee, deal_haipai_from_wall,
+    BKR_FOOTER_BYTES, BKR_HEADER_BYTES, BKR_SIDECAR_VERSION_MINOR, BKR_VERSION_MAJOR,
+    BKR_VERSION_MINOR, BkrFooterSeal, BkrHeader, BkrRecorderConfig, BkrStatus, EventOpcode,
+    EventWord32, FLAG_HAS_METADATA, FLAG_HAS_SIDECAR, FLAG_RECORD_PASS_META, FLAG_SAKI_TABLE,
+    FLAG_SIDECAR_PRESERVE_AKA, KYOKU_KEYFRAME_BYTES, KyokuKeyframe, KyokuSettlement,
+    SETTLEMENT_DRAW_BYTES, SETTLEMENT_WIN_BYTES, SIDECAR_FRAME_BYTES, SettlementDraw,
+    SettlementWin, SidecarFrame, binary_rule_hash, compute_haipai_base5_and_aka, crc32_ieee,
+    deal_haipai_from_wall,
 };
 use super::state_tracker::{BkrTableState, encode_event_action_id};
 
@@ -182,6 +183,16 @@ impl BkrDocument {
         for (k_idx, kyoku) in self.kyokus.iter().enumerate() {
             let kf = kyoku.build_keyframe(np, &self.rule)?;
             let mut tracker = BkrTableState::from_keyframe(np, self.rule, k_idx as u16, &kf);
+            let mut win_window = None;
+            let encode_action = |word| {
+                encode_event_action_id(
+                    word,
+                    &kyoku.settlements,
+                    np,
+                    &self.rule,
+                    preserve_aka_actions,
+                )
+            };
 
             for (ev_i, &word) in kyoku.events.iter().enumerate() {
                 let op = word.opcode();
@@ -190,17 +201,10 @@ impl BkrDocument {
                     | EventOpcode::Ankan
                     | EventOpcode::Kakan
                     | EventOpcode::Kita => {
-                        let act_id = encode_event_action_id(
-                            word,
-                            &kyoku.settlements,
-                            np,
-                            &self.rule,
-                            preserve_aka_actions,
-                        );
                         frames.push(tracker.snapshot_sidecar(
                             word.actor(),
                             0, // SelfAct
-                            act_id,
+                            encode_action(word),
                             word.tid(),
                             0,
                         ));
@@ -214,41 +218,49 @@ impl BkrDocument {
                         } else {
                             0
                         };
-                        let act_id = encode_event_action_id(
-                            word,
-                            &kyoku.settlements,
-                            np,
-                            &self.rule,
-                            preserve_aka_actions,
-                        );
                         frames.push(tracker.snapshot_sidecar(
                             word.actor(),
                             1, // CallWindow
-                            act_id,
+                            encode_action(word),
                             word.tid(),
                             pass_mask,
                         ));
                     }
                     EventOpcode::Hora => {
-                        let s_idx = (word.payload18() & 0xFF) as usize;
-                        let is_tsumo = matches!(
-                            kyoku.settlements.get(s_idx),
-                            Some(KyokuSettlement::Win(w)) if w.winner == w.target
-                        );
-                        let act_id = encode_event_action_id(
-                            word,
-                            &kyoku.settlements,
-                            np,
-                            &self.rule,
-                            preserve_aka_actions,
-                        );
-                        frames.push(tracker.snapshot_sidecar(
-                            word.actor(),
-                            u8::from(!is_tsumo),
-                            act_id,
-                            word.tid(),
-                            0,
-                        ));
+                        // All Ron winners in a hand decided on the same pre-settlement prefix.
+                        // Keep its event_idx for seeking, but still apply every settlement below.
+                        let first = win_window.get_or_insert_with(|| {
+                            let s_idx = (word.payload18() & 0xFF) as usize;
+                            let is_tsumo = matches!(
+                                kyoku.settlements.get(s_idx),
+                                Some(KyokuSettlement::Win(w)) if w.winner == w.target
+                            );
+                            tracker.snapshot_sidecar(
+                                word.actor(),
+                                u8::from(!is_tsumo),
+                                encode_action(word),
+                                word.tid(),
+                                0,
+                            )
+                        });
+                        frames.push(SidecarFrame {
+                            actor_seat: word.actor(),
+                            ..*first
+                        });
+                    }
+                    EventOpcode::Ryukyoku => {
+                        let act_id = encode_action(word);
+                        // Only nine terminals is a player's choice. Draw words have no seat;
+                        // the declaring player is the one who just drew.
+                        if act_id != 0xFF {
+                            frames.push(tracker.snapshot_sidecar(
+                                tracker.last_actor,
+                                0,
+                                act_id,
+                                word.tid(),
+                                0,
+                            ));
+                        }
                     }
                     EventOpcode::CallPassMeta => {
                         let pass_mask = word.pass_ron_mask() | word.pass_meld_mask();
@@ -403,7 +415,11 @@ impl BkrDocument {
 
         let header = BkrHeader {
             version_major: BKR_VERSION_MAJOR,
-            version_minor: BKR_VERSION_MINOR,
+            version_minor: if self.config.include_sidecar {
+                BKR_SIDECAR_VERSION_MINOR
+            } else {
+                BKR_VERSION_MINOR
+            },
             game_mode: self.game_mode,
             flags,
             status: self.status,
@@ -639,7 +655,8 @@ impl BkrDocument {
             return Err("BKR footer total_events mismatch".into());
         }
 
-        let sidecar = if header.has_sidecar() && header.sidecar_frame_count > 0 {
+        let mut sidecar = Vec::new();
+        if header.has_sidecar() && header.sidecar_frame_count > 0 {
             let sc_start = header.sidecar_offset as usize;
             let sc_len = (header.sidecar_frame_count as usize)
                 .checked_mul(SIDECAR_FRAME_BYTES)
@@ -649,23 +666,22 @@ impl BkrDocument {
                 return Err("BKR sidecar section out of bounds".into());
             }
             occupied.push((sc_start, sc_end));
-            let mut frames = Vec::with_capacity(header.sidecar_frame_count as usize);
-            for chunk in bytes[sc_start..sc_end].chunks_exact(SIDECAR_FRAME_BYTES) {
-                let mut fb = [0u8; SIDECAR_FRAME_BYTES];
-                fb.copy_from_slice(chunk);
-                frames.push(SidecarFrame::from_bytes(&fb));
+            if header.version_minor >= BKR_SIDECAR_VERSION_MINOR {
+                sidecar.reserve(header.sidecar_frame_count as usize);
+                for chunk in bytes[sc_start..sc_end].chunks_exact(SIDECAR_FRAME_BYTES) {
+                    let mut fb = [0u8; SIDECAR_FRAME_BYTES];
+                    fb.copy_from_slice(chunk);
+                    sidecar.push(SidecarFrame::from_bytes(&fb));
+                }
             }
-            frames
-        } else {
-            Vec::new()
-        };
+        }
 
         occupied.sort_unstable_by_key(|&(start, _)| start);
         if occupied.windows(2).any(|w| w[0].1 > w[1].0) {
             return Err("BKR binary sections overlap".into());
         }
 
-        Ok(Self {
+        let mut doc = Self {
             game_mode: header.game_mode,
             status: header.status,
             config: BkrRecorderConfig {
@@ -684,7 +700,11 @@ impl BkrDocument {
             final_scores: footer.final_scores,
             final_ranks: footer.final_ranks,
             sidecar,
-        })
+        };
+        if header.has_sidecar() && header.version_minor < BKR_SIDECAR_VERSION_MINOR {
+            doc.sidecar = doc.materialize_sidecar_frames(header.sidecar_preserves_aka())?;
+        }
+        Ok(doc)
     }
 
     /// Return a copy with `include_sidecar = true` and `sidecar` populated.

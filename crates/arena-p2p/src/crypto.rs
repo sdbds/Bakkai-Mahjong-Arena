@@ -1348,7 +1348,10 @@ pub struct StageBDleqProof {
     pub resp_u: P384ScalarBytes,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Arguments expose the transcript order shared by the prover and verifier."
+)]
 fn dleq_challenge_with_context(
     match_id: &str,
     kyoku_index: u32,
@@ -1398,7 +1401,10 @@ fn dleq_challenge_with_context(
     challenge
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep secret witnesses separate from the public statement and random source."
+)]
 fn dleq_prove_inner(
     match_id: &str,
     kyoku_index: u32,
@@ -1453,7 +1459,10 @@ fn dleq_prove_inner(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The verifier reconstructs the statement from public points and the hand context."
+)]
 fn dleq_verify_inner(
     match_id: &str,
     kyoku_index: u32,
@@ -1522,7 +1531,10 @@ fn dleq_verify_inner(
 
 /// Generate a Stage B DLEQ proof binding `in_pt -> out_pt`, `match_id`, `kyoku_index`,
 /// `threshold`, and the full Feldman commitment vector `slot_commits[0..threshold]`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The public prover binds a single slot to the match, hand and commitment set."
+)]
 pub fn stage_b_dleq_prove_with_context(
     match_id: &str,
     kyoku_index: u32,
@@ -1560,7 +1572,10 @@ pub fn stage_b_dleq_prove_with_context(
 
 /// Verify a Stage B DLEQ proof binding `in_pt -> out_pt`, `match_id`, `kyoku_index`,
 /// `threshold`, and the full Feldman commitment vector `slot_commits[0..threshold]`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Match the public prover context without accepting any private witnesses."
+)]
 pub fn stage_b_dleq_verify_with_context(
     match_id: &str,
     kyoku_index: u32,
@@ -1596,7 +1611,10 @@ pub fn stage_b_dleq_verify_with_context(
 
 /// Generate a standalone Stage B DLEQ proof binding `in_pt -> out_pt` to `F_0` and `Q_common`
 /// with empty match context. Protocol flows should call [`stage_b_dleq_prove_with_context`].
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Retain the original context-free prover signature for existing callers."
+)]
 pub fn stage_b_dleq_prove(
     owner_seat: u8,
     slot: u16,
@@ -1627,7 +1645,6 @@ pub fn stage_b_dleq_prove(
 
 /// Verify a standalone Stage B DLEQ proof created by [`stage_b_dleq_prove`].
 /// Protocol flows should call [`stage_b_dleq_verify_with_context`].
-#[allow(clippy::too_many_arguments)]
 pub fn stage_b_dleq_verify(
     owner_seat: u8,
     slot: u16,

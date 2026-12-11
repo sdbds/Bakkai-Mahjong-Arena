@@ -8,6 +8,76 @@ import pytest
 import bakkai_arena as ba
 
 
+@pytest.mark.parametrize("mode", ["4p-red-single", "3p-red-single"])
+def test_external_mjai_keeps_referee_log_but_masks_each_seat(mode):
+    live = ba.RiichiEnv(mode, seed=123)
+    log = live.mjai_log[:3]
+    replay = ba.RiichiEnv(mode, seed=124)
+    for event in log[:2]:
+        replay.apply_event(event)
+    dealer = replay.observe_event(log[2], player_id=0)
+    assert dealer.events == live.get_observation(0).events
+    assert replay.get_observation(0).events == []
+
+    for seat in range(1, live.num_players):
+        events = replay.get_observation(seat).events
+        assert events == live.get_observation(seat).events
+        assert events[1]["tehais"][0] == ["?"] * 13
+        assert events[2]["pai"] == "?"
+    assert replay.mjai_log == log
+
+
+def test_external_mjai_preserves_large_integers_and_masks_deal_seed():
+    event = {"type": "start_game", "seed": (1 << 100) + 9, "names": ["a", "b", "c", "d"]}
+    replay = ba.RiichiEnv()
+    replay.apply_event(event)
+    public = [{"type": "start_game", "names": event["names"]}]
+    assert replay.get_observation(1).events == public
+    assert ba.replay.mask_mjai_for_seat([event], viewer_seat=1) == public
+    assert replay.mjai_log == [event]
+    assert isinstance(replay.mjai_log[0]["seed"], int)
+
+
+@pytest.mark.parametrize("players", [3, 4])
+def test_fifth_copy_wait_is_not_tenpai_in_referee_or_style_stats(players):
+    from bakkai_arena.server.style import extract_match_analytics_from_mjai
+
+    # Closed kan of 3p, then 12p 123456s EE. The only structural wait needs a fifth 3p.
+    tids = [i for i in range(136) if players == 4 or not 4 <= i < 32]
+    positions = [4 * players * r + i for r in range(3) for i in range(4)]
+    positions.extend([12 * players, 13 * players, len(tids) - 1])
+    tiles = [44, 45, 46, 47, 36, 40, 72, 76, 80, 84, 88, 92, 108, 109, 124]
+    fixed = dict(zip(positions, tiles, strict=True))
+    rest = iter(sorted(set(tids) - set(tiles), reverse=True))
+    wall = [fixed[i] if i in fixed else next(rest) for i in range(len(tids))]
+    env = ba.RiichiEnv(f"{players}p-red-single")
+    env.reset(wall=wall)
+    env.step({0: ba.Action(ba.ActionType.Ankan, 44, [44, 45, 46, 47])})
+    for _ in range(180):
+        if env.done():
+            break
+        if env.drawn_tile is None:
+            env.step({s: ba.Action(ba.ActionType.Pass) for s in env.active_players})
+        else:
+            env.step({env.current_player: ba.Action(ba.ActionType.Discard, env.drawn_tile)})
+    log = env.mjai_log
+    assert env.done() and log[-3]["reason"] == "exhaustive_draw"
+    assert log[-3]["deltas"] == [0] * players
+    stats, _ = extract_match_analytics_from_mjai(log, num_players=players)
+    assert stats[0].tenpai_kyokus == stats[0].ryukyoku_tenpai == 0
+
+
+@pytest.mark.parametrize("mode", ["4p-red-east", "3p-red-east"])
+def test_illegal_move_penalty_survives_same_step_round_transition(mode):
+    env = ba.RiichiEnv(mode, seed=1)
+    assert env.step({0: ba.Action(ba.ActionType.Pass)}) == {}
+    assert env.last_error and "Illegal Action" in env.last_error
+    assert env.mjai_log[3]["reason"] == env.last_error
+    assert not env.done()
+    env.step({env.current_player: ba.Action(ba.ActionType.Discard, env.drawn_tile)})
+    assert env.last_error is None
+
+
 def test_riichi_env_4p_and_3p_single_kyoku_playout() -> None:
     for mode, n_players, total_pts in (("4p-red-single", 4, 100_000), ("3p-red-single", 3, 105_000)):
         env = ba.RiichiEnv(mode, seed=7)

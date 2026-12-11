@@ -148,8 +148,6 @@ enum Public {
 enum Prev {
     Draw(usize, u8),
     Call(usize),
-    #[allow(dead_code)]
-    Other(usize),
 }
 
 struct Kyoku {
@@ -308,7 +306,10 @@ impl Kyoku {
         Ok(json!({"schema": "defense-reader-context-v1", "opponents": opponents}))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "build discard records from shared replay state and per-sample identifiers and weights"
+    )]
     fn decision(
         &self,
         replay: &MjaiReplay,
@@ -482,7 +483,10 @@ impl Kyoku {
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "match the discard record sampling inputs while selecting the responding seat"
+    )]
     fn call_response_decision(
         &self,
         replay: &MjaiReplay,
@@ -617,7 +621,7 @@ impl Kyoku {
                 if self.pending_riichi[a] && self.riichi[a] == "None" {
                     self.riichi[a] = "Pending";
                 }
-                self.prev = Some(Prev::Other(a));
+                self.prev = None;
             }
             "reach" => self.pending_riichi[seat_field(e, "actor")?] = true,
             "reach_accepted" => {
@@ -653,11 +657,7 @@ impl Kyoku {
                 };
                 self.melds[a].push(meld.clone());
                 self.events.push(Public::Meld(a, meld));
-                self.prev = Some(if kind == "OpenKan" {
-                    Prev::Other(a)
-                } else {
-                    Prev::Call(a)
-                });
+                self.prev = (kind != "OpenKan").then_some(Prev::Call(a));
             }
             "ankan" => {
                 let a = seat_field(e, "actor")?;
@@ -675,7 +675,7 @@ impl Kyoku {
                 self.events.push(Public::KanDeclared(a, meld.clone()));
                 self.melds[a].push(meld.clone());
                 self.events.push(Public::Meld(a, meld));
-                self.prev = Some(Prev::Other(a));
+                self.prev = None;
             }
             "kakan" => {
                 let a = seat_field(e, "actor")?;
@@ -701,7 +701,7 @@ impl Kyoku {
                 *pon = declared.clone();
                 self.events.push(Public::KanDeclared(a, declared.clone()));
                 self.events.push(Public::Meld(a, declared));
-                self.prev = Some(Prev::Other(a));
+                self.prev = None;
             }
             "dora" => {
                 let f = face(str_field(e, "dora_marker")?)?;
@@ -1022,7 +1022,6 @@ pub fn export_game_reader_v2_staged_train_k_slices(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn export_game_reader_v3(
     game_id: &str,
     events: &[Value],
@@ -1046,7 +1045,10 @@ pub fn export_game_reader_v3(
     .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "retain the public single-slice reader API with separate statistics and rejection sinks"
+)]
 pub fn export_game_reader_v3_staged_train_k_slice(
     game_id: &str,
     events: &[Value],
@@ -1076,7 +1078,10 @@ pub fn export_game_reader_v3_staged_train_k_slice(
     .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirror the single-slice reader API while sampling multiple slices in one pass"
+)]
 pub fn export_game_reader_v3_staged_train_k_slices(
     game_id: &str,
     events: &[Value],
@@ -1334,7 +1339,10 @@ fn export_game_inner(
 type CallResponseSample = (usize, f64, u64);
 type CallResponseSampleMap = BTreeMap<usize, Vec<CallResponseSample>>;
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reuse indexed discard ranges across independently seeded response samples"
+)]
 fn call_response_samples(
     game_id: &str,
     kyoku: usize,

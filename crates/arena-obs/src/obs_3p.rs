@@ -55,7 +55,10 @@ pub struct Observation3P {
 }
 
 impl Observation3P {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "preserve the three-seat observation constructor used by Rust callers"
+    )]
     pub fn new(
         player_id: u8,
         hands: [Vec<u8>; 3],
@@ -103,7 +106,10 @@ impl Observation3P {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirror Observation3P::new with one explicit rule override"
+    )]
     pub fn new_with_rule(
         player_id: u8,
         hands: [Vec<u8>; 3],
@@ -1118,7 +1124,7 @@ pub fn build_observation_3p(state: &mut GameState3P, player_id: u8) -> Observati
 
     let p = &state.players[pid];
     let wmask = if p.hand.len() + p.melds.len() * 3 == 13 {
-        luts().wait_mask_34_3p(&p.counts34, &p.base5_codes, p.melds.len(), &p.counts34)
+        p.wait_mask(arena_engine::TileSet::Sanma)
     } else {
         0
     };

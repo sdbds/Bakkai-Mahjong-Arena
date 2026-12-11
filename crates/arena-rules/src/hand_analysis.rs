@@ -563,7 +563,10 @@ pub(crate) fn score_hand_with_rule(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keep the validated scoring boundary compatible with explicit rule and ura inputs"
+)]
 pub(crate) fn score_checked_with_rule(
     mode: Mode,
     tiles: &[u8],

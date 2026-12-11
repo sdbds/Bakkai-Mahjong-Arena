@@ -209,7 +209,10 @@ pub fn annotated_yaku_entries(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "preview each wait using the same visibility masks and precomputed meld views"
+)]
 fn build_preview(
     concealed13: &[Tile136],
     melds: &[PublicMeld],

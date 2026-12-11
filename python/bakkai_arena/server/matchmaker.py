@@ -501,8 +501,8 @@ class ArenaCoordinator:
         self._conn_gen[bid] = my_gen
         old = self.connections.get(bid)
         if old is not None and old is not conn:
-            if self.connections.get(bid) is old:
-                self.connections.pop(bid, None)
+            self.connections.pop(bid, None)
+            self.leave_queue(bid)
             if not old.closed:
                 old.closed = True
                 old.accepting_replies = False
@@ -1115,14 +1115,16 @@ class ArenaCoordinator:
         t0 = time.monotonic()
 
         try:
+            committed_at = None
             if conn.wire_mode == "bap1":
-                await self._exchange_bap1(room, conn, seat, rev, deadline_ms, budget_ms)
+                committed_at = await self._exchange_bap1(room, conn, seat, rev, deadline_ms, budget_ms)
             elif conn.wire_mode == "mjai":
                 await self._exchange_mjai(room, conn, seat, rev, deadline_ms, budget_ms)
             else:
-                await self._exchange_json(room, conn, seat, rev, deadline_ms, budget_ms)
+                committed_at = await self._exchange_json(room, conn, seat, rev, deadline_ms, budget_ms)
 
-            spent_ms = int((time.monotonic() - t0) * 1000)
+            stopped_at = committed_at if committed_at is not None else time.monotonic()
+            spent_ms = int((stopped_at - t0) * 1000)
             over_base = max(0, spent_ms - self.config.base_turn_ms)
             room.bank_remaining_ms[seat] = max(0, room.bank_remaining_ms[seat] - over_base)
         except asyncio.CancelledError:
@@ -1182,6 +1184,21 @@ class ArenaCoordinator:
                 return int(parts[0])
         return None
 
+    async def _send_committed_receipt(
+        self, conn: RemoteBotConnection, payload: bytes | dict[str, Any]
+    ) -> float:
+        # A committed action cannot be retried or charged for receipt delivery.
+        committed_at = time.monotonic()
+        conn.accepting_replies = False
+        try:
+            if isinstance(payload, bytes):
+                await conn.send_bytes(payload, timeout=self.config.send_timeout_sec)
+            else:
+                await conn.send_json(payload, timeout=self.config.send_timeout_sec)
+        except Exception:
+            logger.warning("Failed to send committed action receipt to %s", conn.profile.bot_id, exc_info=True)
+        return committed_at
+
     async def _exchange_bap1(
         self,
         room: ActiveRoomState,
@@ -1190,7 +1207,7 @@ class ArenaCoordinator:
         rev: int,
         deadline_ms: int,
         budget_ms: int,
-    ) -> None:
+    ) -> float | None:
         pkt = room.game.binary_decision_request(seat, deadline_ms=deadline_ms, max_event_window=64)
         if pkt is None:
             return
@@ -1215,10 +1232,10 @@ class ArenaCoordinator:
                     expected_revision=rev,
                     expected_match_id=room.match_id,
                 )
-                await conn.send_bytes(rcpt_bytes, timeout=self.config.send_timeout_sec)
                 rcpt = decode_binary_receipt(rcpt_bytes)
                 if rcpt.accepted:
-                    return
+                    return await self._send_committed_receipt(conn, rcpt_bytes)
+                await conn.send_bytes(rcpt_bytes, timeout=self.config.send_timeout_sec)
                 if rcpt.reason == "stale-revision" and rcpt.submitted_revision < rev:
                     stale_ignored += 1
                     if stale_ignored <= max_stale_ignored:
@@ -1239,7 +1256,7 @@ class ArenaCoordinator:
         rev: int,
         deadline_ms: int,
         budget_ms: int,
-    ) -> None:
+    ) -> float | None:
         req = room.game.decision_request(
             seat,
             deadline_ms=deadline_ms,
@@ -1270,33 +1287,21 @@ class ArenaCoordinator:
                 cid = str(reply.get("candidateId", req["defaultCandidateId"]))
                 dt_ms = int(reply.get("dtMs", 0))
                 submitted_rev = self._extract_json_submitted_revision(reply, room.match_id, seat)
-                if submitted_rev is not None and submitted_rev < rev:
-                    rcpt = room.game.submit(
-                        submitted_rev,
-                        seat,
-                        cid,
-                        request_id=reply.get("requestId"),
-                        dt_ms=dt_ms,
-                    )
-                    await conn.send_json(
-                        {"type": "action_receipt", "receipt": rcpt},
-                        timeout=self.config.send_timeout_sec,
-                    )
+                rcpt = room.game.submit(
+                    rev if submitted_rev is None else submitted_rev,
+                    seat,
+                    cid,
+                    request_id=reply.get("requestId"),
+                    dt_ms=dt_ms,
+                )
+                payload = {"type": "action_receipt", "receipt": rcpt}
+                if rcpt["accepted"]:
+                    return await self._send_committed_receipt(conn, payload)
+                await conn.send_json(payload, timeout=self.config.send_timeout_sec)
+                if rcpt["reason"] in ("stale-revision", "request-id-mismatch"):
                     stale_ignored += 1
                     if stale_ignored <= max_stale_ignored:
                         continue
-                    if room.game.revision == rev:
-                        room.timeouts[seat] += 1
-                        room.game.apply_timeout(seat, expected_revision=rev)
-                    return
-
-                rcpt = room.game.submit(rev, seat, cid, request_id=req["requestId"], dt_ms=dt_ms)
-                await conn.send_json(
-                    {"type": "action_receipt", "receipt": rcpt},
-                    timeout=self.config.send_timeout_sec,
-                )
-                if rcpt.get("accepted"):
-                    return
                 if room.game.revision == rev:
                     room.timeouts[seat] += 1
                     room.game.apply_timeout(seat, expected_revision=rev)

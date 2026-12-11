@@ -19,6 +19,8 @@ pub const BKR_MAGIC: [u8; 4] = *b"BKR1";
 pub const BKR_FOOTER_MAGIC: [u8; 4] = *b"BKRE";
 pub const BKR_VERSION_MAJOR: u8 = 1;
 pub const BKR_VERSION_MINOR: u8 = 0;
+/// BKR 1.1 fixes inline Kakan, nine-terminals and multi-Ron frames. Compact files stay 1.0.
+pub const BKR_SIDECAR_VERSION_MINOR: u8 = 1;
 
 pub const BKR_HEADER_BYTES: usize = 128;
 pub const KYOKU_KEYFRAME_BYTES: usize = 256;
