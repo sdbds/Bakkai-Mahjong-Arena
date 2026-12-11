@@ -1384,3 +1384,92 @@ def test_privacy_anonymous_bot_bio_and_per_mode_quota(tmp_path: Path) -> None:
         store.close()
 
     asyncio.run(_run())
+
+
+def test_m7_py_analytics_kita_ippatsu_declaration_ron_honba_and_rate_gates() -> None:
+    from bakkai_arena.protocol import MjaiBotAdapter
+    from bakkai_arena.server.style import (
+        _extract_match_analytics_from_mjai_py,
+        compute_flat_ranking_metrics,
+        summarize_career_stats,
+    )
+
+    # 1. protocol.py accepts "nukidora" alias alongside "kita" and "nuki"
+    cands = [{"id": "0:0:pass", "kind": "Pass"}, {"id": "0:0:kita", "kind": "Kita", "pai": "N"}]
+    assert MjaiBotAdapter.match_mjai_action_to_candidate({"type": "nukidora"}, cands, "0:0:pass") == "0:0:kita"
+
+    # 2. Robbing kita preserves ippatsu (H13); next non-hora event clears ippatsu; kakan clears immediately
+    rob_kita_evs = [
+        {"type": "start_kyoku", "oya": 0, "honba": 0, "kyotaku": 0, "scores": [35000] * 3},
+        {"type": "reach", "actor": 0},
+        {"type": "dahai", "actor": 0, "pai": "1m", "tsumogiri": False},
+        {"type": "reach_accepted", "actor": 0},
+        {"type": "kita", "actor": 1, "pai": "N"},
+        {"type": "hora", "actor": 0, "target": 1, "deltas": [32000, -32000, 0]},
+        {"type": "end_kyoku"},
+    ]
+    st_rob, _ = _extract_match_analytics_from_mjai_py(rob_kita_evs, num_players=3)
+    assert st_rob[0].ippatsu_wins == 1
+
+    pass_kita_evs = [
+        {"type": "start_kyoku", "oya": 0, "honba": 0, "kyotaku": 0, "scores": [35000] * 3},
+        {"type": "reach", "actor": 0},
+        {"type": "dahai", "actor": 0, "pai": "1m", "tsumogiri": False},
+        {"type": "reach_accepted", "actor": 0},
+        {"type": "kita", "actor": 1, "pai": "N"},
+        {"type": "tsumo", "actor": 1, "pai": "2p"},
+        {"type": "dahai", "actor": 1, "pai": "2p", "tsumogiri": True},
+        {"type": "hora", "actor": 0, "target": 1, "deltas": [8000, -8000, 0]},
+        {"type": "end_kyoku"},
+    ]
+    st_pass, _ = _extract_match_analytics_from_mjai_py(pass_kita_evs, num_players=3)
+    assert st_pass[0].ippatsu_wins == 0
+
+    chankan_evs = [
+        {"type": "start_kyoku", "oya": 0, "honba": 0, "kyotaku": 0, "scores": [25000] * 4},
+        {"type": "reach", "actor": 0},
+        {"type": "dahai", "actor": 0, "pai": "1m", "tsumogiri": False},
+        {"type": "reach_accepted", "actor": 0},
+        {"type": "kakan", "actor": 1, "pai": "5p"},
+        {"type": "hora", "actor": 0, "target": 1, "deltas": [8000, -8000, 0, 0]},
+        {"type": "end_kyoku"},
+    ]
+    st_chk, _ = _extract_match_analytics_from_mjai_py(chankan_evs, num_players=4)
+    assert st_chk[0].ippatsu_wins == 0
+
+    # 3. Ron on riichi declaration discard (no reach_accepted) must NOT inflate deal_in_after_riichi;
+    #    second hora in multi-ron with honba=2 must NOT subtract honba_bonus twice.
+    decl_ron_evs = [
+        {"type": "start_kyoku", "oya": 0, "honba": 2, "kyotaku": 0, "scores": [25000] * 4},
+        {"type": "reach", "actor": 0},
+        {"type": "dahai", "actor": 0, "pai": "4s", "tsumogiri": False},
+        {"type": "hora", "actor": 1, "target": 0, "deltas": [-8600, 8600, 0, 0]},
+        {"type": "hora", "actor": 2, "target": 0, "deltas": [-8000, 0, 8000, 0]},
+        {"type": "end_kyoku"},
+    ]
+    st_decl, _ = _extract_match_analytics_from_mjai_py(decl_ron_evs, num_players=4)
+    assert st_decl[0].riichi == 0
+    assert st_decl[0].deal_in_after_riichi == 0
+    assert st_decl[1].mangan_wins == 1
+    assert st_decl[2].mangan_wins == 1
+
+    # 4. tobiRate uses total_games denominator (<= 1.0) and v2 zero-dora stats remain 0.0 (not None)
+    v2_zero_dora = MatchSeatStyleStats(kyokus=8, discards=80, riichi=2, oya_kyokus=2, haipai_dora_sum=0)
+    career = summarize_career_stats(
+        v2_zero_dora,
+        matches_analyzed=1,
+        total_games=4,
+        last_place_rate=0.25,
+        tobi_count=2,
+    )
+    assert career["defense"]["tobiRate"] == 0.5
+    assert career["luck"]["avgHaipaiDora"] == 0.0
+    assert career["luck"]["ippatsuRate"] == 0.0
+
+    flat, _ = compute_flat_ranking_metrics(
+        v2_zero_dora, games=4, r1=1, r2=1, r3=1, r4=1, max_match_score=32000, tobi_count=2, mode="yonma"
+    )
+    assert flat["avgHaipaiDora"] == 0.0
+    assert flat["haipaiDoraBurstRate"] == 0.0
+    assert flat["ippatsuRate"] == 0.0
+    assert flat["ippatsuTsumoRate"] == 0.0

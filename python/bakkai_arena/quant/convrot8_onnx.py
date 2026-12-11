@@ -183,6 +183,9 @@ def quantize_convrot8_onnx(
                 f"Node {name!r} weight shape ({k}, {n_out}) is not ConvRot8-eligible "
                 f"for max_rotation_size={max_rotation_size}"
             )
+        w_vals = numpy_helper.to_array(w_init)
+        if not bool(np.all(np.isfinite(w_vals))):
+            raise ValueError(f"Node {name!r} weight {w_name!r} contains non-finite values (NaN or Inf)")
         x_dt = dtypes.get(x_in)
         if x_dt is not None and x_dt != TensorProto.FLOAT:
             raise ValueError(

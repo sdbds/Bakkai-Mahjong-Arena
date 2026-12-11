@@ -316,7 +316,7 @@ impl GameState3PLegalActions for GameState3P {
                 let mut matching = [0u8; 4];
                 let mut mlen = 0usize;
                 for &t in hand {
-                    if t / 4 == tile_class {
+                    if t / 4 == tile_class && mlen < 4 {
                         matching[mlen] = t;
                         mlen += 1;
                     }

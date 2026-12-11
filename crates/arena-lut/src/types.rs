@@ -218,7 +218,7 @@ impl Hand {
     #[inline]
     pub fn add(&mut self, t: u8) {
         if (t as usize) < TILE_MAX {
-            self.counts[t as usize] += 1;
+            self.counts[t as usize] = self.counts[t as usize].saturating_add(1);
         }
     }
 

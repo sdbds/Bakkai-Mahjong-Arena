@@ -267,6 +267,7 @@ fn apply_event_word_tracking(
             actor,
             pai,
             consumed,
+            ..
         } => {
             flush_pending_pass_tile(game, np);
             let a = usize::from(*actor);

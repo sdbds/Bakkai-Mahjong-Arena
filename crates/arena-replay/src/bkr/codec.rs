@@ -461,14 +461,29 @@ impl BkrDocument {
             return Err("BKR cryptographic SHA-256 seal verification failed".into());
         }
 
+        if header.metadata_offset != 0
+            && ((header.metadata_offset as usize) < BKR_HEADER_BYTES
+                || (header.metadata_offset as usize) > footer_start)
+        {
+            return Err("BKR metadata offset out of bounds".into());
+        }
+        if header.sidecar_offset != 0
+            && ((header.sidecar_offset as usize) < BKR_HEADER_BYTES
+                || (header.sidecar_offset as usize) > footer_start)
+        {
+            return Err("BKR sidecar offset out of bounds".into());
+        }
+
+        let mut occupied: Vec<(usize, usize)> = Vec::new();
         let metadata = if (header.flags & FLAG_HAS_METADATA) != 0 && header.metadata_len > 0 {
             let m_start = header.metadata_offset as usize;
             let m_end = m_start
                 .checked_add(header.metadata_len as usize)
                 .ok_or("metadata range overflow")?;
-            if m_end > footer_start {
+            if m_start < BKR_HEADER_BYTES || m_end > footer_start {
                 return Err("BKR metadata range out of bounds".into());
             }
+            occupied.push((m_start, m_end));
             Some(arena_json::parse(
                 &bytes[m_start..m_end],
                 4 * 1024 * 1024,
@@ -488,12 +503,12 @@ impl BkrDocument {
         if kt_start < BKR_HEADER_BYTES || kt_end > footer_start {
             return Err("BKR kyoku table out of bounds".into());
         }
+        if kt_start < kt_end {
+            occupied.push((kt_start, kt_end));
+        }
 
-        let expected_wall = if header.num_players() == 3 {
-            108u8
-        } else {
-            136u8
-        };
+        let np = header.num_players();
+        let expected_wall = if np == 3 { 108u8 } else { 136u8 };
         let mut kyokus = Vec::with_capacity(header.kyoku_count as usize);
         let mut sum_events = 0u32;
         let mut prev_ev_end = kt_end;
@@ -529,6 +544,9 @@ impl BkrDocument {
                 ));
             }
             prev_ev_end = ev_end;
+            if ev_start < ev_end {
+                occupied.push((ev_start, ev_end));
+            }
 
             let mut events = Vec::with_capacity(kf.event_count as usize);
             for c in bytes[ev_start..ev_end].chunks_exact(4) {
@@ -557,7 +575,18 @@ impl BkrDocument {
                         }
                         let mut sb = [0u8; SETTLEMENT_WIN_BYTES];
                         sb.copy_from_slice(&bytes[cur_st..cur_st + SETTLEMENT_WIN_BYTES]);
-                        settlements.push(KyokuSettlement::Win(SettlementWin::from_bytes(&sb)?));
+                        let sw = SettlementWin::from_bytes(&sb)?;
+                        if sw.winner >= np
+                            || sw.target >= np
+                            || (sw.pao_seat != 0xFF && sw.pao_seat >= np)
+                            || (np == 3 && (4..32).contains(&sw.win_tid))
+                            || (np == 3 && sw.ura_tids.iter().any(|u| (4..32).contains(u)))
+                        {
+                            return Err(format!(
+                                "kyoku {k} SettlementWin field out of range for {np} players"
+                            ));
+                        }
+                        settlements.push(KyokuSettlement::Win(sw));
                         cur_st += SETTLEMENT_WIN_BYTES;
                     }
                     2 => {
@@ -576,6 +605,9 @@ impl BkrDocument {
             }
             let st_end = cur_st;
             prev_st_end = st_end;
+            if st_start < st_end {
+                occupied.push((st_start, st_end));
+            }
 
             let mut crc_check = Vec::with_capacity((ev_end - ev_start) + (st_end - st_start));
             crc_check.extend_from_slice(&bytes[ev_start..ev_end]);
@@ -584,7 +616,7 @@ impl BkrDocument {
                 return Err(format!("kyoku {k} CRC-32 integrity check failed"));
             }
 
-            let init_dora_tids = kf.init_dora_tids[..kf.init_dora_count.min(3) as usize].to_vec();
+            let init_dora_tids = kf.init_dora_tids[..kf.init_dora_count as usize].to_vec();
             kyokus.push(BkrKyoku {
                 round_wind: kf.round_wind,
                 hand_number: kf.hand_number,
@@ -613,9 +645,10 @@ impl BkrDocument {
                 .checked_mul(SIDECAR_FRAME_BYTES)
                 .ok_or("sidecar byte length overflow")?;
             let sc_end = sc_start.checked_add(sc_len).ok_or("sidecar end overflow")?;
-            if sc_end > footer_start {
+            if sc_start < BKR_HEADER_BYTES || sc_end > footer_start {
                 return Err("BKR sidecar section out of bounds".into());
             }
+            occupied.push((sc_start, sc_end));
             let mut frames = Vec::with_capacity(header.sidecar_frame_count as usize);
             for chunk in bytes[sc_start..sc_end].chunks_exact(SIDECAR_FRAME_BYTES) {
                 let mut fb = [0u8; SIDECAR_FRAME_BYTES];
@@ -626,6 +659,11 @@ impl BkrDocument {
         } else {
             Vec::new()
         };
+
+        occupied.sort_unstable_by_key(|&(start, _)| start);
+        if occupied.windows(2).any(|w| w[0].1 > w[1].0) {
+            return Err("BKR binary sections overlap".into());
+        }
 
         Ok(Self {
             game_mode: header.game_mode,

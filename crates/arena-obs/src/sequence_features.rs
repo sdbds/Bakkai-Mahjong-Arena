@@ -117,7 +117,12 @@ pub fn encode_pon(consumed: &[u8], called_tile: u8, rule: &GameRule) -> u16 {
 
 #[inline]
 fn relative_from(actor: u8, target: u8) -> u8 {
-    ((target as i8 - actor as i8 + 3) % 4) as u8
+    (i16::from(target) - i16::from(actor) + 3).rem_euclid(4) as u8
+}
+
+#[inline]
+fn parse_seat4(v: &serde_json::Value) -> Option<u8> {
+    v.as_u64().filter(|&s| s < 4).map(|s| s as u8)
 }
 
 /// Zero-JSON progression builder directly from typed `EngineEvent`s.
@@ -228,15 +233,23 @@ impl Observation {
     }
 
     fn count_tiles_remaining(&self) -> u16 {
+        let pid = self.player_id as usize;
         let mut used: u32 = 0;
         for i in 0..4 {
-            used += self.hands[i].len() as u32;
+            let hand_len = if i == pid || !self.hands[i].is_empty() {
+                self.hands[i].len()
+            } else {
+                13usize.saturating_sub(3 * self.melds[i].len())
+            };
+            used += hand_len as u32;
             used += self.discards[i].len() as u32;
             for meld in &self.melds[i] {
                 used += meld.tiles.len() as u32;
+                if meld.called_tile.is_some() {
+                    used = used.saturating_sub(1);
+                }
             }
         }
-        used += self.dora_indicators.len() as u32;
         136u32.saturating_sub(14 + used) as u16
     }
 
@@ -277,7 +290,7 @@ impl Observation {
     }
 
     fn parse_start_kyoku_info(&self) -> (u32, u32, [i32; 4]) {
-        for event_str in &self.events {
+        for event_str in self.events.iter().rev() {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(event_str)
                 && v["type"].as_str() == Some("start_kyoku")
             {
@@ -312,12 +325,14 @@ impl Observation {
             match et {
                 "start_kyoku" => prog.push([4, 0, 2, 2, 4]),
                 "reach" => {
-                    if let Some(a) = v["actor"].as_u64() {
-                        pending_reach_actor = Some(a as u8);
+                    if let Some(a) = parse_seat4(&v["actor"]) {
+                        pending_reach_actor = Some(a);
                     }
                 }
                 "dahai" => {
-                    let actor = v["actor"].as_u64().unwrap_or(0) as u8;
+                    let Some(actor) = parse_seat4(&v["actor"]) else {
+                        continue;
+                    };
                     let pai = v["pai"].as_str().unwrap_or("?");
                     if pai == "?" {
                         continue;
@@ -335,8 +350,12 @@ impl Observation {
                     prog.push([u16::from(actor), 1 + u16::from(k37), moqie, liqi, 4]);
                 }
                 "chi" => {
-                    let actor = v["actor"].as_u64().unwrap_or(0) as u8;
-                    let target = v["target"].as_u64().unwrap_or(0) as u8;
+                    let Some(actor) = parse_seat4(&v["actor"]) else {
+                        continue;
+                    };
+                    let Some(target) = parse_seat4(&v["target"]) else {
+                        continue;
+                    };
                     let pai = v["pai"].as_str().unwrap_or("?");
                     if pai == "?" {
                         continue;
@@ -358,8 +377,12 @@ impl Observation {
                     ]);
                 }
                 "pon" => {
-                    let actor = v["actor"].as_u64().unwrap_or(0) as u8;
-                    let target = v["target"].as_u64().unwrap_or(0) as u8;
+                    let Some(actor) = parse_seat4(&v["actor"]) else {
+                        continue;
+                    };
+                    let Some(target) = parse_seat4(&v["target"]) else {
+                        continue;
+                    };
                     let pai = v["pai"].as_str().unwrap_or("?");
                     if pai == "?" {
                         continue;
@@ -381,8 +404,12 @@ impl Observation {
                     ]);
                 }
                 "daiminkan" => {
-                    let actor = v["actor"].as_u64().unwrap_or(0) as u8;
-                    let target = v["target"].as_u64().unwrap_or(0) as u8;
+                    let Some(actor) = parse_seat4(&v["actor"]) else {
+                        continue;
+                    };
+                    let Some(target) = parse_seat4(&v["target"]) else {
+                        continue;
+                    };
                     let pai = v["pai"].as_str().unwrap_or("?");
                     if pai == "?" {
                         continue;
@@ -399,7 +426,9 @@ impl Observation {
                     ]);
                 }
                 "ankan" => {
-                    let actor = v["actor"].as_u64().unwrap_or(0) as u8;
+                    let Some(actor) = parse_seat4(&v["actor"]) else {
+                        continue;
+                    };
                     let consumed = parse_consumed_tids(&v);
                     if consumed.is_empty() {
                         continue;
@@ -407,7 +436,9 @@ impl Observation {
                     prog.push([u16::from(actor), 205 + u16::from(consumed[0] / 4), 2, 2, 4]);
                 }
                 "kakan" => {
-                    let actor = v["actor"].as_u64().unwrap_or(0) as u8;
+                    let Some(actor) = parse_seat4(&v["actor"]) else {
+                        continue;
+                    };
                     let pai = v["pai"].as_str().unwrap_or("?");
                     if pai == "?" {
                         continue;
@@ -507,8 +538,8 @@ impl Observation {
         for event_str in self.events.iter().rev() {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(event_str) {
                 let et = v["type"].as_str().unwrap_or("");
-                if et == "dahai" || et == "kakan" {
-                    return v["actor"].as_u64().map(|a| a as u8);
+                if et == "dahai" || et == "kakan" || et == "ankan" {
+                    return parse_seat4(&v["actor"]);
                 }
             }
         }

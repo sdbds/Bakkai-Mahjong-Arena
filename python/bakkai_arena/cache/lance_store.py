@@ -93,11 +93,27 @@ def lance_v4_schema(row_encoding: str = "zstd"):
     )
 
 
+def _fixed_size_binary_from_ndarray(pa, arr: np.ndarray, expected_width: int, label: str):
+    arr_np = arr if isinstance(arr, np.ndarray) else np.asarray(arr)
+    if arr_np.ndim == 0:
+        raise ValueError(f"{label} must be at least 1-D, got shape {arr_np.shape}")
+    if arr_np.dtype.hasobject:
+        raise ValueError(f"{label} must not use object dtype")
+    n_rows = int(arr_np.shape[0])
+    row_bytes = arr_np.dtype.itemsize if arr_np.ndim == 1 else int(np.prod(arr_np.shape[1:])) * arr_np.dtype.itemsize
+    if row_bytes != expected_width:
+        raise ValueError(f"{label} row width must be {expected_width} bytes, got {row_bytes}")
+    raw = np.ascontiguousarray(arr_np).ravel().view(np.uint8)
+    expected_nbytes = n_rows * expected_width
+    if raw.nbytes != expected_nbytes:
+        raise ValueError(f"{label} contiguous byte size mismatch: expected {expected_nbytes}, got {raw.nbytes}")
+    buf = pa.py_buffer(raw)
+    return pa.FixedSizeBinaryArray.from_buffers(pa.binary(expected_width), n_rows, [None, buf])
+
+
 def headers_v4_to_arrow(headers: np.ndarray):
     pa, _, _, _ = _require_lance()
-    raw = np.ascontiguousarray(headers).view(np.uint8)
-    buf = pa.py_buffer(raw)
-    return pa.FixedSizeBinaryArray.from_buffers(pa.binary(HEADER_V4_BYTES), len(headers), [None, buf])
+    return _fixed_size_binary_from_ndarray(pa, headers, HEADER_V4_BYTES, "headers_v4")
 
 
 def arrow_to_headers_v4(chunked_array) -> np.ndarray:
@@ -121,9 +137,7 @@ def arrow_to_headers_v4(chunked_array) -> np.ndarray:
 
 def style_prior_v4_to_arrow(prior_packed: np.ndarray):
     pa, _, _, _ = _require_lance()
-    raw = np.ascontiguousarray(prior_packed).view(np.uint8)
-    buf = pa.py_buffer(raw)
-    return pa.FixedSizeBinaryArray.from_buffers(pa.binary(STYLE_PRIOR_BYTES), len(prior_packed), [None, buf])
+    return _fixed_size_binary_from_ndarray(pa, prior_packed, STYLE_PRIOR_BYTES, "style_prior_v4")
 
 
 def arrow_to_style_prior_v4(chunked_array) -> np.ndarray:

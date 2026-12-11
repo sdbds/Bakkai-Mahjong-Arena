@@ -10,6 +10,8 @@ import os
 import re
 import shutil
 import tempfile
+import threading
+import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -302,12 +304,17 @@ def pack_onnx_bundle(
                 aux_records[aux_name] = file_record(dst_p)
             manifest["aux"] = aux_records
         if extra_manifest:
-            manifest.update(dict(extra_manifest))
+            extra = dict(extra_manifest)
+            reserved_manifest_keys = set(manifest.keys()) | {"aux", "reader"}
+            conflicts = sorted(reserved_manifest_keys.intersection(extra.keys()))
+            if conflicts:
+                raise ValueError(f"extra_manifest cannot override reserved manifest keys: {conflicts}")
+            manifest.update(extra)
 
         manifest_path = stage / "manifest.json"
         manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         if dest.exists():
-            backup = dest.parent / f".{dest.name}.bak-{os.getpid()}"
+            backup = dest.parent / f".{dest.name}.bak-{os.getpid()}-{threading.get_ident()}-{uuid.uuid4().hex[:8]}"
             if backup.exists():
                 shutil.rmtree(backup)
             dest.rename(backup)

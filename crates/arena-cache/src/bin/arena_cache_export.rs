@@ -84,6 +84,7 @@ impl Args {
             quarantine_rejects: None,
             stats_out: None,
         };
+        let mut explicit_window = false;
         let mut explicit_per_kyoku = false;
         let mut explicit_stage_slice = false;
         let mut args = std::env::args().skip(1);
@@ -111,7 +112,10 @@ impl Args {
                 "--convert-sanma-bkr" => result.convert_sanma_bkr = Some(value.into()),
                 "--arch" | "--format-tag" => result.format_tag = value,
                 "--split" => result.split = serde_json::from_value(json!(value))?,
-                "--window" => result.window = value.parse()?,
+                "--window" => {
+                    explicit_window = true;
+                    result.window = value.parse()?;
+                }
                 "--chunk" => result.chunk = value.parse()?,
                 "--limit" => result.limit = value.parse()?,
                 "--limit-games" => result.limit_games = value.parse()?,
@@ -193,7 +197,7 @@ impl Args {
             if result.format_tag == DEFAULT_FORMAT_TAG {
                 result.format_tag = arena_cache::sanma_schema::DEFAULT_SANMA_FORMAT_TAG.into();
             }
-            if result.window == 256 {
+            if !explicit_window {
                 result.window = arena_cache::sanma_schema::DEFAULT_WINDOW_SANMA;
             }
             if !explicit_per_kyoku {
@@ -280,6 +284,24 @@ fn collect_files_recursive(roots: &[PathBuf], exts: &[&str]) -> Result<Vec<PathB
     Ok(out)
 }
 
+fn sanma_game_id_from_path(path: &std::path::Path) -> String {
+    let stripped = if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gz"))
+    {
+        path.with_extension("")
+    } else {
+        path.to_path_buf()
+    };
+    stripped
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("sanma-game")
+        .to_owned()
+}
+
 fn read_text_maybe_gz(path: &std::path::Path) -> Result<String> {
     use std::io::Read;
     let raw = std::fs::read(path)?;
@@ -328,8 +350,8 @@ fn run_sanma_export(args: &Args) -> Result<()> {
             if i % args.game_stride != args.game_rem {
                 return false;
             }
-            let gid = p.file_stem().and_then(|s| s.to_str()).unwrap_or("game");
-            split_of_sanma_game(gid, args.test_per_mille, args.cal_per_mille) == args.split
+            let gid = sanma_game_id_from_path(p);
+            split_of_sanma_game(&gid, args.test_per_mille, args.cal_per_mille) == args.split
         })
         .take(args.limit_games)
         .collect();
@@ -342,11 +364,7 @@ fn run_sanma_export(args: &Args) -> Result<()> {
     let results: Vec<SanmaGameResult> = selected
         .par_iter()
         .map(|(_, path)| {
-            let gid = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("sanma-game")
-                .to_owned();
+            let gid = sanma_game_id_from_path(path);
             let res = (|| -> std::result::Result<_, String> {
                 let doc = if from_xml {
                     let xml = read_text_maybe_gz(path).map_err(|e| e.to_string())?;
@@ -399,20 +417,37 @@ fn run_sanma_export(args: &Args) -> Result<()> {
     let mut buf_rows = Vec::with_capacity(args.chunk);
 
     for (gid, res) in results {
+        if total_written >= args.limit {
+            break;
+        }
         match res {
             Ok((rows, st)) => {
+                let remaining = args.limit - total_written;
                 agg.games_processed += st.games_processed;
                 agg.kyokus_processed += st.kyokus_processed;
                 agg.kyokus_rejected += st.kyokus_rejected;
-                agg.rows_emitted += st.rows_emitted;
-                agg.call_response_rows += st.call_response_rows;
                 agg.kita_events += st.kita_events;
-                agg.kita_declared_rows += st.kita_declared_rows;
+                agg.call_response_rows_rejected += st.call_response_rows_rejected;
                 agg.audit_ron_not_eligible += st.audit_ron_not_eligible;
-                for row in rows {
-                    if total_written >= args.limit {
-                        break;
-                    }
+                if rows.len() <= remaining {
+                    agg.rows_emitted += rows.len() as u64;
+                    agg.call_response_rows += st.call_response_rows;
+                    agg.kita_declared_rows += st.kita_declared_rows;
+                } else {
+                    agg.rows_emitted += remaining as u64;
+                    agg.call_response_rows += rows[..remaining]
+                        .iter()
+                        .filter(|r| r.observation.phase == DecisionPhase::CallResponse)
+                        .count() as u64;
+                    agg.kita_declared_rows += rows[..remaining]
+                        .iter()
+                        .filter(|r| {
+                            r.observation.phase == DecisionPhase::CallResponse
+                                && r.decision_id.contains(":kita:")
+                        })
+                        .count() as u64;
+                }
+                for row in rows.into_iter().take(remaining) {
                     buf_rows.push(row);
                     total_written += 1;
                     if buf_rows.len() >= args.chunk {
@@ -463,6 +498,7 @@ fn run_sanma_export(args: &Args) -> Result<()> {
             "call_response_rows": agg.call_response_rows,
             "kita_events": agg.kita_events,
             "kita_declared_rows": agg.kita_declared_rows,
+            "call_response_rows_rejected": agg.call_response_rows_rejected,
             "audit_ron_not_eligible": agg.audit_ron_not_eligible,
         });
         std::fs::write(stats_path, serde_json::to_vec_pretty(&sj)?)?;
@@ -598,6 +634,7 @@ fn main() -> Result<()> {
                 let events: std::result::Result<Vec<Value>, _> = log
                     .lines()
                     .enumerate()
+                    .filter(|(_, raw)| !raw.trim().is_empty())
                     .map(|(idx, raw)| serde_json::from_str(raw).map_err(|e| (idx, e)))
                     .collect();
                 let events = match events {
@@ -625,9 +662,7 @@ fn main() -> Result<()> {
                 };
                 let Some(game_split) = split_of(&events, args.test_per_mille, args.cal_per_mille)
                 else {
-                    if args.quarantine_rejects.is_some()
-                        && line_index % args.game_stride == args.game_rem
-                    {
+                    if line_index % args.game_stride == args.game_rem {
                         let reason = "game:no-kyoku".to_string();
                         export_stats.games_quarantined += 1;
                         *export_stats
@@ -638,10 +673,17 @@ fn main() -> Result<()> {
                             ps.games_quarantined += 1;
                             *ps.reject_reasons.entry(reason.clone()).or_default() += 1;
                         }
-                        write_reject(
-                            &mut reject_writer,
-                            &json!({"kind": "game", "source": archive, "game_id": game_id, "reason": reason}),
-                        )?;
+                        if args.quarantine_rejects.is_some() {
+                            write_reject(
+                                &mut reject_writer,
+                                &json!({"kind": "game", "source": archive, "game_id": game_id, "reason": reason}),
+                            )?;
+                        } else {
+                            eprintln!(
+                                "arena-cache-export: skipping game {game_id} in {} ({reason})",
+                                archive.display()
+                            );
+                        }
                     }
                     continue;
                 };
@@ -755,9 +797,11 @@ fn main() -> Result<()> {
                         let mut active_bits = u64::MAX >> (64 - n_slices);
                         let mut slice_errors: Vec<Option<(usize, String)>> = vec![None; n_slices];
                         let mut converted_kyoku = Vec::with_capacity(kyoku_len);
+                        let mut dropped_before_emit = 0usize;
                         for (rec, mask) in kyoku_records.drain(..) {
                             let relevant = mask & active_bits;
                             if relevant == 0 {
+                                dropped_before_emit += 1;
                                 continue;
                             }
                             let ev_id = rec["event_id"].as_u64().unwrap_or(0) as usize;
@@ -787,6 +831,7 @@ fn main() -> Result<()> {
                                         )
                                         .into());
                                     }
+                                    dropped_before_emit += 1;
                                     active_bits &= !relevant;
                                     for (p, err_slot) in slice_errors.iter_mut().enumerate() {
                                         if (relevant & (1u64 << p)) != 0 {
@@ -829,6 +874,7 @@ fn main() -> Result<()> {
                             continue;
                         }
                         export_stats.kyoku_kept += 1;
+                        export_stats.rows_quarantined += dropped_before_emit;
                         for (row, labels, band, inv_p, mask) in converted_kyoku {
                             let final_mask = mask & active_bits;
                             if final_mask == 0 {
@@ -1023,6 +1069,9 @@ fn main() -> Result<()> {
                 for (row, labels, inv_p) in converted_kyoku {
                     export_stats.rows_emitted += 1;
                     export_stats.inverse_probability_sum += inv_p;
+                    if row.observation.phase == DecisionPhase::CallResponse {
+                        export_stats.call_response_rows_emitted += 1;
+                    }
                     *game_emitted_any = true;
                     push(row, labels, 1u64)?;
                     *total_emitted += 1;

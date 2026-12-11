@@ -13,12 +13,19 @@ from typing import Any, BinaryIO, Iterator
 
 import numpy as np
 
+from .codec import _read_exact
 from .sanma_schema import (
     CAND_SANMA_DIM,
+    COMPACT_V5_SANMA_PACKET_SCHEMA,
+    DEFAULT_WINDOW_SANMA,
+    EVENT_ENCODING_SANMA_V3,
     EVENT_SANMA_DIM,
+    FEATURE_SCHEMA_SANMA_V6,
+    FU_CLASSES,
     GLOBAL_CTX_SANMA_DIM,
     HEADER_V5_SANMA_BYTES,
     HEADER_V5_SANMA_DTYPE,
+    LABEL_SCHEMA_SANMA_V1,
     OPP_COUNT_3P,
     OPP_CTX_SANMA_DIM,
     OPP_HIST_DIM,
@@ -32,6 +39,8 @@ from .sanma_schema import (
     STYLE_PRIOR_SANMA_BYTES,
     STYLE_PRIOR_SANMA_DTYPE,
     TILE_SANMA_DIM,
+    WAIT_SHAPES,
+    YAKU,
 )
 
 # Sanma27 dora successor (`1m(18) <-> 9m(19)` directly)
@@ -70,40 +79,137 @@ def unpack_opp_hist_sanma_25(packed: np.ndarray) -> np.ndarray:
     return out
 
 
+_MAX_DTB5_META_BYTES = 64 << 20
+_MAX_DTB5_BLOB_BYTES = 1 << 30
+_MAX_DTB5_ROWS = 1 << 20
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _validate_dtb5_meta(meta: Any) -> tuple[int, int, int]:
+    if not isinstance(meta, dict):
+        raise ValueError("DTB5 packet metadata must be a JSON object")
+    if (
+        meta.get("packet_schema") != COMPACT_V5_SANMA_PACKET_SCHEMA
+        or meta.get("feature_schema") != FEATURE_SCHEMA_SANMA_V6
+        or meta.get("event_encoding") != EVENT_ENCODING_SANMA_V3
+        or meta.get("label_schema") != LABEL_SCHEMA_SANMA_V1
+        or meta.get("mode") != "sanma"
+        or meta.get("split") not in ("train", "dev", "calibration", "test")
+        or not _is_strict_int(meta.get("window"))
+        or not 1 <= meta["window"] <= 4096
+    ):
+        raise ValueError("unsupported compact v5 Sanma packet identity")
+    tv = meta.get("teacher_version")
+    if tv is not None and (not isinstance(tv, str) or not tv):
+        raise ValueError("invalid teacher_version in compact v5 Sanma packet")
+    expected_dims = (
+        ("tile_count", SANMA27_COUNT),
+        ("face_count", SANMA29_COUNT),
+        ("opp_count", OPP_COUNT_3P),
+        ("header_bytes", HEADER_V5_SANMA_BYTES),
+        ("style_prior_bytes", STYLE_PRIOR_SANMA_BYTES),
+    )
+    for key, expected in expected_dims:
+        if key in meta and (not _is_strict_int(meta[key]) or meta[key] != expected):
+            raise ValueError(f"invalid {key} in compact v5 Sanma packet: {meta[key]!r}")
+    axes = meta.get("reader_axes")
+    if (
+        not isinstance(axes, dict)
+        or set(axes.keys()) != {"yaku", "shape", "fu"}
+        or axes.get("yaku") != list(YAKU)
+        or axes.get("shape") != list(WAIT_SHAPES)
+        or axes.get("fu") != list(FU_CLASSES)
+    ):
+        raise ValueError("compact v5 Sanma packet has mismatched reader_axes")
+    n = meta.get("rows")
+    var_len = meta.get("var_bytes")
+    ev_len = meta.get("ev_bytes")
+    if (
+        not _is_strict_int(n)
+        or not 0 <= n <= _MAX_DTB5_ROWS
+        or not _is_strict_int(var_len)
+        or not 0 <= var_len <= _MAX_DTB5_BLOB_BYTES
+        or not _is_strict_int(ev_len)
+        or not 0 <= ev_len <= _MAX_DTB5_BLOB_BYTES
+    ):
+        raise ValueError("invalid compact v5 Sanma packet row/byte dimensions")
+    for list_key in ("decision_ids", "groups", "cheap_eligible", "ron_eligible"):
+        vals = meta.get(list_key)
+        if not isinstance(vals, list) or len(vals) != n:
+            raise ValueError(f"invalid {list_key} length in compact v5 Sanma packet")
+    return n, var_len, ev_len
+
+
+def _validate_dtb5_payload(
+    headers: np.ndarray,
+    style_prior: np.ndarray,
+    var_offs: np.ndarray,
+    ev_offs: np.ndarray,
+    var_data: bytes,
+    ev_data: bytes,
+    var_len: int,
+    ev_len: int,
+) -> None:
+    if len(var_data) != var_len:
+        raise ValueError(f"truncated DTB5 var_data: expected {var_len} bytes, got {len(var_data)}")
+    if len(ev_data) != ev_len:
+        raise ValueError(f"truncated DTB5 ev_data: expected {ev_len} bytes, got {len(ev_data)}")
+    if int(var_offs[0]) != 0 or int(var_offs[-1]) != var_len or bool((var_offs[1:] < var_offs[:-1]).any()):
+        raise ValueError("invalid var_offs in compact v5 Sanma packet")
+    if int(ev_offs[0]) != 0 or int(ev_offs[-1]) != ev_len or bool((ev_offs[1:] < ev_offs[:-1]).any()):
+        raise ValueError("invalid ev_offs in compact v5 Sanma packet")
+    if len(headers) > 0:
+        inv_p = headers["inverse_probability"]
+        if not bool(np.isfinite(inv_p).all()) or bool((inv_p < 1.0).any()):
+            raise ValueError("invalid inverse_probability in compact v5 Sanma packet")
+        if not bool(np.isfinite(style_prior["opp_hist_packed"]).all()):
+            raise ValueError("nonfinite style_prior in compact v5 Sanma packet")
+
+
+def _read_exact_or_raise(stream: BinaryIO, nbytes: int, label: str) -> bytes:
+    data = _read_exact(stream, nbytes)
+    if len(data) != nbytes:
+        raise ValueError(f"truncated DTB5 {label}: expected {nbytes} bytes, got {len(data)}")
+    return data
+
+
 def iter_dtb5_packets(stream_or_bytes: bytes | bytearray | memoryview | BinaryIO) -> Iterator[dict[str, Any]]:
     """Yield decoded raw `DTB5` (`CompactV5-Sanma`) packets from a byte buffer or binary stream."""
     if isinstance(stream_or_bytes, (bytes, bytearray, memoryview)):
-        mv = memoryview(stream_or_bytes)
+        mv = memoryview(stream_or_bytes).cast("B")
         pos = 0
         total = len(mv)
+
+        def _take(nbytes: int, label: str) -> memoryview:
+            nonlocal pos
+            end = pos + nbytes
+            if nbytes < 0 or end > total:
+                raise ValueError(f"truncated DTB5 {label} at offset {pos}: need {nbytes} bytes, {total - pos} remain")
+            sl = mv[pos:end]
+            pos = end
+            return sl
+
         while pos < total:
-            magic = bytes(mv[pos : pos + 4])
+            magic = bytes(_take(4, "magic"))
             if magic != b"DTB5":
-                raise ValueError(f"expected DTB5 magic at offset {pos}, got {magic!r}")
-            pos += 4
-            meta_len = struct.unpack_from("<I", mv, pos)[0]
-            pos += 4
-            meta = json.loads(bytes(mv[pos : pos + meta_len]).decode("utf-8"))
-            pos += meta_len
-            n = int(meta["rows"])
-            var_len = int(meta["var_bytes"])
-            ev_len = int(meta["ev_bytes"])
-            h_end = pos + n * HEADER_V5_SANMA_BYTES
-            headers = np.frombuffer(mv[pos:h_end], dtype=HEADER_V5_SANMA_DTYPE, count=n).copy()
-            pos = h_end
-            sp_end = pos + n * STYLE_PRIOR_SANMA_BYTES
-            style_prior = np.frombuffer(mv[pos:sp_end], dtype=STYLE_PRIOR_SANMA_DTYPE, count=n).copy()
-            pos = sp_end
-            vo_end = pos + (n + 1) * 4
-            var_offs = np.frombuffer(mv[pos:vo_end], dtype="<u4", count=n + 1).copy()
-            pos = vo_end
-            eo_end = pos + (n + 1) * 4
-            ev_offs = np.frombuffer(mv[pos:eo_end], dtype="<u4", count=n + 1).copy()
-            pos = eo_end
-            var_data = bytes(mv[pos : pos + var_len])
-            pos += var_len
-            ev_data = bytes(mv[pos : pos + ev_len])
-            pos += ev_len
+                raise ValueError(f"expected DTB5 magic at offset {pos - 4}, got {magic!r}")
+            meta_len = struct.unpack("<I", _take(4, "header length"))[0]
+            if not 2 <= meta_len <= _MAX_DTB5_META_BYTES:
+                raise ValueError(f"invalid DTB5 metadata length: {meta_len}")
+            meta = json.loads(bytes(_take(meta_len, "metadata")).decode("utf-8"))
+            n, var_len, ev_len = _validate_dtb5_meta(meta)
+            headers = np.frombuffer(_take(n * HEADER_V5_SANMA_BYTES, "headers"), dtype=HEADER_V5_SANMA_DTYPE, count=n).copy()
+            style_prior = np.frombuffer(
+                _take(n * STYLE_PRIOR_SANMA_BYTES, "style_prior"), dtype=STYLE_PRIOR_SANMA_DTYPE, count=n
+            ).copy()
+            var_offs = np.frombuffer(_take((n + 1) * 4, "var_offs"), dtype="<u4", count=n + 1).copy()
+            ev_offs = np.frombuffer(_take((n + 1) * 4, "ev_offs"), dtype="<u4", count=n + 1).copy()
+            var_data = bytes(_take(var_len, "var_data"))
+            ev_data = bytes(_take(ev_len, "ev_data"))
+            _validate_dtb5_payload(headers, style_prior, var_offs, ev_offs, var_data, ev_data, var_len, ev_len)
             yield {
                 "meta": meta,
                 "headers": headers,
@@ -116,20 +222,41 @@ def iter_dtb5_packets(stream_or_bytes: bytes | bytearray | memoryview | BinaryIO
         return
 
     while True:
-        magic = stream_or_bytes.read(4)
+        magic = _read_exact(stream_or_bytes, 4)
         if not magic:
             break
+        if len(magic) != 4:
+            raise ValueError(f"truncated DTB5 magic: expected 4 bytes, got {len(magic)}")
         if magic != b"DTB5":
             raise ValueError(f"expected DTB5 magic, got {magic!r}")
-        meta_len = struct.unpack("<I", stream_or_bytes.read(4))[0]
-        meta = json.loads(stream_or_bytes.read(meta_len).decode("utf-8"))
-        n = int(meta["rows"])
-        headers = np.frombuffer(stream_or_bytes.read(n * HEADER_V5_SANMA_BYTES), dtype=HEADER_V5_SANMA_DTYPE, count=n).copy()
-        style_prior = np.frombuffer(stream_or_bytes.read(n * STYLE_PRIOR_SANMA_BYTES), dtype=STYLE_PRIOR_SANMA_DTYPE, count=n).copy()
-        var_offs = np.frombuffer(stream_or_bytes.read((n + 1) * 4), dtype="<u4", count=n + 1).copy()
-        ev_offs = np.frombuffer(stream_or_bytes.read((n + 1) * 4), dtype="<u4", count=n + 1).copy()
-        var_data = stream_or_bytes.read(int(meta["var_bytes"]))
-        ev_data = stream_or_bytes.read(int(meta["ev_bytes"]))
+        meta_len = struct.unpack("<I", _read_exact_or_raise(stream_or_bytes, 4, "header length"))[0]
+        if not 2 <= meta_len <= _MAX_DTB5_META_BYTES:
+            raise ValueError(f"invalid DTB5 metadata length: {meta_len}")
+        meta = json.loads(_read_exact_or_raise(stream_or_bytes, meta_len, "metadata").decode("utf-8"))
+        n, var_len, ev_len = _validate_dtb5_meta(meta)
+        headers = np.frombuffer(
+            _read_exact_or_raise(stream_or_bytes, n * HEADER_V5_SANMA_BYTES, "headers"),
+            dtype=HEADER_V5_SANMA_DTYPE,
+            count=n,
+        ).copy()
+        style_prior = np.frombuffer(
+            _read_exact_or_raise(stream_or_bytes, n * STYLE_PRIOR_SANMA_BYTES, "style_prior"),
+            dtype=STYLE_PRIOR_SANMA_DTYPE,
+            count=n,
+        ).copy()
+        var_offs = np.frombuffer(
+            _read_exact_or_raise(stream_or_bytes, (n + 1) * 4, "var_offs"),
+            dtype="<u4",
+            count=n + 1,
+        ).copy()
+        ev_offs = np.frombuffer(
+            _read_exact_or_raise(stream_or_bytes, (n + 1) * 4, "ev_offs"),
+            dtype="<u4",
+            count=n + 1,
+        ).copy()
+        var_data = _read_exact_or_raise(stream_or_bytes, var_len, "var_data")
+        ev_data = _read_exact_or_raise(stream_or_bytes, ev_len, "ev_data")
+        _validate_dtb5_payload(headers, style_prior, var_offs, ev_offs, var_data, ev_data, var_len, ev_len)
         yield {
             "meta": meta,
             "headers": headers,
@@ -160,35 +287,62 @@ def _decode_event_stream(ev_bytes: bytes) -> list[tuple[Any, ...]]:
     while i < n:
         b0 = ev_bytes[i]
         i += 1
-        if b0 < 0x04:
-            out.append(("draw", b0 & 3))
-        elif b0 < 0x08:
-            out.append(("rdecl", b0 & 3))
-        elif b0 < 0x0C:
-            out.append(("rest", b0 & 3))
-        elif b0 < 0x10:
-            out.append(("kita", b0 & 3))
-        elif b0 < 0x14:
-            out.append(("kitadecl", b0 & 3))
+        if b0 < 0x14:
+            actor = b0 & 3
+            if not (0 <= actor < 3):
+                raise ValueError(f"Sanma event actor out of range: {actor}")
+            if b0 < 0x04:
+                out.append(("draw", actor))
+            elif b0 < 0x08:
+                out.append(("rdecl", actor))
+            elif b0 < 0x0C:
+                out.append(("rest", actor))
+            elif b0 < 0x10:
+                out.append(("kita", actor))
+            else:
+                out.append(("kitadecl", actor))
+        elif 0x14 <= b0 < 0x40:
+            raise ValueError(f"reserved Sanma event opcode 0x{b0:02x}")
         elif 0x40 <= b0 < 0x80:
-            out.append(("dora", b0 & 0x3F))
+            f29 = b0 & 0x3F
+            if f29 >= SANMA29_COUNT:
+                raise ValueError(f"Sanma dora face29 out of range: {f29}")
+            out.append(("dora", f29))
         elif 0x80 <= b0 < 0xC0:
+            if i >= n:
+                raise ValueError("truncated Sanma discard event")
             f29 = ev_bytes[i]
             i += 1
+            if f29 >= SANMA29_COUNT:
+                raise ValueError(f"Sanma discard face29 out of range: {f29}")
             actor = (b0 >> 3) & 3
             origin = (b0 >> 1) & 3
+            if not (0 <= actor < 3):
+                raise ValueError(f"Sanma discard actor out of range: {actor}")
+            if not (0 <= origin < 3):
+                raise ValueError(f"Sanma discard origin out of range: {origin}")
             rdecl = bool(b0 & 1)
             out.append(("disc", actor, f29, origin, rdecl))
         else:
+            if i >= n:
+                raise ValueError("truncated Sanma meld event header")
             b1 = ev_bytes[i]
             i += 1
             actor = (b0 >> 4) & 3
             is_kan = bool((b0 >> 3) & 1)
             mk = b0 & 7
+            if not (0 <= actor < 3):
+                raise ValueError(f"Sanma meld actor out of range: {actor}")
+            if not (0 <= mk < 4):
+                raise ValueError(f"Sanma meld kind out of range: {mk}")
             src_raw = (b1 >> 4) & 0xF
             src = None if src_raw >= 3 else src_raw
             nt = b1 & 0xF
+            if i + nt > n:
+                raise ValueError("truncated Sanma meld event payload")
             tiles = tuple(ev_bytes[i : i + nt])
+            if not all(0 <= f < SANMA29_COUNT for f in tiles):
+                raise ValueError(f"Sanma meld tile face29 out of range: {tiles}")
             i += nt
             out.append(("kandecl" if is_kan else "meld", actor, mk, src, tiles))
     return out
@@ -205,11 +359,15 @@ class CompactV5SanmaCodec:
         *,
         style_prior: np.ndarray | None = None,
         style_mode: str = "live",
+        window: int = DEFAULT_WINDOW_SANMA,
         as_torch: bool = False,
     ) -> dict[str, Any]:
+        win = DEFAULT_WINDOW_SANMA if window is None else int(window)
+        if win < 1:
+            raise ValueError(f"window must be >= 1, got {window}")
         n = len(headers)
         parsed_evs = [_decode_event_stream(b) for b in ev_blobs]
-        max_l = max((len(e) for e in parsed_evs), default=1)
+        max_l = max((min(len(e), win) for e in parsed_evs), default=1)
         max_l = max(1, max_l)
 
         # First pass over var_blobs for max candidate width
@@ -240,7 +398,7 @@ class CompactV5SanmaCodec:
         shape_target = np.zeros((n, OPP_COUNT_3P, SANMA29_COUNT, 7), dtype=np.float32)
         shape_valid = np.zeros((n, OPP_COUNT_3P, SANMA29_COUNT, 7), dtype=np.bool_)
         base_win_target = np.zeros((n, OPP_COUNT_3P, SANMA29_COUNT, 2), dtype=np.float32)
-        base_win_valid = np.ones((n, OPP_COUNT_3P, SANMA29_COUNT, 2), dtype=np.bool_)
+        base_win_valid = np.zeros((n, OPP_COUNT_3P, SANMA29_COUNT, 2), dtype=np.bool_)
         yaku_target = np.zeros((n, OPP_COUNT_3P, SANMA29_COUNT, 2, 35), dtype=np.float32)
         yaku_valid = np.zeros((n, OPP_COUNT_3P, SANMA29_COUNT, 2, 35), dtype=np.bool_)
         han_target = np.zeros((n, OPP_COUNT_3P, SANMA29_COUNT, 2), dtype=np.int64)
@@ -369,27 +527,43 @@ class CompactV5SanmaCodec:
             unclaimed_river_cnt = np.zeros(SANMA27_COUNT, dtype=np.int32)
             committed_meld_faces: list[list[tuple[int, tuple[int, ...]]]] = [[], [], []]
             pend_kan_info: tuple[int, int, tuple[int, ...]] | None = None
+            total_ev = len(evs)
+            keep_from = max(0, total_ev - win)
+            meld_cnt_prefix = [0, 0, 0]
+            pref = prefix[row_i]
+            last_turn_ev_idx: int | None = None
+            for scan_i in range(total_ev - 1, -1, -1):
+                if evs[scan_i][0] not in ("dora", "rdecl", "rest"):
+                    last_turn_ev_idx = scan_i
+                    break
 
             for e_i, ev in enumerate(evs):
-                event_valid[row_i, e_i] = 1.0
+                in_prefix = e_i < keep_from
+                out_i = e_i - keep_from
+                if not in_prefix and out_i < max_l:
+                    event_valid[row_i, out_i] = 1.0
+                    erow: np.ndarray | None = events[row_i, out_i]
+                else:
+                    erow = None
                 et = ev[0]
-                pend_kan_info = None
-                erow = events[row_i, e_i]
                 if et == "draw":
                     s = ev[1]
-                    erow[s] = 1.0
-                    erow[3] = 1.0
+                    if erow is not None:
+                        erow[s] = 1.0
+                        erow[3] = 1.0
                 elif et == "disc":
                     s, f29, origin, rdecl = ev[1], ev[2], ev[3], ev[4]
                     t = int(_FACE29_TO_TYPE27[f29])
-                    erow[s] = 1.0
-                    erow[4] = 1.0
-                    erow[10 + f29] = 1.0
-                    erow[39 + origin] = 1.0
-                    if rdecl:
-                        erow[79] = 1.0
+                    if erow is not None:
+                        erow[s] = 1.0
+                        erow[4] = 1.0
+                        erow[10 + f29] = 1.0
+                        erow[39 + origin] = 1.0
+                        if rdecl:
+                            erow[79] = 1.0
                     if post_kita_pend[s]:
-                        erow[83] = 1.0
+                        if erow is not None:
+                            erow[83] = 1.0
                         post_kita_pend[s] = False
                         if origin == 0:
                             post_k_hc[s, t] = True
@@ -401,6 +575,8 @@ class CompactV5SanmaCodec:
                     river_cnt[s, t] += 1
                     unclaimed_river_cnt[t] += 1
                     last_disc_info = (s, f29, t)
+                    if rdecl and riichi_at[s] < 0:
+                        passed_pre_r[s, :] = passed_hchg[s, :]
                     if origin == 0:
                         hand_cut[s, t] = True
                         last_hand[s] = t
@@ -411,6 +587,7 @@ class CompactV5SanmaCodec:
                         streak[s] += 1
                     else:
                         streak[s] = 0
+                        passed_hchg[s, :] = False
                     if open_meld_pend_disc[s]:
                         last_meld_d[s] = t
                         open_meld_pend_disc[s] = False
@@ -449,42 +626,49 @@ class CompactV5SanmaCodec:
                         if origin == 0:
                             river_red5_hand[s][su] = True
                     since_last[s, :] = False
-                    for o in range(3):
-                        if o == s:
-                            continue
-                        since_last[o, t] = True
-                        passed_hchg[o, t] = True
-                        if riichi_at[o] >= 0:
-                            passed_after_r[o, t] = True
-                        else:
-                            passed_pre_r[o, t] = True
+                    is_unpassed_call_trigger = phase == 2 and last_turn_ev_idx == e_i
+                    if not is_unpassed_call_trigger:
+                        for o in range(3):
+                            if o == s:
+                                continue
+                            since_last[o, t] = True
+                            passed_hchg[o, t] = True
+                            if riichi_at[o] >= 0:
+                                passed_after_r[o, t] = True
+                    if in_prefix:
+                        base = s * 98
+                        pref[base + f29] += 0.25
+                        if origin == 0:
+                            pref[base + 29 + f29] += 0.25
+                        pref[base + 95] += 1.0 / 20.0
                 elif et in ("meld", "kandecl"):
                     s, mk, src, mtiles = ev[1], ev[2], ev[3], ev[4]
                     is_kd = et == "kandecl"
-                    erow[s] = 1.0
-                    erow[5] = 1.0
-                    pf = None
-                    if mk == 2 and mtiles:
-                        pf = mtiles[-1]
-                    elif mk in (0, 1) and mtiles:
-                        pf = mtiles[0]
-                    if pf is not None:
-                        erow[10 + pf] = 1.0
-                        if pf in (27, 28):
-                            erow[81] = 1.0
-                    if src is not None:
-                        erow[42 + src] = 1.0
-                        erow[74] = 1.0
-                    has_r = False
-                    for f29 in mtiles:
-                        erow[45 + f29] += 0.25
-                        if f29 in (27, 28):
-                            has_r = True
-                    erow[75 + mk] = 1.0
-                    if is_kd:
-                        erow[80] = 1.0
-                    if has_r:
-                        erow[82] = 1.0
+                    if erow is not None:
+                        erow[s] = 1.0
+                        erow[5] = 1.0
+                        pf = None
+                        if mk == 2 and mtiles:
+                            pf = mtiles[-1]
+                        elif mk in (0, 1) and mtiles:
+                            pf = mtiles[0]
+                        if pf is not None:
+                            erow[10 + pf] = 1.0
+                            if pf in (27, 28):
+                                erow[81] = 1.0
+                        if src is not None:
+                            erow[42 + src] = 1.0
+                            erow[74] = 1.0
+                        has_r = False
+                        for f29 in mtiles:
+                            erow[45 + f29] += 0.25
+                            if f29 in (27, 28):
+                                has_r = True
+                        erow[75 + mk] = 1.0
+                        if is_kd:
+                            erow[80] = 1.0
+                        if has_r:
+                            erow[82] = 1.0
 
                     if not is_kd:
                         if not has_meld[s]:
@@ -501,27 +685,44 @@ class CompactV5SanmaCodec:
                                 unclaimed_river_cnt[dt] = max(0, unclaimed_river_cnt[dt] - 1)
                                 if df29 in (27, 28):
                                     unclaimed_river_red5[ds][0 if df29 == 27 else 1] = False
-                            if mk == 0:
-                                open_meld_pend_disc[s] = True
+                        if mk in (0, 1, 2):
+                            open_meld_pend_disc[s] = True
                         if mk == 2:
-                            # Upgrade existing Pon into AddedKan
-                            bt = int(_FACE29_TO_TYPE27[mtiles[0]])
-                            for mi in range(len(committed_meld_faces[s])):
-                                if committed_meld_faces[s][mi][0] == 0 and int(_FACE29_TO_TYPE27[committed_meld_faces[s][mi][1][0]]) == bt:
-                                    committed_meld_faces[s][mi] = (2, mtiles)
-                                    break
+                            if mtiles:
+                                added_t = int(_FACE29_TO_TYPE27[mtiles[-1]])
+                                for o in range(3):
+                                    if o != s:
+                                        since_last[o, added_t] = True
+                                        passed_hchg[o, added_t] = True
+                                        if riichi_at[o] >= 0:
+                                            passed_after_r[o, added_t] = True
+                                # Upgrade existing Pon into AddedKan
+                                bt = int(_FACE29_TO_TYPE27[mtiles[0]])
+                                for mi in range(len(committed_meld_faces[s])):
+                                    if committed_meld_faces[s][mi][0] == 0 and int(_FACE29_TO_TYPE27[committed_meld_faces[s][mi][1][0]]) == bt:
+                                        committed_meld_faces[s][mi] = (2, mtiles)
+                                        break
                         else:
                             committed_meld_faces[s].append((mk, mtiles))
                             meld_cnts[s] += 1
                             if mk != 3:
                                 open_melds[s] += 1
-                    else:
+                        if in_prefix:
+                            base = s * 98
+                            for f29 in mtiles:
+                                pref[base + 58 + f29] += 0.25
+                            pref[base + 87 + mk] += 0.25
+                            pref[base + 96] += 0.25
+                            if mk != 2:
+                                meld_cnt_prefix[s] += 1
+                    elif e_i == last_turn_ev_idx:
                         pend_kan_info = (s, mk, mtiles)
                 elif et == "kita":
                     s = ev[1]
-                    erow[s] = 1.0
-                    erow[6] = 1.0
-                    erow[10 + SANMA27_NORTH] = 1.0
+                    if erow is not None:
+                        erow[s] = 1.0
+                        erow[6] = 1.0
+                        erow[10 + SANMA27_NORTH] = 1.0
                     kita_cnt[s] += 1
                     if not has_kita[s]:
                         has_kita[s] = True
@@ -530,31 +731,59 @@ class CompactV5SanmaCodec:
                     disc_since_k[s] = 0
                     after_lk[s, :] = False
                     post_kita_pend[s] = True
+                    if in_prefix:
+                        pref[s * 98 + 91] += 0.25
                 elif et == "kitadecl":
                     s = ev[1]
-                    erow[s] = 1.0
-                    erow[6] = 1.0
-                    erow[10 + SANMA27_NORTH] = 1.0
-                    erow[80] = 1.0
-                    pending_kita_cnt += 1
+                    if erow is not None:
+                        erow[s] = 1.0
+                        erow[6] = 1.0
+                        erow[10 + SANMA27_NORTH] = 1.0
+                        erow[80] = 1.0
+                    if phase == 2 and e_i == last_turn_ev_idx:
+                        pending_kita_cnt = 1
                 elif et == "rdecl":
                     s = ev[1]
-                    erow[s] = 1.0
-                    erow[7] = 1.0
+                    if erow is not None:
+                        erow[s] = 1.0
+                        erow[7] = 1.0
+                    if in_prefix:
+                        base = s * 98
+                        pref[base + 92] = 0.0
+                        pref[base + 93] = 1.0
+                        pref[base + 94] = 0.0
                 elif et == "rest":
                     s = ev[1]
-                    erow[s] = 1.0
-                    erow[8] = 1.0
+                    if erow is not None:
+                        erow[s] = 1.0
+                        erow[8] = 1.0
+                    if in_prefix:
+                        base = s * 98
+                        pref[base + 92] = 0.0
+                        pref[base + 93] = 0.0
+                        pref[base + 94] = 1.0
                 elif et == "dora":
                     f29 = ev[1]
-                    erow[9] = 1.0
-                    erow[10 + f29] = 1.0
+                    if erow is not None:
+                        erow[9] = 1.0
+                        erow[10 + f29] = 1.0
                     t = int(_FACE29_TO_TYPE27[f29])
                     dora_ind[t] += 1
                     dora_cnt[int(_DORA_NEXT_27[t])] += 1
                     n_dora_ind += 1
                     if f29 in (27, 28):
                         ind_red5[0 if f29 == 27 else 1] = True
+                    if in_prefix:
+                        pref[294 + f29] += 0.25
+
+            if keep_from > 0:
+                for s in range(SEAT_COUNT_3P):
+                    base = s * 98
+                    if pref[base + 93] == 0.0 and pref[base + 94] == 0.0:
+                        pref[base + 92] = 1.0
+                    cslots_kf = max(1, 13 - 3 * meld_cnt_prefix[s])
+                    pref[base + 97] = cslots_kf / 13.0
+                pref[323] = min(keep_from / 160.0, 2.0)
 
             # Summarize committed melds
             meld_vis_dora = [0, 0, 0]
@@ -659,7 +888,9 @@ class CompactV5SanmaCodec:
                 om = int(hdr["opp_meta"][oi])
                 opp_r = om & 3
                 opp_rank = (om >> 2) & 3
-                shanten_valid[row_i, oi] = bool((om >> 4) & 1)
+                sv = bool((om >> 4) & 1)
+                shanten_valid[row_i, oi] = sv
+                base_win_valid[row_i, oi, :, :] = sv
                 tenpai_target[row_i, oi] = float((om >> 5) & 1)
                 al_top_d = bool((om >> 6) & 1)
                 shanten_target[row_i, oi] = int(hdr["shanten"][oi])
@@ -710,7 +941,8 @@ class CompactV5SanmaCodec:
                 for t in range(SANMA27_COUNT):
                     tr = tiles[row_i, oi, t]
                     u = int(unknown[t])
-                    count_support[row_i, oi, t, : u + 1] = True
+                    u_cap = min(u, cslots, 4)
+                    count_support[row_i, oi, t, : u_cap + 1] = True
                     if t < 18:
                         tr[0] = 1.0
                         tr[2 + (t % 9)] = 1.0
@@ -904,9 +1136,9 @@ class CompactV5SanmaCodec:
                     fu_target[row_i, oi, f29, method] = fu_code
                     fu_valid[row_i, oi, f29, method] = True
 
-        count_valid = np.ones((n, OPP_COUNT_3P, SANMA27_COUNT), dtype=np.bool_)
-        wait_valid = np.ones((n, OPP_COUNT_3P, SANMA27_COUNT), dtype=np.bool_)
-        tenpai_valid = np.ones((n, OPP_COUNT_3P), dtype=np.bool_)
+        count_valid = np.broadcast_to(shanten_valid[:, :, None], (n, OPP_COUNT_3P, SANMA27_COUNT)).copy()
+        wait_valid = np.broadcast_to(shanten_valid[:, :, None], (n, OPP_COUNT_3P, SANMA27_COUNT)).copy()
+        tenpai_valid = shanten_valid.copy()
 
         out: dict[str, Any] = {
             "tiles": tiles,

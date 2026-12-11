@@ -638,6 +638,7 @@ fn cbor_binary_serde_roundtrip_for_pqc_keys_sigs_envelopes_and_certs() {
         culprit_seat: 2,
         kind: CheatKind::InvalidSignature,
         detail: "forged".to_owned(),
+        offending_payload: Vec::new(),
         witness_signatures: vec![(0, sig.clone())],
     };
     assert_eq!(cbor_roundtrip(&slash), slash);
@@ -1149,12 +1150,11 @@ fn feldman_rejects_threshold_downgrade_in_escrow_and_reshare() {
         )],
     };
 
+    // H6: Pass explicit expected_new_threshold and expected_unopened_slots; cross-sender
+    // cancellation returns a dedicated non-framing error instead of blaming `offline_seat`.
     assert_eq!(
-        peer1.apply_proactive_reshare(0, &[1, 2], &[pkg1_for_peer1, pkg2_for_peer1]),
-        Err(MentalDeckError::InvalidReshareBundle {
-            culprit_seat: 0,
-            slot: 7,
-        })
+        peer1.apply_proactive_reshare(0, &[1, 2], 2, &[7], &[pkg1_for_peer1, pkg2_for_peer1]),
+        Err(MentalDeckError::ReshareCommitmentCancellation { slot: 7 })
     );
     // Stored escrow must remain intact and still reconstruct peer0's real unlock scalar for slot 7
     assert_eq!(peer1.threshold_for_owner(0), Some(2));

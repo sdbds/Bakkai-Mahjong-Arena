@@ -61,6 +61,12 @@ pub fn parse_hand_internal(text: &str) -> ArenaResult<(Vec<u8>, Vec<Meld>)> {
                     message: format!("Invalid tile digit '{d}'"),
                 })? as usize;
                 let (tile_34, is_red) = if val == 0 {
+                    if suit_offset == 27 {
+                        return Err(ArenaError::Parse {
+                            input: text.to_string(),
+                            message: "Honor suit does not have a red 0z tile".to_string(),
+                        });
+                    }
                     (suit_offset + 4, true)
                 } else {
                     (suit_offset + val - 1, false)
@@ -192,6 +198,9 @@ fn parse_meld(chars: &mut Peekable<Chars>, tm: &mut TileManager) -> ArenaResult<
         message,
     };
     if prefix == ' ' {
+        if suit_offset == 27 {
+            return Err(parse_err("Chi meld cannot use honor suit".to_string()));
+        }
         if digits.len() != 3 {
             return Err(parse_err("Chi meld requires 3 digits".to_string()));
         }
@@ -208,6 +217,14 @@ fn parse_meld(chars: &mut Peekable<Chars>, tm: &mut TileManager) -> ArenaResult<
             tiles_136.push(tm.get_tile(tile_34, is_red).map_err(&parse_err)?);
         }
         tiles_136.sort();
+        let r0 = tiles_136[0] / 4;
+        let r1 = tiles_136[1] / 4;
+        let r2 = tiles_136[2] / 4;
+        if r1 != r0 + 1 || r2 != r1 + 1 || r0 / 9 != r2 / 9 {
+            return Err(parse_err(
+                "Chi meld tiles must have strictly consecutive ranks in the same suit".to_string(),
+            ));
+        }
         Ok(Meld::new(MeldType::Chi, tiles_136, true, -1, None))
     } else {
         if digits.is_empty() {
@@ -218,6 +235,11 @@ fn parse_meld(chars: &mut Peekable<Chars>, tm: &mut TileManager) -> ArenaResult<
             .ok_or_else(|| parse_err(format!("Invalid tile digit '{}'", digits[0])))?
             as usize;
         let (base_34, is_red_indicated) = if val_d == 0 {
+            if suit_offset == 27 {
+                return Err(parse_err(
+                    "Honor suit does not have a red 0z tile".to_string(),
+                ));
+            }
             (suit_offset + 4, true)
         } else {
             (suit_offset + val_d - 1, false)
@@ -316,12 +338,15 @@ pub fn mjai_to_tid(mjai: &str) -> Option<u8> {
         "5sr" => return Some(88),
         _ => {}
     }
-    if mjai.len() < 2 {
+    if mjai.len() != 2 {
         return None;
     }
     let mut chars = mjai.chars();
     let num = chars.next()?.to_digit(10)? as u8;
     let suit_char = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
     if num == 0 {
         let suit_idx = match suit_char {
             'm' => 0,
@@ -420,6 +445,12 @@ pub fn paishan_to_wall(paishan: &str) -> ArenaResult<Vec<u8>> {
             }
         };
         let (t34, is_red) = if val == 0 {
+            if suit_offset == 27 {
+                return Err(ArenaError::Parse {
+                    input: paishan.to_string(),
+                    message: "invalid tile '0z' in paishan".to_string(),
+                });
+            }
             (suit_offset + 4, true)
         } else {
             (suit_offset + val - 1, false)
@@ -431,4 +462,31 @@ pub fn paishan_to_wall(paishan: &str) -> ArenaResult<Vec<u8>> {
         out.push(tid);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_honor_zero_chi_melds_and_mjai_trailing_garbage() {
+        assert!(parse_hand_internal("0z").is_err());
+        assert!(parse_hand_internal("(p0z)").is_err());
+        assert!(paishan_to_wall("0z").is_err());
+
+        assert!(parse_hand_internal("(123z)").is_err());
+        assert!(parse_hand_internal("(135m)").is_err());
+        assert!(parse_hand_internal("(112m)").is_err());
+        assert!(parse_hand_internal("(406m)").is_ok());
+
+        assert_eq!(mjai_to_tid("5mx"), None);
+        assert_eq!(mjai_to_tid("5mr "), None);
+        assert_eq!(mjai_to_tid("1m2m"), None);
+        assert_eq!(mjai_to_tid("?"), None);
+        assert_eq!(mjai_to_tid("0z"), None);
+        assert_eq!(mjai_to_tid("5mr"), Some(16));
+        assert_eq!(mjai_to_tid("0m"), Some(16));
+        assert_eq!(mjai_to_tid("5m"), Some(17));
+        assert_eq!(mjai_to_tid("E"), Some(108));
+    }
 }

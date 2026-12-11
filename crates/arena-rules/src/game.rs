@@ -393,24 +393,29 @@ impl Game {
         else {
             return reject("invalid-candidate");
         };
-        self.pending.insert(seat, candidate);
-        if !self.active_seats().is_empty() {
+        let remaining_after = self.menus.iter().enumerate().any(|(s, menu)| {
+            s != seat as usize && !menu.is_empty() && !self.pending.contains_key(&(s as u8))
+        });
+        if remaining_after {
+            self.pending.insert(seat, candidate);
             let frame = self.read();
             return Ok(
                 json!({"accepted": true, "reason": null, "frame": frame, "frames": [frame]}),
             );
         }
 
-        let before = self.clone();
-        let log_start = with_state!(self, s, s.events.len());
-        let hand_index = with_state!(self, s, s.wall.hand_index);
-        let sequences = self.pending.clone();
-        let mut committed = self.clone();
-        committed.run_sequences(&sequences)?;
-        committed.revision = self
+        let next_revision = self
             .revision
             .checked_add(1)
             .ok_or("engine revision exhausted")?;
+        let mut before = self.clone();
+        before.pending.insert(seat, candidate);
+        let log_start = with_state!(self, s, s.events.len());
+        let hand_index = with_state!(self, s, s.wall.hand_index);
+        let sequences = before.pending.clone();
+        let mut committed = before.clone();
+        committed.run_sequences(&sequences)?;
+        committed.revision = next_revision;
         committed.pending.clear();
         let changed_hand = with_state!(committed, s, s.wall.hand_index != hand_index);
         let chosen: HashMap<u8, Action> = sequences
@@ -515,18 +520,29 @@ impl Game {
             return Err(6);
         };
         let ckind = candidate.kind.clone();
-        self.pending.insert(seat, candidate);
-        if !self.active_seats().is_empty() {
+        let remaining_after = self.menus.iter().enumerate().any(|(s, menu)| {
+            s != seat as usize && !menu.is_empty() && !self.pending.contains_key(&(s as u8))
+        });
+        if remaining_after {
+            self.pending.insert(seat, candidate);
             return Ok((2, ckind));
         }
 
+        let Some(next_revision) = self.revision.checked_add(1) else {
+            return Err(6);
+        };
         let log_start = with_state!(self, s, s.events.len());
         let hand_index = with_state!(self, s, s.wall.hand_index);
-        let sequences = std::mem::take(&mut self.pending);
+        let saved_state = self.state.clone();
+        let mut sequences = std::mem::take(&mut self.pending);
+        sequences.insert(seat, candidate);
         if self.run_sequences(&sequences).is_err() {
+            self.state = saved_state;
+            sequences.remove(&seat);
+            self.pending = sequences;
             return Err(6);
         }
-        self.revision = self.revision.checked_add(1).ok_or(6u8)?;
+        self.revision = next_revision;
         let changed_hand = with_state!(self, s, s.wall.hand_index != hand_index);
         if changed_hand {
             if let Ok(ord) = self.seeded_order() {
@@ -554,8 +570,11 @@ impl Game {
         } else {
             let actions = sequences
                 .iter()
-                .map(|(&seat, c)| (seat, c.actions[0].clone()))
-                .collect();
+                .map(|(&seat, c)| {
+                    let first = c.actions.first().ok_or("engine candidate has no actions")?;
+                    Ok((seat, first.clone()))
+                })
+                .collect::<Result<HashMap<_, _>, &'static str>>()?;
             step(&mut self.state, &actions)?;
         }
         Ok(())
@@ -598,5 +617,24 @@ mod tests {
             );
             assert_eq!(game.seeded_order().unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn failed_commit_does_not_leak_pending_or_partial_state() {
+        let mut game = Game::new("yonma", "000000000000002a").unwrap();
+        let first_id = game.menus[0][0].id.clone();
+        let bogus = Action::new(ActionType::Discard, Some(255), Vec::new(), Some(0));
+        game.menus[0][0].actions.push(bogus);
+        let rev_before = game.revision;
+
+        assert!(game.submit_binary_fast(rev_before, 0, 0).is_err());
+        assert_eq!(game.revision, rev_before);
+        assert!(game.pending.is_empty());
+        assert_eq!(game.active_seats(), vec![0]);
+
+        assert!(game.submit(rev_before, 0, &first_id).is_err());
+        assert_eq!(game.revision, rev_before);
+        assert!(game.pending.is_empty());
+        assert_eq!(game.active_seats(), vec![0]);
     }
 }

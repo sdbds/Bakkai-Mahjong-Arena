@@ -755,19 +755,23 @@ impl StyleTallyTrackerSanma {
                 if t34 == 30 {
                     tb.north_discards = tb.north_discards.saturating_add(1);
                 }
-                if any_opp_riichi {
-                    tb.base.facing_riichi_discards =
-                        tb.base.facing_riichi_discards.saturating_add(1);
-                    if safe_vs_all_r {
-                        tb.base.folds = tb.base.folds.saturating_add(1);
-                    } else {
-                        tb.base.pushes = tb.base.pushes.saturating_add(1);
+                if !self.riichi_active[actor] {
+                    if any_opp_riichi {
+                        tb.base.facing_riichi_discards =
+                            tb.base.facing_riichi_discards.saturating_add(1);
+                        if safe_vs_all_r {
+                            tb.base.folds = tb.base.folds.saturating_add(1);
+                        } else {
+                            tb.base.pushes = tb.base.pushes.saturating_add(1);
+                        }
                     }
-                }
-                if any_opp_high_kita {
-                    tb.facing_high_kita_discards = tb.facing_high_kita_discards.saturating_add(1);
-                    if !safe_vs_all_r || (!any_opp_riichi && !word.dahai_tsumogiri()) {
-                        tb.facing_high_kita_pushes = tb.facing_high_kita_pushes.saturating_add(1);
+                    if any_opp_high_kita {
+                        tb.facing_high_kita_discards =
+                            tb.facing_high_kita_discards.saturating_add(1);
+                        if !safe_vs_all_r || (!any_opp_riichi && !word.dahai_tsumogiri()) {
+                            tb.facing_high_kita_pushes =
+                                tb.facing_high_kita_pushes.saturating_add(1);
+                        }
                     }
                 }
                 if word.dahai_riichi() {
@@ -786,22 +790,22 @@ impl StyleTallyTrackerSanma {
                     }
                 }
             }
-            EventOpcode::Pon | EventOpcode::Daiminkan | EventOpcode::Ankan | EventOpcode::Kakan
-                if actor < 3 =>
-            {
+            EventOpcode::Pon | EventOpcode::Daiminkan | EventOpcode::Ankan if actor < 3 => {
                 let tb = &mut self.tallies[actor].base;
                 tb.melds = tb.melds.saturating_add(1);
-                if self.river_len[actor] < 6 {
+                if self.river_len[actor] <= 6 {
                     tb.early_melds = tb.early_melds.saturating_add(1);
-                } else {
+                }
+                if self.river_len[actor] >= 10 {
                     tb.late_melds = tb.late_melds.saturating_add(1);
                 }
-                if matches!(
-                    word.opcode(),
-                    EventOpcode::Daiminkan | EventOpcode::Ankan | EventOpcode::Kakan
-                ) {
+                if matches!(word.opcode(), EventOpcode::Daiminkan | EventOpcode::Ankan) {
                     tb.kans = tb.kans.saturating_add(1);
                 }
+            }
+            EventOpcode::Kakan if actor < 3 => {
+                let tb = &mut self.tallies[actor].base;
+                tb.kans = tb.kans.saturating_add(1);
             }
             EventOpcode::Kita if actor < 3 => {
                 let tb = &mut self.tallies[actor];

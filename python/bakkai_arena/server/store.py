@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -15,7 +16,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from typing import Any
+from typing import Any, Iterator
 import unicodedata
 
 from .mlai_roster import (
@@ -28,6 +29,7 @@ from .oauth import OAUTH_STATE_TTL_MS, OAuthProfile
 from .openskill import (
     ANCHOR_PINNED_MU,
     ANCHOR_PINNED_SIGMA,
+    KAPPA_DEFAULT,
     MU_DEFAULT,
     SIGMA_DEFAULT,
     OpenSkillRating,
@@ -142,6 +144,15 @@ def normalize_mode(mode: str | None, default: str = "yonma") -> str:
     return m
 
 
+def is_bot_allowed_in_mode(prof: BotProfile, arena_mode: str) -> bool:
+    """Return True when ``prof`` is authorized to connect, queue, or play in ``arena_mode``."""
+    if prof.is_official or prof.is_anchor:
+        return True
+    if prof.mode_hint in VALID_ARENA_MODES:
+        return arena_mode == prof.mode_hint
+    return True
+
+
 def hash_api_key(api_key: str) -> str:
     return hashlib.sha256(f"bakkai.arena.key.v1:{api_key}".encode("utf-8")).hexdigest()
 
@@ -163,22 +174,78 @@ def _sanitize_oauth_username(raw: str, provider: str) -> str:
     return f"{provider}_{secrets.token_hex(4)}"
 
 
+_SCRYPT_N = 32768
+_SCRYPT_R = 8
+_SCRYPT_P = 1
+_SCRYPT_MAXMEM = 128 * 1024 * 1024
+_SCRYPT_HARD_MEM_CAP = 256 * 1024 * 1024
+_DUMMY_PASSWORD_SALT = b"bakkai-dummy-slt"
+
+
+def _run_dummy_scrypt(password: str) -> None:
+    hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=_DUMMY_PASSWORD_SALT,
+        n=_SCRYPT_N,
+        r=_SCRYPT_R,
+        p=_SCRYPT_P,
+        maxmem=_SCRYPT_MAXMEM,
+        dklen=32,
+    )
+
+
 def hash_password(password: str) -> str:
     salt = secrets.token_bytes(16)
-    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
-    return f"scrypt${salt.hex()}${dk.hex()}"
+    dk = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=_SCRYPT_N,
+        r=_SCRYPT_R,
+        p=_SCRYPT_P,
+        maxmem=_SCRYPT_MAXMEM,
+        dklen=32,
+    )
+    return f"scrypt${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}${salt.hex()}${dk.hex()}"
 
 
 def verify_password(password: str, stored_hash: str) -> bool:
     parts = stored_hash.split("$")
-    if len(parts) != 3 or parts[0] != "scrypt":
-        return False
     try:
-        salt = bytes.fromhex(parts[1])
-        expected = bytes.fromhex(parts[2])
+        if len(parts) == 3 and parts[0] == "scrypt":
+            n, r, p = 16384, 8, 1
+            salt_hex, dk_hex = parts[1], parts[2]
+        elif len(parts) == 6 and parts[0] == "scrypt":
+            n = int(parts[1])
+            r = int(parts[2])
+            p = int(parts[3])
+            if (
+                not (1024 <= n <= (1 << 20))
+                or (n & (n - 1)) != 0
+                or not (1 <= r <= 32)
+                or not (1 <= p <= 16)
+                or 128 * n * r > _SCRYPT_HARD_MEM_CAP
+            ):
+                raise ValueError("unsupported scrypt parameters")
+            salt_hex, dk_hex = parts[4], parts[5]
+        else:
+            raise ValueError("invalid stored password hash format")
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(dk_hex)
+        if not salt or not expected:
+            raise ValueError("empty salt or digest")
     except ValueError:
+        _run_dummy_scrypt(password)
         return False
-    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=len(expected))
+    req_maxmem = max(_SCRYPT_MAXMEM, 128 * r * (n + p + 16))
+    dk = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=n,
+        r=r,
+        p=p,
+        maxmem=req_maxmem,
+        dklen=len(expected),
+    )
     return hmac.compare_digest(dk, expected)
 
 
@@ -191,6 +258,7 @@ class UserAccount:
     has_password: bool = True
     display_name: str = ""
     is_anonymous: bool = False
+    is_admin: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -198,6 +266,7 @@ class UserAccount:
             "username": self.username,
             "displayName": self.display_name,
             "isAnonymous": self.is_anonymous,
+            "isAdmin": self.is_admin,
             "createdAtMs": self.created_at_ms,
             "lastLoginMs": self.last_login_ms,
             "hasPassword": self.has_password,
@@ -233,6 +302,7 @@ class BotProfile:
     is_foundation: bool = False
     model_id: str | None = None
     names: dict[str, str] | None = None
+    is_disabled: bool = False
 
     @property
     def ordinal(self) -> float:
@@ -260,6 +330,7 @@ class BotProfile:
             "isOfficial": self.is_official or self.is_anchor,
             "isMlModel": self.is_ml_model,
             "isFoundation": self.is_foundation,
+            "isDisabled": self.is_disabled,
             "pinnedRating": self.pinned_rating,
             "protocolHint": self.protocol_hint,
             "mode": self.mode,
@@ -339,13 +410,127 @@ class ArenaStore:
         )
         self.db_path = self.data_dir / "arena.db"
         self._lock = threading.RLock()
+        self._write_gen = 0
+        self._reader_lock = threading.Lock()
+        self._reader_cond = threading.Condition(self._reader_lock)
+        self._reader_idle: list[sqlite3.Connection] = []
+        self._reader_in_use: int = 0
+        self._reader_pool_max: int = 8
+        self._closed: bool = False
+        self._cache_lock = threading.Lock()
+        self._analytics_cache: dict[tuple[Any, ...], tuple[tuple[int, int], float, Any]] = {}
+        self._analytics_cache_max = 128
+        self._analytics_cache_ttl_sec = 5.0
+        self._staged_bkr_local = threading.local()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
         self._ensure_builtin_anchors()
         self._ensure_official_mlai_bots()
 
+    def _resolve_replay_path(self, rel_path: str) -> Path:
+        """Resolve ``rel_path`` and verify it stays strictly within ``self.replays_dir``."""
+        if not rel_path or "\x00" in rel_path:
+            raise ValueError(f"invalid replay path: {rel_path!r}")
+        root = self.replays_dir.resolve()
+        candidate = (self.data_dir / rel_path).resolve()
+        if candidate == root or not candidate.is_relative_to(root):
+            raise ValueError(f"replay path escapes replays directory: {rel_path!r}")
+        return candidate
+
+    def _cache_version(self) -> tuple[int, int]:
+        with self._lock:
+            return (self._write_gen, int(self._conn.total_changes))
+
+    def _cache_get(self, key: tuple[Any, ...]) -> tuple[bool, Any]:
+        ver = self._cache_version()
+        now = time.monotonic()
+        with self._cache_lock:
+            entry = self._analytics_cache.get(key)
+            if entry is not None:
+                e_ver, e_ts, e_val = entry
+                if e_ver == ver and (now - e_ts) <= self._analytics_cache_ttl_sec:
+                    return True, e_val
+                self._analytics_cache.pop(key, None)
+        return False, None
+
+    def _cache_set(self, key: tuple[Any, ...], ver: tuple[int, int], value: Any) -> None:
+        now = time.monotonic()
+        with self._cache_lock:
+            if len(self._analytics_cache) >= self._analytics_cache_max and key not in self._analytics_cache:
+                oldest = next(iter(self._analytics_cache))
+                self._analytics_cache.pop(oldest, None)
+            self._analytics_cache[key] = (ver, now, value)
+
+    @contextmanager
+    def _read_conn(self) -> Iterator[sqlite3.Connection]:
+        """Yield a pooled read-only SQLite WAL connection without holding ``self._lock``."""
+        if str(self.db_path) == ":memory:":
+            with self._lock:
+                yield self._conn
+            return
+        with self._reader_cond:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            conn = self._reader_idle.pop() if self._reader_idle else None
+            self._reader_in_use += 1
+        if conn is None:
+            try:
+                uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
+                new_conn = sqlite3.connect(
+                    uri,
+                    uri=True,
+                    timeout=5.0,
+                    isolation_level=None,
+                    check_same_thread=False,
+                )
+                try:
+                    new_conn.row_factory = sqlite3.Row
+                    new_conn.execute("PRAGMA busy_timeout=5000;")
+                    new_conn.execute("PRAGMA query_only=ON;")
+                except BaseException:
+                    new_conn.close()
+                    raise
+                conn = new_conn
+            except BaseException:
+                with self._reader_cond:
+                    self._reader_in_use -= 1
+                    self._reader_cond.notify_all()
+                raise
+        try:
+            yield conn
+        finally:
+            need_close = False
+            with self._reader_cond:
+                if self._closed or len(self._reader_idle) >= self._reader_pool_max:
+                    need_close = True
+                else:
+                    self._reader_idle.append(conn)
+                    self._reader_in_use -= 1
+                    self._reader_cond.notify_all()
+            if need_close:
+                try:
+                    conn.close()
+                finally:
+                    with self._reader_cond:
+                        self._reader_in_use -= 1
+                        self._reader_cond.notify_all()
+
     def close(self) -> None:
+        with self._reader_cond:
+            self._closed = True
+            readers = self._reader_idle[:]
+            self._reader_idle.clear()
+            while self._reader_in_use > 0:
+                self._reader_cond.wait()
+            if self._reader_idle:
+                readers.extend(self._reader_idle)
+                self._reader_idle.clear()
+        for rconn in readers:
+            try:
+                rconn.close()
+            except sqlite3.Error:
+                pass
         with self._lock:
             self._conn.close()
 
@@ -552,6 +737,8 @@ class ArenaStore:
                 self._conn.execute("ALTER TABLE users ADD COLUMN display_name TEXT NOT NULL DEFAULT ''")
             if "is_anonymous" not in user_cols:
                 self._conn.execute("ALTER TABLE users ADD COLUMN is_anonymous INTEGER NOT NULL DEFAULT 0")
+            if "is_admin" not in user_cols:
+                self._conn.execute("ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0")
 
             bot_cols = {
                 str(r["name"])
@@ -559,6 +746,8 @@ class ArenaStore:
             }
             if "description" not in bot_cols:
                 self._conn.execute("ALTER TABLE bots ADD COLUMN description TEXT NOT NULL DEFAULT ''")
+            if "is_disabled" not in bot_cols:
+                self._conn.execute("ALTER TABLE bots ADD COLUMN is_disabled INTEGER NOT NULL DEFAULT 0")
 
             match_cols = {
                 str(r["name"])
@@ -608,8 +797,14 @@ class ArenaStore:
                 self._conn.execute("ALTER TABLE oauth_states ADD COLUMN return_to TEXT NOT NULL DEFAULT ''")
 
             self._backfill_match_participants_locked()
+        with self._lock:
+            self._conn.execute("PRAGMA foreign_keys=ON;")
 
     def _ensure_builtin_anchors(self) -> None:
+        if (self.data_dir / ".no_builtin_anchors").exists() or os.environ.get(
+            "ARENA_DISABLE_BUILTIN_ANCHORS", ""
+        ).strip().lower() in ("1", "true", "yes", "on"):
+            return
         now = _now_ms()
         with self._lock, self._conn:
             for bid, name, mu, sigma, pinned in BUILTIN_ANCHORS:
@@ -693,8 +888,19 @@ class ArenaStore:
         # Deterministic early timestamps keep official MLAI slots ordered cleanly
         # at the front of the registry (`pro_00`, `pro_01`..`pro_56`).
         base_created_ms = max(1, now - 10_000)
+        with self._lock:
+            has_legacy = (
+                self._conn.execute("SELECT 1 FROM bots WHERE bot_id = 'foundation'").fetchone()
+                is not None
+            )
+            if has_legacy:
+                self._conn.execute("PRAGMA foreign_keys=OFF;")
+                try:
+                    with self._conn:
+                        self._migrate_legacy_foundation_id_locked()
+                finally:
+                    self._conn.execute("PRAGMA foreign_keys=ON;")
         with self._lock, self._conn:
-            self._migrate_legacy_foundation_id_locked()
             for idx, spec in enumerate(OFFICIAL_MLAI_BOTS):
                 names_blob = json.dumps(spec.names, ensure_ascii=False, separators=(",", ":"))
                 # Guard against an existing non-official bot already using the short name
@@ -740,6 +946,7 @@ class ArenaStore:
             has_password=str(r["password_hash"]).startswith("scrypt$"),
             display_name=str(r["display_name"] or "") if "display_name" in keys else "",
             is_anonymous=bool(r["is_anonymous"]) if "is_anonymous" in keys and r["is_anonymous"] else False,
+            is_admin=bool(r["is_admin"]) if "is_admin" in keys and r["is_admin"] else False,
         )
 
     @staticmethod
@@ -813,6 +1020,7 @@ class ArenaStore:
             is_foundation=is_foundation,
             model_id=str(model_id_raw) if model_id_raw else None,
             names=names_parsed,
+            is_disabled=bool(r["is_disabled"]) if "is_disabled" in keys and r["is_disabled"] else False,
         )
 
     def _ensure_rating_row_locked(self, bot_id: str, mode: str, now: int) -> None:
@@ -879,7 +1087,10 @@ class ArenaStore:
                 "SELECT * FROM users WHERE username_lower = ?",
                 (clean_user,),
             ).fetchone()
-        if row is None or not verify_password(password, str(row["password_hash"])):
+        if row is None:
+            _run_dummy_scrypt(password)
+            return None
+        if not verify_password(password, str(row["password_hash"])):
             return None
         now = _now_ms()
         with self._lock, self._conn:
@@ -1030,12 +1241,14 @@ class ArenaStore:
         profile: OAuthProfile,
         *,
         link_user_id: str | None = None,
+        allow_create: bool = True,
     ) -> tuple[UserAccount, str, bool]:
         """Sign in, link, or auto-register a user from a verified ``OAuthProfile``.
 
         Returns ``(user, plaintext_session_token, created_new_user)``.
-        Raises ``PermissionError`` if the identity is already linked to a different user
-        or the user already has a different account linked for the same provider.
+        Raises ``PermissionError`` if the identity is already linked to a different user,
+        the user already has a different account linked for the same provider, or
+        ``allow_create`` is ``False`` when no existing linked user or ``link_user_id`` applies.
         """
         now = _now_ms()
         with self._lock, self._conn:
@@ -1103,6 +1316,9 @@ class ArenaStore:
                 updated = self._conn.execute("SELECT * FROM users WHERE user_id = ?", (link_user_id,)).fetchone()
                 assert updated is not None
                 return self._row_to_user(updated), session_token, False
+
+            if not allow_create:
+                raise PermissionError("account registration is disabled")
 
             # Auto-register a new passwordless account with a clean unique username
             base_name = _sanitize_oauth_username(profile.username or profile.display_name, profile.provider)
@@ -1271,15 +1487,109 @@ class ArenaStore:
             assert prof is not None
         return prof, api_key
 
+    def set_user_admin(self, user_id: str, is_admin: bool) -> UserAccount:
+        """Grant or revoke administrator privileges for ``user_id``."""
+        flag = 1 if is_admin else 0
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE users SET is_admin = ? WHERE user_id = ?",
+                (flag, user_id),
+            )
+            if cur.rowcount == 0:
+                raise LookupError(f"user {user_id!r} not found")
+            self._write_gen += 1
+            row = self._conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            assert row is not None
+        return self._row_to_user(row)
+
+    def list_disabled_bot_ids(self) -> list[str]:
+        """Return canonical IDs of all currently disabled bots."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT bot_id FROM bots WHERE COALESCE(is_disabled, 0) != 0 ORDER BY bot_id ASC"
+            ).fetchall()
+        return [str(r["bot_id"]) for r in rows]
+
+    def list_all_bots_for_admin(self) -> list[dict[str, Any]]:
+        """List all registered bots for the administrator management view."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT b.bot_id, b.name, b.names_json, b.is_anchor, b.is_official,
+                       b.is_ml_model, b.is_foundation, COALESCE(b.is_disabled, 0) AS is_disabled,
+                       b.mode_hint, b.protocol_hint, b.owner_user_id, b.created_at_ms, b.last_seen_ms,
+                       u.username AS owner_username,
+                       ry.games_played AS yonma_games, ry.mu AS yonma_mu, ry.sigma AS yonma_sigma,
+                       rs.games_played AS sanma_games, rs.mu AS sanma_mu, rs.sigma AS sanma_sigma
+                FROM bots b
+                LEFT JOIN users u ON u.user_id = b.owner_user_id
+                LEFT JOIN bot_ratings ry ON ry.bot_id = b.bot_id AND ry.mode = 'yonma'
+                LEFT JOIN bot_ratings rs ON rs.bot_id = b.bot_id AND rs.mode = 'sanma'
+                ORDER BY COALESCE(b.is_disabled, 0) DESC,
+                         b.is_official ASC,
+                         b.is_foundation DESC,
+                         b.created_at_ms DESC,
+                         b.bot_id ASC
+                """
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            names_parsed: dict[str, str] | None = None
+            if r["names_json"]:
+                try:
+                    ld = json.loads(str(r["names_json"]))
+                    if isinstance(ld, dict):
+                        names_parsed = {str(k): str(v) for k, v in ld.items() if v}
+                except ValueError:
+                    names_parsed = None
+            yg = int(r["yonma_games"] or 0)
+            sg = int(r["sanma_games"] or 0)
+            y_disp = (
+                round(1500.0 + 20.0 * openskill_ordinal(float(r["yonma_mu"]), float(r["yonma_sigma"])))
+                if r["yonma_mu"] is not None and yg > 0
+                else None
+            )
+            s_disp = (
+                round(1500.0 + 20.0 * openskill_ordinal(float(r["sanma_mu"]), float(r["sanma_sigma"])))
+                if r["sanma_mu"] is not None and sg > 0
+                else None
+            )
+            out.append(
+                {
+                    "botId": str(r["bot_id"]),
+                    "name": str(r["name"]),
+                    "names": names_parsed,
+                    "isAnchor": bool(r["is_anchor"]),
+                    "isOfficial": bool(r["is_official"] or r["is_anchor"]),
+                    "isMlModel": bool(r["is_ml_model"]),
+                    "isFoundation": bool(r["is_foundation"]),
+                    "isDisabled": bool(r["is_disabled"]),
+                    "modeHint": str(r["mode_hint"] or "yonma"),
+                    "protocolHint": str(r["protocol_hint"] or "bap1"),
+                    "ownerUserId": str(r["owner_user_id"]) if r["owner_user_id"] else None,
+                    "ownerUsername": str(r["owner_username"]) if r["owner_username"] else None,
+                    "createdAtMs": int(r["created_at_ms"] or 0),
+                    "lastSeenMs": int(r["last_seen_ms"] or 0),
+                    "yonmaGames": yg,
+                    "sanmaGames": sg,
+                    "yonmaDisplayRating": y_disp,
+                    "sanmaDisplayRating": s_disp,
+                }
+            )
+        return out
+
     def update_bot_profile(
         self,
         bot_id: str,
         *,
-        owner_user_id: str,
+        owner_user_id: str | None = None,
         name: str | None = None,
         description: str | None = None,
+        is_disabled: bool | None = None,
+        is_admin: bool = False,
     ) -> BotProfile:
-        """Update an owned challenger bot's public `name` and/or `description`."""
+        """Update a bot's `name`, `description`, and/or `is_disabled` flag."""
+        canon_id = resolve_official_bot_id(bot_id)
         sets: list[str] = []
         params: list[Any] = []
         clean_name: str | None = None
@@ -1290,26 +1600,36 @@ class ArenaStore:
         if description is not None:
             sets.append("description = ?")
             params.append(normalize_bot_description(description))
+        if is_disabled is not None:
+            sets.append("is_disabled = ?")
+            params.append(1 if is_disabled else 0)
         if not sets:
             raise ValueError("no bot fields specified")
         with self._lock, self._conn:
             row = self._conn.execute(
-                "SELECT bot_id, owner_user_id, mode_hint FROM bots WHERE bot_id = ? AND is_anchor = 0 AND is_official = 0",
-                (bot_id,),
+                "SELECT bot_id, owner_user_id, mode_hint, is_anchor, is_official FROM bots WHERE bot_id = ?",
+                (canon_id,),
             ).fetchone()
             if row is None:
                 raise LookupError(f"bot {bot_id!r} not found")
-            if str(row["owner_user_id"] or "") != owner_user_id:
-                raise PermissionError("you do not own this bot")
+            is_protected = bool(row["is_anchor"] or row["is_official"])
+            if not is_admin:
+                if is_protected:
+                    raise LookupError(f"bot {bot_id!r} not found")
+                if not owner_user_id or str(row["owner_user_id"] or "") != owner_user_id:
+                    raise PermissionError("you do not own this bot")
+            elif is_protected and (name is not None or description is not None):
+                raise PermissionError("official bot name/description cannot be edited here")
             try:
                 self._conn.execute(
                     f"UPDATE bots SET {', '.join(sets)} WHERE bot_id = ?",
-                    [*params, bot_id],
+                    [*params, canon_id],
                 )
             except sqlite3.IntegrityError as exc:
                 raise ValueError(f"bot name {clean_name!r} already registered") from exc
+            self._write_gen += 1
             primary_mode = "sanma" if str(row["mode_hint"] or "yonma") == "sanma" else "yonma"
-            prof = self._get_bot_locked(bot_id, primary_mode)
+            prof = self._get_bot_locked(canon_id, primary_mode)
             assert prof is not None
         return prof
 
@@ -1371,6 +1691,7 @@ class ArenaStore:
         mode: str = "yonma",
         include_anchors: bool = True,
         include_mlai: bool = True,
+        include_disabled: bool = False,
     ) -> list[BotProfile]:
         """List all official BAKKAI bots (anchors and/or MLAI `foundation`, `pro_01`..`pro_56`),
         preserving canonical official ID slot ordering.
@@ -1381,6 +1702,8 @@ class ArenaStore:
             filters.append("b.is_anchor = 0")
         if not include_mlai:
             filters.append("b.is_ml_model = 0")
+        if not include_disabled:
+            filters.append("COALESCE(b.is_disabled, 0) = 0")
         where_sql = " AND ".join(filters)
         with self._lock:
             rows = self._conn.execute(
@@ -1443,32 +1766,92 @@ class ArenaStore:
                         if raw_id:
                             skipped_ids.append(raw_id)
                         continue
-                games = max(0, int(item.get("games", item.get("games_played", 0)) or 0))
-                mu = float(item.get("mu", MU_DEFAULT))
-                sigma = float(item.get("sigma", item.get("ratingRd", SIGMA_DEFAULT)))
+                def _parse_int_val(raw_v: Any, field_name: str, bid: str) -> int:
+                    if isinstance(raw_v, bool):
+                        raise ValueError(f"invalid integer for {field_name} on bot {bid!r}")
+                    if isinstance(raw_v, int):
+                        return raw_v
+                    if isinstance(raw_v, str):
+                        s_v = raw_v.strip()
+                        if not s_v:
+                            raise ValueError(f"invalid integer for {field_name} on bot {bid!r}")
+                        try:
+                            return int(s_v)
+                        except ValueError as exc:
+                            raise ValueError(f"invalid integer for {field_name} on bot {bid!r}") from exc
+                    if isinstance(raw_v, float) and math.isfinite(raw_v) and raw_v.is_integer():
+                        return int(raw_v)
+                    raise ValueError(f"invalid integer for {field_name} on bot {bid!r}")
+
+                def _parse_finite(raw_v: Any, field_name: str, bid: str) -> float:
+                    if isinstance(raw_v, bool):
+                        raise ValueError(f"invalid number for {field_name} on bot {bid!r}")
+                    try:
+                        fv = float(raw_v)
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError(f"invalid number for {field_name} on bot {bid!r}") from exc
+                    if not math.isfinite(fv):
+                        raise ValueError(f"non-finite value for {field_name} on bot {bid!r}")
+                    return fv
+
+                raw_games = item.get("games", item.get("games_played", 0))
+                games = _parse_int_val(0 if raw_games is None else raw_games, "games", canon_id)
+                if games < 0:
+                    raise ValueError(f"games must be >= 0 for bot {canon_id!r}")
+                raw_mu = item.get("mu", MU_DEFAULT)
+                mu = _parse_finite(MU_DEFAULT if raw_mu is None else raw_mu, "mu", canon_id)
+                raw_sigma = item.get("sigma", item.get("ratingRd", SIGMA_DEFAULT))
+                sigma = _parse_finite(SIGMA_DEFAULT if raw_sigma is None else raw_sigma, "sigma", canon_id)
+                if sigma <= 0.0:
+                    raise ValueError(f"sigma must be > 0 for bot {canon_id!r}")
                 pt_unit = str(item.get("ptUnit") or "pt").lower()
-                pt_scale = float(item.get("ptScale") or PT_SCALE)
+                raw_scale = item.get("ptScale")
+                pt_scale = _parse_finite(PT_SCALE if raw_scale in (None, "") else raw_scale, "ptScale", canon_id)
+                if pt_scale <= 0.0:
+                    raise ValueError(f"ptScale must be > 0 for bot {canon_id!r}")
                 scale_mul = pt_scale if pt_unit == "pt" else 1.0
                 if "totalRawPoints" in item and item["totalRawPoints"] is not None:
-                    total_raw = float(item["totalRawPoints"])
+                    total_raw = _parse_finite(item["totalRawPoints"], "totalRawPoints", canon_id)
                 else:
-                    total_raw = float(item.get("totalPt", 0.0) or 0.0) * scale_mul
+                    raw_total = item.get("totalPt", 0.0)
+                    total_raw = _parse_finite(0.0 if raw_total is None else raw_total, "totalPt", canon_id) * scale_mul
+                if not math.isfinite(total_raw):
+                    raise ValueError(f"non-finite total points for bot {canon_id!r}")
                 mean_raw = total_raw / games if games > 0 else 0.0
                 if "ci95RawPoints" in item and item["ci95RawPoints"] is not None:
-                    ci95_raw = max(0.0, float(item["ci95RawPoints"]))
+                    ci95_raw = max(0.0, _parse_finite(item["ci95RawPoints"], "ci95RawPoints", canon_id))
                 else:
-                    ci95_raw = max(0.0, float(item.get("ci95Pt", 0.0) or 0.0) * scale_mul)
-                if games > 1:
-                    var_raw = ((ci95_raw / 1.96) ** 2) * games
-                    sum_sq_raw = var_raw * (games - 1) + games * (mean_raw ** 2)
-                elif games == 1:
-                    sum_sq_raw = total_raw ** 2
-                else:
-                    sum_sq_raw = 0.0
-                rc_raw = item.get("rankCounts") or [0, 0, 0, 0]
-                rc = [int(rc_raw[i]) if i < len(rc_raw) else 0 for i in range(4)]
-                timeouts = max(0, int(item.get("timeouts", 0) or 0))
-                last_seen = int(item.get("lastSeenMs") or now)
+                    raw_ci = item.get("ci95Pt", 0.0)
+                    ci95_raw = max(0.0, _parse_finite(0.0 if raw_ci is None else raw_ci, "ci95Pt", canon_id) * scale_mul)
+                try:
+                    if games > 1:
+                        var_raw = ((ci95_raw / 1.96) ** 2) * games
+                        sum_sq_raw = var_raw * (games - 1) + games * (mean_raw ** 2)
+                    elif games == 1:
+                        sum_sq_raw = total_raw ** 2
+                    else:
+                        sum_sq_raw = 0.0
+                except OverflowError as exc:
+                    raise ValueError(f"overflow computing score variance for bot {canon_id!r}") from exc
+                if not (math.isfinite(mean_raw) and math.isfinite(ci95_raw) and math.isfinite(sum_sq_raw)):
+                    raise ValueError(f"non-finite summary statistics for bot {canon_id!r}")
+                rc_raw = item.get("rankCounts")
+                if rc_raw is None:
+                    rc_raw = [0, 0, 0, 0]
+                elif not isinstance(rc_raw, (list, tuple)):
+                    raise ValueError(f"rankCounts must be a list for bot {canon_id!r}")
+                rc: list[int] = []
+                for i in range(4):
+                    cnt_i = _parse_int_val(rc_raw[i], f"rankCounts[{i}]", canon_id) if i < len(rc_raw) else 0
+                    if cnt_i < 0:
+                        raise ValueError(f"rankCounts[{i}] must be >= 0 for bot {canon_id!r}")
+                    rc.append(cnt_i)
+                raw_to = item.get("timeouts", 0)
+                timeouts = _parse_int_val(0 if raw_to is None else raw_to, "timeouts", canon_id)
+                if timeouts < 0:
+                    raise ValueError(f"timeouts must be >= 0 for bot {canon_id!r}")
+                raw_ls = item.get("lastSeenMs")
+                last_seen = _parse_int_val(now if raw_ls is None else raw_ls, "lastSeenMs", canon_id)
 
                 names = item.get("names")
                 if isinstance(names, dict) and names:
@@ -1523,6 +1906,8 @@ class ArenaStore:
                     ),
                 )
                 updated_ids.append(canon_id)
+            if updated_ids:
+                self._write_gen += 1
         return {
             "mode": m,
             "updatedCount": len(updated_ids),
@@ -1530,10 +1915,25 @@ class ArenaStore:
             "skippedCount": len(skipped_ids),
         }
 
-    def authenticate_bot(self, api_key: str, *, mode: str | None = None) -> BotProfile | None:
+    def authenticate_bot(
+        self,
+        api_key: str,
+        *,
+        mode: str | None = None,
+        create_rating_row: bool = True,
+    ) -> BotProfile | None:
         if not api_key:
             return None
         kh = hash_api_key(api_key)
+        if not create_rating_row:
+            with self._lock:
+                row = self._conn.execute("SELECT * FROM bots WHERE api_key_hash = ?", (kh,)).fetchone()
+                if row is None:
+                    return None
+                bid = str(row["bot_id"])
+                mh = str(row["mode_hint"] or "yonma")
+                resolved_mode = normalize_mode(mode, default="sanma" if mh == "sanma" else "yonma")
+                return self._get_bot_locked(bid, resolved_mode)
         now = _now_ms()
         with self._lock, self._conn:
             row = self._conn.execute("SELECT * FROM bots WHERE api_key_hash = ?", (kh,)).fetchone()
@@ -1542,9 +1942,27 @@ class ArenaStore:
             bid = str(row["bot_id"])
             mh = str(row["mode_hint"] or "yonma")
             resolved_mode = normalize_mode(mode, default="sanma" if mh == "sanma" else "yonma")
+            if row["is_disabled"]:
+                return self._get_bot_locked(bid, resolved_mode)
             self._ensure_rating_row_locked(bid, resolved_mode, now)
             self._conn.execute("UPDATE bots SET last_seen_ms = ? WHERE bot_id = ?", (now, bid))
+            self._write_gen += 1
             return self._get_bot_locked(bid, resolved_mode)
+
+    def touch_bot_mode(self, bot_id: str, mode: str) -> BotProfile | None:
+        """Ensure the bot's mode rating row exists and update ``last_seen_ms`` post-authorization."""
+        resolved_mode = normalize_mode(mode)
+        now = _now_ms()
+        with self._lock, self._conn:
+            row = self._conn.execute("SELECT bot_id, is_disabled FROM bots WHERE bot_id = ?", (bot_id,)).fetchone()
+            if row is None:
+                return None
+            if row["is_disabled"]:
+                return self._get_bot_locked(bot_id, resolved_mode)
+            self._ensure_rating_row_locked(bot_id, resolved_mode, now)
+            self._conn.execute("UPDATE bots SET last_seen_ms = ? WHERE bot_id = ?", (now, bot_id))
+            self._write_gen += 1
+            return self._get_bot_locked(bot_id, resolved_mode)
 
     def _get_bot_locked(self, bot_id: str, mode: str = "yonma") -> BotProfile | None:
         m = normalize_mode(mode)
@@ -1597,10 +2015,16 @@ class ArenaStore:
         mode: str = "yonma",
         limit: int = 100,
         include_unranked: bool = True,
+        include_disabled: bool = False,
     ) -> list[BotProfile]:
         m = normalize_mode(mode)
+        conds = ["r.mode = ?"]
+        if not include_unranked:
+            conds.append("r.games_played > 0")
+        if not include_disabled:
+            conds.append("COALESCE(b.is_disabled, 0) = 0")
+        where_clause = "WHERE " + " AND ".join(conds)
         with self._lock:
-            where_clause = "WHERE r.mode = ?" if include_unranked else "WHERE r.mode = ? AND r.games_played > 0"
             rows = self._conn.execute(
                 f"""
                 SELECT b.*,
@@ -1679,42 +2103,61 @@ class ArenaStore:
         return out
 
     @staticmethod
-    def _publish_bkr_for_uncommitted_match(
+    def _stage_bkr_temp_file(
         target: Path,
         bkr_bytes: bytes,
         expected_sha256: str,
-    ) -> bool:
+    ) -> Path:
+        """Write, flush, fsync, and SHA-256-verify a staged `.bkr` temp file outside SQLite locks."""
         target.parent.mkdir(parents=True, exist_ok=True)
-        if target.is_file():
-            existing_sha = hashlib.sha256(target.read_bytes()).hexdigest()
-            if existing_sha == expected_sha256:
-                return False
-
         tmp_path = target.parent / f".{target.name}.{secrets.token_hex(6)}.tmp"
         try:
             with open(tmp_path, "wb") as fh:
                 fh.write(bkr_bytes)
                 fh.flush()
                 os.fsync(fh.fileno())
-            if not target.exists():
-                try:
-                    os.link(tmp_path, target)
-                    tmp_path.unlink(missing_ok=True)
-                except FileExistsError:
-                    existing_sha = hashlib.sha256(target.read_bytes()).hexdigest()
-                    if existing_sha == expected_sha256:
-                        return False
-                    os.replace(tmp_path, target)
-                except OSError:
-                    os.replace(tmp_path, target)
-            else:
+            actual_sha = hashlib.sha256(tmp_path.read_bytes()).hexdigest()
+            if actual_sha != expected_sha256:
+                raise OSError(f"replay digest verification failed after write for {target.name}")
+            return tmp_path
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    def _publish_bkr_for_uncommitted_match(
+        self,
+        target: Path,
+        bkr_bytes: bytes,
+        expected_sha256: str,
+    ) -> bool:
+        staged_map = getattr(self._staged_bkr_local, "entries", None)
+        staged_entry = staged_map.pop(str(target), None) if isinstance(staged_map, dict) else None
+        if target.is_file():
+            try:
+                existing_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+            except OSError:
+                existing_sha = ""
+            if existing_sha == expected_sha256:
+                if staged_entry is not None:
+                    staged_entry[0].unlink(missing_ok=True)
+                return False
+        if (
+            staged_entry is not None
+            and staged_entry[1] == expected_sha256
+            and staged_entry[0].is_file()
+        ):
+            tmp_path = staged_entry[0]
+        else:
+            if staged_entry is not None:
+                staged_entry[0].unlink(missing_ok=True)
+            tmp_path = self._stage_bkr_temp_file(target, bkr_bytes, expected_sha256)
+        try:
+            try:
+                os.link(tmp_path, target)
+            except (FileExistsError, OSError):
                 os.replace(tmp_path, target)
         finally:
             tmp_path.unlink(missing_ok=True)
-
-        actual_sha = hashlib.sha256(target.read_bytes()).hexdigest()
-        if actual_sha != expected_sha256:
-            raise OSError(f"replay digest verification failed after write for {target.name}")
         return True
 
     def record_finished_match(
@@ -1742,7 +2185,7 @@ class ArenaStore:
         arena_mode = normalize_mode(mode)
         day_str = time.strftime("%Y-%m-%d", time.gmtime(ended_at_ms / 1000.0))
         rel_path = f"replays/{day_str}/{match_id}.bkr" if bkr_bytes else ""
-        full_bkr_path = (self.data_dir / rel_path) if rel_path else None
+        full_bkr_path = self._resolve_replay_path(rel_path) if rel_path else None
         bkr_sha256 = hashlib.sha256(bkr_bytes).hexdigest() if bkr_bytes else str((meta or {}).get("bkrSha256") or "")
         bkr_size = len(bkr_bytes) if bkr_bytes else int((meta or {}).get("bkrSizeBytes") or 0)
         np_cnt = len(seat_bot_ids)
@@ -1759,202 +2202,254 @@ class ArenaStore:
                     resolved_pairs = analytics[1]
         meta_blob = json.dumps(meta, ensure_ascii=False, separators=(",", ":")) if meta else ""
 
-        with self._lock:
-            existing = self._conn.execute(
+        with self._read_conn() as rconn:
+            pre_existing = rconn.execute(
                 "SELECT * FROM matches WHERE match_id = ?",
                 (match_id,),
             ).fetchone()
-            if existing is not None:
-                return self._match_row_to_summary(existing)
+        if pre_existing is not None:
+            return self._match_row_to_summary(pre_existing)
 
-            created_bkr_path: Path | None = None
-            in_tx = False
-            try:
-                self._conn.execute("BEGIN IMMEDIATE")
-                in_tx = True
+        staged_tmp: Path | None = None
+        staged_key: str | None = None
+        if full_bkr_path is not None:
+            staged_tmp = self._stage_bkr_temp_file(full_bkr_path, bkr_bytes, bkr_sha256)
+            staged_key = str(full_bkr_path)
+            staged_map = getattr(self._staged_bkr_local, "entries", None)
+            if not isinstance(staged_map, dict):
+                staged_map = {}
+                self._staged_bkr_local.entries = staged_map
+            staged_map[staged_key] = (staged_tmp, bkr_sha256)
 
+        try:
+            with self._lock:
                 existing = self._conn.execute(
                     "SELECT * FROM matches WHERE match_id = ?",
                     (match_id,),
                 ).fetchone()
                 if existing is not None:
-                    self._conn.rollback()
-                    in_tx = False
                     return self._match_row_to_summary(existing)
 
-                profiles: list[BotProfile] = []
-                for raw_bid in seat_bot_ids:
-                    bid = resolve_official_bot_id(raw_bid)
-                    exists_row = self._conn.execute("SELECT bot_id FROM bots WHERE bot_id = ?", (bid,)).fetchone()
-                    if exists_row is None:
-                        raise ValueError(f"unknown bot_id {raw_bid!r} in match result")
-                    self._ensure_rating_row_locked(bid, arena_mode, ended_at_ms)
-                    prof = self._get_bot_locked(bid, arena_mode)
-                    assert prof is not None
-                    profiles.append(prof)
+                created_bkr_path: Path | None = None
+                in_tx = False
+                try:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    in_tx = True
 
-                # OpenSkill Plackett-Luce FFA multiplayer update (4P Yonma or 3P Sanma)
-                pre_ratings = [OpenSkillRating(mu=p.mu, sigma=p.sigma) for p in profiles]
-                pin_flags = [p.pinned_rating for p in profiles]
-                post_ratings = rate_ffa(pre_ratings, ranks_1based, pinned=pin_flags)
+                    existing = self._conn.execute(
+                        "SELECT * FROM matches WHERE match_id = ?",
+                        (match_id,),
+                    ).fetchone()
+                    if existing is not None:
+                        self._conn.rollback()
+                        in_tx = False
+                        return self._match_row_to_summary(existing)
 
-                seat_records = []
-                for s in range(np_cnt):
-                    p = profiles[s]
-                    rk = int(ranks_1based[s])
-                    raw_payoff = int(payoffs_pt[s])
-                    ord_before = pre_ratings[s].ordinal
-                    ord_after = post_ratings[s].ordinal
-                    seat_entry: dict[str, Any] = {
-                        "seat": s,
-                        "botId": p.bot_id,
-                        "name": p.name,
-                        "isAnchor": p.is_anchor,
-                        "isOfficial": p.is_official or p.is_anchor,
-                        "isMlModel": p.is_ml_model,
-                        "score": int(scores[s]),
-                        "rank": rk,
-                        "payoffPt": raw_payoff,
-                        "payoffRawPoints": raw_payoff,
-                        "payoffPtUnit": "raw_points",
-                        "pt": round(raw_payoff / PT_SCALE, 1),
-                        "ptUnit": "pt",
-                        "ptScale": int(PT_SCALE),
-                        "muBefore": round(pre_ratings[s].mu, 2),
-                        "sigmaBefore": round(pre_ratings[s].sigma, 2),
-                        "ordinalBefore": round(ord_before, 2),
-                        "muAfter": round(post_ratings[s].mu, 2),
-                        "sigmaAfter": round(post_ratings[s].sigma, 2),
-                        "ordinalAfter": round(ord_after, 2),
-                        "ordinalDelta": round(ord_after - ord_before, 2),
-                        "ratingBefore": round(ord_before, 2),
-                        "ratingAfter": round(ord_after, 2),
-                        "ratingDelta": round(ord_after - ord_before, 2),
-                        "timeouts": int(seat_timeouts[s]),
-                    }
-                    if p.model_id:
-                        seat_entry["modelId"] = p.model_id
-                    if p.names:
-                        seat_entry["names"] = dict(p.names)
-                    seat_records.append(seat_entry)
+                    profiles: list[BotProfile] = []
+                    for raw_bid in seat_bot_ids:
+                        bid = resolve_official_bot_id(raw_bid)
+                        exists_row = self._conn.execute("SELECT bot_id FROM bots WHERE bot_id = ?", (bid,)).fetchone()
+                        if exists_row is None:
+                            raise ValueError(f"unknown bot_id {raw_bid!r} in match result")
+                        self._ensure_rating_row_locked(bid, arena_mode, ended_at_ms)
+                        prof = self._get_bot_locked(bid, arena_mode)
+                        assert prof is not None
+                        profiles.append(prof)
 
-                self._conn.execute(
-                    """
-                    INSERT INTO matches (
-                        match_id, mode, round_mode, rule_preset, seed_hex,
-                        started_at_ms, ended_at_ms, total_steps, bkr_relpath,
-                        bkr_size_bytes, bkr_sha256, seats_json, meta_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        match_id,
-                        arena_mode,
-                        round_mode,
-                        rule_preset,
-                        seed_hex,
-                        started_at_ms,
-                        ended_at_ms,
-                        int(total_steps),
-                        rel_path,
-                        bkr_size,
-                        bkr_sha256,
-                        json.dumps(seat_records, ensure_ascii=False),
-                        meta_blob,
-                    ),
-                )
+                    # OpenSkill Plackett-Luce FFA multiplayer update (4P Yonma or 3P Sanma)
+                    pre_ratings = [OpenSkillRating(mu=p.mu, sigma=p.sigma) for p in profiles]
+                    pin_flags = [p.pinned_rating for p in profiles]
+                    post_ratings = rate_ffa(pre_ratings, ranks_1based, pinned=pin_flags)
 
-                for s in range(np_cnt):
-                    p = profiles[s]
-                    rk = int(ranks_1based[s])
-                    pt = float(payoffs_pt[s])
-                    rk_inc = [1 if rk == idx else 0 for idx in (1, 2, 3, 4)]
+                    # Aggregate updates when the same canonical bot_id occupies multiple seats.
+                    seats_by_bot: dict[str, list[int]] = {}
+                    for s, p in enumerate(profiles):
+                        seats_by_bot.setdefault(p.bot_id, []).append(s)
+                    sigma_floor = math.sqrt(KAPPA_DEFAULT)
+                    final_ratings: dict[str, OpenSkillRating] = {}
+                    for bid, idxs in seats_by_bot.items():
+                        if len(idxs) == 1:
+                            final_ratings[bid] = post_ratings[idxs[0]]
+                        else:
+                            s0 = idxs[0]
+                            pre = pre_ratings[s0]
+                            if pin_flags[s0]:
+                                final_ratings[bid] = pre
+                            else:
+                                mu_new = pre.mu + sum(post_ratings[s].mu - pre.mu for s in idxs)
+                                pre_var = pre.sigma ** 2
+                                var_new = pre_var + sum((post_ratings[s].sigma ** 2) - pre_var for s in idxs)
+                                sigma_new = max(sigma_floor, math.sqrt(max(1e-12, var_new)))
+                                if sigma_new > pre.sigma:
+                                    sigma_new = pre.sigma
+                                final_ratings[bid] = OpenSkillRating(mu=mu_new, sigma=sigma_new)
+
+                    seat_records = []
+                    for s in range(np_cnt):
+                        p = profiles[s]
+                        rk = int(ranks_1based[s])
+                        raw_payoff = int(payoffs_pt[s])
+                        ord_before = pre_ratings[s].ordinal
+                        ord_after = post_ratings[s].ordinal
+                        seat_entry: dict[str, Any] = {
+                            "seat": s,
+                            "botId": p.bot_id,
+                            "name": p.name,
+                            "isAnchor": p.is_anchor,
+                            "isOfficial": p.is_official or p.is_anchor,
+                            "isMlModel": p.is_ml_model,
+                            "score": int(scores[s]),
+                            "rank": rk,
+                            "payoffPt": raw_payoff,
+                            "payoffRawPoints": raw_payoff,
+                            "payoffPtUnit": "raw_points",
+                            "pt": round(raw_payoff / PT_SCALE, 1),
+                            "ptUnit": "pt",
+                            "ptScale": int(PT_SCALE),
+                            "muBefore": round(pre_ratings[s].mu, 2),
+                            "sigmaBefore": round(pre_ratings[s].sigma, 2),
+                            "ordinalBefore": round(ord_before, 2),
+                            "muAfter": round(post_ratings[s].mu, 2),
+                            "sigmaAfter": round(post_ratings[s].sigma, 2),
+                            "ordinalAfter": round(ord_after, 2),
+                            "ordinalDelta": round(ord_after - ord_before, 2),
+                            "ratingBefore": round(ord_before, 2),
+                            "ratingAfter": round(ord_after, 2),
+                            "ratingDelta": round(ord_after - ord_before, 2),
+                            "timeouts": int(seat_timeouts[s]),
+                        }
+                        if p.model_id:
+                            seat_entry["modelId"] = p.model_id
+                        if p.names:
+                            seat_entry["names"] = dict(p.names)
+                        seat_records.append(seat_entry)
+
                     self._conn.execute(
                         """
-                        UPDATE bot_ratings SET
-                            mu = ?,
-                            sigma = ?,
-                            games_played = games_played + 1,
-                            total_pt = total_pt + ?,
-                            sum_sq_pt = sum_sq_pt + ?,
-                            rank1 = rank1 + ?,
-                            rank2 = rank2 + ?,
-                            rank3 = rank3 + ?,
-                            rank4 = rank4 + ?,
-                            timeouts = timeouts + ?,
-                            last_seen_ms = ?
-                        WHERE bot_id = ? AND mode = ?
+                        INSERT INTO matches (
+                            match_id, mode, round_mode, rule_preset, seed_hex,
+                            started_at_ms, ended_at_ms, total_steps, bkr_relpath,
+                            bkr_size_bytes, bkr_sha256, seats_json, meta_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
-                            post_ratings[s].mu,
-                            post_ratings[s].sigma,
-                            pt,
-                            pt * pt,
-                            rk_inc[0],
-                            rk_inc[1],
-                            rk_inc[2],
-                            rk_inc[3],
-                            int(seat_timeouts[s]),
-                            ended_at_ms,
-                            p.bot_id,
+                            match_id,
                             arena_mode,
+                            round_mode,
+                            rule_preset,
+                            seed_hex,
+                            started_at_ms,
+                            ended_at_ms,
+                            int(total_steps),
+                            rel_path,
+                            bkr_size,
+                            bkr_sha256,
+                            json.dumps(seat_records, ensure_ascii=False),
+                            meta_blob,
                         ),
                     )
-                    self._conn.execute(
-                        "UPDATE bots SET last_seen_ms = ? WHERE bot_id = ?",
-                        (ended_at_ms, p.bot_id),
-                    )
 
-                self._insert_match_participants_locked(
-                    match_id=match_id,
-                    mode=arena_mode,
-                    ended_at_ms=ended_at_ms,
-                    seat_records=seat_records,
-                )
+                    for s in range(np_cnt):
+                        p = profiles[s]
+                        rk = int(ranks_1based[s])
+                        pt = float(payoffs_pt[s])
+                        rk_inc = [1 if rk == idx else 0 for idx in (1, 2, 3, 4)]
+                        agg_rating = final_ratings[p.bot_id]
+                        self._conn.execute(
+                            """
+                            UPDATE bot_ratings SET
+                                mu = ?,
+                                sigma = ?,
+                                games_played = games_played + 1,
+                                total_pt = total_pt + ?,
+                                sum_sq_pt = sum_sq_pt + ?,
+                                rank1 = rank1 + ?,
+                                rank2 = rank2 + ?,
+                                rank3 = rank3 + ?,
+                                rank4 = rank4 + ?,
+                                timeouts = timeouts + ?,
+                                last_seen_ms = ?
+                            WHERE bot_id = ? AND mode = ?
+                            """,
+                            (
+                                agg_rating.mu,
+                                agg_rating.sigma,
+                                pt,
+                                pt * pt,
+                                rk_inc[0],
+                                rk_inc[1],
+                                rk_inc[2],
+                                rk_inc[3],
+                                int(seat_timeouts[s]),
+                                ended_at_ms,
+                                p.bot_id,
+                                arena_mode,
+                            ),
+                        )
+                        self._conn.execute(
+                            "UPDATE bots SET last_seen_ms = ? WHERE bot_id = ?",
+                            (ended_at_ms, p.bot_id),
+                        )
 
-                canon_seat_ids = [p.bot_id for p in profiles]
-                if resolved_styles is not None and len(resolved_styles) == np_cnt:
-                    self._insert_match_styles_locked(
+                    self._insert_match_participants_locked(
                         match_id=match_id,
                         mode=arena_mode,
                         ended_at_ms=ended_at_ms,
-                        seat_bot_ids=canon_seat_ids,
-                        seat_styles=resolved_styles,
+                        seat_records=seat_records,
                     )
 
-                if resolved_pairs:
-                    self._insert_match_pair_events_locked(
-                        match_id=match_id,
-                        mode=arena_mode,
-                        ended_at_ms=ended_at_ms,
-                        seat_bot_ids=canon_seat_ids,
-                        pair_deal_ins=resolved_pairs,
-                    )
+                    canon_seat_ids = [p.bot_id for p in profiles]
+                    if resolved_styles is not None and len(resolved_styles) == np_cnt:
+                        self._insert_match_styles_locked(
+                            match_id=match_id,
+                            mode=arena_mode,
+                            ended_at_ms=ended_at_ms,
+                            seat_bot_ids=canon_seat_ids,
+                            seat_styles=resolved_styles,
+                        )
 
-                if full_bkr_path is not None and self._publish_bkr_for_uncommitted_match(
-                    full_bkr_path, bkr_bytes, bkr_sha256
-                ):
-                    created_bkr_path = full_bkr_path
+                    if resolved_pairs:
+                        self._insert_match_pair_events_locked(
+                            match_id=match_id,
+                            mode=arena_mode,
+                            ended_at_ms=ended_at_ms,
+                            seat_bot_ids=canon_seat_ids,
+                            pair_deal_ins=resolved_pairs,
+                        )
 
-                self._conn.commit()
-                in_tx = False
-            except sqlite3.IntegrityError:
-                if in_tx and self._conn.in_transaction:
-                    self._conn.rollback()
-                if created_bkr_path is not None:
-                    created_bkr_path.unlink(missing_ok=True)
-                existing = self._conn.execute(
-                    "SELECT * FROM matches WHERE match_id = ?",
-                    (match_id,),
-                ).fetchone()
-                if existing is not None:
-                    return self._match_row_to_summary(existing)
-                raise
-            except BaseException:
-                if in_tx and self._conn.in_transaction:
-                    self._conn.rollback()
-                if created_bkr_path is not None:
-                    created_bkr_path.unlink(missing_ok=True)
-                raise
+                    if full_bkr_path is not None and self._publish_bkr_for_uncommitted_match(
+                        full_bkr_path, bkr_bytes, bkr_sha256
+                    ):
+                        created_bkr_path = full_bkr_path
+
+                    self._conn.commit()
+                    self._write_gen += 1
+                    in_tx = False
+                except sqlite3.IntegrityError:
+                    if in_tx and self._conn.in_transaction:
+                        self._conn.rollback()
+                    existing = self._conn.execute(
+                        "SELECT * FROM matches WHERE match_id = ?",
+                        (match_id,),
+                    ).fetchone()
+                    if existing is None and created_bkr_path is not None:
+                        created_bkr_path.unlink(missing_ok=True)
+                    if existing is not None:
+                        return self._match_row_to_summary(existing)
+                    raise
+                except BaseException:
+                    if in_tx and self._conn.in_transaction:
+                        self._conn.rollback()
+                    if created_bkr_path is not None:
+                        created_bkr_path.unlink(missing_ok=True)
+                    raise
+        finally:
+            if staged_key is not None:
+                staged_map = getattr(self._staged_bkr_local, "entries", None)
+                if isinstance(staged_map, dict):
+                    staged_map.pop(staged_key, None)
+            if staged_tmp is not None:
+                staged_tmp.unlink(missing_ok=True)
 
         if self.replay_retention_days is not None or self.replay_max_total_bytes is not None:
             try:
@@ -1982,7 +2477,11 @@ class ArenaStore:
     def _unlink_replay_relpath(self, rel_path: str) -> tuple[bool, int]:
         if not rel_path:
             return False, 0
-        path = self.data_dir / rel_path
+        try:
+            path = self._resolve_replay_path(rel_path)
+        except ValueError:
+            logger.warning("skipping replay path outside replays directory: %r", rel_path)
+            return False, 0
         removed = False
         freed = 0
         try:
@@ -1992,9 +2491,10 @@ class ArenaStore:
                 removed = True
         except OSError:
             logger.warning("failed to remove expired replay file %s", path, exc_info=True)
-        parent = path.parent
+        root = self.replays_dir.resolve()
+        parent = path.parent.resolve()
         try:
-            if parent != self.replays_dir and parent.is_dir():
+            if parent != root and parent.is_relative_to(root) and parent.is_dir():
                 parent.rmdir()
         except OSError:
             pass
@@ -2023,38 +2523,42 @@ class ArenaStore:
         deleted_files = 0
         freed_bytes = 0
 
-        with self._lock:
-            pruned_ids: list[str] = []
-            # 1. Age-based retention pruning
-            if age_days is not None:
-                cutoff_ms = cur_ms - int(age_days) * 86_400_000
+        # 1. Age-based retention pruning (collect under lock, unlink on disk outside lock)
+        if age_days is not None:
+            cutoff_ms = cur_ms - int(age_days) * 86_400_000
+            with self._lock:
                 rows = self._conn.execute(
                     """
-                    SELECT match_id, bkr_relpath, bkr_size_bytes
+                    SELECT match_id, bkr_relpath
                     FROM matches
                     WHERE bkr_relpath != '' AND ended_at_ms < ?
                     ORDER BY ended_at_ms ASC, match_id ASC
                     """,
                     (cutoff_ms,),
                 ).fetchall()
-                for row in rows:
-                    mid = str(row["match_id"])
-                    if exclude_match_id is not None and mid == exclude_match_id:
-                        continue
-                    removed, f_bytes = self._unlink_replay_relpath(str(row["bkr_relpath"]))
-                    if removed:
-                        deleted_files += 1
-                        freed_bytes += f_bytes
-                    pruned_ids.append(mid)
-                if pruned_ids:
-                    with self._conn:
-                        self._conn.executemany(
-                            "UPDATE matches SET bkr_relpath = '' WHERE match_id = ?",
-                            [(mid,) for mid in pruned_ids],
-                        )
-                    pruned_ids.clear()
+            age_targets = [
+                (str(row["match_id"]), str(row["bkr_relpath"]))
+                for row in rows
+                if exclude_match_id is None or str(row["match_id"]) != exclude_match_id
+            ]
+            pruned_ids: list[str] = []
+            for mid, rel_p in age_targets:
+                removed, f_bytes = self._unlink_replay_relpath(rel_p)
+                if removed:
+                    deleted_files += 1
+                    freed_bytes += f_bytes
+                pruned_ids.append(mid)
+            if pruned_ids:
+                with self._lock, self._conn:
+                    self._conn.executemany(
+                        "UPDATE matches SET bkr_relpath = '' WHERE match_id = ?",
+                        [(mid,) for mid in pruned_ids],
+                    )
+                    self._write_gen += 1
 
-            # 2. Total-size retention pruning (oldest matches first)
+        # 2. Total-size retention pruning (oldest matches first, disk I/O outside lock)
+        size_targets: list[tuple[str, str]] = []
+        with self._lock:
             total_bytes = int(
                 self._conn.execute(
                     "SELECT COALESCE(SUM(bkr_size_bytes), 0) FROM matches WHERE bkr_relpath != ''"
@@ -2069,63 +2573,74 @@ class ArenaStore:
                     ORDER BY ended_at_ms ASC, match_id ASC
                     """
                 ).fetchall()
+                projected = total_bytes
                 for row in rows:
-                    if total_bytes <= int(max_bytes):
+                    if projected <= int(max_bytes):
                         break
                     mid = str(row["match_id"])
                     if exclude_match_id is not None and mid == exclude_match_id:
                         continue
-                    removed, f_bytes = self._unlink_replay_relpath(str(row["bkr_relpath"]))
-                    if removed:
-                        deleted_files += 1
-                        freed_bytes += f_bytes
-                    total_bytes = max(0, total_bytes - int(row["bkr_size_bytes"]))
-                    pruned_ids.append(mid)
-                if pruned_ids:
-                    with self._conn:
-                        self._conn.executemany(
-                            "UPDATE matches SET bkr_relpath = '' WHERE match_id = ?",
-                            [(mid,) for mid in pruned_ids],
-                        )
+                    projected = max(0, projected - int(row["bkr_size_bytes"]))
+                    size_targets.append((mid, str(row["bkr_relpath"])))
+        if size_targets:
+            pruned_ids = []
+            for mid, rel_p in size_targets:
+                removed, f_bytes = self._unlink_replay_relpath(rel_p)
+                if removed:
+                    deleted_files += 1
+                    freed_bytes += f_bytes
+                pruned_ids.append(mid)
+            with self._lock, self._conn:
+                self._conn.executemany(
+                    "UPDATE matches SET bkr_relpath = '' WHERE match_id = ?",
+                    [(mid,) for mid in pruned_ids],
+                )
+                self._write_gen += 1
+                total_bytes = int(
+                    self._conn.execute(
+                        "SELECT COALESCE(SUM(bkr_size_bytes), 0) FROM matches WHERE bkr_relpath != ''"
+                    ).fetchone()[0]
+                )
 
-            # 3. Optional startup orphan/tmp file sweep (respects a 5-minute grace period)
-            if sweep_orphans and self.replays_dir.is_dir():
+        # 3. Optional startup orphan/tmp file sweep (respects a 5-minute grace period)
+        if sweep_orphans and self.replays_dir.is_dir():
+            with self._lock:
                 known = {
                     str(r["bkr_relpath"]).replace("\\", "/")
                     for r in self._conn.execute(
                         "SELECT bkr_relpath FROM matches WHERE bkr_relpath != ''"
                     ).fetchall()
                 }
-                grace_cutoff_sec = (cur_ms / 1000.0) - 300.0
-                for p in list(self.replays_dir.rglob("*")):
-                    if not p.is_file():
-                        continue
+            grace_cutoff_sec = (cur_ms / 1000.0) - 300.0
+            for p in list(self.replays_dir.rglob("*")):
+                if not p.is_file():
+                    continue
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                rel = p.relative_to(self.data_dir).as_posix()
+                if p.name.endswith(".tmp") and st.st_mtime < grace_cutoff_sec:
                     try:
-                        st = p.stat()
+                        p.unlink(missing_ok=True)
+                        deleted_files += 1
+                        freed_bytes += int(st.st_size)
                     except OSError:
-                        continue
-                    rel = p.relative_to(self.data_dir).as_posix()
-                    if p.name.endswith(".tmp") and st.st_mtime < grace_cutoff_sec:
+                        pass
+                elif p.suffix == ".bkr" and rel not in known and st.st_mtime < grace_cutoff_sec:
+                    if age_days is not None or max_bytes is not None:
                         try:
                             p.unlink(missing_ok=True)
                             deleted_files += 1
                             freed_bytes += int(st.st_size)
                         except OSError:
                             pass
-                    elif p.suffix == ".bkr" and rel not in known and st.st_mtime < grace_cutoff_sec:
-                        if age_days is not None or max_bytes is not None:
-                            try:
-                                p.unlink(missing_ok=True)
-                                deleted_files += 1
-                                freed_bytes += int(st.st_size)
-                            except OSError:
-                                pass
-                for d in sorted(self.replays_dir.rglob("*"), reverse=True):
-                    if d.is_dir():
-                        try:
-                            d.rmdir()
-                        except OSError:
-                            pass
+            for d in sorted(self.replays_dir.rglob("*"), reverse=True):
+                if d.is_dir():
+                    try:
+                        d.rmdir()
+                    except OSError:
+                        pass
 
         return {
             "deletedFiles": deleted_files,
@@ -2165,7 +2680,7 @@ class ArenaStore:
         rel = str(row["bkr_relpath"] or "")
         if not rel:
             return None
-        path = self.data_dir / rel
+        path = self._resolve_replay_path(rel)
         if not path.is_file():
             return None
         raw = path.read_bytes()
@@ -2254,14 +2769,14 @@ class ArenaStore:
         m = normalize_mode(mode)
         win_n = max(1, int(window_matches))
         canon_id = resolve_official_bot_id(bot_id)
-        with self._lock:
-            exists = self._conn.execute(
+        with self._read_conn() as conn:
+            exists = conn.execute(
                 "SELECT 1 FROM bots WHERE bot_id = ?",
                 (canon_id,),
             ).fetchone()
             if exists is None:
                 return None
-            row = self._conn.execute(
+            row = conn.execute(
                 """
                 SELECT
                     COUNT(*) AS matches_analyzed,
@@ -2289,7 +2804,7 @@ class ArenaStore:
                 """,
                 (canon_id, m, win_n),
             ).fetchone()
-            axis_scale = self._get_style_axis_scale_locked(m, win_n)
+            axis_scale = self._get_style_axis_scale_on_conn(conn, m, win_n)
         agg = MatchSeatStyleStats(
             kyokus=int(row["kyokus"]),
             discards=int(row["discards"]),
@@ -2313,9 +2828,16 @@ class ArenaStore:
             axis_scale=axis_scale,
         )
 
-    def _get_style_axis_scale_locked(self, mode: str, window_matches: int) -> StyleAxisScale:
-        """Compute the shared dynamic `(furoRate, dealinRate)` pool scale for `(mode, window_matches)`."""
-        rows = self._conn.execute(
+    def _get_style_axis_scale_on_conn(
+        self, conn: sqlite3.Connection, mode: str, window_matches: int
+    ) -> StyleAxisScale:
+        """Compute (with generation-keyed TTL caching) the shared `(furoRate, dealinRate)` pool scale."""
+        cache_key = ("axis_scale", mode, int(window_matches))
+        hit, cached = self._cache_get(cache_key)
+        if hit:
+            return cached
+        ver = self._cache_version()
+        rows = conn.execute(
             """
             WITH ranked AS (
                 SELECT
@@ -2350,7 +2872,13 @@ class ArenaStore:
             oh = max(0, min(k, int(r["open_hands"])))
             di = max(0, int(r["deal_ins"]))
             pool_rates.append((oh / k, di / k))
-        return compute_style_axis_scale(pool_rates, mode=mode)
+        scale = compute_style_axis_scale(pool_rates, mode=mode)
+        self._cache_set(cache_key, ver, scale)
+        return scale
+
+    def _get_style_axis_scale_locked(self, mode: str, window_matches: int) -> StyleAxisScale:
+        """Compute the shared dynamic `(furoRate, dealinRate)` pool scale for `(mode, window_matches)`."""
+        return self._get_style_axis_scale_on_conn(self._conn, mode, window_matches)
 
     def get_bot_styles_batch(
         self,
@@ -2367,13 +2895,13 @@ class ArenaStore:
             return {}
 
         agg_by_id: dict[str, tuple[int, MatchSeatStyleStats]] = {}
-        with self._lock:
+        with self._read_conn() as conn:
             # Chunk IN-clause parameters safely below SQLite's variable limit.
             chunk_size = 400
             for start in range(0, len(unique_ids), chunk_size):
                 chunk = unique_ids[start : start + chunk_size]
                 placeholders = ",".join("?" for _ in chunk)
-                rows = self._conn.execute(
+                rows = conn.execute(
                     f"""
                     WITH ranked AS (
                         SELECT
@@ -2430,7 +2958,7 @@ class ArenaStore:
                             deal_in_pts_sum=int(row["deal_in_pts_sum"]),
                         ),
                     )
-            axis_scale = self._get_style_axis_scale_locked(m, win_n)
+            axis_scale = self._get_style_axis_scale_on_conn(conn, m, win_n)
 
         out: dict[str, BotStyleProfile] = {}
         empty = MatchSeatStyleStats()
@@ -2716,7 +3244,7 @@ class ArenaStore:
             SELECT b.bot_id
             FROM bots b
             JOIN bot_ratings r ON r.bot_id = b.bot_id
-            WHERE r.mode = ? AND r.games_played > 0
+            WHERE r.mode = ? AND r.games_played > 0 AND COALESCE(b.is_disabled, 0) = 0
             ORDER BY (r.mu - 3.0 * r.sigma) DESC,
                      r.mu DESC,
                      r.total_pt DESC,
@@ -2877,7 +3405,11 @@ class ArenaStore:
                 if p_m is None:
                     continue
                 d_m = p_m.to_dict()
-                d_m["rank"] = self._get_official_rank_locked(canon_id, arena_m) if p_m.games_played > 0 else None
+                d_m["rank"] = (
+                    self._get_official_rank_locked(canon_id, arena_m)
+                    if (p_m.games_played > 0 and not p_m.is_disabled)
+                    else None
+                )
                 modes_map[arena_m] = d_m
             primary_rank = modes_map[m]["rank"]
 
@@ -2921,7 +3453,7 @@ class ArenaStore:
             tobi_count=tobi_cnt,
         )
         career_ranks, pool_size = self._compute_career_stat_ranks(canon_id, career_stats, mode=m)
-        career_stats["ranks"] = career_ranks
+        career_stats["ranks"] = {} if primary.is_disabled else career_ranks
         career_stats["rankedPoolSize"] = pool_size
         career_stats["lowerIsBetter"] = sorted(CAREER_STAT_LOWER_IS_BETTER.keys())
 
@@ -3607,9 +4139,19 @@ class ArenaStore:
         start_date: str | None = None,
         end_date: str | None = None,
     ) -> tuple[str, int | None, int | None, str | None, str | None, list[dict[str, str]]]:
+        return self._resolve_period_bounds_on_conn(self._conn, mode, period, start_date, end_date)
+
+    @staticmethod
+    def _resolve_period_bounds_on_conn(
+        conn: sqlite3.Connection,
+        mode: str,
+        period: str,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> tuple[str, int | None, int | None, str | None, str | None, list[dict[str, str]]]:
         from datetime import datetime, timezone
 
-        rng = self._conn.execute(
+        rng = conn.execute(
             "SELECT MIN(ended_at_ms) AS mn, MAX(ended_at_ms) AS mx FROM bot_match_participants WHERE mode = ?",
             (mode,),
         ).fetchone()
@@ -3638,11 +4180,15 @@ class ArenaStore:
             s = str(raw or "").strip()
             if len(s) != 10:
                 return None, None
+            if not s.isascii():
+                raise ValueError(f"invalid ISO date {raw!r}")
             try:
                 dt = datetime.strptime(s, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-            except ValueError:
-                return None, None
-            ms = int(dt.timestamp() * 1000)
+                if not (1970 <= dt.year <= 9999):
+                    raise ValueError(f"date {raw!r} is out of supported range (1970-9999)")
+                ms = int(dt.timestamp() * 1000)
+            except (ValueError, OverflowError, OSError) as exc:
+                raise ValueError(f"invalid ISO date {raw!r}") from exc
             if end_of_day:
                 ms += 86_400_000 - 1
             return ms, s
@@ -3657,22 +4203,29 @@ class ArenaStore:
         rolling_days = {"7d": 7, "30d": 30, "90d": 90, "365d": 365}
         if p in rolling_days:
             lo = ref_ms - rolling_days[p] * 86_400_000
-            return (
-                p,
-                lo,
-                ref_ms,
-                datetime.fromtimestamp(lo / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d"),
-                datetime.fromtimestamp(ref_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d"),
-                available,
-            )
+            try:
+                lo_iso = datetime.fromtimestamp(lo / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+                hi_iso = datetime.fromtimestamp(ref_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+            except (ValueError, OverflowError, OSError) as exc:
+                raise ValueError(f"invalid rolling period {period!r}") from exc
+            return p, lo, ref_ms, lo_iso, hi_iso, available
         if len(p) == 5 and p.startswith("s") and p[1:].isdigit():
+            if not p[1:].isascii():
+                raise ValueError(f"invalid season period {period!r}")
             sy = int(p[1:])
-            lo_dt = datetime(sy, 9, 1, tzinfo=timezone.utc)
-            hi_dt = datetime(sy + 1, 9, 1, tzinfo=timezone.utc)
+            if not (1970 <= sy <= 9998):
+                raise ValueError(f"season period {period!r} is out of supported range (s1970-s9998)")
+            try:
+                lo_dt = datetime(sy, 9, 1, tzinfo=timezone.utc)
+                hi_dt = datetime(sy + 1, 9, 1, tzinfo=timezone.utc)
+                lo_ms = int(lo_dt.timestamp() * 1000)
+                hi_ms = int(hi_dt.timestamp() * 1000) - 1
+            except (ValueError, OverflowError, OSError) as exc:
+                raise ValueError(f"invalid season period {period!r}") from exc
             return (
                 p,
-                int(lo_dt.timestamp() * 1000),
-                int(hi_dt.timestamp() * 1000) - 1,
+                lo_ms,
+                hi_ms,
                 f"{sy}-09-01",
                 f"{sy + 1}-08-31",
                 available,
@@ -3688,14 +4241,19 @@ class ArenaStore:
         end_date: str | None = None,
     ) -> dict[str, Any]:
         m = normalize_mode(mode)
+        cache_key = ("metrics_period", m, str(period or "all").strip().lower(), start_date, end_date)
+        hit, cached = self._cache_get(cache_key)
+        if hit:
+            return cached
+        ver = self._cache_version()
         sel = _style_agg_select_sql("s")
-        with self._lock:
-            norm_p, start_ms, end_ms, start_iso, end_iso, available = self._resolve_period_bounds_locked(
-                m, period, start_date, end_date
+        with self._read_conn() as conn:
+            norm_p, start_ms, end_ms, start_iso, end_iso, available = self._resolve_period_bounds_on_conn(
+                conn, m, period, start_date, end_date
             )
-            t_conds_p: list[str] = ["p.mode = ?", "(p.bot_id = 'pro_00' OR p.match_id NOT LIKE '%-avg-s%')"]
+            t_conds_p: list[str] = ["p.mode = ?", "COALESCE(b.is_disabled, 0) = 0", "(p.bot_id = 'pro_00' OR p.match_id NOT LIKE '%-avg-s%')"]
             t_params_p: list[Any] = [m]
-            t_conds_s: list[str] = ["s.mode = ?", "(s.bot_id = 'pro_00' OR s.match_id NOT LIKE '%-avg-s%')"]
+            t_conds_s: list[str] = ["s.mode = ?", "COALESCE(b.is_disabled, 0) = 0", "(s.bot_id = 'pro_00' OR s.match_id NOT LIKE '%-avg-s%')"]
             t_params_s: list[Any] = [m]
             if start_ms is not None:
                 t_conds_p.append("p.ended_at_ms >= ?")
@@ -3708,7 +4266,7 @@ class ArenaStore:
                 t_conds_s.append("s.ended_at_ms <= ?")
                 t_params_s.append(int(end_ms))
 
-            p_rows = self._conn.execute(
+            p_rows = conn.execute(
                 f"""
                 SELECT
                     p.bot_id AS bot_id,
@@ -3735,13 +4293,14 @@ class ArenaStore:
                 t_params_p,
             ).fetchall()
 
-            s_rows = self._conn.execute(
+            s_rows = conn.execute(
                 f"""
                 SELECT
                     s.bot_id AS bot_id,
                     COUNT(DISTINCT s.match_id) AS style_matches,
                     {sel}
                 FROM bot_match_styles s
+                JOIN bots b ON b.bot_id = s.bot_id
                 WHERE {' AND '.join(t_conds_s)}
                 GROUP BY s.bot_id
                 HAVING kyokus > 0
@@ -3798,7 +4357,7 @@ class ArenaStore:
             samples_by_bot[bid] = samps
 
         attach_luck_deviation_scores(values_by_bot, mode=m)
-        return {
+        result = {
             "mode": m,
             "period": norm_p,
             "startDate": start_iso,
@@ -3808,6 +4367,8 @@ class ArenaStore:
             "values": values_by_bot,
             "samples": samples_by_bot,
         }
+        self._cache_set(cache_key, ver, result)
+        return result
 
     def _rank_single_metric(
         self,

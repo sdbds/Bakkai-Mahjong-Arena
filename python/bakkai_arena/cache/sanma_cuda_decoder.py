@@ -11,6 +11,7 @@ from . import _cuda_kernel_v5_sanma_src as _ksrc
 from .sanma_codec import CompactV5SanmaCodec
 from .sanma_schema import (
     CAND_SANMA_DIM,
+    DEFAULT_WINDOW_SANMA,
     EVENT_SANMA_DIM,
     GLOBAL_CTX_SANMA_DIM,
     HEADER_V5_SANMA_BYTES,
@@ -20,6 +21,7 @@ from .sanma_schema import (
     PREFIX_SANMA_DIM,
     SANMA27_COUNT,
     SANMA29_COUNT,
+    STYLE_MODES,
     STYLE_PRIOR_SANMA_BYTES,
     TILE_SANMA_DIM,
 )
@@ -66,9 +68,13 @@ def _count_events_and_cands(ev_blobs: list[bytes], var_blobs: list[bytes]) -> tu
             b0 = b[i]
             i += 1
             if b0 >= 0xC0:
+                if i >= nb:
+                    break
                 nt = b[i] & 0xF
                 i += 1 + nt
             elif b0 >= 0x80:
+                if i >= nb:
+                    break
                 i += 1
             cnt += 1
         if cnt > max_l:
@@ -80,6 +86,32 @@ def _count_events_and_cands(ev_blobs: list[bytes], var_blobs: list[bytes]) -> tu
     return max_l, max_k
 
 
+_COMPACT_F16_KEYS = (
+    "tiles",
+    "global_ctx",
+    "opp_ctx",
+    "opp_hist",
+    "events",
+    "prefix",
+    "candidates",
+)
+_COMPACT_BOOL_KEYS = (
+    "event_valid",
+    "wait_target",
+    "tenpai_target",
+    "ron_target",
+    "base_win_target",
+    "yaku_target",
+    "shape_target",
+)
+_COMPACT_U8_KEYS = (
+    "count_target",
+    "shanten_target",
+    "han_target",
+    "fu_target",
+)
+
+
 def decode_compact_v5_sanma_cuda(
     headers: np.ndarray | dict[str, Any],
     var_blobs: list[bytes] | str | Any = None,
@@ -87,6 +119,7 @@ def decode_compact_v5_sanma_cuda(
     *,
     style_prior: np.ndarray | None = None,
     style_mode: str = "live",
+    window: int | None = None,
     device: str | Any = "cuda",
     compact: bool = False,
 ) -> dict[str, Any]:
@@ -97,10 +130,15 @@ def decode_compact_v5_sanma_cuda(
     """
     if not cuda_decode_v5_sanma_available():
         raise RuntimeError("CUDA CompactV5-Sanma decoder unavailable on this host")
+    if style_mode not in STYLE_MODES:
+        raise ValueError(f"style_mode must be one of {STYLE_MODES}, got {style_mode!r}")
     if isinstance(headers, dict):
         raw = headers
         if var_blobs is not None and ev_blobs is None:
             device = var_blobs
+        win = int(raw["window"]) if (window is None and "window" in raw) else (DEFAULT_WINDOW_SANMA if window is None else int(window))
+        if win < 1:
+            raise ValueError(f"window must be >= 1, got {win}")
         hdr_u8 = raw["header_bytes"]
         hdr_np = hdr_u8.detach().cpu().numpy() if isinstance(hdr_u8, torch.Tensor) else np.asarray(hdr_u8, dtype=np.uint8)
         n = int(hdr_np.shape[0])
@@ -110,28 +148,59 @@ def decode_compact_v5_sanma_cuda(
             sp_bytes = np.ascontiguousarray(sp_np, dtype=np.uint8).reshape(n * STYLE_PRIOR_SANMA_BYTES)
         else:
             sp_bytes = np.zeros(n * STYLE_PRIOR_SANMA_BYTES, dtype=np.uint8)
+            # Packed raw batches without style_prior_bytes already bake prior selection into header_bytes.
+            if style_mode == "prior":
+                style_mode = "live"
         h_bytes = np.ascontiguousarray(hdr_np, dtype=np.uint8).reshape(n * HEADER_V5_SANMA_BYTES)
         ev_mat = raw["ev_bytes"].detach().cpu().numpy() if isinstance(raw["ev_bytes"], torch.Tensor) else np.asarray(raw["ev_bytes"], dtype=np.uint8)
-        ev_lens = raw["ev_lens"].detach().cpu().numpy() if isinstance(raw["ev_lens"], torch.Tensor) else np.asarray(raw["ev_lens"], dtype=np.int32)
+        ev_lens = raw["ev_lens"].detach().cpu().numpy() if isinstance(raw["ev_lens"], torch.Tensor) else np.asarray(raw["ev_lens"], dtype=np.int64)
         var_mat = raw["var_bytes"].detach().cpu().numpy() if isinstance(raw["var_bytes"], torch.Tensor) else np.asarray(raw["var_bytes"], dtype=np.uint8)
-        var_lens = raw["var_lens"].detach().cpu().numpy() if isinstance(raw["var_lens"], torch.Tensor) else np.asarray(raw["var_lens"], dtype=np.int32)
-        ev_blobs_list = [ev_mat[i, : int(ev_lens[i])].tobytes() for i in range(n)]
-        var_blobs_list = [var_mat[i, : int(var_lens[i])].tobytes() for i in range(n)]
-        max_l = max(1, int(raw["raw_ev_counts"].max().item())) if "raw_ev_counts" in raw else _count_events_and_cands(ev_blobs_list, var_blobs_list)[0]
-        max_k = max(1, int(raw["cand_widths"].max().item())) if "cand_widths" in raw else _count_events_and_cands(ev_blobs_list, var_blobs_list)[1]
-        # Packed raw batches from ArenaSanmaLanceStorageAdapter already bake style_mode into header_bytes.
-        style_mode = "live"
+        var_lens = raw["var_lens"].detach().cpu().numpy() if isinstance(raw["var_lens"], torch.Tensor) else np.asarray(raw["var_lens"], dtype=np.int64)
+        if ev_mat.ndim != 2 or int(ev_mat.shape[0]) != n:
+            raise ValueError(f"ev_bytes must have shape [{n}, W], got {tuple(ev_mat.shape)}")
+        if var_mat.ndim != 2 or int(var_mat.shape[0]) != n:
+            raise ValueError(f"var_bytes must have shape [{n}, W], got {tuple(var_mat.shape)}")
+        if ev_lens.ndim != 1 or int(ev_lens.shape[0]) != n:
+            raise ValueError(f"ev_lens must have shape [{n}], got {tuple(ev_lens.shape)}")
+        if var_lens.ndim != 1 or int(var_lens.shape[0]) != n:
+            raise ValueError(f"var_lens must have shape [{n}], got {tuple(var_lens.shape)}")
+        ev_width = int(ev_mat.shape[1])
+        var_width = int(var_mat.shape[1])
+        ev_blobs_list: list[bytes] = []
+        var_blobs_list: list[bytes] = []
+        for i in range(n):
+            el = int(ev_lens[i])
+            vl = int(var_lens[i])
+            if el < 0 or el > ev_width:
+                raise ValueError(f"ev_lens[{i}]={el} out of range [0, {ev_width}]")
+            if vl < 0 or vl > var_width:
+                raise ValueError(f"var_lens[{i}]={vl} out of range [0, {var_width}]")
+            ev_blobs_list.append(ev_mat[i, :el].tobytes())
+            var_blobs_list.append(var_mat[i, :vl].tobytes())
+        if n == 0:
+            max_l, max_k = 1, 1
+        else:
+            raw_max_l = int(raw["raw_ev_counts"].max().item()) if "raw_ev_counts" in raw else _count_events_and_cands(ev_blobs_list, var_blobs_list)[0]
+            max_l = max(1, min(raw_max_l, win))
+            max_k = max(1, int(raw["cand_widths"].max().item())) if "cand_widths" in raw else _count_events_and_cands(ev_blobs_list, var_blobs_list)[1]
     else:
-        assert var_blobs is not None and ev_blobs is not None
+        if var_blobs is None or ev_blobs is None:
+            raise ValueError("var_blobs and ev_blobs are required when headers is not a packed dict")
+        win = DEFAULT_WINDOW_SANMA if window is None else int(window)
+        if win < 1:
+            raise ValueError(f"window must be >= 1, got {win}")
         n = len(headers)
         ev_blobs_list = ev_blobs
         var_blobs_list = var_blobs
-        max_l, max_k = _count_events_and_cands(ev_blobs_list, var_blobs_list)
+        raw_max_l, max_k = _count_events_and_cands(ev_blobs_list, var_blobs_list) if n > 0 else (1, 1)
+        max_l = max(1, min(raw_max_l, win))
         h_bytes = np.ascontiguousarray(headers).view(np.uint8).reshape(n * HEADER_V5_SANMA_BYTES)
         if style_prior is not None:
             sp_bytes = np.ascontiguousarray(style_prior).view(np.uint8).reshape(n * STYLE_PRIOR_SANMA_BYTES)
         else:
             sp_bytes = np.zeros(n * STYLE_PRIOR_SANMA_BYTES, dtype=np.uint8)
+            if style_mode == "prior":
+                style_mode = "live"
 
     dev = torch.device(device)
     if dev.type != "cuda":
@@ -179,7 +248,7 @@ def decode_compact_v5_sanma_cuda(
         "shape_target": torch.zeros((n, OPP_COUNT_3P, SANMA29_COUNT, 7), dtype=torch.float32, device=dev),
         "shape_valid": torch.zeros((n, OPP_COUNT_3P, SANMA29_COUNT, 7), dtype=torch.uint8, device=dev),
         "base_win_target": torch.zeros((n, OPP_COUNT_3P, SANMA29_COUNT, 2), dtype=torch.float32, device=dev),
-        "base_win_valid": torch.ones((n, OPP_COUNT_3P, SANMA29_COUNT, 2), dtype=torch.uint8, device=dev),
+        "base_win_valid": torch.zeros((n, OPP_COUNT_3P, SANMA29_COUNT, 2), dtype=torch.uint8, device=dev),
         "yaku_target": torch.zeros((n, OPP_COUNT_3P, SANMA29_COUNT, 2, 35), dtype=torch.float32, device=dev),
         "yaku_valid": torch.zeros((n, OPP_COUNT_3P, SANMA29_COUNT, 2, 35), dtype=torch.uint8, device=dev),
         "han_target": torch.zeros((n, OPP_COUNT_3P, SANMA29_COUNT, 2), dtype=torch.int64, device=dev),
@@ -189,50 +258,52 @@ def decode_compact_v5_sanma_cuda(
         "inverse_probability": torch.zeros((n,), dtype=torch.float32, device=dev),
     }
 
-    kernel = _get_sanma_kernel()
-    stream_ptr = int(torch.cuda.current_stream(dev).cuda_stream)
-    with cp.cuda.Device(dev_idx), cp.cuda.ExternalStream(stream_ptr):
-        args = (
-            cp.from_dlpack(d_h),
-            cp.from_dlpack(d_sp),
-            cp.from_dlpack(d_ev),
-            cp.from_dlpack(d_evo),
-            cp.from_dlpack(d_var),
-            cp.from_dlpack(d_varo),
-            np.int32(n),
-            np.int32(max_l),
-            np.int32(max_k),
-            np.int32(sm_int),
-            cp.from_dlpack(out["tiles"]),
-            cp.from_dlpack(out["global_ctx"]),
-            cp.from_dlpack(out["opp_ctx"]),
-            cp.from_dlpack(out["events"]),
-            cp.from_dlpack(out["event_valid"]),
-            cp.from_dlpack(out["prefix"]),
-            cp.from_dlpack(out["candidates"]),
-            cp.from_dlpack(out["candidate_valid"]),
-            cp.from_dlpack(out["opp_hist"]),
-            cp.from_dlpack(out["count_target"]),
-            cp.from_dlpack(out["count_support"]),
-            cp.from_dlpack(out["wait_target"]),
-            cp.from_dlpack(out["tenpai_target"]),
-            cp.from_dlpack(out["shanten_target"]),
-            cp.from_dlpack(out["shanten_valid"]),
-            cp.from_dlpack(out["ron_target"]),
-            cp.from_dlpack(out["ron_valid"]),
-            cp.from_dlpack(out["shape_target"]),
-            cp.from_dlpack(out["shape_valid"]),
-            cp.from_dlpack(out["base_win_target"]),
-            cp.from_dlpack(out["base_win_valid"]),
-            cp.from_dlpack(out["yaku_target"]),
-            cp.from_dlpack(out["yaku_valid"]),
-            cp.from_dlpack(out["han_target"]),
-            cp.from_dlpack(out["han_valid"]),
-            cp.from_dlpack(out["fu_target"]),
-            cp.from_dlpack(out["fu_valid"]),
-            cp.from_dlpack(out["inverse_probability"]),
-        )
-        kernel((n,), (64,), args)
+    if n > 0:
+        kernel = _get_sanma_kernel()
+        stream_ptr = int(torch.cuda.current_stream(dev).cuda_stream)
+        with cp.cuda.Device(dev_idx), cp.cuda.ExternalStream(stream_ptr):
+            args = (
+                cp.from_dlpack(d_h),
+                cp.from_dlpack(d_sp),
+                cp.from_dlpack(d_ev),
+                cp.from_dlpack(d_evo),
+                cp.from_dlpack(d_var),
+                cp.from_dlpack(d_varo),
+                np.int32(n),
+                np.int32(max_l),
+                np.int32(max_k),
+                np.int32(sm_int),
+                np.int32(win),
+                cp.from_dlpack(out["tiles"]),
+                cp.from_dlpack(out["global_ctx"]),
+                cp.from_dlpack(out["opp_ctx"]),
+                cp.from_dlpack(out["events"]),
+                cp.from_dlpack(out["event_valid"]),
+                cp.from_dlpack(out["prefix"]),
+                cp.from_dlpack(out["candidates"]),
+                cp.from_dlpack(out["candidate_valid"]),
+                cp.from_dlpack(out["opp_hist"]),
+                cp.from_dlpack(out["count_target"]),
+                cp.from_dlpack(out["count_support"]),
+                cp.from_dlpack(out["wait_target"]),
+                cp.from_dlpack(out["tenpai_target"]),
+                cp.from_dlpack(out["shanten_target"]),
+                cp.from_dlpack(out["shanten_valid"]),
+                cp.from_dlpack(out["ron_target"]),
+                cp.from_dlpack(out["ron_valid"]),
+                cp.from_dlpack(out["shape_target"]),
+                cp.from_dlpack(out["shape_valid"]),
+                cp.from_dlpack(out["base_win_target"]),
+                cp.from_dlpack(out["base_win_valid"]),
+                cp.from_dlpack(out["yaku_target"]),
+                cp.from_dlpack(out["yaku_valid"]),
+                cp.from_dlpack(out["han_target"]),
+                cp.from_dlpack(out["han_valid"]),
+                cp.from_dlpack(out["fu_target"]),
+                cp.from_dlpack(out["fu_valid"]),
+                cp.from_dlpack(out["inverse_probability"]),
+            )
+            kernel((n,), (64,), args)
 
     for bk in (
         "candidate_valid",
@@ -246,10 +317,17 @@ def decode_compact_v5_sanma_cuda(
         "fu_valid",
     ):
         out[bk] = out[bk].bool()
-    one_t = torch.ones((1,), dtype=torch.bool, device=dev)
-    out["count_valid"] = one_t.view(1, 1, 1).expand(n, OPP_COUNT_3P, SANMA27_COUNT)
-    out["wait_valid"] = one_t.view(1, 1, 1).expand(n, OPP_COUNT_3P, SANMA27_COUNT)
-    out["tenpai_valid"] = one_t.view(1, 1).expand(n, OPP_COUNT_3P)
+    sv_b = out["shanten_valid"]
+    out["count_valid"] = sv_b.unsqueeze(-1).expand(n, OPP_COUNT_3P, SANMA27_COUNT)
+    out["wait_valid"] = sv_b.unsqueeze(-1).expand(n, OPP_COUNT_3P, SANMA27_COUNT)
+    out["tenpai_valid"] = sv_b
+    if compact:
+        for k in _COMPACT_F16_KEYS:
+            out[k] = out[k].to(dtype=torch.float16)
+        for k in _COMPACT_BOOL_KEYS:
+            out[k] = out[k].bool()
+        for k in _COMPACT_U8_KEYS:
+            out[k] = out[k].to(dtype=torch.uint8)
     return out
 
 
@@ -260,14 +338,15 @@ def verify_cuda_decode_v5_sanma_parity(
     *,
     style_prior: np.ndarray | None = None,
     style_mode: str = "live",
+    window: int = DEFAULT_WINDOW_SANMA,
     atol: float = 1e-5,
 ) -> dict[str, float]:
     """Verify CuPy CUDA decoded tensors match pure-NumPy `CompactV5SanmaCodec` on every key."""
     cpu = CompactV5SanmaCodec().decode(
-        headers, var_blobs, ev_blobs, style_prior=style_prior, style_mode=style_mode, as_torch=False
+        headers, var_blobs, ev_blobs, style_prior=style_prior, style_mode=style_mode, window=window, as_torch=False
     )
     gpu = decode_compact_v5_sanma_cuda(
-        headers, var_blobs, ev_blobs, style_prior=style_prior, style_mode=style_mode
+        headers, var_blobs, ev_blobs, style_prior=style_prior, style_mode=style_mode, window=window
     )
     diffs: dict[str, float] = {}
     for k, ref in cpu.items():

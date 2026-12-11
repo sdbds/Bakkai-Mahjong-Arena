@@ -22,6 +22,25 @@ def _jsonl_to_events(jsonl_text: str) -> list[dict[str, Any]]:
     return [json.loads(line) for line in jsonl_text.splitlines() if line.strip()]
 
 BKR_MAGIC = b"BKR1"
+MAX_GZIP_DECOMPRESSED_BYTES = 128 * 1024 * 1024
+
+
+def _read_gzip_limited(path: Path, *, max_bytes: int = MAX_GZIP_DECOMPRESSED_BYTES) -> bytes:
+    """Stream-decompress a gzip file while enforcing a strict upper bound on output size."""
+    if max_bytes < 0:
+        raise ValueError("max_bytes must be non-negative")
+    chunks: list[bytes] = []
+    total = 0
+    with gzip.open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(min(1024 * 1024, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"decompressed gzip payload exceeds limit of {max_bytes} bytes")
+            chunks.append(chunk)
+    return b"".join(chunks)
 BKR_HEADER_BYTES = 128
 KYOKU_KEYFRAME_BYTES = 256
 SIDECAR_FRAME_BYTES = 384
@@ -195,9 +214,9 @@ class BkrReplay:
         self._decoded_cache: dict[str, Any] | None = None
 
     @classmethod
-    def load(cls, path: str | Path) -> BkrReplay:
+    def load(cls, path: str | Path, *, max_gzip_bytes: int = MAX_GZIP_DECOMPRESSED_BYTES) -> BkrReplay:
         p = Path(path)
-        raw = gzip.decompress(p.read_bytes()) if p.suffix.lower() == ".gz" else p.read_bytes()
+        raw = _read_gzip_limited(p, max_bytes=max_gzip_bytes) if p.suffix.lower() == ".gz" else p.read_bytes()
         return cls(raw)
 
     def save(self, path: str | Path) -> int:

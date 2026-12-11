@@ -362,16 +362,41 @@ impl Kyoku {
                     }
                 }
             }
-            let mut keys: Vec<_> = own
+            let unique_faces: Vec<u8> = own
                 .iter()
                 .copied()
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .filter(|&f| !kuikae_forb[usize::from(kind_of(f))])
-                .map(|f| (f, false))
                 .collect();
-            if declares {
-                keys.push((discarded, true));
+            let mut keys: Vec<_> = unique_faces.iter().map(|&f| (f, false)).collect();
+            let is_closed = self.melds[a].iter().all(|m| m.kind == "ClosedKan");
+            if declares
+                || (current_draw.is_some()
+                    && is_closed
+                    && self.scores[a] >= 1000
+                    && self.live_wall >= 4)
+            {
+                let mut c34 = [0u8; 34];
+                for &f in &own {
+                    let t = usize::from(kind_of(f));
+                    c34[t] = c34[t].saturating_add(1);
+                }
+                let n_meld = self.melds[a].len();
+                let lut = arena_lut::lut::luts();
+                for &f in &unique_faces {
+                    let t = usize::from(kind_of(f));
+                    if c34[t] == 0 {
+                        continue;
+                    }
+                    c34[t] -= 1;
+                    let codes = arena_lut::lut::encode34(&c34);
+                    let is_tenpai = lut.shanten(&c34, &codes, n_meld) == 0;
+                    c34[t] += 1;
+                    if is_tenpai {
+                        keys.push((f, true));
+                    }
+                }
             }
             keys
         };
@@ -1108,9 +1133,10 @@ fn pack_style_bytes_126(tallies: &[crate::style_tally::StyleTally; 3]) -> [u8; 1
     out
 }
 
-/// Fast style-only replay for multi-slice train exports: uses the exact same
-/// `stage_samples_k_slices`, `call_response_samples`, and `StyleTallyTracker` causal boundaries
-/// as `export_game_reader_v3_staged_train_k_slices`, skipping `MjaiReplay` and `reader_teacher`.
+/// Style-only replay for multi-slice train exports: uses the exact same
+/// `stage_samples_k_slices`, `call_response_samples`, `MjaiReplay`/`Kyoku` validation,
+/// and `StyleTallyTracker` causal boundaries as `export_game_reader_v3_staged_train_k_slices`,
+/// skipping `reader_teacher`.
 pub fn export_game_style_only_staged_train_k_slices(
     game_id: &str,
     events: &[Value],
@@ -1119,13 +1145,15 @@ pub fn export_game_style_only_staged_train_k_slices(
     slices: &[usize],
     call_response_per_kyoku: usize,
 ) -> Result<Vec<StyleSample>, String> {
-    assert!(per_stage >= 1, "per_stage must be at least 1");
-    assert!(
-        !slices.is_empty() && slices.len() <= 64,
-        "slices must contain 1..=64 entries"
-    );
+    if per_stage < 1 {
+        return Err("per_stage must be at least 1".into());
+    }
+    if slices.is_empty() || slices.len() > 64 {
+        return Err("slices must contain 1..=64 entries".into());
+    }
     let winds = ["E", "S", "W", "N"];
     let mut out = Vec::new();
+    let mut replay = MjaiReplay::new();
     let mut style_tracker = StyleTallyTracker::new();
     let starts: Vec<usize> = (0..events.len())
         .filter(|&i| events[i]["type"] == "start_kyoku")
@@ -1182,9 +1210,33 @@ pub fn export_game_style_only_staged_train_k_slices(
                 _ => (255u8, [0u8; 126], [0u8; 126]),
             };
 
+            let mut state = Kyoku::start(start_ev)?;
             for (i, e) in events.iter().enumerate().take(end).skip(begin) {
+                let kind = e["type"].as_str().unwrap_or("");
+                if kind == "dahai" {
+                    for ev in events[i + 1..end]
+                        .iter()
+                        .take_while(|event| event["type"] == "hora" || event["type"] == "dora")
+                    {
+                        if ev["type"] != "hora" {
+                            continue;
+                        }
+                        let actor = seat_field(e, "actor")?;
+                        let winner = seat_field(ev, "actor")?;
+                        if seat_field(ev, "target")? != actor
+                            || winner == actor
+                            || !replay.can_ron(winner, actor, str_field(e, "pai")?)?
+                        {
+                            return Err("recorded-ron-not-eligible".into());
+                        }
+                    }
+                }
                 if let Some(&mask) = keep.get(&i) {
                     let a = seat_field(e, "actor")?;
+                    let f = face(str_field(e, "pai")?)?;
+                    let _ =
+                        state.decision(&replay, game_id, kyoku, i, GameSplit::Train, 1.0, a, f)?;
+                    let _ = state.reader_context(&replay, a, i)?;
                     let dealer_rel = ((oya + 4 - a) % 4) as u8;
                     let ri_low6 = round_wind | ((kyoku_num - 1) << 2) | (dealer_rel << 4);
                     let (completed_hands, live_bytes, prior_bytes) = snap(&kyoku_style, a);
@@ -1199,9 +1251,21 @@ pub fn export_game_style_only_staged_train_k_slices(
                         prior_bytes,
                     });
                 }
+                state.public(e, kind, &replay)?;
+                rep(replay.apply(e))?;
                 kyoku_style.observe_mjai(e).map_err(|err| err.to_string())?;
                 if let Some(call_entries) = call_keep.get(&i) {
                     for &(viewer, _, mask) in call_entries {
+                        let _ = state.call_response_decision(
+                            &replay,
+                            game_id,
+                            kyoku,
+                            i,
+                            GameSplit::Train,
+                            1.0,
+                            viewer,
+                        )?;
+                        let _ = state.reader_context(&replay, viewer, i + 1)?;
                         let dealer_rel = ((oya + 4 - viewer) % 4) as u8;
                         let ri_low6 = round_wind | ((kyoku_num - 1) << 2) | (dealer_rel << 4);
                         let (completed_hands, live_bytes, prior_bytes) = snap(&kyoku_style, viewer);
@@ -1228,6 +1292,7 @@ pub fn export_game_style_only_staged_train_k_slices(
             }
             Err(_) => {
                 style_tracker.invalidate();
+                replay = MjaiReplay::new();
             }
         }
     }

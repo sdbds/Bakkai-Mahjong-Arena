@@ -1392,3 +1392,300 @@ fn ten_regressions_phase_a_callability_masking_inter_hand_clock_pause_wall_rollb
         "old-quad Phase B Ankan that breaks waits MUST still be rejected"
     );
 }
+
+#[test]
+fn h28_m17_m18_m24_ten_kan_dora_fifth_draw_ankan_last_call_guess_filter_and_round_wind() {
+    let base_rules = TenDuelRules::east_west_2025_03_v1_draft();
+
+    // H28a: Daiminkan reveals kan-dora immediately.
+    let w_dm = build_wall(&[
+        (0, t(27, 0)),
+        (13, t(27, 1)),
+        (14, t(27, 2)),
+        (15, t(27, 3)),
+        (127, t(31, 0)),
+    ]);
+    let mut m_dm = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Ten(base_rules.clone()),
+        WallFeed::Fixed(vec![w_dm]),
+    )
+    .unwrap();
+    let r0 = m_dm.request(DuelSeat::Seat0).unwrap();
+    m_dm.submit(
+        DuelSeat::Seat0,
+        r0.id,
+        DuelAction::Discard {
+            tile: t(27, 0),
+            riichi: false,
+        },
+    )
+    .unwrap();
+    let r1 = m_dm.request(DuelSeat::Seat1).unwrap();
+    m_dm.submit(
+        DuelSeat::Seat1,
+        r1.id,
+        DuelAction::Daiminkan {
+            consumed: [t(27, 1), t(27, 2), t(27, 3)],
+        },
+    )
+    .unwrap();
+    assert!(m_dm.public_events().contains(&PublicEvent::DoraRevealed {
+        indicator: t(31, 0)
+    }));
+    if let ModePublicView::Ten {
+        dora_indicators, ..
+    } = m_dm.public_view().mode
+    {
+        assert_eq!(dora_indicators.len(), 2);
+    } else {
+        unreachable!();
+    }
+
+    // H28b: Kakan reveals kan-dora immediately.
+    let w_kk = build_wall(&[
+        (0, t(27, 0)),
+        (1, t(0, 0)),
+        (2, t(2, 0)),
+        (3, t(4, 1)),
+        (4, t(6, 0)),
+        (5, t(8, 0)),
+        (6, t(9, 0)),
+        (7, t(11, 0)),
+        (8, t(13, 1)),
+        (9, t(15, 0)),
+        (10, t(17, 0)),
+        (11, t(18, 0)),
+        (12, t(20, 0)),
+        (13, t(27, 1)),
+        (14, t(27, 2)),
+        (15, t(28, 0)),
+        (16, t(0, 1)),
+        (17, t(2, 1)),
+        (18, t(4, 2)),
+        (19, t(6, 1)),
+        (20, t(8, 1)),
+        (21, t(9, 1)),
+        (22, t(11, 1)),
+        (23, t(13, 2)),
+        (24, t(15, 1)),
+        (25, t(17, 1)),
+        (26, t(22, 1)),
+        (27, t(29, 0)),
+        (28, t(27, 3)),
+        (127, t(31, 0)),
+    ]);
+    let mut m_kk = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Ten(base_rules.clone()),
+        WallFeed::Fixed(vec![w_kk]),
+    )
+    .unwrap();
+    let r0 = m_kk.request(DuelSeat::Seat0).unwrap();
+    m_kk.submit(
+        DuelSeat::Seat0,
+        r0.id,
+        DuelAction::Discard {
+            tile: t(27, 0),
+            riichi: false,
+        },
+    )
+    .unwrap();
+    let r1 = m_kk.request(DuelSeat::Seat1).unwrap();
+    m_kk.submit(
+        DuelSeat::Seat1,
+        r1.id,
+        DuelAction::Pon {
+            consumed: [t(27, 1), t(27, 2)],
+        },
+    )
+    .unwrap();
+    let r1 = m_kk.request(DuelSeat::Seat1).unwrap();
+    m_kk.submit(
+        DuelSeat::Seat1,
+        r1.id,
+        DuelAction::Discard {
+            tile: t(28, 0),
+            riichi: false,
+        },
+    )
+    .unwrap();
+    let r0 = m_kk.request(DuelSeat::Seat0).unwrap();
+    m_kk.submit(
+        DuelSeat::Seat0,
+        r0.id,
+        DuelAction::Discard {
+            tile: t(29, 0),
+            riichi: false,
+        },
+    )
+    .unwrap();
+    let r1 = m_kk.request(DuelSeat::Seat1).unwrap();
+    m_kk.submit(DuelSeat::Seat1, r1.id, DuelAction::Kakan { tile: t(27, 3) })
+        .unwrap();
+    assert!(m_kk.public_events().contains(&PublicEvent::DoraRevealed {
+        indicator: t(31, 0)
+    }));
+
+    // M18: Pon/Chi are not offered when the live wall is empty.
+    let w_last = build_wall(&[
+        (0, t(27, 0)),
+        (1, t(0, 0)),
+        (13, t(27, 1)),
+        (14, t(27, 2)),
+        (15, t(1, 0)),
+        (16, t(2, 0)),
+    ]);
+    let mut m_last = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Ten(TenDuelRules {
+            live_wall_size: 1,
+            ..base_rules.clone()
+        }),
+        WallFeed::Fixed(vec![w_last]),
+    )
+    .unwrap();
+    let r0 = m_last.request(DuelSeat::Seat0).unwrap();
+    m_last
+        .submit(
+            DuelSeat::Seat0,
+            r0.id,
+            DuelAction::Discard {
+                tile: t(27, 0),
+                riichi: false,
+            },
+        )
+        .unwrap();
+    assert!(m_last.is_in_settlement());
+
+    // M17 & M24 (GuessTwoKinds filtering): final-cycle-draw Ankan and prior wrong guess exclusion.
+    let w_pb = build_wall(&[
+        (0, t(31, 0)),
+        (1, t(31, 1)),
+        (2, t(31, 2)),
+        (3, t(1, 0)),
+        (4, t(2, 0)),
+        (5, t(3, 0)),
+        (6, t(12, 0)),
+        (7, t(13, 1)),
+        (8, t(14, 0)),
+        (9, t(24, 0)),
+        (10, t(25, 0)),
+        (11, t(26, 0)),
+        (12, t(17, 0)),
+        (26, t(29, 0)),
+        (27, t(31, 3)),
+    ]);
+    let mut m_no = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Ten(TenDuelRules {
+            attacker_draws_per_round: 1,
+            phase_b_fifth_draw_ankan_extra_draw: false,
+            allow_repeat_prior_wrong_guess: false,
+            ..base_rules.clone()
+        }),
+        WallFeed::Fixed(vec![w_pb]),
+    )
+    .unwrap();
+    let r0 = m_no.request(DuelSeat::Seat0).unwrap();
+    m_no.submit(
+        DuelSeat::Seat0,
+        r0.id,
+        DuelAction::Declare {
+            discard: t(29, 0),
+            riichi: false,
+        },
+    )
+    .unwrap();
+    let r1 = m_no.request(DuelSeat::Seat1).unwrap();
+    m_no.submit(
+        DuelSeat::Seat1,
+        r1.id,
+        DuelAction::Guess {
+            kinds: [tk(32), tk(33)],
+        },
+    )
+    .unwrap();
+    assert!(!discrete(&m_no, DuelSeat::Seat0).contains(&DuelAction::Ankan { kind: tk(31) }));
+    let r0 = m_no.request(DuelSeat::Seat0).unwrap();
+    assert_eq!(
+        m_no.submit(DuelSeat::Seat0, r0.id, DuelAction::Ankan { kind: tk(31) }),
+        Err(DuelError::IllegalAction)
+    );
+    m_no.submit(
+        DuelSeat::Seat0,
+        r0.id,
+        DuelAction::Discard {
+            tile: t(31, 3),
+            riichi: false,
+        },
+    )
+    .unwrap();
+    match m_no.request(DuelSeat::Seat1).unwrap().prompt {
+        RequestPrompt::GuessTwoKinds { valid_kinds } => {
+            assert_eq!(valid_kinds.len(), 32);
+            assert!(!valid_kinds.contains(&tk(32)));
+            assert!(!valid_kinds.contains(&tk(33)));
+        }
+        other => panic!("expected GuessTwoKinds, got {other:?}"),
+    }
+
+    let mut m_yes = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Ten(TenDuelRules {
+            attacker_draws_per_round: 1,
+            phase_b_fifth_draw_ankan_extra_draw: true,
+            ..base_rules.clone()
+        }),
+        WallFeed::Fixed(vec![w_pb]),
+    )
+    .unwrap();
+    let r0 = m_yes.request(DuelSeat::Seat0).unwrap();
+    m_yes
+        .submit(
+            DuelSeat::Seat0,
+            r0.id,
+            DuelAction::Declare {
+                discard: t(29, 0),
+                riichi: false,
+            },
+        )
+        .unwrap();
+    let r1 = m_yes.request(DuelSeat::Seat1).unwrap();
+    m_yes
+        .submit(
+            DuelSeat::Seat1,
+            r1.id,
+            DuelAction::Guess {
+                kinds: [tk(32), tk(33)],
+            },
+        )
+        .unwrap();
+    assert!(discrete(&m_yes, DuelSeat::Seat0).contains(&DuelAction::Ankan { kind: tk(31) }));
+
+    // M24: round_wind_fixed_east = false advances East -> South after one full dealer rotation.
+    let w_pad = Wall136::ordered().0;
+    let mut m_rw = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Ten(TenDuelRules {
+            live_wall_size: 1,
+            round_wind_fixed_east: false,
+            ..base_rules
+        }),
+        WallFeed::Fixed(vec![w_pad, w_pad, w_pad]),
+    )
+    .unwrap();
+    for (seat, expected_wind) in [(DuelSeat::Seat0, Wind::East), (DuelSeat::Seat1, Wind::East)] {
+        if let ModePublicView::Ten { round_wind, .. } = m_rw.public_view().mode {
+            assert_eq!(round_wind, expected_wind);
+        } else {
+            unreachable!();
+        }
+        let req = m_rw.request(seat).unwrap();
+        let disc = discrete(&m_rw, seat)
+            .into_iter()
+            .find(|a| matches!(a, DuelAction::Discard { .. }))
+            .unwrap();
+        m_rw.submit(seat, req.id, disc).unwrap();
+        m_rw.advance_settlement().unwrap();
+    }
+    if let ModePublicView::Ten { round_wind, .. } = m_rw.public_view().mode {
+        assert_eq!(round_wind, Wind::South);
+    } else {
+        unreachable!();
+    }
+}

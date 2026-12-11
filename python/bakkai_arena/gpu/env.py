@@ -80,6 +80,7 @@ class GpuMahjaxEnv:
         self.rule = preset_rule(rule) if isinstance(rule, str) else (rule or GameRule.default_tenhou())
         self.auto_reset = bool(auto_reset)
         self.evaluator = GpuHandEvaluator(device=self.device)
+        self.device = self.evaluator.device
 
         b = self.num_envs
         self.walls = torch.zeros((b, 136), dtype=torch.uint8, device=self.device)
@@ -92,6 +93,8 @@ class GpuMahjaxEnv:
         self.scores = torch.zeros((b, 4), dtype=torch.int32, device=self.device)
         self.riichi = torch.zeros((b, 4), dtype=torch.bool, device=self.device)
         self.riichi_stage = torch.zeros((b, 4), dtype=torch.bool, device=self.device)
+        self.pending_riichi_seat = torch.full((b,), -1, dtype=torch.int64, device=self.device)
+        self.pending_ron_mask = torch.zeros((b, 4), dtype=torch.bool, device=self.device)
         self.riichi_sticks = torch.zeros((b,), dtype=torch.int32, device=self.device)
         self.turn_seat = torch.zeros((b,), dtype=torch.int64, device=self.device)
         self.active_seat = torch.zeros((b,), dtype=torch.int64, device=self.device)
@@ -139,6 +142,8 @@ class GpuMahjaxEnv:
         self.scores[idx] = int(self.rule.effective_starting_score(4))
         self.riichi[idx] = False
         self.riichi_stage[idx] = False
+        self.pending_riichi_seat[idx] = -1
+        self.pending_ron_mask[idx] = False
         self.riichi_sticks[idx] = 0
         self.turn_seat[idx] = 0
         self.active_seat[idx] = 0
@@ -302,12 +307,15 @@ class GpuMahjaxEnv:
         if do_riichi.any():
             r_idx = torch.nonzero(do_riichi, as_tuple=True)[0]
             r_seat = self.active_seat[r_idx]
+            r_hands = self.hands[r_idx, r_seat]
+            any_tenpai_disc = (self.evaluator.batch_discard_shanten(r_hands) == 0).any(dim=1)
             wall_rem_r = (122 - self.wall_ptr[r_idx]).clamp_min(0)
             valid_r = (
                 (~self.riichi[r_idx, r_seat])
                 & (~self.riichi_stage[r_idx, r_seat])
                 & (self.scores[r_idx, r_seat] >= 1000)
                 & (wall_rem_r >= 4)
+                & any_tenpai_disc
             )
             if valid_r.any():
                 self.riichi_stage[r_idx[valid_r], r_seat[valid_r]] = True
@@ -324,15 +332,22 @@ class GpuMahjaxEnv:
                 w_seat = w_seat[valid_t]
                 w_hands = w_hands[valid_t]
                 pts = self._estimate_closed_win_points(t_idx, w_seat, w_hands, is_tsumo=True)
-                share = ((pts // 3 + 99) // 100) * 100
+                is_oya_win = w_seat == 0
+                oya_share = (((pts + 2) // 3 + 99) // 100) * 100
+                ko_from_oya = (((pts + 1) // 2 + 99) // 100) * 100
+                ko_from_ko = (((pts + 3) // 4 + 99) // 100) * 100
+                total_gain = torch.where(is_oya_win, oya_share * 3, ko_from_oya + ko_from_ko * 2)
                 for s in range(4):
                     is_w = w_seat == s
+                    pay = ko_from_oya if s == 0 else torch.where(is_oya_win, oya_share, ko_from_ko)
                     self.scores[t_idx, s] += torch.where(
                         is_w,
-                        share * 3 + self.riichi_sticks[t_idx] * 1000,
-                        -share,
+                        total_gain + self.riichi_sticks[t_idx] * 1000,
+                        -pay,
                     )
                 self.riichi_sticks[t_idx] = 0
+                self.pending_riichi_seat[t_idx] = -1
+                self.pending_ron_mask[t_idx] = False
                 self.done[t_idx] = True
 
         # 3. Handle Ron response (`WaitResponse`: `ACT_RON` vs `ACT_PASS`)
@@ -349,12 +364,28 @@ class GpuMahjaxEnv:
                 self.scores[r_idx, w_seat] += pts + self.riichi_sticks[r_idx] * 1000
                 self.scores[r_idx, loser] -= pts
                 self.riichi_sticks[r_idx] = 0
+                self.pending_riichi_seat[r_idx] = -1
+                self.pending_ron_mask[r_idx] = False
                 self.done[r_idx] = True
 
-            resp_pass = wait_resp & (act != ACT_RON)
+            resp_pass = wait_resp & (act == ACT_PASS)
             if resp_pass.any():
                 p_idx = torch.nonzero(resp_pass, as_tuple=True)[0]
-                self._advance_to_next_draw(p_idx)
+                cur_s = self.active_seat[p_idx]
+                self.pending_ron_mask[p_idx, cur_s] = False
+                next_ron = torch.full((p_idx.numel(),), -1, dtype=torch.long, device=self.device)
+                p_turn = self.turn_seat[p_idx]
+                for rel in (1, 2, 3):
+                    cand_s = (p_turn + rel) % 4
+                    elig = self.pending_ron_mask[p_idx, cand_s]
+                    next_ron = torch.where((next_ron < 0) & elig, cand_s, next_ron)
+                has_more = next_ron >= 0
+                if has_more.any():
+                    self.active_seat[p_idx[has_more]] = next_ron[has_more]
+                if (~has_more).any():
+                    done_resp = p_idx[~has_more]
+                    self._finalize_pending_riichi(done_resp)
+                    self._advance_to_next_draw(done_resp)
 
         # 4. Handle Discards (`0..33`)
         do_disc = wait_act & (act >= 0) & (act < 34)
@@ -362,11 +393,21 @@ class GpuMahjaxEnv:
             d_idx = torch.nonzero(do_disc, as_tuple=True)[0]
             d_seat = self.active_seat[d_idx]
             d_kind = act[d_idx]
-            has_tile = self.hands[d_idx, d_seat, d_kind] > 0
-            if not has_tile.all():
-                d_idx = d_idx[has_tile]
-                d_seat = d_seat[has_tile]
-                d_kind = d_kind[has_tile]
+            valid_disc = self.hands[d_idx, d_seat, d_kind] > 0
+            in_riichi = self.riichi[d_idx, d_seat]
+            has_drawn = self.drawn_kind[d_idx] >= 0
+            valid_disc = valid_disc & (~(in_riichi & has_drawn) | (d_kind == self.drawn_kind[d_idx]))
+            in_rstage = self.riichi_stage[d_idx, d_seat]
+            if in_rstage.any():
+                rs_pos = torch.nonzero(in_rstage, as_tuple=True)[0]
+                rs_hands = self.hands[d_idx[rs_pos], d_seat[rs_pos]]
+                rs_disc_sh = self.evaluator.batch_discard_shanten(rs_hands)
+                rs_ok = rs_disc_sh[torch.arange(rs_pos.numel(), device=self.device), d_kind[rs_pos]] == 0
+                valid_disc[rs_pos] &= rs_ok
+            if not valid_disc.all():
+                d_idx = d_idx[valid_disc]
+                d_seat = d_seat[valid_disc]
+                d_kind = d_kind[valid_disc]
         else:
             d_idx = torch.empty((0,), dtype=torch.long, device=self.device)
             d_seat = d_idx
@@ -385,17 +426,16 @@ class GpuMahjaxEnv:
             self.discard_cnt[d_idx, d_seat] += 1
             self.last_discard_kind[d_idx] = d_kind
 
-            # Commit pending riichi stage -> deduct 1000 pts
+            # Defer riichi commitment & 1,000-pt stick deposit until Ron adjudication passes.
             was_stage = self.riichi_stage[d_idx, d_seat]
             if was_stage.any():
                 st_rows = d_idx[was_stage]
                 st_seats = d_seat[was_stage]
                 self.riichi_stage[st_rows, st_seats] = False
-                self.riichi[st_rows, st_seats] = True
-                self.scores[st_rows, st_seats] -= 1000
-                self.riichi_sticks[st_rows] += 1
+                self.pending_riichi_seat[st_rows] = st_seats
 
             # Check if any opponent can Ron on `d_kind` (riichi + non-furiten wait on `d_kind`, or tanyao/yakuhai wait)
+            self.pending_ron_mask[d_idx] = False
             ron_seat = torch.full((d_idx.numel(),), -1, dtype=torch.long, device=self.device)
             for rel in (1, 2, 3):
                 opp_s = (d_seat + rel) % 4
@@ -412,6 +452,7 @@ class GpuMahjaxEnv:
                 has_dragon = (plus_hand[:, 31:34] >= 3).any(dim=1)
                 has_yaku = self.riichi[d_idx, opp_s] | has_tanyao | has_dragon
                 can_ron = waits_on_disc & (~is_furiten) & has_yaku
+                self.pending_ron_mask[d_idx, opp_s] = can_ron
                 ron_seat = torch.where((ron_seat < 0) & can_ron, opp_s, ron_seat)
 
             has_ronner = ron_seat >= 0
@@ -421,12 +462,26 @@ class GpuMahjaxEnv:
                 self.active_seat[r_sub] = ron_seat[has_ronner]
             if (~has_ronner).any():
                 no_r_sub = d_idx[~has_ronner]
+                self._finalize_pending_riichi(no_r_sub)
                 self._advance_to_next_draw(no_r_sub)
 
         if self.auto_reset and self.done.any():
             self._reset_subset(self.done)
 
         return self.observe()
+
+    def _finalize_pending_riichi(self, env_rows: torch.Tensor) -> None:
+        if env_rows.numel() == 0:
+            return
+        pr_seat = self.pending_riichi_seat[env_rows]
+        has_pr = pr_seat >= 0
+        if has_pr.any():
+            rows = env_rows[has_pr]
+            seats = pr_seat[has_pr]
+            self.riichi[rows, seats] = True
+            self.scores[rows, seats] -= 1000
+            self.riichi_sticks[rows] += 1
+            self.pending_riichi_seat[rows] = -1
 
     def _advance_to_next_draw(self, env_rows: torch.Tensor) -> None:
         if env_rows.numel() == 0:

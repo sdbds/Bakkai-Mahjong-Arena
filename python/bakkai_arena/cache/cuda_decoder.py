@@ -336,14 +336,41 @@ def decode_compact_v4_cuda(
             max_fu_val = max_fu_limit
         if not (0 <= max_fu_val <= max_fu_limit):
             raise ValueError(f"invalid CompactV4 max_fu={max_fu_val}; expected 0..{max_fu_limit}")
-        kernel = _get_decode_kernel()
+        hdr_raw = raw_batch["header_bytes"]
+        ev_raw = raw_batch["ev_bytes"]
+        var_raw = raw_batch["var_bytes"]
+        if hdr_raw.dtype != torch.uint8 or hdr_raw.ndim != 2 or int(hdr_raw.shape[1]) != HEADER_V4_BYTES:
+            raise ValueError(
+                f"header_bytes must be uint8 with shape [B, {HEADER_V4_BYTES}], "
+                f"got dtype={hdr_raw.dtype}, shape={tuple(hdr_raw.shape)}"
+            )
+        if ev_raw.dtype != torch.uint8 or ev_raw.ndim != 2:
+            raise ValueError(f"ev_bytes must be 2-D uint8, got dtype={ev_raw.dtype}, shape={tuple(ev_raw.shape)}")
+        if var_raw.dtype != torch.uint8 or var_raw.ndim != 2:
+            raise ValueError(f"var_bytes must be 2-D uint8, got dtype={var_raw.dtype}, shape={tuple(var_raw.shape)}")
 
         raw_ev_counts = raw_batch["raw_ev_counts"]
         compact_ev_counts = raw_batch["compact_ev_counts"]
         cand_widths = raw_batch["cand_widths"]
-        n_rows = int(raw_batch["header_bytes"].shape[0])
+        ev_lens = raw_batch["ev_lens"]
+        var_lens = raw_batch["var_lens"]
+        inverse_probability = raw_batch["inverse_probability"]
+        n_rows = int(hdr_raw.shape[0])
         if n_rows < 1:
             raise ValueError("cannot decode an empty CompactV4 batch")
+        if int(ev_raw.shape[0]) != n_rows:
+            raise ValueError(f"ev_bytes batch mismatch: expected {n_rows}, got {int(ev_raw.shape[0])}")
+        if int(var_raw.shape[0]) != n_rows:
+            raise ValueError(f"var_bytes batch mismatch: expected {n_rows}, got {int(var_raw.shape[0])}")
+        if ev_lens.ndim != 1 or int(ev_lens.shape[0]) != n_rows:
+            raise ValueError(f"ev_lens must have shape [{n_rows}], got {tuple(ev_lens.shape)}")
+        if var_lens.ndim != 1 or int(var_lens.shape[0]) != n_rows:
+            raise ValueError(f"var_lens must have shape [{n_rows}], got {tuple(var_lens.shape)}")
+        if inverse_probability.ndim != 1 or int(inverse_probability.shape[0]) != n_rows:
+            raise ValueError(
+                f"inverse_probability must have shape [{n_rows}], got {tuple(inverse_probability.shape)}"
+            )
+        kernel = _get_decode_kernel()
 
         max_ev = (
             max(1, int(raw_ev_counts.max().item()))
@@ -368,13 +395,12 @@ def decode_compact_v4_cuda(
                     max_cand = b
                     break
 
-        hdr_gpu = raw_batch["header_bytes"].to(dev, non_blocking=True).contiguous()
-        ev_gpu = raw_batch["ev_bytes"].to(dev, non_blocking=True).contiguous()
+        hdr_gpu = hdr_raw.to(dev, non_blocking=True).contiguous()
+        ev_gpu = ev_raw.to(dev, non_blocking=True).contiguous()
         ev_lens_gpu = raw_batch["ev_lens"].to(dev, dtype=torch.int32, non_blocking=True).contiguous()
-        var_gpu = raw_batch["var_bytes"].to(dev, non_blocking=True).contiguous()
+        var_gpu = var_raw.to(dev, non_blocking=True).contiguous()
         var_lens_gpu = raw_batch["var_lens"].to(dev, dtype=torch.int32, non_blocking=True).contiguous()
         inv_prob_gpu = raw_batch["inverse_probability"].to(dev, dtype=torch.float32, non_blocking=True).contiguous()
-        _lut_gpu, lut_cp = _get_lut_dlpack(dev)
 
         need_events = bool(selected & {"events", "event_valid"})
         need_prefix = "prefix" in selected
@@ -459,21 +485,7 @@ def decode_compact_v4_cuda(
             sl = arena[off : off + n_bytes]
             bufs[k_name] = (sl.view(torch.uint16) if elem_sz == 2 else sl).reshape(shp)
 
-        arena_cp, cp_dev_id = _dlpack_ptr(arena)
-        arena_memptr = arena_cp.data
         buf_offs = {k_name: off for k_name, _, _, off, _ in offsets_arena}
-
-        def arena_arg(name: str):
-            off = buf_offs.get(name)
-            if off is None:
-                return 0
-            return cp.ndarray((1,), dtype=cp.uint8, memptr=arena_memptr + off)
-
-        def ptr_or_null(t):
-            if t is None:
-                return 0
-            v, _ = _dlpack_ptr(t)
-            return v
 
         fu_prechecked = (
             max_fu is None
@@ -486,69 +498,86 @@ def decode_compact_v4_cuda(
             if (max_fu_val < max_fu_limit and not fu_prechecked)
             else None
         )
-        args = (
-            lut_cp,
-            ptr_or_null(hdr_gpu),
-            ptr_or_null(ev_gpu),
-            ptr_or_null(ev_lens_gpu),
-            int(ev_gpu.shape[1]),
-            ptr_or_null(var_gpu),
-            ptr_or_null(var_lens_gpu),
-            int(var_gpu.shape[1]),
-            int(max_ev if need_events else 0),
-            int(max_comp if return_predecoded_events else 0),
-            int(max_cand),
-            arena_arg("tiles"),
-            arena_arg("gctx"),
-            arena_arg("octx"),
-            arena_arg("ohist"),
-            arena_arg("comp_h"),
-            arena_arg("prefix"),
-            arena_arg("unk_red"),
-            arena_arg("events"),
-            arena_arg("ev_val"),
-            arena_arg("ev_c"),
-            arena_arg("ev_st"),
-            arena_arg("ev_vc"),
-            arena_arg("ad"),
-            arena_arg("ac"),
-            arena_arg("atd"),
-            arena_arg("tf"),
-            arena_arg("ck"),
-            arena_arg("ank_ck"),
-            arena_arg("ck_face"),
-            arena_arg("kan_actor"),
-            arena_arg("disc_resp"),
-            arena_arg("disc_face"),
-            arena_arg("disc_actor"),
-            arena_arg("intr"),
-            arena_arg("unintr"),
-            arena_arg("cand"),
-            arena_arg("cand_val"),
-            arena_arg("ron_t"),
-            arena_arg("ron_v"),
-            arena_arg("count_t"),
-            arena_arg("count_sup"),
-            arena_arg("wait_t"),
-            arena_arg("tenpai_t"),
-            arena_arg("shanten_t"),
-            arena_arg("shanten_v"),
-            arena_arg("bwin_t"),
-            arena_arg("yaku_t"),
-            arena_arg("shape_t"),
-            arena_arg("shape_v"),
-            arena_arg("han_t"),
-            arena_arg("fu_t"),
-            arena_arg("fu_v"),
-            int(max_fu_val),
-            ptr_or_null(fu_err_gpu),
-        )
 
         if cur_off > 0 or fu_err_gpu is not None:
+            cp_dev_id = int(dev.index)
             pt_stream = torch.cuda.current_stream(dev)
             with cp.cuda.Device(cp_dev_id):
                 ext_stream = _get_ext_stream(cp_dev_id, pt_stream)
                 with ext_stream:
+                    _lut_gpu, lut_cp = _get_lut_dlpack(dev)
+                    arena_cp, _ = _dlpack_ptr(arena)
+                    arena_memptr = arena_cp.data
+
+                    def arena_arg(name: str):
+                        off = buf_offs.get(name)
+                        if off is None:
+                            return 0
+                        return cp.ndarray((1,), dtype=cp.uint8, memptr=arena_memptr + off)
+
+                    def ptr_or_null(t):
+                        if t is None:
+                            return 0
+                        v, _ = _dlpack_ptr(t)
+                        return v
+
+                    args = (
+                        lut_cp,
+                        ptr_or_null(hdr_gpu),
+                        ptr_or_null(ev_gpu),
+                        ptr_or_null(ev_lens_gpu),
+                        int(ev_gpu.shape[1]),
+                        ptr_or_null(var_gpu),
+                        ptr_or_null(var_lens_gpu),
+                        int(var_gpu.shape[1]),
+                        int(max_ev if need_events else 0),
+                        int(max_comp if return_predecoded_events else 0),
+                        int(max_cand),
+                        arena_arg("tiles"),
+                        arena_arg("gctx"),
+                        arena_arg("octx"),
+                        arena_arg("ohist"),
+                        arena_arg("comp_h"),
+                        arena_arg("prefix"),
+                        arena_arg("unk_red"),
+                        arena_arg("events"),
+                        arena_arg("ev_val"),
+                        arena_arg("ev_c"),
+                        arena_arg("ev_st"),
+                        arena_arg("ev_vc"),
+                        arena_arg("ad"),
+                        arena_arg("ac"),
+                        arena_arg("atd"),
+                        arena_arg("tf"),
+                        arena_arg("ck"),
+                        arena_arg("ank_ck"),
+                        arena_arg("ck_face"),
+                        arena_arg("kan_actor"),
+                        arena_arg("disc_resp"),
+                        arena_arg("disc_face"),
+                        arena_arg("disc_actor"),
+                        arena_arg("intr"),
+                        arena_arg("unintr"),
+                        arena_arg("cand"),
+                        arena_arg("cand_val"),
+                        arena_arg("ron_t"),
+                        arena_arg("ron_v"),
+                        arena_arg("count_t"),
+                        arena_arg("count_sup"),
+                        arena_arg("wait_t"),
+                        arena_arg("tenpai_t"),
+                        arena_arg("shanten_t"),
+                        arena_arg("shanten_v"),
+                        arena_arg("bwin_t"),
+                        arena_arg("yaku_t"),
+                        arena_arg("shape_t"),
+                        arena_arg("shape_v"),
+                        arena_arg("han_t"),
+                        arena_arg("fu_t"),
+                        arena_arg("fu_v"),
+                        int(max_fu_val),
+                        ptr_or_null(fu_err_gpu),
+                    )
                     kernel((n_rows,), (128,), args)
         if fu_err_gpu is not None:
             bad_fu = int(fu_err_gpu.item())

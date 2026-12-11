@@ -19,6 +19,63 @@ use pyo3::types::{PyDict, PyList};
 use crate::py_obs::{PyObservation, PyObservation3P};
 use crate::py_types::{AnyAction, PyAction, PyGameRule, PyMeld, PyPhase, PyWinResult};
 
+fn validate_len(name: &str, actual: usize, expected: usize) -> PyResult<()> {
+    if actual != expected {
+        return Err(PyValueError::new_err(format!(
+            "{name} length {actual} does not match number of players {expected}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_seat_u32(name: &str, seat: u32, np: usize) -> PyResult<u8> {
+    if u64::from(seat) >= np as u64 {
+        return Err(PyValueError::new_err(format!(
+            "{name} {seat} out of range for {np}-player environment"
+        )));
+    }
+    Ok(seat as u8)
+}
+
+fn validate_tiles_u32(name: &str, tiles: &[u32]) -> PyResult<Vec<u8>> {
+    let mut out = Vec::with_capacity(tiles.len());
+    for &t in tiles {
+        if t >= 136 {
+            return Err(PyValueError::new_err(format!(
+                "{name} contains out-of-range tile id {t}; expected 0..136"
+            )));
+        }
+        out.push(t as u8);
+    }
+    Ok(out)
+}
+
+fn validate_wall_3p(tiles: &[u8]) -> Result<(), String> {
+    if tiles.len() != 108 {
+        return Err(format!(
+            "custom 3P wall must contain exactly 108 tiles, got {}",
+            tiles.len()
+        ));
+    }
+    let mut seen = [false; 136];
+    for &t in tiles {
+        if t >= 136 {
+            return Err(format!("custom 3P wall contains out-of-range tile id {t}"));
+        }
+        if (4..32).contains(&t) {
+            return Err(format!(
+                "custom 3P wall contains excluded manzu tile id {t}"
+            ));
+        }
+        let idx = usize::from(t);
+        if seen[idx] {
+            return Err(format!("custom 3P wall contains duplicate tile id {t}"));
+        }
+        seen[idx] = true;
+    }
+    Ok(())
+}
+
 macro_rules! with_variant {
     ($self:expr, |$s:ident| $body:expr) => {
         match &$self.variant {
@@ -162,10 +219,12 @@ impl RiichiEnv {
             .collect())
     }
     #[setter]
-    pub fn set_wall(&mut self, v: Vec<u32>) {
+    pub fn set_wall(&mut self, v: Vec<u32>) -> PyResult<()> {
+        let tiles = validate_tiles_u32("wall", &v)?;
         with_variant_mut!(self, |s| {
-            s.wall.tiles = v.iter().map(|&x| x as u8).collect();
+            s.wall.tiles = tiles;
         });
+        Ok(())
     }
 
     #[getter]
@@ -178,16 +237,20 @@ impl RiichiEnv {
         })
     }
     #[setter]
-    pub fn set_hands(&mut self, v: Vec<Vec<u32>>) {
+    pub fn set_hands(&mut self, v: Vec<Vec<u32>>) -> PyResult<()> {
         let np = self.variant.num_players() as usize;
-        if v.len() == np {
-            with_variant_mut!(self, |s| {
-                for (i, h) in v.into_iter().enumerate() {
-                    s.players[i].hand = h.iter().map(|&x| x as u8).collect();
-                    s.players[i].sync_cache();
-                }
-            });
-        }
+        validate_len("hands", v.len(), np)?;
+        let validated: Vec<Vec<u8>> = v
+            .iter()
+            .map(|h| validate_tiles_u32("hands", h))
+            .collect::<PyResult<_>>()?;
+        with_variant_mut!(self, |s| {
+            for (i, h) in validated.into_iter().enumerate() {
+                s.players[i].hand = h;
+                s.players[i].sync_cache();
+            }
+        });
+        Ok(())
     }
 
     #[getter]
@@ -200,15 +263,36 @@ impl RiichiEnv {
         })
     }
     #[setter]
-    pub fn set_melds(&mut self, v: Vec<Vec<PyMeld>>) {
+    pub fn set_melds(&mut self, v: Vec<Vec<PyMeld>>) -> PyResult<()> {
         let np = self.variant.num_players() as usize;
-        if v.len() == np {
-            with_variant_mut!(self, |s| {
-                for (i, m) in v.into_iter().enumerate() {
-                    s.players[i].melds = m.into_iter().map(|x| x.inner).collect();
+        validate_len("melds", v.len(), np)?;
+        for seat_melds in &v {
+            for pm in seat_melds {
+                if pm.inner.tiles.is_empty() {
+                    return Err(PyValueError::new_err(
+                        "melds contains an empty tile list; expected at least one tile",
+                    ));
                 }
-            });
+                if let Some(&t) = pm.inner.tiles.iter().find(|&&t| t >= 136) {
+                    return Err(PyValueError::new_err(format!(
+                        "melds contains out-of-range tile id {t}; expected 0..136"
+                    )));
+                }
+                if let Some(t) = pm.inner.called_tile
+                    && t >= 136
+                {
+                    return Err(PyValueError::new_err(format!(
+                        "melds contains out-of-range called_tile id {t}; expected 0..136"
+                    )));
+                }
+            }
         }
+        with_variant_mut!(self, |s| {
+            for (i, m) in v.into_iter().enumerate() {
+                s.players[i].melds = m.into_iter().map(|x| x.inner).collect();
+            }
+        });
+        Ok(())
     }
 
     #[getter]
@@ -221,24 +305,27 @@ impl RiichiEnv {
         })
     }
     #[setter]
-    pub fn set_discards(&mut self, v: Vec<Vec<u32>>) {
+    pub fn set_discards(&mut self, v: Vec<Vec<u32>>) -> PyResult<()> {
         let np = self.variant.num_players() as usize;
-        if v.len() == np {
-            with_variant_mut!(self, |s| {
-                for (i, d) in v.into_iter().enumerate() {
-                    let tids: Vec<u8> = d.iter().map(|&x| x as u8).collect();
-                    let mut mask = 0u64;
-                    for &tid in &tids {
-                        let k = usize::from(tid / 4);
-                        if k < 34 {
-                            mask |= 1u64 << k;
-                        }
+        validate_len("discards", v.len(), np)?;
+        let validated: Vec<Vec<u8>> = v
+            .iter()
+            .map(|d| validate_tiles_u32("discards", d))
+            .collect::<PyResult<_>>()?;
+        with_variant_mut!(self, |s| {
+            for (i, tids) in validated.into_iter().enumerate() {
+                let mut mask = 0u64;
+                for &tid in &tids {
+                    let k = usize::from(tid / 4);
+                    if k < 34 {
+                        mask |= 1u64 << k;
                     }
-                    s.players[i].discards = tids;
-                    s.players[i].discard_mask34 = mask;
                 }
-            });
-        }
+                s.players[i].discards = tids;
+                s.players[i].discard_mask34 = mask;
+            }
+        });
+        Ok(())
     }
 
     #[getter]
@@ -251,15 +338,15 @@ impl RiichiEnv {
         })
     }
     #[setter]
-    pub fn set_discard_from_hand(&mut self, v: Vec<Vec<bool>>) {
+    pub fn set_discard_from_hand(&mut self, v: Vec<Vec<bool>>) -> PyResult<()> {
         let np = self.variant.num_players() as usize;
-        if v.len() == np {
-            with_variant_mut!(self, |s| {
-                for (i, d) in v.into_iter().enumerate() {
-                    s.players[i].discard_from_hand = d;
-                }
-            });
-        }
+        validate_len("discard_from_hand", v.len(), np)?;
+        with_variant_mut!(self, |s| {
+            for (i, d) in v.into_iter().enumerate() {
+                s.players[i].discard_from_hand = d;
+            }
+        });
+        Ok(())
     }
 
     #[getter]
@@ -272,15 +359,15 @@ impl RiichiEnv {
         })
     }
     #[setter]
-    pub fn set_discard_is_riichi(&mut self, v: Vec<Vec<bool>>) {
+    pub fn set_discard_is_riichi(&mut self, v: Vec<Vec<bool>>) -> PyResult<()> {
         let np = self.variant.num_players() as usize;
-        if v.len() == np {
-            with_variant_mut!(self, |s| {
-                for (i, d) in v.into_iter().enumerate() {
-                    s.players[i].discard_is_riichi = d;
-                }
-            });
-        }
+        validate_len("discard_is_riichi", v.len(), np)?;
+        with_variant_mut!(self, |s| {
+            for (i, d) in v.into_iter().enumerate() {
+                s.players[i].discard_is_riichi = d;
+            }
+        });
+        Ok(())
     }
 
     #[getter]
@@ -294,10 +381,12 @@ impl RiichiEnv {
         })
     }
     #[setter]
-    pub fn set_dora_indicators(&mut self, v: Vec<u32>) {
+    pub fn set_dora_indicators(&mut self, v: Vec<u32>) -> PyResult<()> {
+        let tiles = validate_tiles_u32("dora_indicators", &v)?;
         with_variant_mut!(self, |s| {
-            s.wall.dora_indicators = v.iter().map(|&x| x as u8).collect();
+            s.wall.dora_indicators = tiles;
         });
+        Ok(())
     }
 
     #[getter]
@@ -337,15 +426,15 @@ impl RiichiEnv {
         })
     }
     #[setter]
-    pub fn set_riichi_declaration_index(&mut self, v: Vec<Option<usize>>) {
+    pub fn set_riichi_declaration_index(&mut self, v: Vec<Option<usize>>) -> PyResult<()> {
         let np = self.variant.num_players() as usize;
-        if v.len() == np {
-            with_variant_mut!(self, |s| {
-                for (i, d) in v.into_iter().enumerate() {
-                    s.players[i].riichi_declaration_index = d;
-                }
-            });
-        }
+        validate_len("riichi_declaration_index", v.len(), np)?;
+        with_variant_mut!(self, |s| {
+            for (i, d) in v.into_iter().enumerate() {
+                s.players[i].riichi_declaration_index = d;
+            }
+        });
+        Ok(())
     }
 
     #[getter]
@@ -353,8 +442,11 @@ impl RiichiEnv {
         with_variant!(self, |s| s.current_player)
     }
     #[setter]
-    pub fn set_current_player(&mut self, v: u8) {
-        with_variant_mut!(self, |s| s.current_player = v);
+    pub fn set_current_player(&mut self, v: u8) -> PyResult<()> {
+        let np = self.variant.num_players() as usize;
+        let seat = validate_seat_u32("current_player", u32::from(v), np)?;
+        with_variant_mut!(self, |s| s.current_player = seat);
+        Ok(())
     }
 
     #[getter]
@@ -446,23 +538,23 @@ impl RiichiEnv {
         self.variant.scores()
     }
     #[pyo3(name = "set_scores")]
-    pub fn set_scores_method(&mut self, v: Vec<i32>) {
-        self.set_scores(v);
+    pub fn set_scores_method(&mut self, v: Vec<i32>) -> PyResult<()> {
+        self.set_scores(v)
     }
     #[getter]
     pub fn get_scores(&self) -> Vec<i32> {
         self.variant.scores()
     }
     #[setter]
-    pub fn set_scores(&mut self, v: Vec<i32>) {
+    pub fn set_scores(&mut self, v: Vec<i32>) -> PyResult<()> {
         let np = self.variant.num_players() as usize;
-        if v.len() == np {
-            with_variant_mut!(self, |s| {
-                for (i, &sc) in v.iter().enumerate() {
-                    s.players[i].score = sc;
-                }
-            });
-        }
+        validate_len("scores", v.len(), np)?;
+        with_variant_mut!(self, |s| {
+            for (i, &sc) in v.iter().enumerate() {
+                s.players[i].score = sc;
+            }
+        });
+        Ok(())
     }
 
     #[getter]
@@ -481,15 +573,15 @@ impl RiichiEnv {
         })
     }
     #[setter]
-    pub fn set_riichi_declared(&mut self, v: Vec<bool>) {
+    pub fn set_riichi_declared(&mut self, v: Vec<bool>) -> PyResult<()> {
         let np = self.variant.num_players() as usize;
-        if v.len() == np {
-            with_variant_mut!(self, |s| {
-                for (i, &val) in v.iter().enumerate() {
-                    s.players[i].riichi_declared = val;
-                }
-            });
-        }
+        validate_len("riichi_declared", v.len(), np)?;
+        with_variant_mut!(self, |s| {
+            for (i, &val) in v.iter().enumerate() {
+                s.players[i].riichi_declared = val;
+            }
+        });
+        Ok(())
     }
 
     #[getter]
@@ -521,15 +613,15 @@ impl RiichiEnv {
         with_variant!(self, |s| s.players.iter().map(|p| p.riichi_stage).collect())
     }
     #[setter]
-    pub fn set_riichi_stage(&mut self, v: Vec<bool>) {
+    pub fn set_riichi_stage(&mut self, v: Vec<bool>) -> PyResult<()> {
         let np = self.variant.num_players() as usize;
-        if v.len() == np {
-            with_variant_mut!(self, |s| {
-                for (i, &val) in v.iter().enumerate() {
-                    s.players[i].riichi_stage = val;
-                }
-            });
-        }
+        validate_len("riichi_stage", v.len(), np)?;
+        with_variant_mut!(self, |s| {
+            for (i, &val) in v.iter().enumerate() {
+                s.players[i].riichi_stage = val;
+            }
+        });
+        Ok(())
     }
 
     #[getter]
@@ -560,10 +652,16 @@ impl RiichiEnv {
         })
     }
     #[setter]
-    pub fn set_active_players(&mut self, v: Vec<u32>) {
+    pub fn set_active_players(&mut self, v: Vec<u32>) -> PyResult<()> {
+        let np = self.variant.num_players() as usize;
+        let seats: Vec<u8> = v
+            .iter()
+            .map(|&x| validate_seat_u32("active_players", x, np))
+            .collect::<PyResult<_>>()?;
         with_variant_mut!(self, |s| {
-            s.active_players = v.iter().map(|&x| x as u8).collect();
+            s.active_players = seats;
         });
+        Ok(())
     }
 
     #[getter]
@@ -571,8 +669,11 @@ impl RiichiEnv {
         with_variant!(self, |s| s.oya)
     }
     #[setter]
-    pub fn set_oya(&mut self, v: u8) {
-        with_variant_mut!(self, |s| s.oya = v);
+    pub fn set_oya(&mut self, v: u8) -> PyResult<()> {
+        let np = self.variant.num_players() as usize;
+        let seat = validate_seat_u32("oya", u32::from(v), np)?;
+        with_variant_mut!(self, |s| s.oya = seat);
+        Ok(())
     }
 
     #[getter]
@@ -598,8 +699,16 @@ impl RiichiEnv {
         with_variant!(self, |s| s.drawn_tile)
     }
     #[setter]
-    pub fn set_drawn_tile(&mut self, v: Option<u8>) {
+    pub fn set_drawn_tile(&mut self, v: Option<u8>) -> PyResult<()> {
+        if let Some(t) = v
+            && t >= 136
+        {
+            return Err(PyValueError::new_err(format!(
+                "drawn_tile {t} out of range; expected 0..136"
+            )));
+        }
         with_variant_mut!(self, |s| s.drawn_tile = v);
+        Ok(())
     }
 
     #[getter]
@@ -612,12 +721,17 @@ impl RiichiEnv {
         })
     }
     #[setter]
-    pub fn set_current_claims(&mut self, v: HashMap<u8, Vec<PyAction>>) {
+    pub fn set_current_claims(&mut self, v: HashMap<u8, Vec<PyAction>>) -> PyResult<()> {
+        let np = self.variant.num_players() as usize;
+        for &k in v.keys() {
+            validate_seat_u32("current_claims", u32::from(k), np)?;
+        }
         let converted: HashMap<u8, Vec<Action>> = v
             .into_iter()
             .map(|(k, acts)| (k, acts.into_iter().map(|a| a.inner).collect()))
             .collect();
         with_variant_mut!(self, |s| s.current_claims = converted);
+        Ok(())
     }
 
     #[getter]
@@ -627,9 +741,22 @@ impl RiichiEnv {
         })
     }
     #[setter]
-    pub fn set_last_discard(&mut self, v: Option<(u32, u32)>) {
-        let ld = v.map(|(pid, tile)| (pid as u8, tile as u8));
+    pub fn set_last_discard(&mut self, v: Option<(u32, u32)>) -> PyResult<()> {
+        let np = self.variant.num_players() as usize;
+        let ld = match v {
+            Some((pid, tile)) => {
+                let seat = validate_seat_u32("last_discard actor", pid, np)?;
+                if tile >= 136 {
+                    return Err(PyValueError::new_err(format!(
+                        "last_discard tile {tile} out of range; expected 0..136"
+                    )));
+                }
+                Some((seat, tile as u8))
+            }
+            None => None,
+        };
         with_variant_mut!(self, |s| s.last_discard = ld);
+        Ok(())
     }
 
     #[getter]
@@ -637,15 +764,20 @@ impl RiichiEnv {
         with_variant!(self, |s| s.players.iter().map(|p| p.pao.clone()).collect())
     }
     #[setter]
-    pub fn set_pao(&mut self, v: Vec<HashMap<u8, u8>>) {
+    pub fn set_pao(&mut self, v: Vec<HashMap<u8, u8>>) -> PyResult<()> {
         let np = self.variant.num_players() as usize;
-        if v.len() == np {
-            with_variant_mut!(self, |s| {
-                for (i, p) in v.into_iter().enumerate() {
-                    s.players[i].pao = p;
-                }
-            });
+        validate_len("pao", v.len(), np)?;
+        for seat_pao in &v {
+            for &liable in seat_pao.values() {
+                validate_seat_u32("pao payer", u32::from(liable), np)?;
+            }
         }
+        with_variant_mut!(self, |s| {
+            for (i, p) in v.into_iter().enumerate() {
+                s.players[i].pao = p;
+            }
+        });
+        Ok(())
     }
 
     #[getter]
@@ -655,15 +787,15 @@ impl RiichiEnv {
         })
     }
     #[setter]
-    pub fn set_missed_agari_doujun(&mut self, v: Vec<bool>) {
+    pub fn set_missed_agari_doujun(&mut self, v: Vec<bool>) -> PyResult<()> {
         let np = self.variant.num_players() as usize;
-        if v.len() == np {
-            with_variant_mut!(self, |s| {
-                for (i, &val) in v.iter().enumerate() {
-                    s.players[i].missed_agari_doujun = val;
-                }
-            });
-        }
+        validate_len("missed_agari_doujun", v.len(), np)?;
+        with_variant_mut!(self, |s| {
+            for (i, &val) in v.iter().enumerate() {
+                s.players[i].missed_agari_doujun = val;
+            }
+        });
+        Ok(())
     }
 
     #[getter]
@@ -722,12 +854,11 @@ impl RiichiEnv {
         round_wind: Option<u8>,
     ) -> PyResult<()> {
         let np = self.variant.num_players() as usize;
-        if let Some(o) = oya
-            && usize::from(o) >= np
-        {
-            return Err(PyValueError::new_err(format!(
-                "oya {o} out of range for {np}-player environment"
-            )));
+        if let Some(o) = oya {
+            validate_seat_u32("oya", u32::from(o), np)?;
+        }
+        if let Some(ref sc) = scores {
+            validate_len("scores", sc.len(), np)?;
         }
         with_variant_mut!(self, |s| {
             if let Some(o) = oya {
@@ -740,9 +871,7 @@ impl RiichiEnv {
             if let Some(r) = riichi_sticks {
                 s.riichi_sticks = r;
             }
-            if let Some(ref sc) = scores
-                && sc.len() == np
-            {
+            if let Some(ref sc) = scores {
                 for (i, &val) in sc.iter().enumerate() {
                     s.players[i].score = val;
                 }
@@ -898,13 +1027,19 @@ impl RiichiEnv {
                 "oya {o} out of range for {np}-player environment"
             )));
         }
-        if let Some(ref sc) = scores
-            && sc.len() != np
-        {
-            return Err(PyValueError::new_err(format!(
-                "scores length {} does not match number of players {np}",
-                sc.len(),
-            )));
+        if let Some(ref sc) = scores {
+            validate_len("scores", sc.len(), np)?;
+        }
+        if let Some(ref w) = wall {
+            match &self.variant {
+                GameStateVariant::FourPlayer(_) => {
+                    arena_engine::state_4p::wall::validate_wall_4p(w)
+                        .map_err(PyValueError::new_err)?;
+                }
+                GameStateVariant::ThreePlayer(_) => {
+                    validate_wall_3p(w).map_err(PyValueError::new_err)?;
+                }
+            }
         }
 
         // Fixed: respect `rule.effective_starting_score(np)` for BOTH 4P and 3P!
@@ -918,6 +1053,8 @@ impl RiichiEnv {
         with_variant_mut!(self, |s| {
             if let Some(sd) = seed {
                 s.seed = Some(sd);
+                s.wall.seed = Some(sd);
+                s.wall.hand_index = 0;
             }
             s.reset();
             s._initialize_round(

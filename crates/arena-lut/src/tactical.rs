@@ -185,9 +185,11 @@ pub fn exact_ukeire_4p(
         return (uk, wmask);
     }
 
-    // Build candidate draw bitmask (radius-2 neighbors in suits, self in honors, plus all yaochu if >=10 yaochu kinds)
+    // Build candidate draw bitmask (radius-2 neighbors in suits, self in honors, plus all yaochu
+    // whenever kokushi shanten is at least as good as `cur_sh`).
     let mut cand_mask = 0u64;
     let mut yaochuu_kinds = 0u8;
+    let mut has_yaochuu_pair = false;
     for (t, &cnt) in counts34.iter().enumerate() {
         if cnt == 0 {
             continue;
@@ -205,10 +207,16 @@ pub fn exact_ukeire_4p(
         }
         if (YAOCHU_MASK_34 & (1u64 << t)) != 0 {
             yaochuu_kinds += 1;
+            if cnt >= 2 {
+                has_yaochuu_pair = true;
+            }
         }
     }
-    if yaochuu_kinds >= 10 && n_meld == 0 {
-        cand_mask |= YAOCHU_MASK_34;
+    if n_meld == 0 {
+        let kokushi_sh = 13i8 - (yaochuu_kinds as i8) - i8::from(has_yaochuu_pair);
+        if kokushi_sh <= cur_sh {
+            cand_mask |= YAOCHU_MASK_34;
+        }
     }
 
     let mut uk = 0u32;
@@ -1495,4 +1503,40 @@ pub fn compute_call_lookahead_batch(inputs: &[CallLookaheadInput]) -> Vec<[[f32;
         return inputs.par_iter().map(compute_call_lookahead).collect();
     }
     inputs.iter().map(compute_call_lookahead).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_ukeire_4p_includes_missing_yaochuu_for_sub10_kokushi_hand() {
+        // 8 distinct terminals/honors (no pair) + 5 isolated non-terminals: kokushi shanten = 5.
+        let mut counts = [0u8; 34];
+        for k in [0, 8, 9, 17, 18, 26, 27, 28, 3, 12, 21, 5, 15] {
+            counts[k] = 1;
+        }
+        let codes = encode34(&counts);
+        let lut = luts();
+        let cur_sh = lut.shanten(&counts, &codes, 0);
+        let mut unseen = [0u8; 34];
+        for i in 0..34 {
+            unseen[i] = 4 - counts[i];
+        }
+        let mut brute_uk = 0u32;
+        for dt in 0..34 {
+            if unseen[dt] == 0 {
+                continue;
+            }
+            let mut c2 = counts;
+            let mut codes2 = codes;
+            c2[dt] += 1;
+            codes2[(dt / 9).min(3)] += POW34[dt];
+            if lut.shanten(&c2, &codes2, 0) < cur_sh {
+                brute_uk += u32::from(unseen[dt]);
+            }
+        }
+        let (uk, _) = exact_ukeire_4p(&counts, &codes, 0, cur_sh, &unseen);
+        assert_eq!(uk, brute_uk);
+    }
 }

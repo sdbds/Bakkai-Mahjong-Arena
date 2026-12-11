@@ -1787,7 +1787,7 @@ pub fn fast_score_14_with_bonus(
     if is_chiitoi {
         let y_mask = common_yaku | (1u64 << 14);
         let y_han = common_han + 2;
-        let total_han = y_han + dora_han;
+        let total_han = y_han.saturating_add(dora_han);
         let pts =
             crate::score::calculate_score(total_han.min(13), 25, is_dealer, is_tsumo, 0, 4).total;
         best_pts = pts;
@@ -2081,7 +2081,7 @@ pub fn fast_score_14_with_bonus(
                             raw_fu.div_ceil(10) * 10
                         };
 
-                        let total_han = y_han + dora_han;
+                        let total_han = y_han.saturating_add(dora_han);
                         let pts = crate::score::calculate_score(
                             total_han.min(13),
                             fu as u8,
@@ -2499,17 +2499,17 @@ pub fn fast_score_14_tsumo_ron_pair(
         if need_t {
             let ym = common_yaku_base | tsumo_yaku_bit | (1u64 << 14);
             let yh = common_han_base + tsumo_yaku_han + 2;
-            best_t.update(yh + dora_han, 25, is_dealer, true, ym);
+            best_t.update(yh.saturating_add(dora_han), 25, is_dealer, true, ym);
             if do_m1 {
-                best_t_m1.update(yh + dora_han_m1, 25, is_dealer, true, ym);
+                best_t_m1.update(yh.saturating_add(dora_han_m1), 25, is_dealer, true, ym);
             }
         }
         if need_r {
             let ym = common_yaku_base | (1u64 << 14);
             let yh = common_han_base + 2;
-            best_r.update(yh + dora_han, 25, is_dealer, false, ym);
+            best_r.update(yh.saturating_add(dora_han), 25, is_dealer, false, ym);
             if do_m1 {
-                best_r_m1.update(yh + dora_han_m1, 25, is_dealer, false, ym);
+                best_r_m1.update(yh.saturating_add(dora_han_m1), 25, is_dealer, false, ym);
             }
         }
     }
@@ -2767,9 +2767,15 @@ pub fn fast_score_14_tsumo_ron_pair(
                                     (common_body_fu + 2 + honor_closed_fu_t + wait_fu).div_ceil(10)
                                         * 10
                                 };
-                                best_t.update(yh + dora_han, fu, is_dealer, true, ym);
+                                best_t.update(yh.saturating_add(dora_han), fu, is_dealer, true, ym);
                                 if do_m1 {
-                                    best_t_m1.update(yh + dora_han_m1, fu, is_dealer, true, ym);
+                                    best_t_m1.update(
+                                        yh.saturating_add(dora_han_m1),
+                                        fu,
+                                        is_dealer,
+                                        true,
+                                        ym,
+                                    );
                                 }
                             }
                         }
@@ -2805,9 +2811,21 @@ pub fn fast_score_14_tsumo_ron_pair(
                                     }
                                     raw_fu.div_ceil(10) * 10
                                 };
-                                best_r.update(yh + dora_han, fu, is_dealer, false, ym);
+                                best_r.update(
+                                    yh.saturating_add(dora_han),
+                                    fu,
+                                    is_dealer,
+                                    false,
+                                    ym,
+                                );
                                 if do_m1 {
-                                    best_r_m1.update(yh + dora_han_m1, fu, is_dealer, false, ym);
+                                    best_r_m1.update(
+                                        yh.saturating_add(dora_han_m1),
+                                        fu,
+                                        is_dealer,
+                                        false,
+                                        ym,
+                                    );
                                 }
                             }
                         }

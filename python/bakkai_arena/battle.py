@@ -526,6 +526,12 @@ def _run_vec_pass(
             if gid < target_games and gid not in collected:
                 collected[gid] = (fm, seat_map_for_gid(gid))
 
+    missing = [gid for gid in range(target_games) if gid not in collected]
+    if missing:
+        raise RuntimeError(
+            f"vectorized battle terminated early after completing {len(collected)}/{target_games} games "
+            f"(missing game IDs starting with {missing[:5]})"
+        )
     ordered = [collected[gid] for gid in range(target_games)]
     return ordered, decisions
 

@@ -1018,8 +1018,14 @@ impl PyGameRule {
         Ok(self.inner.effective_tenpai_pool(num_players))
     }
 
-    pub fn compute_ranks_and_payoffs(&self, scores: Vec<i32>) -> (Vec<usize>, Vec<i32>) {
-        self.inner.compute_ranks_and_payoffs(&scores)
+    pub fn compute_ranks_and_payoffs(&self, scores: Vec<i32>) -> PyResult<(Vec<usize>, Vec<i32>)> {
+        if scores.len() != 3 && scores.len() != 4 {
+            return Err(PyValueError::new_err(format!(
+                "scores length {} unsupported; compute_ranks_and_payoffs supports only 3 or 4 players",
+                scores.len()
+            )));
+        }
+        Ok(self.inner.compute_ranks_and_payoffs(&scores))
     }
 
     // Field getters & setters
@@ -1875,6 +1881,13 @@ pub fn mahjax_export_luts<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> 
     Ok(d)
 }
 
+fn validate_faces_37(name: &str, faces: &[u8]) -> PyResult<()> {
+    if let Some((idx, &val)) = faces.iter().enumerate().find(|&(_, &v)| v >= 37) {
+        return Err(val_err(format!("{name}[{idx}] = {val} must be in 0..37")));
+    }
+    Ok(())
+}
+
 fn parse_tactical_melds(melds: &Bound<'_, PyList>) -> PyResult<Vec<TacticalMeld>> {
     let mut out = Vec::with_capacity(melds.len());
     for item in melds.iter() {
@@ -1890,6 +1903,7 @@ fn parse_tactical_melds(melds: &Bound<'_, PyList>) -> PyResult<Vec<TacticalMeld>
                 .ok_or_else(|| val_err("meld missing faces37/tiles"))?
                 .extract()?
         };
+        validate_faces_37("meld faces37", &tiles_v)?;
         let mut faces37 = [0u8; 4];
         let len = tiles_v.len().min(4) as u8;
         for (i, &t) in tiles_v.iter().take(4).enumerate() {
@@ -1950,6 +1964,7 @@ pub fn compute_deep_self_features_py<'py>(
     }
     validate_tile_counts_le4("counts_34", &counts_34)?;
     validate_tile_counts_le4("unseen_34", &unseen_34)?;
+    validate_faces_37("dora_inds_37", &dora_inds_37)?;
     if seat >= 4 || oya >= 4 || bakaze_idx >= 4 {
         return Err(val_err("seat, oya, and bakaze_idx must be in 0..4"));
     }
@@ -2051,6 +2066,7 @@ pub fn compute_call_lookahead_py<'py>(
     }
     validate_tile_counts_le4("counts_34", &counts_34)?;
     validate_tile_counts_le4("unseen_34", &unseen_34)?;
+    validate_faces_37("dora_inds_37", &dora_inds_37)?;
     if seat >= 4 || oya >= 4 || bakaze_idx >= 4 {
         return Err(val_err("seat, oya, and bakaze_idx must be in 0..4"));
     }

@@ -308,7 +308,7 @@ impl GameStateLegalActions for GameState {
                 let mut matching = [0u8; 4];
                 let mut mlen = 0usize;
                 for &t in hand {
-                    if t / 4 == tile_class {
+                    if t / 4 == tile_class && mlen < 4 {
                         matching[mlen] = t;
                         mlen += 1;
                     }
@@ -398,7 +398,7 @@ impl GameStateLegalActions for GameState {
                 let mut buf = [0u8; 4];
                 let mut n = 0usize;
                 for &t in hand {
-                    if t / 4 == k {
+                    if t / 4 == k && n < 4 {
                         buf[n] = t;
                         n += 1;
                     }

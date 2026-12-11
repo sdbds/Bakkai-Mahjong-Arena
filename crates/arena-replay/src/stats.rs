@@ -112,14 +112,19 @@ impl StatsAccumulator {
             match event["type"].as_str() {
                 Some("HandWon") => {
                     self.eligible = true;
-                    let Some(winner) = data["winnerSeat"].as_u64().map(|v| v as usize) else {
+                    let Some(winner) = data["winnerSeat"]
+                        .as_u64()
+                        .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
+                    else {
                         continue;
                     };
                     if winner >= 4 || self.winners[winner] {
                         continue;
                     }
                     self.winners[winner] = true;
-                    let source = data["sourceSeat"].as_u64().map(|v| v as usize);
+                    let source = data["sourceSeat"]
+                        .as_u64()
+                        .map(|v| usize::try_from(v).unwrap_or(usize::MAX));
                     let delta = data["deltas"]
                         .get(self.viewer_seat)
                         .and_then(Value::as_i64)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
@@ -487,17 +488,39 @@ def select_matmul_nodes_for_quantization(
             continue
         w_name = n.input[1]
         direct_weight = w_name in init_by_name
+        transposed = False
+        unwrap_ok = True
         if not direct_weight:
-            # Unwrap leading standard Transpose / Cast on static weight initializers when inspecting Gemm/MatMul.
+            # Unwrap leading standard 2D Transpose / FLOAT-preserving Cast on static weight initializers.
             for _ in range(3):
                 if w_name in init_by_name:
                     break
                 prod = producer_by_out.get(w_name)
-                if prod is not None and prod.domain in _STANDARD_DOMAINS and prod.op_type in ("Transpose", "Cast") and len(prod.input) >= 1:
+                if prod is None or prod.domain not in _STANDARD_DOMAINS or len(prod.input) < 1:
+                    unwrap_ok = False
+                    break
+                if prod.op_type == "Transpose":
+                    perm_attr = next((a for a in prod.attribute if a.name == "perm"), None)
+                    if perm_attr is None:
+                        transposed = not transposed
+                    else:
+                        perm = list(perm_attr.ints)
+                        if perm == [1, 0]:
+                            transposed = not transposed
+                        elif perm != [0, 1]:
+                            unwrap_ok = False
+                            break
+                    w_name = prod.input[0]
+                elif prod.op_type == "Cast":
+                    to_attr = next((a for a in prod.attribute if a.name == "to"), None)
+                    if to_attr is None or int(to_attr.i) != TensorProto.FLOAT:
+                        unwrap_ok = False
+                        break
                     w_name = prod.input[0]
                 else:
+                    unwrap_ok = False
                     break
-        if w_name in graph_inputs:
+        if not unwrap_ok or w_name in graph_inputs:
             continue
         init = init_by_name.get(w_name)
         if init is None or init.data_type != TensorProto.FLOAT or len(init.dims) != 2:
@@ -513,7 +536,8 @@ def select_matmul_nodes_for_quantization(
             else:
                 attrs = {a.name: a for a in n.attribute}
                 tb = int(attrs["transB"].i) if "transB" in attrs else 0
-                k_dim, n_dim = (d1, d0) if tb == 1 else (d0, d1)
+                effective_tb = (tb == 1) ^ transposed
+                k_dim, n_dim = (d1, d0) if effective_tb else (d0, d1)
             if not linear_is_convrot8_eligible(k_dim, n_dim, max_rotation_size):
                 continue
         lname = f"{n.name} {w_name}".lower()
@@ -641,7 +665,7 @@ def fuse_simplified_layernorm(
             if eps_val is None:
                 eps_val = _scalar_val(add_node.input[0], x_rank)
                 rm_name = add_node.input[1]
-            if eps_val is None or eps_val <= 0.0 or len(consumers.get(rm_name, ())) != 1:
+            if eps_val is None or not math.isfinite(eps_val) or eps_val <= 0.0 or len(consumers.get(rm_name, ())) != 1:
                 continue
             rm_node = producer.get(rm_name)
             if rm_node is None or not _is_last_axis_rm(rm_node):

@@ -458,6 +458,25 @@ impl KyokuKeyframe {
             seen[tid as usize] = true;
         }
 
+        let init_dora_count = buf[12];
+        if init_dora_count > 3 {
+            return Err(format!(
+                "invalid KyokuKeyframe init_dora_count: {init_dora_count}"
+            ));
+        }
+        let init_dora_tids = [buf[13], buf[14], buf[15]];
+        for (i, &dtid) in init_dora_tids.iter().enumerate() {
+            if i < init_dora_count as usize {
+                if dtid >= 136 || (wall_len == 108 && (4..32).contains(&dtid)) {
+                    return Err(format!("invalid KyokuKeyframe init_dora_tid: {dtid}"));
+                }
+            } else if dtid >= 136 && dtid != 0xFF {
+                return Err(format!(
+                    "invalid KyokuKeyframe unused init_dora_tid: {dtid}"
+                ));
+            }
+        }
+
         Ok(Self {
             round_wind: buf[0],
             hand_number: buf[1],
@@ -468,8 +487,8 @@ impl KyokuKeyframe {
             cut_dice: [buf[8], buf[9]],
             cut_side: buf[10],
             cut_stack_from_right: buf[11],
-            init_dora_count: buf[12],
-            init_dora_tids: [buf[13], buf[14], buf[15]],
+            init_dora_count,
+            init_dora_tids,
             start_scores: [i32_at(16), i32_at(20), i32_at(24), i32_at(28)],
             init_hands_base5,
             init_aka_bits: u64::from_le_bytes(aka_b),
@@ -547,10 +566,30 @@ impl SettlementWin {
         ym.copy_from_slice(&buf[24..32]);
         let u32_at = |o: usize| u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
         let i32_at = |o: usize| i32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+        let winner = buf[1];
+        let target = buf[2];
+        let pao_seat = buf[3];
+        let win_tid = buf[11];
+        let ura_tids = [buf[12], buf[13], buf[14], buf[15], buf[16]];
+        if winner >= 4 {
+            return Err(format!("invalid SettlementWin winner seat: {winner}"));
+        }
+        if target >= 4 {
+            return Err(format!("invalid SettlementWin target seat: {target}"));
+        }
+        if pao_seat != 0xFF && pao_seat >= 4 {
+            return Err(format!("invalid SettlementWin pao_seat: {pao_seat}"));
+        }
+        if win_tid >= 136 {
+            return Err(format!("invalid SettlementWin win_tid: {win_tid}"));
+        }
+        if let Some(&bad_ura) = ura_tids.iter().find(|&&u| u >= 136 && u != 0xFF) {
+            return Err(format!("invalid SettlementWin ura_tid: {bad_ura}"));
+        }
         Ok(Self {
-            winner: buf[1],
-            target: buf[2],
-            pao_seat: buf[3],
+            winner,
+            target,
+            pao_seat,
             han: buf[4],
             fu: buf[5],
             yakuman_mult: buf[6],
@@ -558,8 +597,8 @@ impl SettlementWin {
             aka_count: buf[8],
             ura_count: buf[9],
             kita_count: buf[10],
-            win_tid: buf[11],
-            ura_tids: [buf[12], buf[13], buf[14], buf[15], buf[16]],
+            win_tid,
+            ura_tids,
             yaku_mask: YakuMask64(u64::from_le_bytes(ym)),
             decomp: [
                 DecompPack32(u32_at(32)),

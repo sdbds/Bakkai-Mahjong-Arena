@@ -9,8 +9,8 @@
 use std::collections::HashMap;
 
 use arena_engine::variant::GameStateVariant;
-use arena_lut::action::{Action, ActionType};
-use arena_lut::lut::{encode34, luts};
+use arena_lut::action::{Action, ActionType, Phase};
+use arena_lut::lut::{POW34, encode34, luts};
 use rand::prelude::*;
 use rand::rngs::StdRng;
 use rayon::prelude::*;
@@ -50,29 +50,22 @@ struct BranchSlot {
     initial_round_key: (u8, u8, u8),
     variant: GameStateVariant,
     pending: Vec<SeatDecision>,
+    staged_root: Option<(u8, EncodedChoice)>,
     finished: Option<BranchOutcome>,
 }
 
-fn hand_is_tenpai_for_mode(hand: &[u8], n_meld: usize, is_3p: bool) -> bool {
-    let mut counts = [0u8; 34];
-    for &t in hand {
-        let k = usize::from(t / 4);
-        if k < 34 {
-            counts[k] += 1;
-        }
-    }
-    let codes = encode34(&counts);
+fn hand_shanten_for_mode(counts: &[u8; 34], codes: &[u32; 4], n_meld: usize, is_3p: bool) -> i8 {
     let mahjax = luts();
-    let sh = if is_3p {
-        mahjax.shanten_3p(&counts, &codes, n_meld)
+    if is_3p {
+        mahjax.shanten_3p(counts, codes, n_meld)
     } else {
-        mahjax.shanten(&counts, &codes, n_meld)
-    };
-    sh <= 0
+        mahjax.shanten(counts, codes, n_meld)
+    }
 }
 
-/// Draw a riichi-consistent tenpai subset of `hand_len` tiles from `pool[start..]` if possible;
-/// returns `true` if a valid tenpai hand was swapped into `pool[start..start + hand_len]`.
+/// Draw a riichi-consistent tenpai subset of `hand_len` tiles from `pool[start..]` using
+/// randomized restarts plus swap-based hill-climbing on the O(1) MahJax base-5 LUT.
+/// Strictly permutes `pool[start..]` so tile conservation is always preserved.
 fn try_sample_tenpai_hand(
     pool: &mut [u8],
     start: usize,
@@ -81,22 +74,155 @@ fn try_sample_tenpai_hand(
     is_3p: bool,
     rng: &mut StdRng,
 ) -> bool {
-    if start + hand_len > pool.len() {
+    if hand_len == 0 || start + hand_len > pool.len() {
         return false;
     }
     let rem = &mut pool[start..];
+    let outside = rem.len() - hand_len;
     for _ in 0..64 {
         rem.shuffle(rng);
-        if hand_is_tenpai_for_mode(&rem[..hand_len], n_meld, is_3p) {
+        let mut counts = [0u8; 34];
+        for &t in &rem[..hand_len] {
+            let k = usize::from(t / 4);
+            if k < 34 {
+                counts[k] += 1;
+            }
+        }
+        let mut codes = encode34(&counts);
+        let mut cur_sh = hand_shanten_for_mode(&counts, &codes, n_meld, is_3p);
+        if cur_sh <= 0 {
             return true;
+        }
+        if outside == 0 {
+            return false;
+        }
+        let mut improving_swaps = 0usize;
+        let mut stagnation = 0usize;
+        while improving_swaps < 32 && stagnation < 64 {
+            let hi = (rng.next_u64() as usize) % hand_len;
+            let oi = hand_len + (rng.next_u64() as usize) % outside;
+            let out_k = usize::from(rem[hi] / 4);
+            let in_k = usize::from(rem[oi] / 4);
+            if out_k == in_k || out_k >= 34 || in_k >= 34 || counts[in_k] >= 4 {
+                stagnation += 1;
+                continue;
+            }
+            counts[out_k] -= 1;
+            codes[(out_k / 9).min(3)] -= POW34[out_k];
+            counts[in_k] += 1;
+            codes[(in_k / 9).min(3)] += POW34[in_k];
+            let next_sh = hand_shanten_for_mode(&counts, &codes, n_meld, is_3p);
+            if next_sh <= cur_sh {
+                rem.swap(hi, oi);
+                if next_sh < cur_sh {
+                    cur_sh = next_sh;
+                    improving_swaps += 1;
+                    stagnation = 0;
+                    if cur_sh <= 0 {
+                        return true;
+                    }
+                } else {
+                    stagnation += 1;
+                }
+            } else {
+                counts[in_k] -= 1;
+                codes[(in_k / 9).min(3)] -= POW34[in_k];
+                counts[out_k] += 1;
+                codes[(out_k / 9).min(3)] += POW34[out_k];
+                stagnation += 1;
+            }
         }
     }
     false
 }
 
+/// Partition `pool` by placing guided tenpai draws for declared-riichi opponents in `pool[..cursor]`
+/// and uniformly shuffling `pool[cursor..]` for remaining tiles (never locking true hidden hands
+/// when tenpai sampling cannot find a match).
+/// Each element of `specs` is `(hand_len, n_meld, riichi_declared, has_drawn_tile)`.
+fn plan_riichi_determinization<const NP: usize>(
+    pool: &mut [u8],
+    specs: [(usize, usize, bool, bool); NP],
+    viewer: usize,
+    is_3p: bool,
+    rng: &mut StdRng,
+) -> ([Option<(usize, usize)>; NP], usize) {
+    let mut riichi_slices = [None; NP];
+    let mut cursor = 0usize;
+    for (seat, &(hand_len, n_meld, riichi_declared, has_drawn)) in specs.iter().enumerate() {
+        if seat == viewer || !riichi_declared || hand_len == 0 {
+            continue;
+        }
+        let sample_len = if has_drawn && hand_len > 1 {
+            hand_len - 1
+        } else {
+            hand_len
+        };
+        if try_sample_tenpai_hand(pool, cursor, sample_len, n_meld, is_3p, rng) {
+            riichi_slices[seat] = Some((cursor, sample_len));
+            cursor += sample_len;
+        }
+    }
+    if cursor < pool.len() {
+        pool[cursor..].shuffle(rng);
+    }
+    (riichi_slices, cursor)
+}
+
+fn pending_ankan_pinned<const NP: usize>(
+    phase: Phase,
+    pending_kan: Option<&(u8, Action)>,
+    hands: [&[u8]; NP],
+    viewer: usize,
+) -> Option<(usize, Vec<u8>)> {
+    if phase != Phase::WaitResponse {
+        return None;
+    }
+    let (pk_pid, act) = pending_kan?;
+    if act.action_type != ActionType::Ankan {
+        return None;
+    }
+    let seat = usize::from(*pk_pid);
+    if seat == viewer || seat >= NP {
+        return None;
+    }
+    let mut remaining = act.consume_tiles.clone();
+    let mut pinned = Vec::with_capacity(remaining.len());
+    for &t in hands[seat] {
+        if let Some(pos) = remaining.iter().position(|&c| c == t) {
+            pinned.push(t);
+            remaining.swap_remove(pos);
+        }
+    }
+    (!pinned.is_empty()).then_some((seat, pinned))
+}
+
+fn pinned_slice(pinned_ankan: Option<&(usize, Vec<u8>)>, seat: usize) -> &[u8] {
+    match pinned_ankan {
+        Some((ps, tiles)) if *ps == seat => tiles.as_slice(),
+        _ => &[],
+    }
+}
+
+fn extend_unpinned_hand(pool: &mut Vec<u8>, hand: &[u8], pinned: &[u8]) {
+    if pinned.is_empty() {
+        pool.extend_from_slice(hand);
+        return;
+    }
+    let mut remaining = pinned.to_vec();
+    for &t in hand {
+        if let Some(pos) = remaining.iter().position(|&c| c == t) {
+            remaining.swap_remove(pos);
+        } else {
+            pool.push(t);
+        }
+    }
+}
+
 /// Reshuffle hidden opponent hands and remaining wall tiles while keeping `viewer_seat`'s
-/// concealed hand, all public melds/rivers/kita, visible dora indicators, and riichi tenpai
-/// consistency intact, then resyncing incremental `PlayerState` LUT caches.
+/// concealed hand, any pending `Ankan` `consume_tiles`, all public melds/rivers/kita, visible
+/// dora indicators, and riichi tenpai consistency intact, then resyncing incremental
+/// `PlayerState` LUT caches and recomputing non-viewer `WaitResponse` claims.
 fn determinize_hidden_tiles(variant: &mut GameStateVariant, viewer_seat: u8, seed: u64) {
     let mut rng = StdRng::seed_from_u64(seed);
     match variant {
@@ -110,19 +236,17 @@ fn determinize_hidden_tiles(variant: &mut GameStateVariant, viewer_seat: u8, see
                 }
             }
 
-            // Preserve riichi opponents whose randomized draw fails tenpai sampling,
-            // while always shuffling non-riichi opponents and wall tiles.
-            let mut locked_riichi = [false; 4];
+            let hands: [&[u8]; 4] = std::array::from_fn(|seat| s.players[seat].hand.as_slice());
+            let pinned_ankan = pending_ankan_pinned(s.phase, s.pending_kan.as_ref(), hands, viewer);
+
             let mut pool = Vec::new();
             for (seat, p) in s.players.iter().enumerate() {
-                if seat == viewer {
-                    continue;
-                }
-                if p.riichi_declared {
-                    // Attempt to include in pool; if sampling can't produce tenpai, we'll lock them below.
-                    pool.extend_from_slice(&p.hand);
-                } else {
-                    pool.extend_from_slice(&p.hand);
+                if seat != viewer {
+                    extend_unpinned_hand(
+                        &mut pool,
+                        &p.hand,
+                        pinned_slice(pinned_ankan.as_ref(), seat),
+                    );
                 }
             }
             for (idx, &t) in s.wall.tiles.iter().enumerate() {
@@ -131,96 +255,71 @@ fn determinize_hidden_tiles(variant: &mut GameStateVariant, viewer_seat: u8, see
                 }
             }
 
-            // Check if any opponent has declared riichi; if sampling fails for any of them,
-            // fall back to locking declared-riichi hands and shuffling only non-riichi opponents + wall.
-            let mut cursor = 0usize;
-            let mut all_riichi_ok = true;
-            for (seat, p) in s.players.iter().enumerate() {
-                if seat == viewer || !p.riichi_declared {
+            let specs: [(usize, usize, bool, bool); 4] = std::array::from_fn(|seat| {
+                let p = &s.players[seat];
+                let pinned = pinned_slice(pinned_ankan.as_ref(), seat);
+                let free_len = p.hand.len() - pinned.len();
+                let is_full_ankan = pinned.len() == 4 && p.melds.len() < 4;
+                (
+                    free_len,
+                    if is_full_ankan {
+                        p.melds.len() + 1
+                    } else {
+                        p.melds.len()
+                    },
+                    p.riichi_declared && (pinned.is_empty() || is_full_ankan),
+                    pinned.is_empty()
+                        && s.current_player as usize == seat
+                        && s.drawn_tile.is_some(),
+                )
+            });
+            let (riichi_slices, mut rest_cur) =
+                plan_riichi_determinization(&mut pool, specs, viewer, false, &mut rng);
+
+            for (seat, p) in s.players.iter_mut().enumerate() {
+                if seat == viewer {
                     continue;
                 }
-                let ok = try_sample_tenpai_hand(
-                    &mut pool,
-                    cursor,
-                    p.hand.len(),
-                    p.melds.len(),
-                    false,
-                    &mut rng,
-                );
-                if !ok {
-                    all_riichi_ok = false;
-                    break;
-                }
-                cursor += p.hand.len();
-            }
-
-            if !all_riichi_ok {
-                pool.clear();
-                for (seat, p) in s.players.iter().enumerate() {
-                    if seat == viewer {
-                        continue;
+                let pinned = pinned_slice(pinned_ankan.as_ref(), seat);
+                let free_len = p.hand.len() - pinned.len();
+                let has_drawn = specs[seat].3 && free_len > 0;
+                if let Some((start, sample_len)) = riichi_slices[seat] {
+                    p.hand[..sample_len].copy_from_slice(&pool[start..start + sample_len]);
+                    if sample_len < free_len {
+                        let drawn = pool[rest_cur];
+                        rest_cur += 1;
+                        p.hand[sample_len] = drawn;
+                        s.drawn_tile = Some(drawn);
+                    } else if has_drawn {
+                        s.drawn_tile = p.hand[..free_len].first().copied();
                     }
-                    if p.riichi_declared {
-                        locked_riichi[seat] = true;
-                    } else {
-                        pool.extend_from_slice(&p.hand);
+                } else {
+                    p.hand[..free_len].copy_from_slice(&pool[rest_cur..rest_cur + free_len]);
+                    if has_drawn {
+                        s.drawn_tile = Some(pool[rest_cur + free_len - 1]);
                     }
+                    rest_cur += free_len;
                 }
-                for (idx, &t) in s.wall.tiles.iter().enumerate() {
-                    if !dora_indices.contains(&idx) {
-                        pool.push(t);
+                if !pinned.is_empty() {
+                    p.hand[free_len..].copy_from_slice(pinned);
+                    if s.current_player as usize == seat
+                        && let Some(dt) = s.drawn_tile
+                        && !p.hand.contains(&dt)
+                    {
+                        s.drawn_tile = p.hand.first().copied();
                     }
                 }
-                pool.shuffle(&mut rng);
-                cursor = 0;
-                for (seat, p) in s.players.iter_mut().enumerate() {
-                    if seat == viewer || locked_riichi[seat] {
-                        continue;
-                    }
-                    let len = p.hand.len();
-                    p.hand.copy_from_slice(&pool[cursor..cursor + len]);
-                    p.hand.sort_unstable();
-                    p.sync_cache();
-                    cursor += len;
-                    if s.current_player as usize == seat && s.drawn_tile.is_some() {
-                        s.drawn_tile = p.hand.last().copied();
-                    }
-                }
-            } else {
-                // First assign riichi opponents from prefix `0..cursor`, then shuffle remainder
-                // for non-riichi opponents and wall.
-                if cursor < pool.len() {
-                    pool[cursor..].shuffle(&mut rng);
-                }
-                let mut riichi_cur = 0usize;
-                let mut rest_cur = cursor;
-                for (seat, p) in s.players.iter_mut().enumerate() {
-                    if seat == viewer {
-                        continue;
-                    }
-                    let len = p.hand.len();
-                    if p.riichi_declared {
-                        p.hand.copy_from_slice(&pool[riichi_cur..riichi_cur + len]);
-                        riichi_cur += len;
-                    } else {
-                        p.hand.copy_from_slice(&pool[rest_cur..rest_cur + len]);
-                        rest_cur += len;
-                    }
-                    p.hand.sort_unstable();
-                    p.sync_cache();
-                    if s.current_player as usize == seat && s.drawn_tile.is_some() {
-                        s.drawn_tile = p.hand.last().copied();
-                    }
-                }
-                cursor = rest_cur;
+                p.hand.sort_unstable();
+                p.sync_cache();
             }
 
             for idx in 0..s.wall.tiles.len() {
                 if !dora_indices.contains(&idx) {
-                    s.wall.tiles[idx] = pool[cursor];
-                    cursor += 1;
+                    s.wall.tiles[idx] = pool[rest_cur];
+                    rest_cur += 1;
                 }
             }
+            s.recompute_opponent_claims(viewer_seat);
         }
         GameStateVariant::ThreePlayer(s) => {
             let viewer = viewer_seat as usize;
@@ -239,11 +338,17 @@ fn determinize_hidden_tiles(variant: &mut GameStateVariant, viewer_seat: u8, see
                 }
             }
 
-            let mut locked_riichi = [false; 3];
+            let hands: [&[u8]; 3] = std::array::from_fn(|seat| s.players[seat].hand.as_slice());
+            let pinned_ankan = pending_ankan_pinned(s.phase, s.pending_kan.as_ref(), hands, viewer);
+
             let mut pool = Vec::new();
             for (seat, p) in s.players.iter().enumerate() {
                 if seat != viewer {
-                    pool.extend_from_slice(&p.hand);
+                    extend_unpinned_hand(
+                        &mut pool,
+                        &p.hand,
+                        pinned_slice(pinned_ankan.as_ref(), seat),
+                    );
                 }
             }
             for (idx, &t) in s.wall.tiles.iter().enumerate() {
@@ -252,90 +357,68 @@ fn determinize_hidden_tiles(variant: &mut GameStateVariant, viewer_seat: u8, see
                 }
             }
 
-            let mut cursor = 0usize;
-            let mut all_riichi_ok = true;
-            for (seat, p) in s.players.iter().enumerate() {
-                if seat == viewer || !p.riichi_declared {
+            let specs: [(usize, usize, bool, bool); 3] = std::array::from_fn(|seat| {
+                let p = &s.players[seat];
+                let pinned = pinned_slice(pinned_ankan.as_ref(), seat);
+                let free_len = p.hand.len() - pinned.len();
+                let is_full_ankan = pinned.len() == 4 && p.melds.len() < 4;
+                (
+                    free_len,
+                    if is_full_ankan {
+                        p.melds.len() + 1
+                    } else {
+                        p.melds.len()
+                    },
+                    p.riichi_declared && (pinned.is_empty() || is_full_ankan),
+                    pinned.is_empty()
+                        && s.current_player as usize == seat
+                        && s.drawn_tile.is_some(),
+                )
+            });
+            let (riichi_slices, mut rest_cur) =
+                plan_riichi_determinization(&mut pool, specs, viewer, true, &mut rng);
+
+            for (seat, p) in s.players.iter_mut().enumerate() {
+                if seat == viewer {
                     continue;
                 }
-                let ok = try_sample_tenpai_hand(
-                    &mut pool,
-                    cursor,
-                    p.hand.len(),
-                    p.melds.len(),
-                    true,
-                    &mut rng,
-                );
-                if !ok {
-                    all_riichi_ok = false;
-                    break;
-                }
-                cursor += p.hand.len();
-            }
-
-            if !all_riichi_ok {
-                pool.clear();
-                for (seat, p) in s.players.iter().enumerate() {
-                    if seat == viewer {
-                        continue;
+                let pinned = pinned_slice(pinned_ankan.as_ref(), seat);
+                let free_len = p.hand.len() - pinned.len();
+                let has_drawn = specs[seat].3 && free_len > 0;
+                if let Some((start, sample_len)) = riichi_slices[seat] {
+                    p.hand[..sample_len].copy_from_slice(&pool[start..start + sample_len]);
+                    if sample_len < free_len {
+                        let drawn = pool[rest_cur];
+                        rest_cur += 1;
+                        p.hand[sample_len] = drawn;
+                        s.drawn_tile = Some(drawn);
+                    } else if has_drawn {
+                        s.drawn_tile = p.hand[..free_len].first().copied();
                     }
-                    if p.riichi_declared {
-                        locked_riichi[seat] = true;
-                    } else {
-                        pool.extend_from_slice(&p.hand);
+                } else {
+                    p.hand[..free_len].copy_from_slice(&pool[rest_cur..rest_cur + free_len]);
+                    if has_drawn {
+                        s.drawn_tile = Some(pool[rest_cur + free_len - 1]);
                     }
+                    rest_cur += free_len;
                 }
-                for (idx, &t) in s.wall.tiles.iter().enumerate() {
-                    if !dora_indices.contains(&idx) {
-                        pool.push(t);
+                if !pinned.is_empty() {
+                    p.hand[free_len..].copy_from_slice(pinned);
+                    if s.current_player as usize == seat
+                        && let Some(dt) = s.drawn_tile
+                        && !p.hand.contains(&dt)
+                    {
+                        s.drawn_tile = p.hand.first().copied();
                     }
                 }
-                pool.shuffle(&mut rng);
-                cursor = 0;
-                for (seat, p) in s.players.iter_mut().enumerate() {
-                    if seat == viewer || locked_riichi[seat] {
-                        continue;
-                    }
-                    let len = p.hand.len();
-                    p.hand.copy_from_slice(&pool[cursor..cursor + len]);
-                    p.hand.sort_unstable();
-                    p.sync_cache();
-                    cursor += len;
-                    if s.current_player as usize == seat && s.drawn_tile.is_some() {
-                        s.drawn_tile = p.hand.last().copied();
-                    }
-                }
-            } else {
-                if cursor < pool.len() {
-                    pool[cursor..].shuffle(&mut rng);
-                }
-                let mut riichi_cur = 0usize;
-                let mut rest_cur = cursor;
-                for (seat, p) in s.players.iter_mut().enumerate() {
-                    if seat == viewer {
-                        continue;
-                    }
-                    let len = p.hand.len();
-                    if p.riichi_declared {
-                        p.hand.copy_from_slice(&pool[riichi_cur..riichi_cur + len]);
-                        riichi_cur += len;
-                    } else {
-                        p.hand.copy_from_slice(&pool[rest_cur..rest_cur + len]);
-                        rest_cur += len;
-                    }
-                    p.hand.sort_unstable();
-                    p.sync_cache();
-                    if s.current_player as usize == seat && s.drawn_tile.is_some() {
-                        s.drawn_tile = p.hand.last().copied();
-                    }
-                }
-                cursor = rest_cur;
+                p.hand.sort_unstable();
+                p.sync_cache();
             }
 
             for idx in 0..s.wall.tiles.len() {
                 if !dora_indices.contains(&idx) {
-                    s.wall.tiles[idx] = pool[cursor];
-                    cursor += 1;
+                    s.wall.tiles[idx] = pool[rest_cur];
+                    rest_cur += 1;
                 }
             }
             // Resync hidden dead-wall dora & ura indicator caches from the updated `s.wall.tiles`
@@ -353,6 +436,7 @@ fn determinize_hidden_tiles(variant: &mut GameStateVariant, viewer_seat: u8, see
                     s.wall.ura_indicator_tiles[i] = s.wall.tiles[idx];
                 }
             }
+            s.recompute_opponent_claims(viewer_seat);
         }
     }
 }
@@ -410,10 +494,9 @@ impl ArenaRolloutPool {
                     .ok_or_else(|| format!("invalid viewer_seat {}", spec.viewer_seat))?;
 
                 let init_decs = build_seat_decisions(&variant, &config);
-                let mut root_map: HashMap<u8, Action> = HashMap::new();
-                let mut follow_up: Option<(u8, Action)> = None;
-                let mut found_viewer = false;
-                for d in &init_decs {
+                let mut viewer_choice: Option<EncodedChoice> = None;
+                let mut other_pending: Vec<SeatDecision> = Vec::new();
+                for d in init_decs {
                     if d.seat == spec.viewer_seat {
                         let chosen = d
                             .actions_by_id
@@ -425,29 +508,43 @@ impl ArenaRolloutPool {
                                     spec.root_action_id, spec.viewer_seat
                                 )
                             })?;
-                        match chosen {
-                            EncodedChoice::Single(a) => {
-                                root_map.insert(d.seat, a.clone());
-                            }
-                            EncodedChoice::FusedRiichiDiscard { riichi, discard } => {
-                                root_map.insert(d.seat, riichi.clone());
-                                follow_up = Some((d.seat, discard.clone()));
-                            }
-                        }
-                        found_viewer = true;
-                    } else if let Some(pass_act) = d
-                        .raw_legals
-                        .iter()
-                        .find(|a| a.action_type == ActionType::Pass)
-                    {
-                        root_map.insert(d.seat, pass_act.clone());
+                        viewer_choice = Some(chosen.clone());
+                    } else {
+                        other_pending.push(d);
                     }
                 }
-                if !found_viewer {
+                let Some(viewer_choice) = viewer_choice else {
                     return Err(format!(
                         "branch {b_idx}: viewer_seat {} has no pending decision at root",
                         spec.viewer_seat
                     ));
+                };
+
+                // In multi-responder WaitResponse roots, stage the viewer's chosen root action
+                // and let the other waiting seats choose actions on the first `step()` instead
+                // of forcing them to `Pass`.
+                if !other_pending.is_empty() {
+                    return Ok(BranchSlot {
+                        spec,
+                        initial_viewer_score,
+                        initial_round_key,
+                        variant,
+                        pending: other_pending,
+                        staged_root: Some((spec.viewer_seat, viewer_choice)),
+                        finished: None,
+                    });
+                }
+
+                let mut root_map: HashMap<u8, Action> = HashMap::with_capacity(1);
+                let mut follow_up: Option<(u8, Action)> = None;
+                match viewer_choice {
+                    EncodedChoice::Single(a) => {
+                        root_map.insert(spec.viewer_seat, a);
+                    }
+                    EncodedChoice::FusedRiichiDiscard { riichi, discard } => {
+                        root_map.insert(spec.viewer_seat, riichi);
+                        follow_up = Some((spec.viewer_seat, discard));
+                    }
                 }
 
                 step_variant(&mut variant, &root_map);
@@ -472,6 +569,7 @@ impl ArenaRolloutPool {
                         initial_round_key,
                         variant,
                         pending: Vec::new(),
+                        staged_root: None,
                         finished: Some(BranchOutcome {
                             branch_idx: b_idx as u32,
                             viewer_seat: spec.viewer_seat,
@@ -501,6 +599,7 @@ impl ArenaRolloutPool {
                             initial_round_key,
                             variant,
                             pending: Vec::new(),
+                            staged_root: None,
                             finished: Some(BranchOutcome {
                                 branch_idx: b_idx as u32,
                                 viewer_seat: spec.viewer_seat,
@@ -521,6 +620,7 @@ impl ArenaRolloutPool {
                             initial_round_key,
                             variant,
                             pending,
+                            staged_root: None,
                             finished: None,
                         })
                     }
@@ -624,7 +724,18 @@ impl ArenaRolloutPool {
         for (slot, &(b_idx, acts)) in self.branches.iter().zip(slices.iter()) {
             let mut action_map = HashMap::with_capacity(acts.len());
             let mut follow_up: Vec<(u8, Action)> = Vec::new();
-            if slot.finished.is_none() && !acts.is_empty() {
+            if slot.finished.is_none() && (!acts.is_empty() || slot.staged_root.is_some()) {
+                if let Some((root_seat, ref root_choice)) = slot.staged_root {
+                    match root_choice {
+                        EncodedChoice::Single(a) => {
+                            action_map.insert(root_seat, a.clone());
+                        }
+                        EncodedChoice::FusedRiichiDiscard { riichi, discard } => {
+                            action_map.insert(root_seat, riichi.clone());
+                            follow_up.push((root_seat, discard.clone()));
+                        }
+                    }
+                }
                 for (d, &aid) in slot.pending.iter().zip(acts.iter()) {
                     let chosen = d
                         .actions_by_id
@@ -655,6 +766,7 @@ impl ArenaRolloutPool {
                 if slot.finished.is_some() || action_map.is_empty() {
                     return;
                 }
+                slot.staged_root = None;
                 step_variant(&mut slot.variant, &action_map);
                 for (seat, disc) in follow_up {
                     if !is_variant_done(&slot.variant) {
@@ -843,5 +955,186 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn determinize_riichi_opponent_14_tiles_keeps_13_tile_tenpai_without_locking() {
+        use arena_engine::state_4p::GameState;
+
+        let mut s = GameState::new(0, false, Some(42), 0, GameRule::default_tenhou());
+        s.players[0].riichi_declared = true;
+        let orig_seat0 = s.players[0].hand.clone();
+        let orig_viewer = s.players[1].hand.clone();
+        let mut v = GameStateVariant::FourPlayer(Box::new(s));
+
+        determinize_hidden_tiles(&mut v, 1, 777);
+        let GameStateVariant::FourPlayer(det) = &v else {
+            panic!("expected 4P state");
+        };
+        assert_eq!(det.players[1].hand, orig_viewer);
+        assert_ne!(det.players[0].hand, orig_seat0);
+        let dt = det.drawn_tile.expect("dealer must keep drawn_tile");
+        let mut h13 = det.players[0].hand.clone();
+        let pos = h13
+            .iter()
+            .position(|&t| t == dt)
+            .expect("drawn_tile must belong to hand");
+        h13.swap_remove(pos);
+        assert_eq!(h13.len(), 13);
+        let mut counts = [0u8; 34];
+        for &t in &h13 {
+            counts[usize::from(t / 4)] += 1;
+        }
+        let codes = encode34(&counts);
+        assert!(hand_shanten_for_mode(&counts, &codes, 0, false) <= 0);
+    }
+
+    #[test]
+    fn spawn_stages_root_action_in_multi_responder_wait_response() {
+        use arena_engine::state_4p::GameState;
+
+        let s0 = [0u8, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84];
+        let s1 = [4u8, 8, 92, 96, 100, 104, 108, 112, 116, 120, 124, 128, 132];
+        let s2 = [1u8, 2, 16, 20, 24, 28, 32, 36, 88, 93, 97, 101, 105];
+        let mut used = [false; 136];
+        for &t in s0.iter().chain(s1.iter()).chain(s2.iter()).chain(&[12u8]) {
+            used[usize::from(t)] = true;
+        }
+        let s3 = [13u8, 17, 21, 25, 29, 33, 37, 41, 45, 49, 109, 113, 117];
+        for &t in &s3 {
+            used[usize::from(t)] = true;
+        }
+        let mut wall = Vec::with_capacity(136);
+        for (a, b) in [(0, 4), (4, 8), (8, 12), (12, 13)] {
+            wall.extend_from_slice(&s0[a..b]);
+            wall.extend_from_slice(&s1[a..b]);
+            wall.extend_from_slice(&s2[a..b]);
+            wall.extend_from_slice(&s3[a..b]);
+        }
+        wall.push(12);
+        wall.extend((0..136u8).filter(|&t| !used[usize::from(t)]));
+
+        let mut st = GameState::new(0, false, Some(1), 0, GameRule::default_tenhou());
+        st._initialize_round(0, 0, 0, 0, Some(wall), None);
+        let mut root = GameStateVariant::FourPlayer(Box::new(st));
+        let mut disc = HashMap::new();
+        disc.insert(
+            0u8,
+            Action::new(ActionType::Discard, Some(0), vec![], Some(0)),
+        );
+        step_variant(&mut root, &disc);
+
+        let cfg = ArenaEnvConfig {
+            game_mode: 0,
+            rule: GameRule::default_tenhou(),
+            stop_on_done: true,
+            ..Default::default()
+        };
+        let decs = build_seat_decisions(&root, &cfg);
+        let pass_id = decs
+            .iter()
+            .find(|d| d.seat == 1)
+            .and_then(|d| {
+                d.actions_by_id.iter().position(|opt| {
+                    matches!(opt, Some(EncodedChoice::Single(a)) if a.action_type == ActionType::Pass)
+                })
+            })
+            .expect("seat 1 pass legal") as u16;
+        let mut found = false;
+        for seed in 0..1000u64 {
+            let spec = RolloutSpec {
+                viewer_seat: 1,
+                root_action_id: pass_id,
+                determinization_seed: seed,
+                stop_at_kyoku_end: true,
+            };
+            let mut pool = ArenaRolloutPool::spawn(&root, cfg, &[spec]).unwrap();
+            if pool.branches[0].staged_root.is_none() {
+                continue;
+            }
+            let batch = pool.observe();
+            assert!(!batch.is_empty());
+            assert!(batch.rows.iter().all(|r| r.seat != 1));
+            let GameStateVariant::FourPlayer(det) = &pool.branches[0].variant else {
+                panic!("expected 4P state");
+            };
+            let mut expected_active: Vec<u8> = det
+                .current_claims
+                .iter()
+                .filter_map(|(&seat, claims)| (!claims.is_empty()).then_some(seat))
+                .collect();
+            expected_active.sort_unstable();
+            assert_eq!(det.active_players, expected_active);
+            for dec in &pool.branches[0].pending {
+                assert_ne!(dec.seat, 1);
+                let hand = &det.players[usize::from(dec.seat)].hand;
+                for choice in dec.actions_by_id.iter().flatten() {
+                    if let EncodedChoice::Single(act) = choice
+                        && act.action_type != ActionType::Pass
+                    {
+                        let mut rem = hand.clone();
+                        for &ct in &act.consume_tiles {
+                            let pos = rem.iter().position(|&t| t == ct).expect(
+                                "recomputed opponent claim tile must exist in determinized hand",
+                            );
+                            rem.swap_remove(pos);
+                        }
+                    }
+                }
+            }
+
+            let mut acts = Vec::with_capacity(batch.len());
+            for r in 0..batch.len() {
+                let base = r * batch.action_space;
+                assert!(batch.legal_mask[base + usize::from(pass_id)]);
+                let chosen = (0..batch.action_space)
+                    .find(|&a| a != usize::from(pass_id) && batch.legal_mask[base + a])
+                    .unwrap_or(usize::from(pass_id)) as u16;
+                acts.push(chosen);
+            }
+            pool.step(&acts).unwrap();
+
+            let GameStateVariant::FourPlayer(after) = &pool.branches[0].variant else {
+                panic!("expected 4P state");
+            };
+            let mut tile_counts = [0u8; 136];
+            let mut total = 0usize;
+            for p in &after.players {
+                for &t in &p.hand {
+                    tile_counts[usize::from(t)] += 1;
+                    total += 1;
+                }
+                for &t in &p.discards {
+                    tile_counts[usize::from(t)] += 1;
+                    total += 1;
+                }
+                for m in &p.melds {
+                    let mut skipped_called = false;
+                    for &t in &m.tiles {
+                        if !skipped_called && m.called_tile == Some(t) {
+                            skipped_called = true;
+                            continue;
+                        }
+                        tile_counts[usize::from(t)] += 1;
+                        total += 1;
+                    }
+                }
+            }
+            for &t in &after.wall.tiles {
+                tile_counts[usize::from(t)] += 1;
+                total += 1;
+            }
+            assert_eq!(total, 136, "4P step must conserve all 136 tiles");
+            assert!(
+                tile_counts.iter().all(|&c| c == 1),
+                "4P step duplicated or lost a tile on seed={seed}"
+            );
+            found = true;
+            break;
+        }
+        assert!(
+            found,
+            "expected at least one determinization seed in 0..1000 with an opponent claim"
+        );
     }
 }

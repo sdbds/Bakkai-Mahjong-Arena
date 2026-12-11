@@ -346,6 +346,8 @@ pub fn rule_material(mode: &str) -> Result<Value, String> {
             "profileId": format!("bakkai.riichienv.{mode}.1"),
             "gameMode": game_mode,
             "preset": "tenhou",
+            // Intentionally kept as `default_tenhou()` even for "sanma" because
+            // `duel_identity::BASELINE_SANMA_RULE_HASH` pins this canonical digest.
             "options": GameRule::default_tenhou(),
         },
     }))

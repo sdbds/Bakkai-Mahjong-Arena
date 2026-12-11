@@ -62,8 +62,11 @@ impl PlayerState {
         self.hand.push(tid);
         let k = usize::from(tid / 4);
         if k < 34 {
-            self.counts34[k] += 1;
-            self.base5_codes[(k / 9).min(3)] += POW34[k];
+            let prev = self.counts34[k];
+            self.counts34[k] = prev.saturating_add(1);
+            if prev < 4 {
+                self.base5_codes[(k / 9).min(3)] += POW34[k];
+            }
         }
     }
 
@@ -74,7 +77,10 @@ impl PlayerState {
             let k = usize::from(tid / 4);
             if k < 34 && self.counts34[k] > 0 {
                 self.counts34[k] -= 1;
-                self.base5_codes[(k / 9).min(3)] -= POW34[k];
+                if self.counts34[k] < 4 {
+                    let suit = (k / 9).min(3);
+                    self.base5_codes[suit] = self.base5_codes[suit].saturating_sub(POW34[k]);
+                }
             }
             true
         } else {
@@ -89,7 +95,10 @@ impl PlayerState {
             let k = usize::from(t34);
             if k < 34 && self.counts34[k] > 0 {
                 self.counts34[k] -= 1;
-                self.base5_codes[(k / 9).min(3)] -= POW34[k];
+                if self.counts34[k] < 4 {
+                    let suit = (k / 9).min(3);
+                    self.base5_codes[suit] = self.base5_codes[suit].saturating_sub(POW34[k]);
+                }
             }
             Some(tid)
         } else {
@@ -103,10 +112,11 @@ impl PlayerState {
         for &t in &self.hand {
             let k = usize::from(t / 4);
             if k < 34 {
-                self.counts34[k] += 1;
+                self.counts34[k] = self.counts34[k].saturating_add(1);
             }
         }
-        self.base5_codes = encode34(&self.counts34);
+        let clamped = self.counts34.map(|c| c.min(4));
+        self.base5_codes = encode34(&clamped);
         self.discard_mask34 = 0;
         for &d in &self.discards {
             let k = d / 4;

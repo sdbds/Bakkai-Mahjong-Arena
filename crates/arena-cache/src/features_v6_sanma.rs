@@ -245,6 +245,8 @@ pub fn build_v6_sanma_features(
     // Build event payload stream + track discard_after_kita accurately
     let total_ev = obs.events.len();
     let keep_from = total_ev.saturating_sub(window);
+    let last_turn_ev_idx = crate::sanma_obs::last_turn_event_index(&obs.events);
+    let mut meld_cnt_prefix = [0u8; SEAT_COUNT_3P];
     let mut ev_rows = Vec::with_capacity(total_ev.min(window));
     let mut prefix = [0.0f32; PREFIX_SANMA_DIM];
 
@@ -266,6 +268,9 @@ pub fn build_v6_sanma_features(
                 let g_turn = global_discards;
 
                 river_cnt[s][t] += 1;
+                if *declares_riichi && riichi_at[s].is_none() {
+                    passed_pre_riichi[s] = passed_hand_chg[s];
+                }
                 if *origin == DiscardOrigin::Hand {
                     hand_cut[s][t] = true;
                     last_hand[s] = Some(t);
@@ -276,6 +281,7 @@ pub fn build_v6_sanma_features(
                     streak[s] = streak[s].saturating_add(1);
                 } else {
                     streak[s] = 0;
+                    passed_hand_chg[s].fill(false);
                 }
                 if post_kita_pending[s] {
                     is_disc_after_kita = true;
@@ -334,18 +340,20 @@ pub fn build_v6_sanma_features(
                     }
                 }
 
-                // Update passed flags for other seats
+                // Update passed flags for other seats (exclude the triggering discard of CallResponse)
                 since_last[s].fill(false);
-                for o in 0..SEAT_COUNT_3P {
-                    if o == s {
-                        continue;
-                    }
-                    since_last[o][t] = true;
-                    passed_hand_chg[o][t] = true;
-                    if riichi_at[o].is_some() {
-                        passed_after_riichi[o][t] = true;
-                    } else {
-                        passed_pre_riichi[o][t] = true;
+                let is_unpassed_call_trigger =
+                    obs.phase == DecisionPhase::CallResponse && last_turn_ev_idx == Some(idx);
+                if !is_unpassed_call_trigger {
+                    for o in 0..SEAT_COUNT_3P {
+                        if o == s {
+                            continue;
+                        }
+                        since_last[o][t] = true;
+                        passed_hand_chg[o][t] = true;
+                        if riichi_at[o].is_some() {
+                            passed_after_riichi[o][t] = true;
+                        }
                     }
                 }
 
@@ -368,6 +376,20 @@ pub fn build_v6_sanma_features(
                 disc_since_meld[s] = 0;
                 after_last_meld[s].fill(false);
                 passed_hand_chg[s].fill(false);
+                if meld.kind == MeldKindSanma::AddedKan
+                    && let Some(&f) = meld.tiles.last()
+                {
+                    let t = f.tile_type().index();
+                    for o in 0..SEAT_COUNT_3P {
+                        if o != s {
+                            if riichi_at[o].is_some() {
+                                passed_after_riichi[o][t] = true;
+                            }
+                            since_last[o][t] = true;
+                            passed_hand_chg[o][t] = true;
+                        }
+                    }
+                }
                 if meld.kind.is_open() {
                     last_meld_was_open_pending_discard[s] = true;
                 }
@@ -378,6 +400,9 @@ pub fn build_v6_sanma_features(
                     }
                     prefix[base + 87 + meld.kind.index()] += 0.25;
                     prefix[base + 96] += 0.25;
+                    if meld.kind != MeldKindSanma::AddedKan {
+                        meld_cnt_prefix[s] = meld_cnt_prefix[s].saturating_add(1);
+                    }
                 }
             }
             PublicEventSanma::KanDeclared { .. } => {}
@@ -428,12 +453,13 @@ pub fn build_v6_sanma_features(
     }
 
     if keep_from > 0 {
-        for s in 0..SEAT_COUNT_3P {
+        for (s, &meld_cnt) in meld_cnt_prefix.iter().enumerate() {
             let base = s * 98;
             if prefix[base + 93] == 0.0 && prefix[base + 94] == 0.0 {
                 prefix[base + 92] = 1.0;
             }
-            prefix[base + 97] = f32::from(obs.seats[s].concealed_slots) / 13.0;
+            let cslots_kf = 13u8.saturating_sub(meld_cnt.saturating_mul(3)).max(1);
+            prefix[base + 97] = f32::from(cslots_kf) / 13.0;
         }
         prefix[323] = (keep_from as f32 / 160.0).min(2.0);
     }
@@ -499,7 +525,8 @@ pub fn build_v6_sanma_features(
         }
     }
     if inv.pending_kan_present
-        && let Some(PublicEventSanma::KanDeclared { actor, meld }) = obs.events.last()
+        && let Some(PublicEventSanma::KanDeclared { actor, meld }) =
+            last_turn_ev_idx.and_then(|i| obs.events.get(i))
     {
         let kan_s = actor.index();
         let mut add_pending_face = |f: TileFace29| {

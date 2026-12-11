@@ -616,92 +616,151 @@ pub fn pack_winning_decomp(
         }
     }
 
-    let mut out = [DecompPack32::default(); 4];
-    let mut standard_ok = true;
     let win_group = (win_tile34 / 9) as usize;
     let win_rank = win_tile34 % 9;
 
-    for s in 0..3 {
-        let slice = &closed_counts[s * 9..s * 9 + 9];
-        let code = encode_suit9(slice);
-        let pats = lut.patterns_of(code);
-        if slice.iter().all(|&x| x == 0) && open_chow[s] == 0 && open_pung[s] == 0 {
-            out[s] = DecompPack32::pack(0xF, 0, 0, 0, 0, true, true, 0, WaitShapeKind::NoneInSuit);
-            continue;
-        }
-        if let Some(&pat) = pats.first() {
-            let cm = (pat.chow_mask7() as u8) | open_chow[s];
-            let pm = pat.pung_mask | open_pung[s];
-            let np = pat.n_pung + open_npung[s];
-            let head = if pat.head < 9 { pat.head } else { 0xF };
-
-            // Check Chuuren when menzen and all 14 tiles are in suit `s`
-            let mut chuuren = 0u8;
-            if active_melds == 0
-                && slice.iter().sum::<u8>() == 14
-                && slice[0] >= 3
-                && slice[8] >= 3
-                && (1..8).all(|r| slice[r] >= 1)
-            {
-                let mut pre = [0u8; 9];
-                pre.copy_from_slice(slice);
-                if win_group == s && pre[win_rank as usize] > 0 {
-                    pre[win_rank as usize] -= 1;
+    let mut h_head = 0xFu8;
+    let mut h_pung = open_pung[3];
+    let mut h_npung = open_npung[3];
+    let mut honors_ok = true;
+    for r in 0..7 {
+        match closed_counts[27 + r] {
+            0 => {}
+            2 => {
+                if h_head != 0xF {
+                    honors_ok = false;
                 }
-                let is_junsei = pre == [3, 1, 1, 1, 1, 1, 1, 1, 3];
-                chuuren = if is_junsei { 2 } else { 1 };
+                h_head = r as u8;
             }
-
-            let all_simples = slice[0] == 0
-                && slice[8] == 0
-                && (cm & ((1 << 0) | (1 << 6))) == 0
-                && (pm & ((1 << 0) | (1 << 8))) == 0;
-            let open_outside = (open_chow[s] & !((1 << 0) | (1 << 6))) == 0
-                && (open_pung[s] & !((1 << 0) | (1 << 8))) == 0;
-            let all_outside = pat.all_outside() && open_outside;
-            let ws = if win_group == s {
-                infer_suit_wait_shape(pat, win_rank)
-            } else {
-                WaitShapeKind::NoneInSuit
-            };
-            out[s] = DecompPack32::pack(
-                head,
-                cm,
-                pm,
-                np,
-                pat.peikou_pairs,
-                all_outside,
-                all_simples,
-                chuuren,
-                ws,
-            );
-        } else {
-            standard_ok = false;
-            break;
+            3 => {
+                h_pung |= 1u16 << r;
+                h_npung += 1;
+            }
+            _ => honors_ok = false,
         }
     }
 
-    if standard_ok {
-        let mut h_head = 0xFu8;
-        let mut h_pung = open_pung[3];
-        let mut h_npung = open_npung[3];
-        for r in 0..7 {
-            match closed_counts[27 + r] {
-                0 => {}
-                2 => {
-                    if h_head != 0xF {
-                        standard_ok = false;
-                    }
-                    h_head = r as u8;
+    if honors_ok {
+        let honor_heads = u8::from(h_head != 0xF);
+        let suit_slices: [&[u8]; 3] = [
+            &closed_counts[0..9],
+            &closed_counts[9..18],
+            &closed_counts[18..27],
+        ];
+        let mut suit_pats: [Option<&[SuitPattern]>; 3] = [None; 3];
+        let mut suits_have_candidates = true;
+        for s in 0..3 {
+            let slice = suit_slices[s];
+            if slice.iter().any(|&x| x > 4) {
+                suits_have_candidates = false;
+                break;
+            }
+            if slice.iter().all(|&x| x == 0) {
+                suit_pats[s] = None;
+            } else {
+                let pats = lut.patterns_of(encode_suit9(slice));
+                if pats.is_empty() {
+                    suits_have_candidates = false;
+                    break;
                 }
-                3 => {
-                    h_pung |= 1u16 << r;
-                    h_npung += 1;
-                }
-                _ => standard_ok = false,
+                suit_pats[s] = Some(pats);
             }
         }
-        if standard_ok {
+
+        let mut chosen: Option<[Option<SuitPattern>; 3]> = None;
+        if suits_have_candidates {
+            let n0 = suit_pats[0].map_or(1, |p| p.len());
+            let n1 = suit_pats[1].map_or(1, |p| p.len());
+            let n2 = suit_pats[2].map_or(1, |p| p.len());
+            'search: for i0 in 0..n0 {
+                let p0 = suit_pats[0].map(|pats| pats[i0]);
+                let hd0 = u8::from(p0.is_some_and(|p| p.head < 9));
+                for i1 in 0..n1 {
+                    let p1 = suit_pats[1].map(|pats| pats[i1]);
+                    let hd1 = u8::from(p1.is_some_and(|p| p.head < 9));
+                    for i2 in 0..n2 {
+                        let p2 = suit_pats[2].map(|pats| pats[i2]);
+                        let hd2 = u8::from(p2.is_some_and(|p| p.head < 9));
+                        if hd0 + hd1 + hd2 + honor_heads == 1 {
+                            chosen = Some([p0, p1, p2]);
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(chosen_pats) = chosen {
+            let mut out = [DecompPack32::default(); 4];
+            for s in 0..3 {
+                let slice = suit_slices[s];
+                if let Some(pat) = chosen_pats[s] {
+                    let cm = (pat.chow_mask7() as u8) | open_chow[s];
+                    let pm = pat.pung_mask | open_pung[s];
+                    let np = pat.n_pung + open_npung[s];
+                    let head = if pat.head < 9 { pat.head } else { 0xF };
+
+                    // Check Chuuren when menzen and all 14 tiles are in suit `s`
+                    let mut chuuren = 0u8;
+                    if active_melds == 0
+                        && slice.iter().sum::<u8>() == 14
+                        && slice[0] >= 3
+                        && slice[8] >= 3
+                        && (1..8).all(|r| slice[r] >= 1)
+                    {
+                        let mut pre = [0u8; 9];
+                        pre.copy_from_slice(slice);
+                        if win_group == s && pre[win_rank as usize] > 0 {
+                            pre[win_rank as usize] -= 1;
+                        }
+                        let is_junsei = pre == [3, 1, 1, 1, 1, 1, 1, 1, 3];
+                        chuuren = if is_junsei { 2 } else { 1 };
+                    }
+
+                    let all_simples = slice[0] == 0
+                        && slice[8] == 0
+                        && (cm & ((1 << 0) | (1 << 6))) == 0
+                        && (pm & ((1 << 0) | (1 << 8))) == 0;
+                    let open_outside = (open_chow[s] & !((1 << 0) | (1 << 6))) == 0
+                        && (open_pung[s] & !((1 << 0) | (1 << 8))) == 0;
+                    let all_outside = pat.all_outside() && open_outside;
+                    let ws = if win_group == s {
+                        infer_suit_wait_shape(pat, win_rank)
+                    } else {
+                        WaitShapeKind::NoneInSuit
+                    };
+                    out[s] = DecompPack32::pack(
+                        head,
+                        cm,
+                        pm,
+                        np,
+                        pat.peikou_pairs,
+                        all_outside,
+                        all_simples,
+                        chuuren,
+                        ws,
+                    );
+                } else {
+                    let cm = open_chow[s];
+                    let pm = open_pung[s];
+                    let np = open_npung[s];
+                    let all_simples =
+                        (cm & ((1 << 0) | (1 << 6))) == 0 && (pm & ((1 << 0) | (1 << 8))) == 0;
+                    let all_outside =
+                        (cm & !((1 << 0) | (1 << 6))) == 0 && (pm & !((1 << 0) | (1 << 8))) == 0;
+                    out[s] = DecompPack32::pack(
+                        0xF,
+                        cm,
+                        pm,
+                        np,
+                        0,
+                        all_outside,
+                        all_simples,
+                        0,
+                        WaitShapeKind::NoneInSuit,
+                    );
+                }
+            }
             let ws = if win_group == 3 {
                 if h_head == win_rank {
                     WaitShapeKind::Tanki
@@ -1445,8 +1504,8 @@ impl DrawReason {
 
     pub fn from_mjai_reason(reason: Option<&str>) -> Self {
         match reason.unwrap_or("") {
-            "nm" | "nagashi_mangan" => Self::NagashiMangan,
-            "yao9" | "kyuushu_kyuuhai" | "kyushukyuhai" => Self::KyuushuKyuuhai,
+            "nm" | "nagashi_mangan" | "nagashimangan" => Self::NagashiMangan,
+            "yao9" | "kyuushu_kyuuhai" | "kyushukyuhai" | "kyushu_kyuhai" => Self::KyuushuKyuuhai,
             "kaze4" | "sufuurenta" | "sufurenta" => Self::Sufuurenta,
             "kan4" | "suukansansen" | "sukansansen" => Self::Suukansansen,
             "reach4" | "suucha_riichi" | "suchariichi" => Self::SuuchaRiichi,
@@ -1891,6 +1950,32 @@ mod tests {
             GameRule::default_tenhou()
                 .distribute_end_game_deposit(&[29_000, 29_000, 20_000, 20_000], 2),
             [2000, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn pack_winning_decomp_requires_single_total_head_for_chiitoitsu_fallback() {
+        // 11223344m 55p 66s 77z: every group individually matches a head pattern,
+        // so without total_heads == 1 it would falsely pack as standard instead of Chiitoitsu.
+        let mut counts = [0u8; 34];
+        for k in [0, 1, 2, 3, 13, 23, 33] {
+            counts[k] = 2;
+        }
+        let packed = pack_winning_decomp(&counts, &[], 33);
+        for g in packed {
+            assert_eq!(g.wait_shape(), WaitShapeKind::Chiitoitsu);
+        }
+    }
+
+    #[test]
+    fn draw_reason_from_mjai_accepts_additional_aliases() {
+        assert_eq!(
+            DrawReason::from_mjai_reason(Some("nagashimangan")),
+            DrawReason::NagashiMangan
+        );
+        assert_eq!(
+            DrawReason::from_mjai_reason(Some("kyushu_kyuhai")),
+            DrawReason::KyuushuKyuuhai
         );
     }
 }

@@ -50,6 +50,9 @@ impl FuPart {
 
 /// The normal face of a tile kind ("m5", "z1"), as the recipient view writes tiles.
 pub fn face(kind: u8) -> String {
+    if kind >= 34 {
+        return format!("?{kind}");
+    }
     format!("{}{}", b"mpsz"[(kind / 9) as usize] as char, kind % 9 + 1)
 }
 
@@ -68,8 +71,8 @@ pub fn fu_parts(hand: &FuHand) -> Option<Vec<FuPart>> {
     let ctx = Context {
         tsumo: hand.tsumo,
         menzen: hand.melds.iter().all(|m| !m.opened),
-        round_wind: 27 + hand.round_wind,
-        seat_wind: 27 + hand.seat_wind,
+        round_wind: 27 + (hand.round_wind % 4),
+        seat_wind: 27 + (hand.seat_wind % 4),
     };
     let pinfu = hand.yaku.contains(&yaku::ID_PINFU);
     let sanankou = hand.yaku.contains(&yaku::ID_SANANKOU);
@@ -97,7 +100,7 @@ pub fn fu_parts(hand: &FuHand) -> Option<Vec<FuPart>> {
             }
             // Prefer the decomposition whose concealed triplets and identical runs match the reported yaku.
             if (closed_triplets(&division, hand.melds, &ctx, wait) == 3) == sanankou
-                && (!hand.melds.is_empty() || identical_runs(&division) == peikou)
+                && (!ctx.menzen || identical_runs(&division) == peikou)
             {
                 return Some(parts);
             }
@@ -124,8 +127,8 @@ pub(crate) fn native_structural_certificate_mask<E>(
     let ctx = Context {
         tsumo: hand.tsumo,
         menzen: true,
-        round_wind: 27 + hand.round_wind,
-        seat_wind: 27 + hand.seat_wind,
+        round_wind: 27 + (hand.round_wind % 4),
+        seat_wind: 27 + (hand.seat_wind % 4),
     };
     let pinfu = hand.yaku.contains(&yaku::ID_PINFU);
     let peikou = usize::from(hand.yaku.contains(&yaku::ID_IPEIKO));

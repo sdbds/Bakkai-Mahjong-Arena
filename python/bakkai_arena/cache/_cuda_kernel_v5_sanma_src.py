@@ -71,6 +71,7 @@ extern "C" __global__ void decode_compact_v5_sanma_kernel(
     int max_l,
     int max_k,
     int style_mode, // 0=live, 1=prior, 2=zero
+    int window,     // tail event window (<= 0 keeps full sequence)
     float* __restrict__ out_tiles,            // [N, 2, 27, 96]
     float* __restrict__ out_global_ctx,       // [N, 40]
     float* __restrict__ out_opp_ctx,          // [N, 2, 40]
@@ -151,6 +152,7 @@ extern "C" __global__ void decode_compact_v5_sanma_kernel(
     __shared__ uint8_t sh_uncl_r5[3][2];
     __shared__ uint8_t sh_rw;
     __shared__ uint8_t sh_dealer;
+    __shared__ uint8_t sh_cslots[2];
 
     const uint8_t* hdr = headers + (size_t)row * 180;
 
@@ -177,6 +179,7 @@ extern "C" __global__ void decode_compact_v5_sanma_kernel(
             for (int u = 0; u < 2; ++u) { sh_meld_r5[s][u] = 0; sh_river_r5[s][u] = 0; sh_river_r5_h[s][u] = 0; sh_uncl_r5[s][u] = 0; }
         }
         sh_ind_r5[0] = 0; sh_ind_r5[1] = 0;
+        sh_cslots[0] = 13; sh_cslots[1] = 13;
 
         uint8_t flags = hdr[0];
         uint16_t rinfo = (uint16_t)hdr[1] | ((uint16_t)hdr[2] << 8);
@@ -234,7 +237,8 @@ extern "C" __global__ void decode_compact_v5_sanma_kernel(
             }
         }
 
-        if (hist_inc) out_prefix[(size_t)row * 326 + 324] = 1.0f;
+        float* pref = out_prefix + (size_t)row * 326;
+        if (hist_inc) pref[324] = 1.0f;
 
         // Replay event stream
         uint8_t disc_cnt[3] = {0, 0, 0};
@@ -251,6 +255,7 @@ extern "C" __global__ void decode_compact_v5_sanma_kernel(
         int last_ds = -1, last_df29 = -1, last_dt = -1;
         uint8_t n_dora_ind = 0;
         uint8_t pending_k_cnt = 0;
+        uint8_t meld_cnt_prefix[3] = {0, 0, 0};
 
         uint8_t cm_kind[3][4];
         uint8_t cm_len[3][4];
@@ -260,110 +265,197 @@ extern "C" __global__ void decode_compact_v5_sanma_kernel(
         int pend_kan_s = -1, pend_kan_mk = -1, pend_kan_nt = 0;
         uint8_t pend_kan_tiles[4] = {0, 0, 0, 0};
 
-        uint32_t e_cur = ev_offs[row];
+        uint32_t e_start = ev_offs[row];
         uint32_t e_end = ev_offs[row + 1];
+        if (e_end < e_start) e_end = e_start;
+        int total_ev = 0;
+        int last_turn_ev_idx = -1;
+        {
+            uint32_t scan = e_start;
+            while (scan < e_end) {
+                uint8_t sb0 = ev_data[scan++];
+                bool is_meta_ev = false;
+                if (sb0 < 0x04) {
+                } else if (sb0 < 0x0C) {
+                    is_meta_ev = true;
+                } else if (sb0 < 0x14) {
+                } else if (sb0 < 0x80) {
+                    is_meta_ev = true;
+                } else if (sb0 < 0xC0) {
+                    if (scan >= e_end) break;
+                    scan++;
+                } else {
+                    if (scan >= e_end) break;
+                    uint8_t sb1 = ev_data[scan++];
+                    uint32_t snt = (uint32_t)(sb1 & 0xF);
+                    uint32_t rem = e_end - scan;
+                    scan += (snt < rem) ? snt : rem;
+                }
+                if (!is_meta_ev) last_turn_ev_idx = total_ev;
+                total_ev++;
+            }
+        }
+        int eff_window = (window > 0) ? window : total_ev;
+        int keep_from = (total_ev > eff_window) ? (total_ev - eff_window) : 0;
+
+        uint32_t e_cur = e_start;
         int e_idx = 0;
-        while (e_cur < e_end && e_idx < max_l) {
-            out_event_valid[(size_t)row * max_l + e_idx] = 1.0f;
-            float* erow = out_events + ((size_t)row * max_l + e_idx) * 84;
-            pend_kan_s = -1; pend_kan_mk = -1; pend_kan_nt = 0;
+        while (e_cur < e_end) {
+            bool in_prefix = (e_idx < keep_from);
+            int out_i = e_idx - keep_from;
+            float* erow = nullptr;
+            if (!in_prefix && out_i >= 0 && out_i < max_l) {
+                out_event_valid[(size_t)row * max_l + out_i] = 1.0f;
+                erow = out_events + ((size_t)row * max_l + out_i) * 84;
+            }
             uint8_t b0 = ev_data[e_cur++];
             if (b0 < 0x04) {
                 int s = b0 & 3;
-                erow[s] = 1.0f; erow[3] = 1.0f;
+                if (s < 3 && erow != nullptr) { erow[s] = 1.0f; erow[3] = 1.0f; }
             } else if (b0 < 0x08) {
                 int s = b0 & 3;
-                erow[s] = 1.0f; erow[7] = 1.0f;
+                if (s < 3) {
+                    if (erow != nullptr) { erow[s] = 1.0f; erow[7] = 1.0f; }
+                    if (in_prefix) {
+                        int base = s * 98;
+                        pref[base + 92] = 0.0f;
+                        pref[base + 93] = 1.0f;
+                        pref[base + 94] = 0.0f;
+                    }
+                }
             } else if (b0 < 0x0C) {
                 int s = b0 & 3;
-                erow[s] = 1.0f; erow[8] = 1.0f;
+                if (s < 3) {
+                    if (erow != nullptr) { erow[s] = 1.0f; erow[8] = 1.0f; }
+                    if (in_prefix) {
+                        int base = s * 98;
+                        pref[base + 92] = 0.0f;
+                        pref[base + 93] = 0.0f;
+                        pref[base + 94] = 1.0f;
+                    }
+                }
             } else if (b0 < 0x10) {
                 int s = b0 & 3;
-                erow[s] = 1.0f; erow[6] = 1.0f; erow[10 + 23] = 1.0f;
-                sh_kita_cnt[s]++;
-                if (!has_k[s]) { has_k[s] = 1; fk_g[s] = (global_disc > 0) ? global_disc : 1; }
-                lk_g[s] = (global_disc > 0) ? global_disc : 1;
-                dsk[s] = 0;
-                for (int tt = 0; tt < 27; ++tt) sh_after_lk[s][tt] = 0;
-                pk_pend[s] = 1;
+                if (s < 3) {
+                    if (erow != nullptr) { erow[s] = 1.0f; erow[6] = 1.0f; erow[10 + 23] = 1.0f; }
+                    sh_kita_cnt[s]++;
+                    if (!has_k[s]) { has_k[s] = 1; fk_g[s] = (global_disc > 0) ? global_disc : 1; }
+                    lk_g[s] = (global_disc > 0) ? global_disc : 1;
+                    dsk[s] = 0;
+                    for (int tt = 0; tt < 27; ++tt) sh_after_lk[s][tt] = 0;
+                    pk_pend[s] = 1;
+                    if (in_prefix) pref[s * 98 + 91] += 0.25f;
+                }
             } else if (b0 < 0x14) {
                 int s = b0 & 3;
-                erow[s] = 1.0f; erow[6] = 1.0f; erow[10 + 23] = 1.0f; erow[80] = 1.0f;
-                pending_k_cnt++;
-            } else if (b0 < 0x80) {
+                if (s < 3 && erow != nullptr) { erow[s] = 1.0f; erow[6] = 1.0f; erow[10 + 23] = 1.0f; erow[80] = 1.0f; }
+                if (phase == 2 && e_idx == last_turn_ev_idx) pending_k_cnt = 1;
+            } else if (b0 >= 0x40 && b0 < 0x80) {
                 uint8_t f29 = b0 & 0x3F;
-                uint8_t t = C_FACE29_TO_T27[f29];
-                erow[9] = 1.0f; erow[10 + f29] = 1.0f;
-                sh_dora_ind[t]++;
-                sh_dora_cnt[C_DORA_NEXT_27[t]]++;
-                n_dora_ind++;
-                if (f29 == 27) sh_ind_r5[0] = 1;
-                if (f29 == 28) sh_ind_r5[1] = 1;
-            } else if (b0 < 0xC0) {
+                if (f29 < 29) {
+                    uint8_t t = C_FACE29_TO_T27[f29];
+                    if (erow != nullptr) { erow[9] = 1.0f; erow[10 + f29] = 1.0f; }
+                    if (t < 27) {
+                        sh_dora_ind[t]++;
+                        sh_dora_cnt[C_DORA_NEXT_27[t]]++;
+                    }
+                    n_dora_ind++;
+                    if (f29 == 27) sh_ind_r5[0] = 1;
+                    if (f29 == 28) sh_ind_r5[1] = 1;
+                    if (in_prefix) pref[294 + f29] += 0.25f;
+                }
+            } else if (b0 >= 0x80 && b0 < 0xC0) {
+                if (e_cur >= e_end) {
+                    if (erow != nullptr) out_event_valid[(size_t)row * max_l + out_i] = 0.0f;
+                    break;
+                }
                 uint8_t f29 = ev_data[e_cur++];
                 int s = (b0 >> 3) & 3;
                 int origin = (b0 >> 1) & 3;
                 int rdecl = b0 & 1;
-                uint8_t t = C_FACE29_TO_T27[f29];
-                erow[s] = 1.0f; erow[4] = 1.0f; erow[10 + f29] = 1.0f; erow[39 + origin] = 1.0f;
-                if (rdecl) erow[79] = 1.0f;
-                if (pk_pend[s]) {
-                    erow[83] = 1.0f;
-                    pk_pend[s] = 0;
-                    if (origin == 0) sh_post_k_hc[s][t] = 1;
-                }
-                int pt = disc_cnt[s]++;
-                global_disc++;
-                sh_river_cnt[s][t]++;
-                sh_river_suits[s][C_SUIT_BUCKET_27[t]]++;
-                unclaimed_rc[t]++;
-                last_ds = s; last_df29 = f29; last_dt = t;
-                if (origin == 0) {
-                    sh_hand_cut[s][t] = 1; sh_last_hand[s] = (int8_t)t; streak[s] = 0;
-                    for (int tt = 0; tt < 27; ++tt) sh_passed_hchg[s][tt] = 0;
-                } else if (origin == 1) {
-                    sh_draw_cut[s][t] = 1; streak[s]++;
-                } else {
-                    streak[s] = 0;
-                }
-                if (om_pend[s]) { sh_last_meld_d[s] = (int8_t)t; om_pend[s] = 0; }
-                if (sh_ep[s][t] < 0) sh_ep[s][t] = (int16_t)pt;
-                sh_lp[s][t] = (int16_t)pt;
-                if (sh_eg[s][t] < 0) sh_eg[s][t] = (int16_t)global_disc;
-                sh_lg[s][t] = (int16_t)global_disc;
-                if (sh_riichi_at[s] < 0) {
-                    if (rec_len[s] < 6) {
-                        rec_buf[s][rec_len[s]++] = (origin == 1) ? 1 : 0;
-                    } else {
-                        for (int k = 0; k < 5; ++k) rec_buf[s][k] = rec_buf[s][k + 1];
-                        rec_buf[s][5] = (origin == 1) ? 1 : 0;
+                if (s < 3 && f29 < 29) {
+                    uint8_t t = C_FACE29_TO_T27[f29];
+                    if (t < 27) {
+                        if (erow != nullptr) {
+                            erow[s] = 1.0f; erow[4] = 1.0f; erow[10 + f29] = 1.0f;
+                            if (origin < 3) erow[39 + origin] = 1.0f;
+                            if (rdecl) erow[79] = 1.0f;
+                        }
+                        if (pk_pend[s]) {
+                            if (erow != nullptr) erow[83] = 1.0f;
+                            pk_pend[s] = 0;
+                            if (origin == 0) sh_post_k_hc[s][t] = 1;
+                        }
+                        int pt = disc_cnt[s]++;
+                        global_disc++;
+                        sh_river_cnt[s][t]++;
+                        sh_river_suits[s][C_SUIT_BUCKET_27[t]]++;
+                        unclaimed_rc[t]++;
+                        last_ds = s; last_df29 = f29; last_dt = t;
+                        if (rdecl && sh_riichi_at[s] < 0) {
+                            for (int tt = 0; tt < 27; ++tt) sh_passed_pre_r[s][tt] = sh_passed_hchg[s][tt];
+                        }
+                        if (origin == 0) {
+                            sh_hand_cut[s][t] = 1; sh_last_hand[s] = (int8_t)t; streak[s] = 0;
+                            for (int tt = 0; tt < 27; ++tt) sh_passed_hchg[s][tt] = 0;
+                        } else if (origin == 1) {
+                            sh_draw_cut[s][t] = 1; streak[s]++;
+                        } else {
+                            streak[s] = 0;
+                            for (int tt = 0; tt < 27; ++tt) sh_passed_hchg[s][tt] = 0;
+                        }
+                        if (om_pend[s]) { sh_last_meld_d[s] = (int8_t)t; om_pend[s] = 0; }
+                        if (sh_ep[s][t] < 0) sh_ep[s][t] = (int16_t)pt;
+                        sh_lp[s][t] = (int16_t)pt;
+                        if (sh_eg[s][t] < 0) sh_eg[s][t] = (int16_t)global_disc;
+                        sh_lg[s][t] = (int16_t)global_disc;
+                        if (sh_riichi_at[s] < 0) {
+                            if (rec_len[s] < 6) {
+                                rec_buf[s][rec_len[s]++] = (origin == 1) ? 1 : 0;
+                            } else {
+                                for (int k = 0; k < 5; ++k) rec_buf[s][k] = rec_buf[s][k + 1];
+                                rec_buf[s][5] = (origin == 1) ? 1 : 0;
+                            }
+                        } else {
+                            sh_after_own_r[s][t] = 1;
+                        }
+                        if (rdecl && sh_riichi_at[s] < 0) {
+                            sh_riichi_at[s] = (int8_t)pt;
+                            sh_riichi_tile[s] = (int8_t)t;
+                            riichi_tsumo[s] = (origin == 1) ? 1 : 0;
+                        }
+                        if (has_m[s]) { sh_after_fm[s][t] = 1; sh_after_lm[s][t] = 1; dsm[s]++; }
+                        else { sh_before_fm[s][t] = 1; }
+                        if (has_k[s]) { sh_after_fk[s][t] = 1; sh_after_lk[s][t] = 1; dsk[s]++; }
+                        else { sh_before_fk[s][t] = 1; }
+                        if (f29 == 27 || f29 == 28) {
+                            int su = (f29 == 27) ? 0 : 1;
+                            sh_river_r5[s][su] = 1; sh_uncl_r5[s][su] = 1;
+                            if (origin == 0) sh_river_r5_h[s][su] = 1;
+                        }
+                        for (int tt = 0; tt < 27; ++tt) sh_since_last[s][tt] = 0;
+                        bool is_unpassed_call_trigger = (phase == 2 && e_idx == last_turn_ev_idx);
+                        if (!is_unpassed_call_trigger) {
+                            for (int o = 0; o < 3; ++o) {
+                                if (o == s) continue;
+                                sh_since_last[o][t] = 1;
+                                sh_passed_hchg[o][t] = 1;
+                                if (sh_riichi_at[o] >= 0) sh_passed_after_r[o][t] = 1;
+                            }
+                        }
+                        if (in_prefix) {
+                            int base = s * 98;
+                            pref[base + f29] += 0.25f;
+                            if (origin == 0) pref[base + 29 + f29] += 0.25f;
+                            pref[base + 95] += 1.0f / 20.0f;
+                        }
                     }
-                } else {
-                    sh_after_own_r[s][t] = 1;
                 }
-                if (rdecl && sh_riichi_at[s] < 0) {
-                    sh_riichi_at[s] = (int8_t)pt;
-                    sh_riichi_tile[s] = (int8_t)t;
-                    riichi_tsumo[s] = (origin == 1) ? 1 : 0;
+            } else if (b0 >= 0xC0) {
+                if (e_cur >= e_end) {
+                    if (erow != nullptr) out_event_valid[(size_t)row * max_l + out_i] = 0.0f;
+                    break;
                 }
-                if (has_m[s]) { sh_after_fm[s][t] = 1; sh_after_lm[s][t] = 1; dsm[s]++; }
-                else { sh_before_fm[s][t] = 1; }
-                if (has_k[s]) { sh_after_fk[s][t] = 1; sh_after_lk[s][t] = 1; dsk[s]++; }
-                else { sh_before_fk[s][t] = 1; }
-                if (f29 == 27 || f29 == 28) {
-                    int su = (f29 == 27) ? 0 : 1;
-                    sh_river_r5[s][su] = 1; sh_uncl_r5[s][su] = 1;
-                    if (origin == 0) sh_river_r5_h[s][su] = 1;
-                }
-                for (int tt = 0; tt < 27; ++tt) sh_since_last[s][tt] = 0;
-                for (int o = 0; o < 3; ++o) {
-                    if (o == s) continue;
-                    sh_since_last[o][t] = 1;
-                    sh_passed_hchg[o][t] = 1;
-                    if (sh_riichi_at[o] >= 0) sh_passed_after_r[o][t] = 1;
-                    else sh_passed_pre_r[o][t] = 1;
-                }
-            } else {
                 uint8_t b1 = ev_data[e_cur++];
                 int s = (b0 >> 4) & 3;
                 int is_kd = (b0 >> 3) & 1;
@@ -371,71 +463,120 @@ extern "C" __global__ void decode_compact_v5_sanma_kernel(
                 int src_raw = (b1 >> 4) & 0xF;
                 int nt = b1 & 0xF;
                 uint8_t mt[4] = {0, 0, 0, 0};
+                int nl = 0;
                 int has_r = 0;
-                for (int i = 0; i < nt; ++i) {
+                for (int i = 0; i < nt && e_cur < e_end; ++i) {
                     uint8_t f29 = ev_data[e_cur++];
-                    if (i < 4) mt[i] = f29;
-                    erow[45 + f29] += 0.25f;
-                    if (f29 == 27 || f29 == 28) has_r = 1;
-                }
-                erow[s] = 1.0f; erow[5] = 1.0f; erow[75 + mk] = 1.0f;
-                int pf = (mk == 2 && nt > 0) ? mt[nt - 1] : ((mk == 0 || mk == 1) && nt > 0 ? mt[0] : -1);
-                if (pf >= 0) {
-                    erow[10 + pf] = 1.0f;
-                    if (pf == 27 || pf == 28) erow[81] = 1.0f;
-                }
-                if (src_raw < 3) { erow[42 + src_raw] = 1.0f; erow[74] = 1.0f; }
-                if (is_kd) erow[80] = 1.0f;
-                if (has_r) erow[82] = 1.0f;
-
-                if (!is_kd) {
-                    if (!has_m[s]) { has_m[s] = 1; fm_g[s] = (global_disc > 0) ? global_disc : 1; }
-                    lm_g[s] = (global_disc > 0) ? global_disc : 1;
-                    dsm[s] = 0;
-                    for (int tt = 0; tt < 27; ++tt) { sh_after_lm[s][tt] = 0; sh_passed_hchg[s][tt] = 0; }
-                    if ((mk == 0 || mk == 1) && last_dt >= 0) {
-                        if (unclaimed_rc[last_dt] > 0) unclaimed_rc[last_dt]--;
-                        if (last_df29 == 27) sh_uncl_r5[last_ds][0] = 0;
-                        if (last_df29 == 28) sh_uncl_r5[last_ds][1] = 0;
-                        if (mk == 0) om_pend[s] = 1;
+                    if (nl < 4) mt[nl++] = f29;
+                    if (f29 < 29) {
+                        if (erow != nullptr) erow[45 + f29] += 0.25f;
+                        if (in_prefix && !is_kd && s < 3 && mk < 4) pref[s * 98 + 58 + f29] += 0.25f;
+                        if (f29 == 27 || f29 == 28) has_r = 1;
                     }
-                    if (mk == 2 && nt >= 4) {
-                        uint8_t bt = C_FACE29_TO_T27[mt[0]];
-                        for (int mi = 0; mi < cm_cnt[s]; ++mi) {
-                            if (cm_kind[s][mi] == 0 && C_FACE29_TO_T27[cm_faces[s][mi][0]] == bt) {
-                                cm_kind[s][mi] = 2; cm_len[s][mi] = (uint8_t)nt;
-                                for (int j = 0; j < 4; ++j) cm_faces[s][mi][j] = mt[j];
-                                break;
+                }
+                if (s < 3 && mk < 4) {
+                    if (erow != nullptr) {
+                        erow[s] = 1.0f; erow[5] = 1.0f; erow[75 + mk] = 1.0f;
+                        int pf = (mk == 2 && nl > 0) ? (int)mt[nl - 1] : ((mk == 0 || mk == 1) && nl > 0 ? (int)mt[0] : -1);
+                        if (pf >= 0 && pf < 29) {
+                            erow[10 + pf] = 1.0f;
+                            if (pf == 27 || pf == 28) erow[81] = 1.0f;
+                        }
+                        if (src_raw < 3) { erow[42 + src_raw] = 1.0f; erow[74] = 1.0f; }
+                        if (is_kd) erow[80] = 1.0f;
+                        if (has_r) erow[82] = 1.0f;
+                    }
+
+                    if (!is_kd) {
+                        if (!has_m[s]) { has_m[s] = 1; fm_g[s] = (global_disc > 0) ? global_disc : 1; }
+                        lm_g[s] = (global_disc > 0) ? global_disc : 1;
+                        dsm[s] = 0;
+                        for (int tt = 0; tt < 27; ++tt) { sh_after_lm[s][tt] = 0; sh_passed_hchg[s][tt] = 0; }
+                        if ((mk == 0 || mk == 1) && last_dt >= 0 && last_dt < 27) {
+                            if (unclaimed_rc[last_dt] > 0) unclaimed_rc[last_dt]--;
+                            if (last_ds >= 0 && last_ds < 3) {
+                                if (last_df29 == 27) sh_uncl_r5[last_ds][0] = 0;
+                                if (last_df29 == 28) sh_uncl_r5[last_ds][1] = 0;
                             }
                         }
-                    } else if (cm_cnt[s] < 4) {
-                        int mi = cm_cnt[s]++;
-                        cm_kind[s][mi] = (uint8_t)mk;
-                        cm_len[s][mi] = (uint8_t)nt;
-                        for (int j = 0; j < 4; ++j) cm_faces[s][mi][j] = mt[j];
-                        if (mk != 3) open_melds[s]++;
+                        if (mk == 0 || mk == 1 || mk == 2) {
+                            om_pend[s] = 1;
+                        }
+                        if (mk == 2) {
+                            if (nl > 0 && mt[nl - 1] < 29) {
+                                uint8_t added_t = C_FACE29_TO_T27[mt[nl - 1]];
+                                if (added_t < 27) {
+                                    for (int o = 0; o < 3; ++o) {
+                                        if (o == s) continue;
+                                        sh_since_last[o][added_t] = 1;
+                                        sh_passed_hchg[o][added_t] = 1;
+                                        if (sh_riichi_at[o] >= 0) sh_passed_after_r[o][added_t] = 1;
+                                    }
+                                }
+                            }
+                            if (nl >= 4 && mt[0] < 29) {
+                                uint8_t bt = C_FACE29_TO_T27[mt[0]];
+                                for (int mi = 0; mi < cm_cnt[s] && mi < 4; ++mi) {
+                                    if (cm_kind[s][mi] == 0 && cm_len[s][mi] > 0 && cm_faces[s][mi][0] < 29
+                                        && C_FACE29_TO_T27[cm_faces[s][mi][0]] == bt) {
+                                        cm_kind[s][mi] = 2; cm_len[s][mi] = (uint8_t)nl;
+                                        for (int j = 0; j < 4; ++j) cm_faces[s][mi][j] = mt[j];
+                                        break;
+                                    }
+                                }
+                            }
+                        } else if (cm_cnt[s] < 4) {
+                            int mi = cm_cnt[s]++;
+                            cm_kind[s][mi] = (uint8_t)mk;
+                            cm_len[s][mi] = (uint8_t)nl;
+                            for (int j = 0; j < 4; ++j) cm_faces[s][mi][j] = mt[j];
+                            if (mk != 3) open_melds[s]++;
+                        }
+                        if (in_prefix) {
+                            int base = s * 98;
+                            pref[base + 87 + mk] += 0.25f;
+                            pref[base + 96] += 0.25f;
+                            if (mk != 2 && meld_cnt_prefix[s] < 4) meld_cnt_prefix[s]++;
+                        }
+                    } else if (e_idx == last_turn_ev_idx) {
+                        pend_kan_s = s;
+                        pend_kan_mk = mk;
+                        pend_kan_nt = nl;
+                        for (int j = 0; j < nl; ++j) pend_kan_tiles[j] = mt[j];
                     }
-                } else {
-                    pend_kan_s = s;
-                    pend_kan_mk = mk;
-                    pend_kan_nt = (nt < 4) ? nt : 4;
-                    for (int j = 0; j < pend_kan_nt; ++j) pend_kan_tiles[j] = mt[j];
                 }
             }
             e_idx++;
         }
 
+        if (keep_from > 0) {
+            for (int s = 0; s < 3; ++s) {
+                int base = s * 98;
+                if (pref[base + 93] == 0.0f && pref[base + 94] == 0.0f) {
+                    pref[base + 92] = 1.0f;
+                }
+                int csl_kf = 13 - 3 * (int)meld_cnt_prefix[s];
+                if (csl_kf < 1) csl_kf = 1;
+                pref[base + 97] = (float)csl_kf / 13.0f;
+            }
+            pref[323] = fminf((float)keep_from / 160.0f, 2.0f);
+        }
+
         uint8_t meld_vis_dora[3] = {0, 0, 0};
         uint8_t meld_honours[3] = {0, 0, 0};
         for (int s = 0; s < 3; ++s) {
-            for (int mi = 0; mi < cm_cnt[s]; ++mi) {
+            int mc = cm_cnt[s] < 4 ? cm_cnt[s] : 4;
+            for (int mi = 0; mi < mc; ++mi) {
                 int mk = cm_kind[s][mi];
-                int nl = cm_len[s][mi];
-                int pf = (mk == 2 && nl > 0) ? cm_faces[s][mi][nl - 1] : ((mk == 0 || mk == 1) && nl > 0 ? cm_faces[s][mi][0] : -1);
+                int nl = cm_len[s][mi] < 4 ? cm_len[s][mi] : 4;
+                if (mk >= 4) continue;
+                int pf = (mk == 2 && nl > 0) ? (int)cm_faces[s][mi][nl - 1] : ((mk == 0 || mk == 1) && nl > 0 ? (int)cm_faces[s][mi][0] : -1);
                 int marked = 0;
                 for (int j = 0; j < nl; ++j) {
                     uint8_t f29 = cm_faces[s][mi][j];
+                    if (f29 >= 29) continue;
                     uint8_t t = C_FACE29_TO_T27[f29];
+                    if (t >= 27) continue;
                     sh_melded_total[s][t]++;
                     sh_melded_kind[s][mk][t]++;
                     sh_vis_melds_tbl[t]++;
@@ -449,31 +590,40 @@ extern "C" __global__ void decode_compact_v5_sanma_kernel(
                     if (!marked && f29 == pf) { sh_called_in_meld[s][t]++; marked = 1; }
                     else { sh_consumed_in_meld[s][t]++; }
                 }
-                if (mi + 1 == cm_cnt[s] && mk == 0 && pf >= 0) {
-                    sh_kuikae_blk[s][C_FACE29_TO_T27[pf]] = 1;
+                if (mi + 1 == mc && mk == 0 && pf >= 0 && pf < 29) {
+                    uint8_t pt = C_FACE29_TO_T27[pf];
+                    if (pt < 27) sh_kuikae_blk[s][pt] = 1;
                 }
             }
         }
 
         int pend_ckan_seat = -1;
-        if (phase == 2 && pend_kan_s >= 0 && pend_kan_nt > 0) {
+        if (phase == 2 && pend_kan_s >= 0 && pend_kan_s < 3 && pend_kan_nt > 0) {
             int ks = pend_kan_s;
+            int pnt = pend_kan_nt < 4 ? pend_kan_nt : 4;
             if (pend_kan_mk == 2) {
-                uint8_t f29 = pend_kan_tiles[pend_kan_nt - 1];
-                uint8_t t = C_FACE29_TO_T27[f29];
-                sh_vis_melds_tbl[t]++;
-                meld_vis_dora[ks] += sh_dora_cnt[t];
-                if (f29 == 27 || f29 == 28) {
-                    sh_meld_r5[ks][(f29 == 27) ? 0 : 1] = 1;
-                    meld_vis_dora[ks]++;
+                uint8_t f29 = pend_kan_tiles[pnt - 1];
+                if (f29 < 29) {
+                    uint8_t t = C_FACE29_TO_T27[f29];
+                    if (t < 27) {
+                        sh_vis_melds_tbl[t]++;
+                        meld_vis_dora[ks] += sh_dora_cnt[t];
+                    }
+                    if (f29 == 27 || f29 == 28) {
+                        sh_meld_r5[ks][(f29 == 27) ? 0 : 1] = 1;
+                        meld_vis_dora[ks]++;
+                    }
                 }
             } else if (pend_kan_mk == 3) {
                 pend_ckan_seat = ks;
-                for (int j = 0; j < pend_kan_nt; ++j) {
+                for (int j = 0; j < pnt; ++j) {
                     uint8_t f29 = pend_kan_tiles[j];
+                    if (f29 >= 29) continue;
                     uint8_t t = C_FACE29_TO_T27[f29];
-                    sh_vis_melds_tbl[t]++;
-                    meld_vis_dora[ks] += sh_dora_cnt[t];
+                    if (t < 27) {
+                        sh_vis_melds_tbl[t]++;
+                        meld_vis_dora[ks] += sh_dora_cnt[t];
+                    }
                     if (f29 == 27 || f29 == 28) {
                         sh_meld_r5[ks][(f29 == 27) ? 0 : 1] = 1;
                         meld_vis_dora[ks]++;
@@ -492,8 +642,8 @@ extern "C" __global__ void decode_compact_v5_sanma_kernel(
 
         // Write global_ctx [40]
         float* g = out_global_ctx + (size_t)row * 40;
-        g[rw] = 1.0f;
-        g[3 + kyoku0] = 1.0f;
+        if (rw < 3) g[rw] = 1.0f;
+        if (kyoku0 < 3) g[3 + kyoku0] = 1.0f;
         g[6] = ((float)rw * 3.0f + (float)kyoku0) / 5.0f;
         bool is_al = (rw == 1 && kyoku0 == 2) || rw >= 2;
         bool is_s2p = (rw == 1 && kyoku0 >= 1) || rw >= 2;
@@ -523,7 +673,7 @@ extern "C" __global__ void decode_compact_v5_sanma_kernel(
         g[29] = self_open ? 1.0f : 0.0f;
         g[30] = (dealer == 0) ? 1.0f : 0.0f;
         g[31] = load_f16_le(hdr + 27);
-        g[32 + self_rank] = 1.0f;
+        if (self_rank < 3) g[32 + self_rank] = 1.0f;
         g[35] = fminf((float)disc_cnt[0] / 20.0f, 2.0f);
         g[36] = (float)(streak[0] < 8 ? streak[0] : 8) / 8.0f;
         g[37] = (float)(sh_meld_r5[0][0] + sh_meld_r5[0][1]) / 2.0f;
@@ -537,16 +687,23 @@ extern "C" __global__ void decode_compact_v5_sanma_kernel(
             int s = oi + 1;
             uint8_t om = hdr[8 + oi];
             uint8_t o_rk = (om >> 2) & 3;
-            out_shanten_valid[(size_t)row * 2 + oi] = (om >> 4) & 1;
+            uint8_t sv = (om >> 4) & 1;
+            out_shanten_valid[(size_t)row * 2 + oi] = sv;
+            if (sv) {
+                uint8_t* bwv = out_base_win_valid + ((size_t)row * 2 + oi) * 58;
+                for (int k = 0; k < 58; ++k) bwv[k] = 1;
+            }
             out_tenpai_target[(size_t)row * 2 + oi] = (float)((om >> 5) & 1);
             out_shanten_target[(size_t)row * 2 + oi] = (int64_t)hdr[10 + oi];
             float* oc = out_opp_ctx + ((size_t)row * 2 + oi) * 40;
-            oc[opp_r[oi]] = 1.0f;
+            if (opp_r[oi] < 3) oc[opp_r[oi]] = 1.0f;
             oc[3] = (float)cm_cnt[s] / 4.0f;
             oc[4] = (float)open_melds[s] / 4.0f;
             oc[5] = fminf((float)disc_cnt[s] / 20.0f, 2.0f);
             int csl = 13 - 3 * ((int)cm_cnt[s] + (pend_ckan_seat == s ? 1 : 0));
-            oc[6] = (float)(csl > 1 ? csl : 1) / 13.0f;
+            int csl_clamped = (csl > 1) ? csl : 1;
+            sh_cslots[oi] = (uint8_t)csl_clamped;
+            oc[6] = (float)csl_clamped / 13.0f;
             int sr = (sh_riichi_at[s] >= 0 && disc_cnt[s] > sh_riichi_at[s]) ? (disc_cnt[s] - sh_riichi_at[s]) : 0;
             oc[7] = fminf((float)sr / 20.0f, 2.0f);
             oc[8] = (float)(streak[s] < 8 ? streak[s] : 8) / 8.0f;
@@ -565,7 +722,7 @@ extern "C" __global__ void decode_compact_v5_sanma_kernel(
             for (int k = 0; k < 9; ++k) {
                 oc[C_SCORE_COLS[k]] = load_f16_le(hdr + 29 + (oi * 9 + k) * 2);
             }
-            oc[18 + o_rk] = 1.0f;
+            if (o_rk < 3) oc[18 + o_rk] = 1.0f;
             oc[27] = (float)((om >> 6) & 1);
             oc[28] = (float)(sh_meld_r5[s][0] + sh_meld_r5[s][1]) / 2.0f;
             oc[29] = (float)(sh_river_r5[s][0] + sh_river_r5[s][1]) / 2.0f;
@@ -586,80 +743,106 @@ extern "C" __global__ void decode_compact_v5_sanma_kernel(
     // Thread 32 (Warp 1): decode var_blob in parallel with Thread 0
     if (tid == 32) {
         uint8_t ron_present = (headers[(size_t)row * 180] >> 1) & 1;
-        const uint8_t* vb = var_data + var_offs[row];
-        int vp = 0;
-        int w = vb[vp++];
-        for (int ci = 0; ci < w && ci < max_k; ++ci) {
+        uint32_t v_start = var_offs[row];
+        uint32_t v_end_abs = var_offs[row + 1];
+        uint32_t v_end = (v_end_abs >= v_start) ? (v_end_abs - v_start) : 0u;
+        const uint8_t* vb = var_data + v_start;
+        uint32_t vp = 0;
+        int w = (vp < v_end) ? (int)vb[vp++] : 0;
+        for (int ci = 0; ci < w && vp < v_end; ++ci) {
             uint8_t code = vb[vp++];
-            uint8_t f29 = code & 0x3F;
-            uint8_t rdecl = (code >> 6) & 1;
-            uint8_t t27 = C_FACE29_TO_T27[f29];
-            float* c = out_candidates + ((size_t)row * max_k + ci) * 29;
-            c[t27] = 1.0f;
-            if (f29 == 27 || f29 == 28) c[27] = 1.0f;
-            if (rdecl) c[28] = 1.0f;
-            out_cand_valid[(size_t)row * max_k + ci] = 1;
-            out_ron_valid[((size_t)row * max_k + ci) * 2 + 0] = ron_present;
-            out_ron_valid[((size_t)row * max_k + ci) * 2 + 1] = ron_present;
+            if (ci < max_k) {
+                uint8_t f29 = code & 0x3F;
+                if (f29 < 29) {
+                    uint8_t rdecl = (code >> 6) & 1;
+                    uint8_t t27 = C_FACE29_TO_T27[f29];
+                    if (t27 < 27) {
+                        float* c = out_candidates + ((size_t)row * max_k + ci) * 29;
+                        c[t27] = 1.0f;
+                        if (f29 == 27 || f29 == 28) c[27] = 1.0f;
+                        if (rdecl) c[28] = 1.0f;
+                        out_cand_valid[(size_t)row * max_k + ci] = 1;
+                        out_ron_valid[((size_t)row * max_k + ci) * 2 + 0] = ron_present;
+                        out_ron_valid[((size_t)row * max_k + ci) * 2 + 1] = ron_present;
+                    }
+                }
+            }
         }
-        int nr = vb[vp++];
-        for (int i = 0; i < nr; ++i) {
-            int flat = vb[vp++];
+        int nr = (vp < v_end) ? (int)vb[vp++] : 0;
+        for (int i = 0; i < nr && vp < v_end; ++i) {
+            int flat = (int)vb[vp++];
             int ci = flat / 2;
             int oi = flat % 2;
-            if (ci < max_k) out_ron_target[((size_t)row * max_k + ci) * 2 + oi] = 1.0f;
+            if (ci >= 0 && ci < max_k && oi >= 0 && oi < 2) {
+                out_ron_target[((size_t)row * max_k + ci) * 2 + oi] = 1.0f;
+            }
         }
-        const uint8_t* cmask = vb + vp;
-        vp += 7;
-        int nz_slots[54];
-        int nnz = 0;
-        for (int flat = 0; flat < 54; ++flat) {
-            if ((cmask[flat >> 3] >> (flat & 7)) & 1) nz_slots[nnz++] = flat;
+        if (v_end - vp >= 7u) {
+            const uint8_t* cmask = vb + vp;
+            vp += 7u;
+            int nz_slots[54];
+            int nnz = 0;
+            for (int flat = 0; flat < 54; ++flat) {
+                if ((cmask[flat >> 3] >> (flat & 7)) & 1) nz_slots[nnz++] = flat;
+            }
+            uint32_t n_cb = (uint32_t)((nnz * 2 + 7) / 8);
+            if (v_end - vp >= n_cb) {
+                const uint8_t* cbytes = vb + vp;
+                vp += n_cb;
+                for (int i = 0; i < nnz; ++i) {
+                    int bp2 = i * 2;
+                    int val = ((cbytes[bp2 >> 3] >> (bp2 & 7)) & 3) + 1;
+                    int flat = nz_slots[i];
+                    if (flat >= 0 && flat < 54) {
+                        out_count_target[(size_t)row * 54 + flat] = (int64_t)val;
+                    }
+                }
+            } else {
+                vp = v_end;
+            }
+        } else {
+            vp = v_end;
         }
-        int n_cb = (nnz * 2 + 7) / 8;
-        const uint8_t* cbytes = vb + vp;
-        vp += n_cb;
-        for (int i = 0; i < nnz; ++i) {
-            int bp2 = i * 2;
-            int val = ((cbytes[bp2 >> 3] >> (bp2 & 7)) & 3) + 1;
-            out_count_target[(size_t)row * 54 + nz_slots[i]] = (int64_t)val;
+        int nw = (vp < v_end) ? (int)vb[vp++] : 0;
+        for (int i = 0; i < nw && vp < v_end; ++i) {
+            int flat = (int)vb[vp++];
+            if (flat >= 0 && flat < 54) out_wait_target[(size_t)row * 54 + flat] = 1.0f;
         }
-        int nw = vb[vp++];
-        for (int i = 0; i < nw; ++i) {
-            int flat = vb[vp++];
-            out_wait_target[(size_t)row * 54 + flat] = 1.0f;
-        }
-        int ns = vb[vp++];
-        for (int i = 0; i < ns; ++i) {
-            int slot = vb[vp++];
+        int ns = (vp < v_end) ? (int)vb[vp++] : 0;
+        for (int i = 0; i < ns && (v_end - vp) >= 2u; ++i) {
+            int slot = (int)vb[vp++];
             uint8_t smask = vb[vp++];
-            size_t base = ((size_t)row * 58 + slot) * 7;
-            for (int sh = 0; sh < 7; ++sh) {
-                out_shape_valid[base + sh] = 1;
-                if ((smask >> sh) & 1) out_shape_target[base + sh] = 1.0f;
+            if (slot >= 0 && slot < 58) {
+                size_t base = ((size_t)row * 58 + slot) * 7;
+                for (int sh = 0; sh < 7; ++sh) {
+                    out_shape_valid[base + sh] = 1;
+                    if ((smask >> sh) & 1) out_shape_target[base + sh] = 1.0f;
+                }
             }
         }
-        int nwin = vb[vp++];
-        for (int i = 0; i < nwin; ++i) {
+        int nwin = (vp < v_end) ? (int)vb[vp++] : 0;
+        for (int i = 0; i < nwin && (v_end - vp) >= 7u; ++i) {
             const uint8_t* rec = vb + vp;
-            vp += 7;
-            int ws = rec[0];
-            int han = rec[1];
-            size_t widx = (size_t)row * 116 + ws;
-            out_base_win_target[widx] = 1.0f;
-            out_han_target[widx] = (int64_t)han;
-            out_han_valid[widx] = 1;
-            uint64_t ym = (uint64_t)rec[2] | ((uint64_t)rec[3] << 8) | ((uint64_t)rec[4] << 16)
-                        | ((uint64_t)rec[5] << 24) | ((uint64_t)(rec[6] & 0x1F) << 32);
-            size_t ybase = widx * 35;
-            for (int y = 0; y < 35; ++y) {
-                out_yaku_valid[ybase + y] = 1;
-                if ((ym >> y) & 1ULL) out_yaku_target[ybase + y] = 1.0f;
-            }
-            uint8_t fu_code = (rec[6] >> 5) & 7;
-            if (fu_code < 7) {
-                out_fu_target[widx] = (int64_t)fu_code;
-                out_fu_valid[widx] = 1;
+            vp += 7u;
+            int ws = (int)rec[0];
+            int han = (int)rec[1];
+            if (ws >= 0 && ws < 116) {
+                size_t widx = (size_t)row * 116 + ws;
+                out_base_win_target[widx] = 1.0f;
+                out_han_target[widx] = (int64_t)han;
+                out_han_valid[widx] = 1;
+                uint64_t ym = (uint64_t)rec[2] | ((uint64_t)rec[3] << 8) | ((uint64_t)rec[4] << 16)
+                            | ((uint64_t)rec[5] << 24) | ((uint64_t)(rec[6] & 0x1F) << 32);
+                size_t ybase = widx * 35;
+                for (int y = 0; y < 35; ++y) {
+                    out_yaku_valid[ybase + y] = 1;
+                    if ((ym >> y) & 1ULL) out_yaku_target[ybase + y] = 1.0f;
+                }
+                uint8_t fu_code = (rec[6] >> 5) & 7;
+                if (fu_code < 7) {
+                    out_fu_target[widx] = (int64_t)fu_code;
+                    out_fu_valid[widx] = 1;
+                }
             }
         }
     }
@@ -673,8 +856,11 @@ extern "C" __global__ void decode_compact_v5_sanma_kernel(
         int s = oi + 1;
         int seat_wind = (s + 3 - (int)sh_dealer) % 3;
         int u = (int)sh_unknown[t];
+        int u_cap = (u < (int)sh_cslots[oi]) ? u : (int)sh_cslots[oi];
+        if (u_cap > 4) u_cap = 4;
+        if (u_cap < 0) u_cap = 0;
         uint8_t* csup = out_count_support + ((size_t)row * 54 + tid) * 5;
-        for (int c = 0; c <= u; ++c) csup[c] = 1;
+        for (int c = 0; c <= u_cap; ++c) csup[c] = 1;
 
         float* tr = out_tiles + ((size_t)row * 54 + tid) * 96;
         if (t < 18) { tr[0] = 1.0f; tr[2 + (t % 9)] = 1.0f; }

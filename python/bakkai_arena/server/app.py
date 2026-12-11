@@ -6,9 +6,11 @@ import asyncio
 from collections import deque
 from contextlib import asynccontextmanager
 import hmac
+import ipaddress
 import json
 import logging
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any
@@ -35,6 +37,7 @@ from .store import (
     VALID_ARENA_MODES,
     ArenaStore,
     UserAccount,
+    is_bot_allowed_in_mode,
     normalize_mode,
 )
 from .style import STYLE_WINDOW_MATCHES, style_quadrant_schema
@@ -50,12 +53,15 @@ class RegisterBotRequest(BaseModel):
     name: str = Field(..., min_length=2, max_length=48)
     protocolHint: str = Field(default="bap1", pattern="^(bap1|json|mjai)$")
     modeHint: str = Field(default="yonma", pattern="^(yonma|sanma|both)$")
+    # Post-strip canonical limit (100 chars) is enforced in `store.normalize_bot_description` with HTTP 400.
     description: str = Field(default="", max_length=200)
 
 
 class UpdateBotRequest(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=48)
+    # Post-strip canonical limit (100 chars) is enforced in `store.normalize_bot_description` with HTTP 400.
     description: str | None = Field(default=None, max_length=200)
+    isDisabled: bool | None = Field(default=None)
 
 
 class AuthCredentialsRequest(BaseModel):
@@ -64,6 +70,7 @@ class AuthCredentialsRequest(BaseModel):
 
 
 class UpdateProfileRequest(BaseModel):
+    # Post-strip canonical limit (32 chars) is enforced in `store.normalize_display_name` with HTTP 400.
     displayName: str | None = Field(default=None, min_length=1, max_length=64)
     isAnonymous: bool | None = None
 
@@ -96,6 +103,41 @@ class _SlidingWindowLimiter:
             self._buckets.pop(oldest_key, None)
         self._last_prune = now
 
+    def assert_not_limited(self, bucket: str, key: str, *, limit: int, window_sec: float) -> None:
+        now = time.monotonic()
+        cutoff = now - window_sec
+        with self._lock:
+            entry = self._buckets.get((bucket, key))
+            if entry is None:
+                return
+            q, _ = entry
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= limit:
+                raise HTTPException(
+                    status_code=429,
+                    detail="too many requests; please try again later",
+                )
+
+    def record(self, bucket: str, key: str, *, window_sec: float) -> None:
+        now = time.monotonic()
+        cutoff = now - window_sec
+        with self._lock:
+            if now - self._last_prune >= 60.0 or len(self._buckets) >= self._max_buckets:
+                self._prune_locked(now)
+            bkey = (bucket, key)
+            entry = self._buckets.get(bkey)
+            if entry is None:
+                q: deque[float] = deque()
+                self._buckets[bkey] = (q, window_sec)
+            else:
+                q, prev_win = entry
+                if window_sec > prev_win:
+                    self._buckets[bkey] = (q, window_sec)
+            while q and q[0] <= cutoff:
+                q.popleft()
+            q.append(now)
+
     def check(self, bucket: str, key: str, *, limit: int, window_sec: float) -> None:
         now = time.monotonic()
         cutoff = now - window_sec
@@ -121,12 +163,60 @@ class _SlidingWindowLimiter:
             q.append(now)
 
 
-def _client_ip(request: Request) -> str:
+_DEFAULT_TRUSTED_PROXIES: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("127.0.0.1/32"),
+    ipaddress.ip_network("::1/128"),
+)
+_SAFE_DISPOSITION_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _trusted_proxy_networks(
+    cfg: ArenaServerConfig | None,
+) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    if cfg is None:
+        return _DEFAULT_TRUSTED_PROXIES
+    nets = getattr(cfg, "_compiled_trusted_proxies", None)
+    if nets is None:
+        nets = tuple(ipaddress.ip_network(entry, strict=False) for entry in cfg.trusted_proxies)
+        cfg._compiled_trusted_proxies = nets  # type: ignore[attr-defined]
+    return nets
+
+
+def _is_trusted_proxy(peer: str, cfg: ArenaServerConfig | None = None) -> bool:
+    if not peer:
+        return False
+    try:
+        addr = ipaddress.ip_address(peer.strip())
+    except ValueError:
+        return False
+    candidates = [addr]
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        candidates.append(addr.ipv4_mapped)
+    nets = _trusted_proxy_networks(cfg)
+    return any(cand.version == net.version and cand in net for cand in candidates for net in nets)
+
+
+def _is_valid_host_header(host: str) -> bool:
+    if not host or len(host) > 255:
+        return False
+    for ch in host:
+        o = ord(ch)
+        if o <= 0x20 or o == 0x7F or ch in "/\\@?#":
+            return False
+    return True
+
+
+def _sanitize_download_stem(match_id: str) -> str:
+    cleaned = _SAFE_DISPOSITION_RE.sub("_", str(match_id or "")).strip("._")
+    return cleaned[:128] if cleaned else "replay"
+
+
+def _client_ip(request: Request, cfg: ArenaServerConfig | None = None) -> str:
     peer = request.client.host if request.client else "unknown"
-    if peer in ("127.0.0.1", "::1"):
+    if _is_trusted_proxy(peer, cfg):
         xff = request.headers.get("x-forwarded-for", "").strip()
         if xff:
-            # Use rightmost hop appended by the trusted local reverse proxy (blocks client-side XFF spoofing)
+            # Use rightmost hop appended by the trusted reverse proxy (blocks client-side XFF spoofing)
             parts = [p.strip() for p in xff.split(",") if p.strip()]
             if parts:
                 return parts[-1]
@@ -136,11 +226,14 @@ def _client_ip(request: Request) -> str:
     return peer
 
 
-def _is_https_request(request: Request) -> bool:
+def _is_https_request(request: Request, cfg: ArenaServerConfig | None = None) -> bool:
     if request.url.scheme == "https":
         return True
-    proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
-    return proto == "https"
+    peer = request.client.host if request.client else ""
+    if _is_trusted_proxy(peer, cfg):
+        parts = [p.strip().lower() for p in request.headers.get("x-forwarded-proto", "").split(",") if p.strip()]
+        return bool(parts and parts[-1] == "https")
+    return False
 
 
 def _extract_session_token(request: Request) -> str:
@@ -151,46 +244,68 @@ def _extract_session_token(request: Request) -> str:
     return cookie_tok.strip() if cookie_tok else ""
 
 
-def _set_session_cookie(response: Response, token: str, request: Request, root_path: str) -> None:
+def _set_session_cookie(
+    response: Response,
+    token: str,
+    request: Request,
+    root_path: str,
+    cfg: ArenaServerConfig | None = None,
+) -> None:
     response.set_cookie(
         key=_SESSION_COOKIE_NAME,
         value=token,
         max_age=SESSION_TTL_MS // 1000,
         httponly=True,
         samesite="lax",
-        secure=_is_https_request(request),
+        secure=_is_https_request(request, cfg),
         path=root_path or "/",
     )
 
 
-def _clear_session_cookie(response: Response, request: Request, root_path: str) -> None:
+def _clear_session_cookie(
+    response: Response,
+    request: Request,
+    root_path: str,
+    cfg: ArenaServerConfig | None = None,
+) -> None:
     response.delete_cookie(
         key=_SESSION_COOKIE_NAME,
         httponly=True,
         samesite="lax",
-        secure=_is_https_request(request),
+        secure=_is_https_request(request, cfg),
         path=root_path or "/",
     )
 
 
-def _set_oauth_state_cookie(response: Response, state: str, request: Request, root_path: str) -> None:
+def _set_oauth_state_cookie(
+    response: Response,
+    state: str,
+    request: Request,
+    root_path: str,
+    cfg: ArenaServerConfig | None = None,
+) -> None:
     response.set_cookie(
         key=_OAUTH_STATE_COOKIE_NAME,
         value=state,
         max_age=OAUTH_STATE_TTL_MS // 1000,
         httponly=True,
         samesite="lax",
-        secure=_is_https_request(request),
+        secure=_is_https_request(request, cfg),
         path=root_path or "/",
     )
 
 
-def _clear_oauth_state_cookie(response: Response, request: Request, root_path: str) -> None:
+def _clear_oauth_state_cookie(
+    response: Response,
+    request: Request,
+    root_path: str,
+    cfg: ArenaServerConfig | None = None,
+) -> None:
     response.delete_cookie(
         key=_OAUTH_STATE_COOKIE_NAME,
         httponly=True,
         samesite="lax",
-        secure=_is_https_request(request),
+        secure=_is_https_request(request, cfg),
         path=root_path or "/",
     )
 
@@ -199,12 +314,20 @@ def _resolve_public_base_url(request: Request, cfg: ArenaServerConfig) -> str:
     if cfg.oauth.public_base_url:
         return cfg.oauth.public_base_url
     peer = request.client.host if request.client else ""
-    scheme = "https" if _is_https_request(request) else request.url.scheme
+    scheme = "https" if _is_https_request(request, cfg) else request.url.scheme
     host = ""
-    if peer in ("127.0.0.1", "::1"):
-        host = request.headers.get("x-forwarded-host", "").split(",")[0].strip()
+    if _is_trusted_proxy(peer, cfg):
+        xfh_parts = [p.strip() for p in request.headers.get("x-forwarded-host", "").split(",") if p.strip()]
+        if xfh_parts and _is_valid_host_header(xfh_parts[-1]):
+            host = xfh_parts[-1]
     if not host:
-        host = request.headers.get("host", "").strip() or request.url.netloc
+        raw_host = request.headers.get("host", "").strip()
+        if _is_valid_host_header(raw_host):
+            host = raw_host
+        elif _is_valid_host_header(request.url.netloc):
+            host = request.url.netloc
+        else:
+            raise HTTPException(status_code=400, detail="invalid Host header")
     return f"{scheme}://{host}{cfg.root_path}".rstrip("/")
 
 
@@ -288,6 +411,23 @@ def create_arena_app(
     )
     coordinator = ArenaCoordinator(store, cfg)
     limiter = _SlidingWindowLimiter()
+    rooms_cache: dict[str | None, tuple[float, tuple[str, ...], list[dict[str, Any]]]] = {}
+
+    def _check_admin_token(client_ip: str, x_admin_token: str | None, *, required: bool) -> bool:
+        if required or x_admin_token is not None:
+            limiter.assert_not_limited("admin_token_fail", client_ip, limit=15, window_sec=300.0)
+        is_admin = (
+            cfg.admin_token is not None
+            and x_admin_token is not None
+            and hmac.compare_digest(x_admin_token, cfg.admin_token)
+        )
+        if not is_admin and (required or x_admin_token is not None):
+            limiter.record("admin_token_fail", client_ip, window_sec=300.0)
+            raise HTTPException(status_code=403, detail="invalid or missing X-Admin-Token")
+        return is_admin
+
+    def _check_analytics_limit(request: Request) -> None:
+        limiter.check("public_analytics", _client_ip(request, cfg), limit=120, window_sec=60.0)
 
     def _endpoints_payload(mode_hint: str | None = None) -> dict[str, Any]:
         prefix = cfg.root_path
@@ -319,8 +459,8 @@ def create_arena_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        if cfg.admin_token is None and not cfg.require_account:
-            if cfg.allow_open_registration:
+        if cfg.allow_open_registration and not cfg.require_account:
+            if cfg.admin_token is None:
                 logger.warning(
                     "SECURITY WARNING: open anonymous bot registration is enabled "
                     "(allow_open_registration=True without admin_token or require_account); "
@@ -328,9 +468,15 @@ def create_arena_app(
                 )
             else:
                 logger.warning(
-                    "Bot registration is disabled by default (403) because neither admin_token, "
-                    "require_account, nor allow_open_registration is configured."
+                    "SECURITY WARNING: open anonymous bot registration is enabled "
+                    "(allow_open_registration=True without require_account, even though admin_token "
+                    "is also configured); anyone can register bots on POST /api/bots/register."
                 )
+        elif cfg.admin_token is None and not cfg.require_account:
+            logger.warning(
+                "Bot registration is disabled by default (403) because neither admin_token, "
+                "require_account, nor allow_open_registration is configured."
+            )
         if cfg.replay_retention_days is not None or cfg.replay_max_total_bytes is not None:
             try:
                 await asyncio.to_thread(store.prune_replays, sweep_orphans=True)
@@ -409,12 +555,8 @@ def create_arena_app(
             "queuedBots": coordinator.queued_count(None if mode is None else selected),
             "activeRooms": len(coordinator.active_rooms) if mode is None else sel_info["activeRooms"],
             "arenas": arenas,
-            "registrationProtected": bool(
-                cfg.admin_token is not None or cfg.require_account or not cfg.allow_open_registration
-            ),
-            "openRegistration": bool(
-                cfg.allow_open_registration and cfg.admin_token is None and not cfg.require_account
-            ),
+            "registrationProtected": bool(cfg.require_account or not cfg.allow_open_registration),
+            "openRegistration": bool(cfg.allow_open_registration and not cfg.require_account),
             "requireAccount": cfg.require_account,
             "maxBotsPerUser": cfg.max_bots_per_user,
             "oauthProviders": cfg.oauth.enabled_map(),
@@ -427,7 +569,9 @@ def create_arena_app(
         request: Request,
         response: Response,
     ) -> dict[str, Any]:
-        limiter.check("auth_register", _client_ip(request), limit=20, window_sec=600.0)
+        if not cfg.require_account and not cfg.allow_open_registration:
+            raise HTTPException(status_code=403, detail="account registration is disabled")
+        limiter.check("auth_register", _client_ip(request, cfg), limit=20, window_sec=600.0)
         try:
             user, session_token = await asyncio.to_thread(
                 store.register_user, body.username, body.password
@@ -436,7 +580,7 @@ def create_arena_app(
             msg = str(exc)
             code = 409 if "already registered" in msg else 400
             raise HTTPException(status_code=code, detail=msg) from exc
-        _set_session_cookie(response, session_token, request, cfg.root_path)
+        _set_session_cookie(response, session_token, request, cfg.root_path, cfg)
         return {
             "user": user.to_dict(),
             "sessionToken": session_token,
@@ -452,7 +596,7 @@ def create_arena_app(
         request: Request,
         response: Response,
     ) -> dict[str, Any]:
-        limiter.check("auth_login", _client_ip(request), limit=30, window_sec=300.0)
+        limiter.check("auth_login", _client_ip(request, cfg), limit=30, window_sec=300.0)
         res = await asyncio.to_thread(store.login_user, body.username, body.password)
         if res is None:
             raise HTTPException(status_code=401, detail="invalid username or password")
@@ -460,7 +604,7 @@ def create_arena_app(
         bots, identities = await asyncio.to_thread(
             lambda: (store.list_user_bots(user.user_id), store.list_user_identities(user.user_id))
         )
-        _set_session_cookie(response, session_token, request, cfg.root_path)
+        _set_session_cookie(response, session_token, request, cfg.root_path, cfg)
         return {
             "user": user.to_dict(),
             "sessionToken": session_token,
@@ -475,7 +619,7 @@ def create_arena_app(
         tok = _extract_session_token(request)
         if tok:
             await asyncio.to_thread(store.revoke_session, tok)
-        _clear_session_cookie(response, request, cfg.root_path)
+        _clear_session_cookie(response, request, cfg.root_path, cfg)
         return {"ok": True}
 
     @app.get("/api/auth/me")
@@ -485,12 +629,8 @@ def create_arena_app(
         common = {
             "oauthProviders": providers_map,
             "requireAccount": cfg.require_account,
-            "registrationProtected": bool(
-                cfg.admin_token is not None or cfg.require_account or not cfg.allow_open_registration
-            ),
-            "openRegistration": bool(
-                cfg.allow_open_registration and cfg.admin_token is None and not cfg.require_account
-            ),
+            "registrationProtected": bool(cfg.require_account or not cfg.allow_open_registration),
+            "openRegistration": bool(cfg.allow_open_registration and not cfg.require_account),
             "maxBotsPerUser": cfg.max_bots_per_user,
             "maxBotsPerMode": cfg.max_bots_per_mode,
             "endpoints": _endpoints_payload(),
@@ -527,7 +667,7 @@ def create_arena_app(
             raise HTTPException(status_code=401, detail="account sign-in required")
         if body.displayName is None and body.isAnonymous is None:
             raise HTTPException(status_code=400, detail="no profile fields specified")
-        limiter.check("auth_profile_update", _client_ip(request), limit=30, window_sec=600.0)
+        limiter.check("auth_profile_update", _client_ip(request, cfg), limit=30, window_sec=600.0)
         try:
             updated = await asyncio.to_thread(
                 store.update_user_profile,
@@ -556,7 +696,7 @@ def create_arena_app(
                 status_code=503,
                 detail=f"oauth provider {p!r} is not configured on this server",
             )
-        limiter.check("oauth_start", _client_ip(request), limit=40, window_sec=300.0)
+        limiter.check("oauth_start", _client_ip(request, cfg), limit=40, window_sec=300.0)
 
         current = await _current_user(request)
         code_verifier = generate_code_verifier()
@@ -575,7 +715,7 @@ def create_arena_app(
             code_verifier=code_verifier,
         )
         resp = RedirectResponse(url=authorize_url, status_code=302)
-        _set_oauth_state_cookie(resp, state, request, cfg.root_path)
+        _set_oauth_state_cookie(resp, state, request, cfg.root_path, cfg)
         return resp
 
     @app.get("/api/auth/oauth/{provider}/callback")
@@ -598,7 +738,7 @@ def create_arena_app(
                 ),
                 status_code=302,
             )
-            _clear_oauth_state_cookie(r, request, cfg.root_path)
+            _clear_oauth_state_cookie(r, request, cfg.root_path, cfg)
             return r
 
         if p not in OAUTH_PROVIDERS:
@@ -606,7 +746,7 @@ def create_arena_app(
         prov_cfg = cfg.oauth.get(p)
         if prov_cfg is None:
             return _err_redirect("provider_unconfigured")
-        limiter.check("oauth_callback", _client_ip(request), limit=40, window_sec=300.0)
+        limiter.check("oauth_callback", _client_ip(request, cfg), limit=40, window_sec=300.0)
 
         cookie_state = request.cookies.get(_OAUTH_STATE_COOKIE_NAME, "")
         if error:
@@ -649,9 +789,13 @@ def create_arena_app(
                 store.upsert_oauth_user,
                 profile,
                 link_user_id=link_user_id,
+                allow_create=bool(cfg.require_account or cfg.allow_open_registration),
             )
         except PermissionError as exc:
-            return _err_redirect(str(exc) or "identity_in_use")
+            err_msg = str(exc) or "identity_in_use"
+            if err_msg == "account registration is disabled":
+                return _err_redirect("registration_disabled")
+            return _err_redirect(err_msg)
         except LookupError:
             return _err_redirect("session_changed")
 
@@ -662,16 +806,18 @@ def create_arena_app(
             url=_app_home_url(cfg.root_path, query, return_to=dest_return),
             status_code=302,
         )
-        _clear_oauth_state_cookie(resp, request, cfg.root_path)
-        _set_session_cookie(resp, session_token, request, cfg.root_path)
+        _clear_oauth_state_cookie(resp, request, cfg.root_path, cfg)
+        _set_session_cookie(resp, session_token, request, cfg.root_path, cfg)
         return resp
 
     @app.get("/api/leaderboard")
     async def get_leaderboard(
+        request: Request,
         mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
         limit: int = Query(default=100, ge=1, le=500),
         include_unranked: bool = Query(default=True),
     ) -> dict[str, Any]:
+        _check_analytics_limit(request)
         arena_mode = normalize_mode(mode, default=cfg.mode)
         profiles, style_map = await asyncio.to_thread(
             lambda: _load_leaderboard_and_styles(
@@ -704,6 +850,7 @@ def create_arena_app(
             if style_prof is not None:
                 d["style"] = style_prof.to_dict()
             rows.append(d)
+        disabled_ids = await asyncio.to_thread(store.list_disabled_bot_ids)
         return {
             "mode": arena_mode,
             "rulePreset": cfg.rule_for_mode(arena_mode),
@@ -712,16 +859,19 @@ def create_arena_app(
             "ptScale": 1000,
             "styleWindowMatches": STYLE_WINDOW_MATCHES,
             "styleQuadrants": style_quadrant_schema(),
+            "disabledBotIds": disabled_ids,
             "bots": rows,
         }
 
     @app.get("/api/styles")
     async def get_styles_overview(
+        request: Request,
         mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
         limit: int = Query(default=100, ge=1, le=500),
         window: int = Query(default=STYLE_WINDOW_MATCHES, ge=1, le=1000),
         include_unranked: bool = Query(default=False),
     ) -> dict[str, Any]:
+        _check_analytics_limit(request)
         arena_mode = normalize_mode(mode, default=cfg.mode)
         profiles, style_map = await asyncio.to_thread(
             lambda: _load_leaderboard_and_styles(
@@ -786,43 +936,53 @@ def create_arena_app(
 
     @app.get("/api/rankings/metrics")
     async def get_metric_rankings_overview(
+        request: Request,
         mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
         period: str = Query(default="all", max_length=24),
         start_date: str | None = Query(default=None, max_length=16),
         end_date: str | None = Query(default=None, max_length=16),
         top: int | None = Query(default=None, ge=1, le=50),
     ) -> dict[str, Any]:
+        _check_analytics_limit(request)
         arena_mode = normalize_mode(mode, default=cfg.mode)
-        return await asyncio.to_thread(
-            lambda: store.get_metric_rankings_overview(
-                mode=arena_mode,
-                period=period,
-                start_date=start_date,
-                end_date=end_date,
-                top_override=top,
+        try:
+            return await asyncio.to_thread(
+                lambda: store.get_metric_rankings_overview(
+                    mode=arena_mode,
+                    period=period,
+                    start_date=start_date,
+                    end_date=end_date,
+                    top_override=top,
+                )
             )
-        )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/rankings/metrics/{metric_key}")
     async def get_single_metric_ranking(
         metric_key: str,
+        request: Request,
         mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
         period: str = Query(default="all", max_length=24),
         start_date: str | None = Query(default=None, max_length=16),
         end_date: str | None = Query(default=None, max_length=16),
         limit: int = Query(default=200, ge=1, le=500),
     ) -> dict[str, Any]:
+        _check_analytics_limit(request)
         arena_mode = normalize_mode(mode, default=cfg.mode)
-        data = await asyncio.to_thread(
-            lambda: store.get_single_metric_ranking(
-                metric_key,
-                mode=arena_mode,
-                period=period,
-                start_date=start_date,
-                end_date=end_date,
-                limit=limit,
+        try:
+            data = await asyncio.to_thread(
+                lambda: store.get_single_metric_ranking(
+                    metric_key,
+                    mode=arena_mode,
+                    period=period,
+                    start_date=start_date,
+                    end_date=end_date,
+                    limit=limit,
+                )
             )
-        )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if data is None:
             raise HTTPException(status_code=404, detail=f"Unknown ranking metric: {metric_key}")
         return data
@@ -856,40 +1016,80 @@ def create_arena_app(
             "bots": entries,
         }
 
+    @app.get("/api/admin/bots")
+    async def admin_list_bots(
+        request: Request,
+        x_admin_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        user = await _current_user(request)
+        tok_admin = _check_admin_token(_client_ip(request, cfg), x_admin_token, required=False)
+        if not (tok_admin or (user is not None and user.is_admin)):
+            raise HTTPException(
+                status_code=403 if user is not None else 401,
+                detail="administrator privileges required",
+            )
+        bots = await asyncio.to_thread(store.list_all_bots_for_admin)
+        for b in bots:
+            conn = coordinator.connections.get(b["botId"])
+            alive = conn is not None and not conn.closed
+            b["online"] = bool(alive)
+            b["activeMatchId"] = conn.active_match_id if alive else None
+        return {"count": len(bots), "bots": bots}
+
     @app.get("/api/bots/{bot_id}")
     async def get_bot_detail(
         bot_id: str,
+        request: Request,
         mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
         limit: int = Query(default=30, ge=1, le=100),
         offset: int = Query(default=0, ge=0),
         history_limit: int = Query(default=100, ge=1, le=500),
         window: int = Query(default=STYLE_WINDOW_MATCHES, ge=1, le=1000),
     ) -> dict[str, Any]:
+        _check_analytics_limit(request)
         arena_mode = normalize_mode(mode, default=cfg.mode)
         canon_id = resolve_official_bot_id(bot_id)
-        detail = await asyncio.to_thread(
-            store.get_bot_detail,
-            canon_id,
-            mode=arena_mode,
-            match_limit=limit,
-            match_offset=offset,
-            history_limit=history_limit,
-            style_window=window,
+        user = await _current_user(request)
+        detail, raw_prof = await asyncio.to_thread(
+            lambda: (
+                store.get_bot_detail(
+                    canon_id,
+                    mode=arena_mode,
+                    match_limit=limit,
+                    match_offset=offset,
+                    history_limit=history_limit,
+                    style_window=window,
+                ),
+                store.get_bot(canon_id, mode=arena_mode),
+            )
         )
         if detail is None:
             raise HTTPException(status_code=404, detail=f"bot {bot_id!r} not found")
         conn = coordinator.connections.get(canon_id)
         is_anchor = bool(detail["bot"].get("isAnchor"))
+        is_disabled = bool(detail["bot"].get("isDisabled"))
         for m_key, m_info in detail.get("modes", {}).items():
             in_m = conn is not None and not conn.closed and conn.mode == m_key
-            m_info["online"] = bool(is_anchor or in_m)
+            m_info["online"] = bool((is_anchor and not is_disabled) or in_m)
             m_info["inQueue"] = coordinator.is_queued(canon_id, m_key)
             m_info["activeMatchId"] = conn.active_match_id if (in_m and conn is not None) else None
         in_primary = conn is not None and not conn.closed and conn.mode == arena_mode
-        detail["bot"]["online"] = bool(is_anchor or in_primary)
+        detail["bot"]["online"] = bool((is_anchor and not is_disabled) or in_primary)
         detail["bot"]["inQueue"] = coordinator.is_queued(canon_id, arena_mode)
         detail["bot"]["activeMatchId"] = (
             conn.active_match_id if (in_primary and conn is not None) else None
+        )
+        detail["canManage"] = bool(
+            user is not None
+            and (
+                user.is_admin
+                or (
+                    raw_prof is not None
+                    and not raw_prof.is_anchor
+                    and not raw_prof.is_official
+                    and raw_prof.owner_user_id == user.user_id
+                )
+            )
         )
         detail["rulePreset"] = cfg.rule_for_mode(arena_mode)
         return detail
@@ -927,9 +1127,11 @@ def create_arena_app(
     @app.get("/api/bots/{bot_id}/style")
     async def get_bot_style(
         bot_id: str,
+        request: Request,
         mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
         window: int = Query(default=STYLE_WINDOW_MATCHES, ge=1, le=1000),
     ) -> dict[str, Any]:
+        _check_analytics_limit(request)
         arena_mode = normalize_mode(mode, default=cfg.mode)
         canon_id = resolve_official_bot_id(bot_id)
         prof, style_prof = await asyncio.to_thread(
@@ -951,9 +1153,11 @@ def create_arena_app(
     @app.get("/api/bots/{bot_id}/head-to-head")
     async def list_bot_head_to_head(
         bot_id: str,
+        request: Request,
         mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
         limit: int = Query(default=120, ge=1, le=300),
     ) -> dict[str, Any]:
+        _check_analytics_limit(request)
         arena_mode = normalize_mode(mode, default=cfg.mode)
         canon_id = resolve_official_bot_id(bot_id)
         payload = await asyncio.to_thread(
@@ -971,9 +1175,11 @@ def create_arena_app(
     async def get_bot_head_to_head_detail(
         bot_id: str,
         opponent_id: str,
+        request: Request,
         mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
         match_limit: int = Query(default=20, ge=1, le=100),
     ) -> dict[str, Any]:
+        _check_analytics_limit(request)
         arena_mode = normalize_mode(mode, default=cfg.mode)
         self_id = resolve_official_bot_id(bot_id)
         opp_id = resolve_official_bot_id(opponent_id)
@@ -997,15 +1203,7 @@ def create_arena_app(
         request: Request,
         x_admin_token: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        client_ip = _client_ip(request)
-        is_admin = (
-            cfg.admin_token is not None
-            and x_admin_token is not None
-            and hmac.compare_digest(x_admin_token, cfg.admin_token)
-        )
-        if not is_admin:
-            limiter.check("admin_token_fail", client_ip, limit=15, window_sec=300.0)
-            raise HTTPException(status_code=403, detail="invalid or missing X-Admin-Token")
+        _check_admin_token(_client_ip(request, cfg), x_admin_token, required=True)
         canon_id = resolve_official_bot_id(bot_id)
         try:
             prof, api_key = await asyncio.to_thread(store.issue_official_bot_api_key, canon_id)
@@ -1024,20 +1222,15 @@ def create_arena_app(
         request: Request,
         x_admin_token: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        client_ip = _client_ip(request)
-        is_admin = (
-            cfg.admin_token is not None
-            and x_admin_token is not None
-            and hmac.compare_digest(x_admin_token, cfg.admin_token)
-        )
-        if not is_admin:
-            limiter.check("admin_token_fail", client_ip, limit=15, window_sec=300.0)
-            raise HTTPException(status_code=403, detail="invalid or missing X-Admin-Token")
-        return await asyncio.to_thread(
-            store.sync_mlai_leaderboard,
-            body.bots,
-            mode=body.mode,
-        )
+        _check_admin_token(_client_ip(request, cfg), x_admin_token, required=True)
+        try:
+            return await asyncio.to_thread(
+                store.sync_mlai_leaderboard,
+                body.bots,
+                mode=body.mode,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/bots/register")
     async def register_bot(
@@ -1045,16 +1238,17 @@ def create_arena_app(
         request: Request,
         x_admin_token: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        client_ip = _client_ip(request)
-        is_admin = (
-            cfg.admin_token is not None
-            and x_admin_token is not None
-            and hmac.compare_digest(x_admin_token, cfg.admin_token)
+        client_ip = _client_ip(request, cfg)
+        user = await _current_user(request)
+        user_is_admin = bool(user is not None and user.is_admin)
+        admin_required = (
+            not user_is_admin
+            and cfg.admin_token is not None
+            and not cfg.require_account
+            and not cfg.allow_open_registration
         )
-        if cfg.admin_token is not None and not is_admin:
-            limiter.check("admin_token_fail", client_ip, limit=15, window_sec=300.0)
-            raise HTTPException(status_code=403, detail="invalid or missing X-Admin-Token")
-        if cfg.admin_token is None and not cfg.require_account and not cfg.allow_open_registration:
+        is_admin = _check_admin_token(client_ip, x_admin_token, required=admin_required) or user_is_admin
+        if cfg.admin_token is None and not cfg.require_account and not cfg.allow_open_registration and not is_admin:
             raise HTTPException(
                 status_code=403,
                 detail=(
@@ -1062,7 +1256,6 @@ def create_arena_app(
                     "require_account, or explicitly enable allow_open_registration"
                 ),
             )
-        user = await _current_user(request)
         if cfg.require_account and not is_admin and user is None:
             raise HTTPException(
                 status_code=401,
@@ -1078,11 +1271,17 @@ def create_arena_app(
                 mode_hint=body.modeHint,
                 description=body.description,
                 owner_user_id=user.user_id if user is not None else None,
-                max_bots_per_user=cfg.max_bots_per_user if user is not None else None,
-                max_bots_per_mode=cfg.max_bots_per_mode if user is not None else None,
+                max_bots_per_user=None if is_admin else (cfg.max_bots_per_user if user is not None else None),
+                max_bots_per_mode=None if is_admin else (cfg.max_bots_per_mode if user is not None else None),
             )
         except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            msg = str(exc)
+            status = (
+                409
+                if ("already registered" in msg or "quota reached" in msg or "reserved official" in msg)
+                else 400
+            )
+            raise HTTPException(status_code=status, detail=msg) from exc
         return {
             "bot": prof.to_dict(include_private_owner=user is not None),
             "apiKey": api_key,
@@ -1090,20 +1289,31 @@ def create_arena_app(
         }
 
     @app.patch("/api/bots/{bot_id}")
-    async def update_bot_profile(bot_id: str, body: UpdateBotRequest, request: Request) -> dict[str, Any]:
+    async def update_bot_profile(
+        bot_id: str,
+        body: UpdateBotRequest,
+        request: Request,
+        x_admin_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
         user = await _current_user(request)
-        if user is None:
+        client_ip = _client_ip(request, cfg)
+        tok_admin = _check_admin_token(client_ip, x_admin_token, required=False)
+        is_admin = tok_admin or bool(user is not None and user.is_admin)
+        if user is None and not tok_admin:
             raise HTTPException(status_code=401, detail="account sign-in required")
-        if body.name is None and body.description is None:
+        if body.name is None and body.description is None and body.isDisabled is None:
             raise HTTPException(status_code=400, detail="no bot fields specified")
-        limiter.check("bot_update", _client_ip(request), limit=30, window_sec=600.0)
+        if not is_admin:
+            limiter.check("bot_update", client_ip, limit=30, window_sec=600.0)
         try:
             prof = await asyncio.to_thread(
                 store.update_bot_profile,
                 bot_id,
-                owner_user_id=user.user_id,
+                owner_user_id=user.user_id if user is not None else None,
                 name=body.name,
                 description=body.description,
+                is_disabled=body.isDisabled,
+                is_admin=is_admin,
             )
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1112,6 +1322,10 @@ def create_arena_app(
         except ValueError as exc:
             status = 409 if "already registered" in str(exc) else 400
             raise HTTPException(status_code=status, detail=str(exc)) from exc
+        if body.isDisabled is True:
+            await coordinator.disable_bot_connection(prof.bot_id, reason="bot is disabled")
+        elif body.isDisabled is False:
+            coordinator.enable_bot_connection(prof.bot_id)
         return {"ok": True, "bot": prof.to_dict(include_private_owner=True)}
 
     @app.post("/api/bots/{bot_id}/rotate-key")
@@ -1119,7 +1333,7 @@ def create_arena_app(
         user = await _current_user(request)
         if user is None:
             raise HTTPException(status_code=401, detail="account sign-in required")
-        limiter.check("bot_rotate", _client_ip(request), limit=30, window_sec=600.0)
+        limiter.check("bot_rotate", _client_ip(request, cfg), limit=30, window_sec=600.0)
         try:
             prof, api_key = await asyncio.to_thread(
                 store.rotate_bot_api_key, bot_id, owner_user_id=user.user_id
@@ -1137,13 +1351,21 @@ def create_arena_app(
 
     @app.get("/api/rooms")
     async def list_active_rooms(
+        request: Request,
         mode: str | None = Query(default=None, pattern="^(yonma|sanma)$"),
     ) -> dict[str, Any]:
+        limiter.check("rooms_list", _client_ip(request, cfg), limit=120, window_sec=60.0)
+        now_mono = time.monotonic()
+        room_ids = tuple(coordinator.active_rooms.keys())
+        cached = rooms_cache.get(mode)
+        if cached is not None and cached[1] == room_ids and (now_mono - cached[0]) < 0.25:
+            return {"mode": mode, "rooms": cached[2]}
         rooms = [
-            r.spectator_summary()
+            r.spectator_summary(delay_sec=cfg.spectator_delay_sec)
             for r in coordinator.active_rooms.values()
             if mode is None or r.mode == mode
         ]
+        rooms_cache[mode] = (now_mono, room_ids, rooms)
         return {"mode": mode, "rooms": rooms}
 
     @app.get("/api/matches")
@@ -1183,7 +1405,8 @@ def create_arena_app(
         }
 
     @app.get("/api/matches/{match_id}/detail")
-    async def get_match_detail(match_id: str) -> dict[str, Any]:
+    async def get_match_detail(match_id: str, request: Request) -> dict[str, Any]:
+        _check_analytics_limit(request)
         detail = await asyncio.to_thread(store.get_match_detail, match_id)
         if detail is None:
             raise HTTPException(status_code=404, detail=f"match {match_id!r} not found")
@@ -1197,15 +1420,16 @@ def create_arena_app(
             raise HTTPException(status_code=422, detail=f"corrupt replay payload: {exc}") from exc
         if not raw:
             raise HTTPException(status_code=404, detail="replay not found")
+        safe_stem = _sanitize_download_stem(match_id)
         return Response(
             content=raw,
             media_type="application/octet-stream",
-            headers={"Content-Disposition": f'attachment; filename="{match_id}.bkr"'},
+            headers={"Content-Disposition": f'attachment; filename="{safe_stem}.bkr"'},
         )
 
     @app.get("/api/matches/{match_id}/mjai", response_class=PlainTextResponse)
     async def download_match_mjai(match_id: str, request: Request) -> PlainTextResponse:
-        limiter.check("match_mjai", _client_ip(request), limit=60, window_sec=60.0)
+        limiter.check("match_mjai", _client_ip(request, cfg), limit=60, window_sec=60.0)
         try:
             raw = await asyncio.to_thread(store.get_match_bkr_bytes, match_id)
         except ValueError as exc:
@@ -1231,9 +1455,12 @@ def create_arena_app(
             )
             return
         key, chosen_subprotocol = _extract_ws_token(ws)
-        prof = await asyncio.to_thread(store.authenticate_bot, key, mode=mode)
+        prof = await asyncio.to_thread(store.authenticate_bot, key, mode=mode, create_rating_row=False)
         if prof is None:
             await ws.close(code=4401, reason="invalid api key")
+            return
+        if prof.is_disabled:
+            await ws.close(code=4403, reason="bot is disabled")
             return
 
         if mode is not None:
@@ -1242,20 +1469,31 @@ def create_arena_app(
             arena_mode = prof.mode_hint
         else:
             arena_mode = cfg.mode
-        if (
-            not prof.is_official
-            and not prof.is_anchor
-            and prof.mode_hint in VALID_ARENA_MODES
-            and arena_mode != prof.mode_hint
-        ):
+        if not is_bot_allowed_in_mode(prof, arena_mode):
             await ws.close(code=4403, reason=f"bot is registered for {prof.mode_hint} mode only")
             return
-        prof = await asyncio.to_thread(store.get_bot, prof.bot_id, mode=arena_mode) or prof
+        pre_touch_gen = coordinator._conn_gen.get(prof.bot_id, 0)
+        prof = await asyncio.to_thread(store.touch_bot_mode, prof.bot_id, arena_mode)
+        if prof is None:
+            await ws.close(code=4401, reason="invalid api key")
+            return
+        if prof.is_disabled:
+            await ws.close(code=4403, reason="bot is disabled")
+            return
 
         if chosen_subprotocol is not None:
             await ws.accept(subprotocol=chosen_subprotocol)
         else:
             await ws.accept()
+        if coordinator._conn_gen.get(prof.bot_id, 0) != pre_touch_gen:
+            latest = await asyncio.to_thread(store.get_bot, prof.bot_id, mode=arena_mode)
+            if latest is None:
+                await ws.close(code=4401, reason="invalid api key")
+            elif latest.is_disabled:
+                await ws.close(code=4403, reason="bot is disabled")
+            else:
+                await ws.close(code=4409, reason="replaced by newer connection")
+            return
         conn = RemoteBotConnection(
             profile=prof,
             wire_mode=wire_mode,
@@ -1264,6 +1502,8 @@ def create_arena_app(
             auto_queue=auto_queue,
         )
         await coordinator.attach_connection(conn)
+        if conn.closed or coordinator.connections.get(prof.bot_id) is not conn:
+            return
         if wire_mode == "json":
             try:
                 await conn.send_json(
@@ -1312,12 +1552,28 @@ def create_arena_app(
                                 await conn.send_json({"type": "pong"}, timeout=cfg.send_timeout_sec)
                                 continue
                             if m_kind == "enqueue":
-                                conn.auto_queue = True
+                                if conn.profile.is_disabled:
+                                    conn.auto_queue = False
+                                    await conn.send_json(
+                                        {"type": "enqueued", "queued": False, "mode": conn.mode, "error": "bot is disabled"},
+                                        timeout=cfg.send_timeout_sec,
+                                    )
+                                    continue
                                 req_mode = parsed.get("mode")
-                                ok = coordinator.enqueue_bot(
-                                    prof.bot_id,
-                                    mode=req_mode if req_mode in VALID_ARENA_MODES else conn.mode,
-                                )
+                                target_mode = req_mode if req_mode in VALID_ARENA_MODES else conn.mode
+                                if not is_bot_allowed_in_mode(prof, target_mode):
+                                    await conn.send_json(
+                                        {
+                                            "type": "enqueued",
+                                            "queued": False,
+                                            "mode": conn.mode,
+                                            "error": f"bot is registered for {prof.mode_hint} mode only",
+                                        },
+                                        timeout=cfg.send_timeout_sec,
+                                    )
+                                    continue
+                                conn.auto_queue = True
+                                ok = coordinator.enqueue_bot(prof.bot_id, mode=target_mode)
                                 await conn.send_json(
                                     {"type": "enqueued", "queued": ok, "mode": conn.mode},
                                     timeout=cfg.send_timeout_sec,
@@ -1378,11 +1634,14 @@ def create_arena_app(
             await ws.close(code=1013, reason="spectator capacity reached")
             return
         await ws.accept()
+        if len(coordinator.spectators_global) >= cfg.max_spectators_global:
+            await ws.close(code=1013, reason="spectator capacity reached")
+            return
         coordinator.register_global_spectator(ws, mode)
         spectator_max_bytes = min(cfg.ws_max_size, 4096)
         try:
             rooms = [
-                r.spectator_summary()
+                r.spectator_summary(delay_sec=cfg.spectator_delay_sec)
                 for r in coordinator.active_rooms.values()
                 if mode is None or r.mode == mode
             ]
@@ -1426,21 +1685,30 @@ def create_arena_app(
             await ws.close(code=1013, reason="room spectator capacity reached")
             return
         await ws.accept()
+        cur_room = coordinator.active_rooms.get(match_id)
+        if cur_room is None:
+            await ws.close(code=4404, reason="room not found")
+            return
+        existing_subs = coordinator.spectators_room.get(match_id)
+        if existing_subs is not None and len(existing_subs) >= cfg.max_spectators_per_room:
+            await ws.close(code=1013, reason="room spectator capacity reached")
+            return
         subs = coordinator.register_room_spectator(match_id, ws)
         spectator_max_bytes = min(cfg.ws_max_size, 4096)
         try:
-            cur_room = coordinator.active_rooms.get(match_id)
-            if cur_room is not None:
-                await coordinator.send_spectator_text(
-                    ws,
-                    json.dumps(
-                        {"type": "room_snapshot", "room": cur_room.spectator_summary()},
-                        separators=(",", ":"),
-                        ensure_ascii=False,
-                    ),
-                    timeout=cfg.send_timeout_sec,
-                    match_id=match_id,
-                )
+            await coordinator.send_spectator_text(
+                ws,
+                json.dumps(
+                    {
+                        "type": "room_snapshot",
+                        "room": cur_room.spectator_summary(delay_sec=cfg.spectator_delay_sec),
+                    },
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                ),
+                timeout=cfg.send_timeout_sec,
+                match_id=match_id,
+            )
             while True:
                 msg = await ws.receive()
                 if msg.get("type") == "websocket.disconnect":

@@ -573,8 +573,15 @@ def _decode_events_and_state(payloads, need_events_tensor: bool, phases=None):
                         awaiting_post[s] = True
                     if mk in (0, 1, 2):
                         if has_no_called:
+                            if src < 4 and tlist:
+                                for entry in reversed(rivers[src]):
+                                    if not entry[1] and entry[0] in tlist:
+                                        entry[1] = True
+                                        break
                             melds[s].append([mk, tlist, None])
                         else:
+                            if len(tlist) == 0:
+                                raise ValueError("empty tile list in open meld event")
                             called = tlist[0]
                             if src < 4:
                                 for entry in reversed(rivers[src]):
@@ -585,6 +592,8 @@ def _decode_events_and_state(payloads, need_events_tensor: bool, phases=None):
                     elif mk == 4:
                         melds[s].append([mk, tlist, None])
                     else:
+                        if len(tlist) == 0:
+                            raise ValueError("empty tile list in AddedKan meld event")
                         added = tlist[-1]
                         added_t = f2t[added]
                         for o in range(4):

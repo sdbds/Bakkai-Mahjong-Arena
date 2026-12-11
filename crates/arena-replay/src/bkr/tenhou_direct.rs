@@ -10,7 +10,7 @@ use arena_lut::types::{Conditions, Wind};
 use arena_rules::bitpack::{MeldKindCompact, MeldPack32, YakuMask64, pack_winning_decomp};
 
 use super::codec::{BkrDocument, BkrKyoku};
-use super::convert::build_reconstructed_wall;
+use super::convert::{build_reconstructed_wall, compute_yakuman_mult, count_dora_hits};
 use super::format::{
     BkrRecorderConfig, BkrStatus, DrawReason, EventWord32, KYOKU_FLAG_RECONSTRUCTED_WALL,
     KyokuSettlement, SettlementDraw, SettlementWin,
@@ -126,6 +126,29 @@ fn checked_tid(tid: u32, is_sanma: bool, field: &str) -> Result<u8, String> {
 }
 
 #[inline]
+fn fallback_tenhou_source(who: u8, from_rel: u8, np: u8) -> Result<u8, String> {
+    let rel = if np == 3 {
+        match from_rel {
+            1 => 1,
+            3 => 2,
+            _ => {
+                return Err(format!(
+                    "invalid 3P Tenhou meld relative seat from_rel={from_rel} for actor={who}"
+                ));
+            }
+        }
+    } else {
+        if from_rel == 0 || from_rel >= np {
+            return Err(format!(
+                "invalid Tenhou meld relative seat from_rel={from_rel} for actor={who}"
+            ));
+        }
+        from_rel
+    };
+    Ok((who + rel) % np)
+}
+
+#[inline]
 fn checked_seat(who: u8, np: u8, field: &str) -> Result<u8, String> {
     if who >= np {
         return Err(format!("invalid Tenhou seat {field}={who} for {np}P"));
@@ -201,9 +224,12 @@ struct ActiveKyoku {
     settlements: Vec<KyokuSettlement>,
     last_draw: [Option<u8>; 4],
     pending_riichi: [bool; 4],
+    pending_double_riichi: [bool; 4],
+    pending_riichi_ippatsu: [bool; 4],
     riichi_declared: [bool; 4],
     double_riichi: [bool; 4],
     ippatsu: [bool; 4],
+    pending_kita_break_ippatsu: bool,
     discard_counts: [u8; 4],
     any_call_or_kita: bool,
     expect_rinshan: bool,
@@ -485,9 +511,12 @@ fn tenhou_xml_to_bkr_inner(
                 settlements: Vec::new(),
                 last_draw: [None; 4],
                 pending_riichi: [false; 4],
+                pending_double_riichi: [false; 4],
+                pending_riichi_ippatsu: [false; 4],
                 riichi_declared: [false; 4],
                 double_riichi: [false; 4],
                 ippatsu: [false; 4],
+                pending_kita_break_ippatsu: false,
                 discard_counts: [0; 4],
                 any_call_or_kita: false,
                 expect_rinshan: false,
@@ -501,6 +530,12 @@ fn tenhou_xml_to_bkr_inner(
         let Some(k) = active.as_mut() else {
             continue;
         };
+
+        if k.pending_kita_break_ippatsu && !matches!(name, "AGARI" | "DORA") {
+            k.ippatsu = [false; 4];
+            k.pending_riichi_ippatsu = [false; 4];
+            k.pending_kita_break_ippatsu = false;
+        }
 
         if name == "DORA" {
             if let Some(hai) = parse_attr(inner, "hai") {
@@ -526,17 +561,23 @@ fn tenhou_xml_to_bkr_inner(
             )?;
             match parse_attr(inner, "step") {
                 Some("1") => {
-                    k.pending_riichi[who as usize] = true;
+                    let s = who as usize;
+                    k.pending_riichi[s] = true;
+                    k.pending_double_riichi[s] = !k.any_call_or_kita && k.discard_counts[s] == 0;
                 }
                 Some("2") => {
                     let s = who as usize;
                     k.riichi_declared[s] = true;
-                    if !k.any_call_or_kita && k.discard_counts[s] == 1 {
+                    if k.pending_double_riichi[s] {
                         k.double_riichi[s] = true;
+                        k.pending_double_riichi[s] = false;
                     }
-                    k.ippatsu[s] = true;
+                    k.ippatsu[s] = std::mem::take(&mut k.pending_riichi_ippatsu[s]);
                     k.cur_sticks = k.cur_sticks.saturating_add(1);
                     last_scores[s] = last_scores[s].saturating_sub(1000);
+                    if !matches!(k.last_callable, Some((_, _, PendingCallKind::Discard))) {
+                        k.last_callable = None;
+                    }
                     k.words.push(EventWord32::riichi_accepted(who));
                 }
                 _ => {}
@@ -594,10 +635,10 @@ fn tenhou_xml_to_bkr_inner(
                         ci += 1;
                     }
                 }
-                let source = k
-                    .last_callable
-                    .map(|(src, _, _)| src)
-                    .unwrap_or_else(|| (who + ((m & 3) as u8)) % k.np);
+                let source = match k.last_callable {
+                    Some((src, _, _)) => src,
+                    None => fallback_tenhou_source(who, (m & 3) as u8, k.np)?,
+                };
                 let mp = MeldPack32::pack_physical(
                     MeldKindCompact::Chi,
                     who,
@@ -612,6 +653,7 @@ fn tenhou_xml_to_bkr_inner(
                 k.words.push(EventWord32::meld(who, called, mp));
                 k.any_call_or_kita = true;
                 k.ippatsu = [false; 4];
+                k.pending_riichi_ippatsu = [false; 4];
                 k.expect_rinshan = false;
                 k.last_callable = None;
                 k.last_kita_word_idx = None;
@@ -639,7 +681,10 @@ fn tenhou_xml_to_bkr_inner(
                     Some((src, dtid, PendingCallKind::Discard)) if (dtid >> 2) == base_kind => {
                         (src, dtid)
                     }
-                    _ => ((who + ((m & 3) as u8)) % k.np, used_tids[r]),
+                    _ => (
+                        fallback_tenhou_source(who, (m & 3) as u8, k.np)?,
+                        used_tids[r],
+                    ),
                 };
                 let mut consumed = [0u8; 2];
                 let mut ci = 0usize;
@@ -667,6 +712,7 @@ fn tenhou_xml_to_bkr_inner(
                 k.words.push(EventWord32::meld(who, called, mp));
                 k.any_call_or_kita = true;
                 k.ippatsu = [false; 4];
+                k.pending_riichi_ippatsu = [false; 4];
                 k.expect_rinshan = false;
                 k.last_callable = None;
                 k.last_kita_word_idx = None;
@@ -691,7 +737,9 @@ fn tenhou_xml_to_bkr_inner(
                 k.melds[s][slot] = upgraded;
                 k.words.push(EventWord32::meld(who, added_tid, upgraded));
                 k.any_call_or_kita = true;
-                // Preserve ippatsu until Rinshan draw in case of immediate Chankan; break upon Rinshan draw.
+                // Official Tenhou rule: Kakan declaration cancels all players' ippatsu immediately.
+                k.ippatsu = [false; 4];
+                k.pending_riichi_ippatsu = [false; 4];
                 k.expect_rinshan = true;
                 k.last_callable = Some((who, added_tid, PendingCallKind::Kakan));
                 k.last_kita_word_idx = None;
@@ -715,7 +763,8 @@ fn tenhou_xml_to_bkr_inner(
                 let word_idx = k.words.len();
                 k.words.push(EventWord32::kita(who, kita_tid, false, 0));
                 k.any_call_or_kita = true;
-                // Keep ippatsu alive for immediate KitaRobbed Ron; broken when Rinshan draw arrives.
+                // Keep ippatsu alive for immediate KitaRobbed Ron; broken once the next non-AGARI/non-DORA event arrives.
+                k.pending_kita_break_ippatsu = true;
                 k.expect_rinshan = true;
                 k.last_callable = Some((who, kita_tid, PendingCallKind::Kita));
                 k.last_kita_word_idx = Some(word_idx);
@@ -745,6 +794,9 @@ fn tenhou_xml_to_bkr_inner(
                     k.melds[s].push(mp);
                     k.words.push(EventWord32::meld(who, hai0, mp));
                     k.any_call_or_kita = true;
+                    // Official Tenhou rule: Ankan declaration cancels all players' ippatsu immediately.
+                    k.ippatsu = [false; 4];
+                    k.pending_riichi_ippatsu = [false; 4];
                     k.expect_rinshan = true;
                     k.last_callable = Some((who, hai0, PendingCallKind::Ankan));
                     k.last_kita_word_idx = None;
@@ -754,7 +806,7 @@ fn tenhou_xml_to_bkr_inner(
                         Some((src, dtid, PendingCallKind::Discard)) if (dtid >> 2) == base_kind => {
                             (src, dtid)
                         }
-                        _ => ((who + kui) % k.np, hai0),
+                        _ => (fallback_tenhou_source(who, kui, k.np)?, hai0),
                     };
                     let mut consumed = [0u8; 3];
                     let mut ci = 0usize;
@@ -780,6 +832,7 @@ fn tenhou_xml_to_bkr_inner(
                     k.words.push(EventWord32::meld(who, called, mp));
                     k.any_call_or_kita = true;
                     k.ippatsu = [false; 4];
+                    k.pending_riichi_ippatsu = [false; 4];
                     k.expect_rinshan = true;
                     k.last_callable = None;
                     k.last_kita_word_idx = None;
@@ -861,6 +914,7 @@ fn tenhou_xml_to_bkr_inner(
             let total_draws = k.normal_draws.len() + k.rinshan_draws.len();
             let max_draws = if k.is_sanma { 55 } else { 70 };
             let first_turn = !k.any_call_or_kita && k.discard_counts[winner as usize] == 0;
+            let is_rinshan = is_tsumo && k.last_was_rinshan_draw;
             let cond = Conditions {
                 tsumo: is_tsumo,
                 riichi: k.riichi_declared[winner as usize],
@@ -869,9 +923,11 @@ fn tenhou_xml_to_bkr_inner(
                 player_wind: Wind::from(seat_wind),
                 round_wind: Wind::from(k.round_wind),
                 chankan: is_chankan,
-                haitei: is_tsumo && total_draws >= max_draws,
-                houtei: !is_tsumo && total_draws >= max_draws,
-                rinshan: is_tsumo && k.last_was_rinshan_draw,
+                haitei: is_tsumo && !is_rinshan && total_draws >= max_draws,
+                houtei: !is_tsumo
+                    && prev_kind == Some(PendingCallKind::Discard)
+                    && total_draws >= max_draws,
+                rinshan: is_rinshan,
                 tsumo_first_turn: is_tsumo && first_turn,
                 riichi_sticks: k.cur_sticks,
                 honba: u32::from(k.honba),
@@ -911,7 +967,7 @@ fn tenhou_xml_to_bkr_inner(
             }
             k.cur_sticks = 0;
 
-            let aka_cnt = eval_hand
+            let all_held: Vec<u8> = eval_hand
                 .iter()
                 .copied()
                 .chain(std::iter::once(win_tid))
@@ -919,8 +975,19 @@ fn tenhou_xml_to_bkr_inner(
                     let (tids, len, _) = m.unpack_tids();
                     tids[..len].to_vec()
                 }))
-                .filter(|&id| k.rule.is_aka_tile(id))
+                .collect();
+            let kita_cnt = k.kita_tids[winner as usize].len() as u8;
+            let aka_cnt = all_held
+                .iter()
+                .filter(|&&id| k.rule.is_aka_tile(id))
                 .count() as u8;
+            let dora_cnt = count_dora_hits(&all_held, kita_cnt, &k.dora_indicators, k.is_sanma);
+            let ura_cnt = if k.rule.ura_dora_enabled && k.riichi_declared[winner as usize] {
+                count_dora_hits(&all_held, kita_cnt, &win_ura_vec, k.is_sanma)
+            } else {
+                0
+            };
+            let yakuman_mult = compute_yakuman_mult(&wr, &k.rule);
 
             let sw = SettlementWin {
                 winner,
@@ -928,11 +995,11 @@ fn tenhou_xml_to_bkr_inner(
                 pao_seat: wr.pao_payer.unwrap_or(0xFF),
                 han: wr.han.min(255) as u8,
                 fu: wr.fu.min(255) as u8,
-                yakuman_mult: u8::from(wr.yakuman),
-                dora_count: 0,
+                yakuman_mult,
+                dora_count: dora_cnt,
                 aka_count: aka_cnt,
-                ura_count: win_ura_vec.len() as u8,
-                kita_count: k.kita_tids[winner as usize].len() as u8,
+                ura_count: ura_cnt,
+                kita_count: kita_cnt,
                 win_tid,
                 ura_tids: win_ura_tids,
                 yaku_mask: YakuMask64::from_yaku_ids(&wr.yaku),
@@ -951,6 +1018,8 @@ fn tenhou_xml_to_bkr_inner(
         }
 
         if name == "RYUUKYOKU" {
+            k.last_callable = None;
+            k.last_was_rinshan_draw = false;
             let reason = parse_draw_reason(parse_attr(inner, "type"));
             let mut tenpai_mask = 0u8;
             let hai_keys = ["hai0", "hai1", "hai2", "hai3"];
@@ -1006,8 +1075,6 @@ fn tenhou_xml_to_bkr_inner(
                     let is_rinshan = k.expect_rinshan;
                     k.expect_rinshan = false;
                     if is_rinshan {
-                        // Kita or Kan was not robbed -> break any remaining ippatsu on Rinshan draw.
-                        k.ippatsu = [false; 4];
                         k.rinshan_draws.push(tid);
                     } else {
                         k.normal_draws.push(tid);
@@ -1029,6 +1096,7 @@ fn tenhou_xml_to_bkr_inner(
                     k.last_draw[s] = None;
                     k.last_was_rinshan_draw = false;
                     k.ippatsu[s] = false;
+                    k.pending_riichi_ippatsu[s] = declares_riichi;
                     k.discard_counts[s] = k.discard_counts[s].saturating_add(1);
                     k.last_callable = Some((actor, tid, PendingCallKind::Discard));
                     k.last_kita_word_idx = None;
@@ -1201,5 +1269,58 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn fallback_tenhou_source_maps_3p_kamicha_without_self_targeting() {
+        assert_eq!(fallback_tenhou_source(0, 1, 3), Ok(1));
+        assert_eq!(fallback_tenhou_source(0, 3, 3), Ok(2));
+        assert_eq!(fallback_tenhou_source(2, 1, 3), Ok(0));
+        assert_eq!(fallback_tenhou_source(2, 3, 3), Ok(1));
+        assert!(fallback_tenhou_source(0, 2, 3).is_err());
+        assert!(fallback_tenhou_source(0, 0, 3).is_err());
+    }
+
+    #[test]
+    fn tenhou_direct_preserves_double_riichi_when_declaration_discard_is_called() {
+        // Seat 0 declares double riichi on turn 1 discarding E(108); seat 2 calls Pon on E(108)
+        // before <REACH who="0" step="2"/>; seat 0 then draws its winning 9m(33).
+        // Pon code: base_kind=27 (E), unused=3 (tid 111 excluded), r=0 (tid 108), from_rel=1 -> t=27*3+0=81 -> (81<<9)|(3<<5)|(1<<3)|1 = 41577.
+        let xml = concat!(
+            r#"<mjloggm ver="2.3">"#,
+            r#"<GO type="184" lobby="0"/>"#,
+            r#"<INIT seed="0,0,0,0,0,2" ten="350,350,350,0" oya="0" "#,
+            r#"hai0="36,40,44,48,52,56,60,64,68,72,76,80,32" "#,
+            r#"hai1="37,41,45,49,53,57,61,65,69,73,77,81,112" "#,
+            r#"hai2="109,110,113,114,116,117,120,121,124,125,128,129,84"/>"#,
+            r#"<T108/><REACH who="0" step="1"/><D108/>"#,
+            r#"<N who="2" m="41577"/>"#,
+            r#"<REACH who="0" step="2"/>"#,
+            r#"<F84/>"#,
+            r#"<T33/>"#,
+            r#"<AGARI ba="0,1" machi="33" doraHai="2" doraHaiUra="118" who="0" fromWho="0" sc="340,120,350,-60,350,-60,0,0" owari="460,26.0,290,-11.0,290,-15.0"/>"#,
+            r#"</mjloggm>"#,
+        );
+        let doc = tenhou_xml_to_bkr_direct(xml, BkrRecorderConfig::compact_selfplay()).unwrap();
+        let KyokuSettlement::Win(sw) = doc.kyokus[0].settlements[0] else {
+            panic!("expected Win settlement");
+        };
+        assert_ne!(
+            sw.yaku_mask.0 & (1u64 << arena_lut::yaku::ID_DOUBLE_RIICHI),
+            0
+        );
+        assert_eq!(sw.yaku_mask.0 & (1u64 << arena_lut::yaku::ID_IPPATSU), 0);
+        // Indicator 1m(2) -> dora 9m (seat 0 holds 32 and 33 = 2 dora hits); ura indicator W(118) -> N (0 hits).
+        assert_eq!(sw.dora_count, 2);
+        assert_eq!(sw.ura_count, 0);
+
+        let kf = doc.kyokus[0].build_keyframe(3, &doc.rule).unwrap();
+        let mut st = BkrTableState::from_keyframe(3, doc.rule, 0, &kf);
+        for &w in &doc.kyokus[0].events {
+            st.step_word(w, &doc.kyokus[0].settlements).unwrap();
+            if w.opcode() == EventOpcode::RiichiAccepted {
+                assert_eq!(st.riichi_state[0], 2);
+            }
+        }
     }
 }

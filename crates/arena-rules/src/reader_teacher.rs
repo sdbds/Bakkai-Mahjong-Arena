@@ -448,7 +448,9 @@ pub fn generate(input: &ReaderInput) -> Result<ReaderLabels, &'static str> {
             continue;
         }
         let can_draw_face = free_copy(face, &seen)?.is_some();
-        let can_ron_face = can_draw_face || input.active_ron_face == Some(face);
+        let viewer_holds_face = ((input.viewer_ron_face37_mask >> face) & 1) != 0;
+        let can_ron_face =
+            can_draw_face || input.active_ron_face == Some(face) || viewer_holds_face;
         if !can_draw_face && !can_ron_face {
             continue;
         }

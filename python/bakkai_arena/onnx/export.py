@@ -64,7 +64,7 @@ def verify_onnx_parity(
     if len(refs) != len(ort_outs):
         raise ValueError(f"Expected {len(ort_outs)} reference outputs, got {len(refs)}")
     diffs: dict[str, float] = {}
-    for name, ref_np, got_np in zip(names, refs, ort_outs):
+    for name, ref_np, got_np in zip(names, refs, ort_outs, strict=True):
         if ref_np.shape != got_np.shape:
             raise ValueError(
                 f"ONNX parity shape mismatch on {name!r}: expected {ref_np.shape}, got {got_np.shape}"
@@ -159,6 +159,8 @@ def export_torch_to_onnx(
             prog = torch.onnx.export(model, args, **export_kwargs)
             prog.save(str(tmp_onnx))
         else:
+            if dynamic_shapes is not None:
+                raise ValueError("dynamic_shapes is only supported when dynamo=True")
             if "dynamo" in inspect.signature(torch.onnx.export).parameters:
                 export_kwargs["dynamo"] = False
             torch.onnx.export(model, args, str(tmp_onnx), **export_kwargs)
@@ -191,7 +193,7 @@ def export_torch_to_onnx(
             with torch.inference_mode():
                 ref = model(*args)
             ref_tuple = ref if isinstance(ref, (tuple, list)) else (ref,)
-            feed = {name: t.detach().cpu().numpy() for name, t in zip(input_names, args)}
+            feed = {name: t.detach().cpu().numpy() for name, t in zip(input_names, args, strict=True)}
             eff_atol = (
                 (1.0e-1 if quantize_convrot8 else (1.5e-2 if weight_fp16 else 1e-3))
                 if atol is None

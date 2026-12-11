@@ -20,6 +20,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from ..bkr import _read_gzip_limited
 from .mlai_roster import OFFICIAL_MLAI_BY_ID, resolve_official_bot_id
 from .openskill import MU_DEFAULT, SIGMA_DEFAULT, OpenSkillRating, rate_ffa
 from .store import PT_SCALE, ArenaStore
@@ -115,7 +116,7 @@ def _apply_foundation_cf_analytics_locked(
     seat_bot_ids: list[str] = []
     seat_records: list[dict[str, Any]] = []
     opp_rows: list[tuple[Any, ...]] = []
-    self_update: tuple[Any, ...] | None = None
+    self_updates: list[tuple[Any, ...]] = []
     for idx, sr in enumerate(ordered_seats):
         s_num = int(sr.get("seat", idx))
         bid = "pro_00" if s_num == target_seat else _seat_bot_id(sr)
@@ -148,7 +149,7 @@ def _apply_foundation_cf_analytics_locked(
             for k in ("ordinalBefore", "ordinalAfter", "ordinalDelta"):
                 if k in prev:
                     rec[k] = prev[k]
-            self_update = (score_val, rk, pt_raw, cf_id, s_num)
+            self_updates.append((score_val, rk, pt_raw, cf_id, s_num))
         else:
             opp_rows.append((cf_id, s_num, bid, int(ended_at_ms), score_val, rk, pt_raw))
         seat_bot_ids.append(bid)
@@ -176,14 +177,14 @@ def _apply_foundation_cf_analytics_locked(
             cf_id,
         ),
     )
-    if self_update is not None:
-        store._conn.execute(
+    if self_updates:
+        store._conn.executemany(
             """
             UPDATE bot_match_participants
             SET score = ?, rank = ?, payoff_pt = ?
             WHERE match_id = ? AND seat = ? AND bot_id = 'pro_00'
             """,
-            self_update,
+            self_updates,
         )
     if opp_rows:
         store._conn.executemany(
@@ -402,7 +403,7 @@ def sync_mleague_simulations_to_store(
     for _date_s, _day_num, code, bundle_gz in candidates:
         games_scanned += 1
         try:
-            doc = json.loads(gzip.decompress(bundle_gz.read_bytes()).decode("utf-8"))
+            doc = json.loads(_read_gzip_limited(bundle_gz).decode("utf-8"))
         except Exception:
             errors += 1
             continue
@@ -472,8 +473,9 @@ def sync_mleague_simulations_to_store(
                 "reviewUrl": _review_url(sim_id, seat_bot_ids[0], reviewer_base),
             }
             if replays_dir is not None:
-                bkr_file = replays_dir / f"{sim_id}.bkr"
-                if bkr_file.is_file():
+                replays_root = replays_dir.resolve()
+                bkr_file = (replays_dir / f"{sim_id}.bkr").resolve()
+                if bkr_file.is_relative_to(replays_root) and bkr_file != replays_root and bkr_file.is_file():
                     raw_bkr = bkr_file.read_bytes()
                     meta["bkrUrl"] = f"mleague-sim/replays/{sim_id}.bkr"
                     meta["bkrSizeBytes"] = len(raw_bkr)

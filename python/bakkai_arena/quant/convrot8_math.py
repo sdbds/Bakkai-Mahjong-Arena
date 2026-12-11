@@ -119,7 +119,16 @@ def quantize_int8_rows_numpy(
             np.empty(arr.shape, dtype=np.int8),
             np.empty((0,), dtype=np.float32),
         )
+    if not bool(np.all(np.isfinite(arr))):
+        raise ValueError("quantize_int8_rows_numpy requires finite input values (no NaN or Inf)")
+    if arr.shape[1] == 0:
+        return (
+            np.empty(arr.shape, dtype=np.int8),
+            np.ones((arr.shape[0],), dtype=np.float32),
+        )
     scales = np.max(np.abs(arr), axis=1) / np.float32(qmax)
+    if not bool(np.all(np.isfinite(scales))):
+        raise ValueError("quantize_int8_rows_numpy produced non-finite quantization scales")
     scales = np.where(scales > 0.0, scales, np.float32(1.0)).astype(np.float32, copy=False)
     qdata = np.clip(np.rint(arr / scales[:, None]), -qmax, qmax).astype(np.int8)
     return np.ascontiguousarray(qdata), np.ascontiguousarray(scales)

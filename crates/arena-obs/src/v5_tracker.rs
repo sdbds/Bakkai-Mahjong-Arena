@@ -422,6 +422,13 @@ impl OnlineV5Tracker {
 
         match et {
             "start_kyoku" => {
+                let oya = match ev.get("oya") {
+                    None | Some(serde_json::Value::Null) => 0u8,
+                    Some(v) => match v.as_u64().filter(|&o| o < 4) {
+                        Some(o) => o as u8,
+                        None => return false,
+                    },
+                };
                 self.reset_hand();
                 self.bakaze_idx = match ev["bakaze"].as_str().unwrap_or("E") {
                     "S" => 1,
@@ -432,7 +439,7 @@ impl OnlineV5Tracker {
                 self.kyoku = ev["kyoku"].as_u64().unwrap_or(1) as u8;
                 self.honba = ev["honba"].as_u64().unwrap_or(0) as u8;
                 self.kyotaku = ev["kyotaku"].as_u64().unwrap_or(0) as u32;
-                self.oya = ev["oya"].as_u64().unwrap_or(0) as u8;
+                self.oya = oya;
                 if let Some(arr) = ev["scores"].as_array() {
                     for (i, x) in arr.iter().take(4).enumerate() {
                         self.scores[i] = x.as_i64().unwrap_or(25000) as i32;
@@ -546,13 +553,19 @@ impl OnlineV5Tracker {
                     return false;
                 };
                 let actor = actor_u64 as u8;
+                let Some(arr) = ev["consumed"].as_array().filter(|a| a.len() == 4) else {
+                    return false;
+                };
                 let mut fs = [0u8; 4];
-                if let Some(arr) = ev["consumed"].as_array() {
-                    for (i, x) in arr.iter().take(4).enumerate() {
-                        if let Some(f) = x.as_str().and_then(parse_f37) {
-                            fs[i] = f;
-                        }
-                    }
+                for (i, x) in arr.iter().enumerate() {
+                    let Some(f) = x.as_str().and_then(parse_f37) else {
+                        return false;
+                    };
+                    fs[i] = f;
+                }
+                let kind0 = face37_to_t34(fs[0]);
+                if fs[1..].iter().any(|&f| face37_to_t34(f) != kind0) {
+                    return false;
                 }
                 fs.sort();
                 self.on_ankan(actor, fs);
@@ -735,7 +748,9 @@ impl OnlineV5Tracker {
             self.counts34[t34] = 0;
             if t34 == 4 || t34 == 13 || t34 == 22 {
                 self.aka_hand[t34 / 9] = false;
-                self.own_meld_aka[t34 / 9] = true;
+                if btiles.iter().any(|&f| f >= 34) {
+                    self.own_meld_aka[t34 / 9] = true;
+                }
             }
             self.drawn_t34 = None;
             self.drawn_is_red = false;
@@ -2320,5 +2335,28 @@ mod tests {
             st.step(&acts);
         }
         assert!(decisions >= 5);
+    }
+
+    #[test]
+    fn on_ankan_does_not_mark_own_meld_aka_without_red_tile() {
+        let mut tr = OnlineV5Tracker::new(0);
+        let ok = tr.feed_mjai_value(&serde_json::json!({
+            "type": "start_kyoku",
+            "bakaze": "E",
+            "kyoku": 1,
+            "honba": 0,
+            "kyotaku": 0,
+            "oya": 0,
+            "scores": [25000, 25000, 25000, 25000],
+            "dora_marker": "1m",
+            "tehais": [["5m", "5m", "5m", "5m", "1p", "2p", "3p", "4p", "5p", "6p", "7s", "8s", "9s"], [], [], []]
+        }));
+        assert!(ok);
+        assert!(tr.feed_mjai_value(&serde_json::json!({
+            "type": "ankan",
+            "actor": 0,
+            "consumed": ["5m", "5m", "5m", "5m"]
+        })));
+        assert_eq!(tr.own_meld_aka, [false; 3]);
     }
 }

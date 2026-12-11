@@ -60,6 +60,8 @@ pub enum EngineEvent {
         actor: u8,
         pai: u8,
         consumed: [u8; 3],
+        #[serde(default)]
+        source_seat: Option<u8>,
     },
     Kita {
         actor: u8,
@@ -208,12 +210,13 @@ impl EngineEvent {
                 actor,
                 pai,
                 consumed,
+                source_seat,
             } => {
                 let mp = MeldPack32::pack_physical(
                     MeldKindCompact::Kakan,
                     actor,
                     num_players,
-                    None,
+                    source_seat,
                     Some(pai),
                     &consumed,
                     rule,
@@ -375,6 +378,7 @@ impl EngineEvent {
                 actor,
                 pai,
                 consumed,
+                ..
             } => {
                 let p = tid_to_mjai_with_rule(*pai, rule);
                 let c0 = tid_to_mjai_with_rule(consumed[0], rule);

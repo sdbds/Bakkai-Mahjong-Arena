@@ -12,22 +12,22 @@ struct MeldInput {
 }
 
 impl MeldInput {
-    fn to_meld(&self) -> Meld {
+    fn to_meld(&self) -> Result<Meld, String> {
         let meld_type = match self.meld_type.as_str() {
             "chi" => MeldType::Chi,
             "pon" => MeldType::Pon,
             "daiminkan" => MeldType::Daiminkan,
             "ankan" => MeldType::Ankan,
             "kakan" => MeldType::Kakan,
-            _ => MeldType::Chi,
+            other => return Err(format!("unknown meld type: {other}")),
         };
-        Meld::new(
+        Ok(Meld::new(
             meld_type,
             self.tiles.clone(),
             meld_type != MeldType::Ankan,
             -1,
             None,
-        )
+        ))
     }
 }
 
@@ -126,15 +126,27 @@ fn apply_double_yakuman_rules(score: &mut ScoreResult, conditions: &ConditionsIn
     score.tsumo_agari_ko = score_res.pay_tsumo_ko;
 }
 
-fn validate_hand_inputs(tiles: &[u8], melds: &[Meld]) -> Result<(), String> {
+fn validate_hand_inputs(
+    tiles: &[u8],
+    melds: &[Meld],
+    is_sanma: bool,
+) -> Result<[bool; 136], String> {
     if melds.len() > 4 {
         return Err(format!("too many melds: {} (max 4)", melds.len()));
     }
     let mut counts = [0u8; 34];
+    let mut seen = [false; 136];
     for &t in tiles {
         if t >= 136 {
             return Err(format!("tile id out of range: {t}"));
         }
+        if is_sanma && (4..32).contains(&t) {
+            return Err("Sanma hand contains excluded 2m..8m tiles".into());
+        }
+        if seen[t as usize] {
+            return Err(format!("duplicate physical tile id: {t}"));
+        }
+        seen[t as usize] = true;
         let k = (t / 4) as usize;
         counts[k] = counts[k].saturating_add(1);
         if counts[k] > 4 {
@@ -142,16 +154,35 @@ fn validate_hand_inputs(tiles: &[u8], melds: &[Meld]) -> Result<(), String> {
         }
     }
     for m in melds {
-        if m.tiles.len() > 4 {
-            return Err(format!("meld has too many tiles: {}", m.tiles.len()));
+        let expected_len = match m.meld_type {
+            MeldType::Chi | MeldType::Pon => 3,
+            MeldType::Daiminkan | MeldType::Ankan | MeldType::Kakan => 4,
+        };
+        if m.tiles.len() != expected_len {
+            return Err(format!(
+                "meld has invalid tile count: {} (expected {expected_len})",
+                m.tiles.len()
+            ));
         }
         for &t in &m.tiles {
             if t >= 136 {
                 return Err(format!("meld tile id out of range: {t}"));
             }
+            if is_sanma && (4..32).contains(&t) {
+                return Err("Sanma hand contains excluded 2m..8m tiles".into());
+            }
+            if seen[t as usize] {
+                return Err(format!("duplicate physical tile id: {t}"));
+            }
+            seen[t as usize] = true;
+            let k = (t / 4) as usize;
+            counts[k] = counts[k].saturating_add(1);
+            if counts[k] > 4 {
+                return Err(format!("tile kind {k} count exceeds 4"));
+            }
         }
     }
-    Ok(())
+    Ok(seen)
 }
 
 /// Calculate wait tiles (machi) for a given hand.
@@ -175,16 +206,12 @@ pub fn calc_waits_with_mode(
     let meld_inputs: Vec<MeldInput> =
         serde_json::from_str(melds_json).map_err(|e| format!("Failed to parse melds: {}", e))?;
 
-    let melds: Vec<Meld> = meld_inputs.iter().map(|m| m.to_meld()).collect();
-    validate_hand_inputs(&tiles, &melds)?;
+    let melds: Vec<Meld> = meld_inputs
+        .iter()
+        .map(MeldInput::to_meld)
+        .collect::<Result<_, _>>()?;
+    validate_hand_inputs(&tiles, &melds, is_sanma)?;
     if is_sanma {
-        if tiles.iter().any(|&t| (4..32).contains(&t))
-            || melds
-                .iter()
-                .any(|m| m.tiles.iter().any(|&t| (4..32).contains(&t)))
-        {
-            return Err("Sanma hand contains excluded 2m..8m tiles".into());
-        }
         let evaluator = HandEvaluator3P::new(tiles, melds);
         return Ok(evaluator.get_waits_u8());
     }
@@ -225,8 +252,66 @@ pub fn calc_score(
     let cond_input: ConditionsInput = serde_json::from_str(conditions_json)
         .map_err(|e| format!("Failed to parse conditions: {}", e))?;
 
-    let melds: Vec<Meld> = meld_inputs.iter().map(|m| m.to_meld()).collect();
-    validate_hand_inputs(&tiles, &melds)?;
+    if dora_indicators.len() > 5 {
+        return Err(format!(
+            "too many dora indicators: {} (max 5)",
+            dora_indicators.len()
+        ));
+    }
+    if ura_indicators.len() > 5 {
+        return Err(format!(
+            "too many ura indicators: {} (max 5)",
+            ura_indicators.len()
+        ));
+    }
+    if cond_input.kita_count > 4 || (!cond_input.is_sanma && cond_input.kita_count > 0) {
+        return Err(format!("invalid kita_count: {}", cond_input.kita_count));
+    }
+
+    let melds: Vec<Meld> = meld_inputs
+        .iter()
+        .map(MeldInput::to_meld)
+        .collect::<Result<_, _>>()?;
+    let mut seen = validate_hand_inputs(&tiles, &melds, cond_input.is_sanma)?;
+    if cond_input.is_sanma && (4..32).contains(&win_tile) {
+        return Err("Sanma win_tile contains excluded 2m..8m tile".into());
+    }
+    let slot_count = tiles.len().saturating_add(melds.len().saturating_mul(3));
+    if slot_count != 13 && slot_count != 14 {
+        return Err(format!(
+            "invalid hand slot count: {slot_count} (expected 13 or 14)"
+        ));
+    }
+    if slot_count == 14 {
+        if !tiles.contains(&win_tile) {
+            return Err(format!("win_tile {win_tile} absent from 14-tile hand"));
+        }
+    } else {
+        if seen[win_tile as usize] {
+            return Err(format!("duplicate physical win_tile id: {win_tile}"));
+        }
+        seen[win_tile as usize] = true;
+    }
+    for &ind in dora_indicators.iter().chain(ura_indicators.iter()) {
+        if ind >= 136 {
+            return Err(format!("indicator tile id out of range: {ind}"));
+        }
+        if cond_input.is_sanma && (4..32).contains(&ind) {
+            return Err("Sanma indicator contains excluded 2m..8m tile".into());
+        }
+        if seen[ind as usize] {
+            return Err(format!("duplicate physical indicator tile id: {ind}"));
+        }
+        seen[ind as usize] = true;
+    }
+    if cond_input.is_sanma
+        && seen[120..=123].iter().filter(|&&b| b).count() + usize::from(cond_input.kita_count) > 4
+    {
+        return Err(format!(
+            "Sanma North tiles plus kita_count ({}) exceed 4",
+            cond_input.kita_count
+        ));
+    }
     Ok(calc_score_native(
         tiles,
         melds,
@@ -330,5 +415,56 @@ mod tests {
 
         assert_eq!(score.han, 26);
         assert_eq!(score.ron_agari, 64000);
+    }
+
+    #[test]
+    fn calc_score_rejects_unknown_meld_overflow_indicators_duplicates_and_sanma_manzu() {
+        let hand13 = "[0,4,8,36,40,44,72,76,80,108,109,110,112]";
+        assert!(
+            calc_score(
+                hand13,
+                r#"[{"meld_type":"bogus","tiles":[1,2,3]}]"#,
+                113,
+                "[]",
+                "[]",
+                "{}"
+            )
+            .is_err()
+        );
+        assert!(calc_score(hand13, "[]", 113, "[1,2,3,5,6,7]", "[]", "{}").is_err());
+        assert!(calc_score(hand13, "[]", 113, "[]", "[1,2,3,5,6,7]", "{}").is_err());
+        assert!(calc_score(hand13, "[]", 113, "[136]", "[]", "{}").is_err());
+        assert!(calc_score(hand13, "[]", 113, "[]", "[]", r#"{"kita_count":1}"#).is_err());
+        assert!(
+            calc_score(
+                hand13,
+                "[]",
+                113,
+                "[]",
+                "[]",
+                r#"{"is_sanma":true,"kita_count":5}"#
+            )
+            .is_err()
+        );
+        // Duplicate physical win_tile on a 13-tile input must be rejected.
+        assert!(calc_score(hand13, "[]", 112, "[]", "[]", "{}").is_err());
+        // Sanma rejects excluded 2m..8m tiles (4..32).
+        assert!(calc_score(hand13, "[]", 113, "[]", "[]", r#"{"is_sanma":true}"#).is_err());
+        // Combined tiles + melds with duplicate physical tile rejected.
+        let open10 = "[0,4,8,36,40,44,72,76,80,108]";
+        assert!(
+            calc_score(
+                open10,
+                r#"[{"meld_type":"pon","tiles":[108,109,110]}]"#,
+                111,
+                "[]",
+                "[]",
+                "{}"
+            )
+            .is_err()
+        );
+        // Valid 14-tile hand containing win_tile succeeds.
+        let hand14 = "[0,4,8,36,40,44,72,76,80,108,109,110,112,113]";
+        assert!(calc_score(hand14, "[]", 113, "[124]", "[]", r#"{"riichi":true}"#).is_ok());
     }
 }

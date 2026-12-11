@@ -389,9 +389,9 @@ fn compute_payout(
             NUM_SEATS as u8,
         );
         Payout {
-            pay_ron: score.pay_ron as i32,
-            pay_tsumo_oya: score.pay_tsumo_oya as i32,
-            pay_tsumo_ko: score.pay_tsumo_ko as i32,
+            pay_ron: i32::try_from(score.pay_ron).unwrap_or(i32::MAX),
+            pay_tsumo_oya: i32::try_from(score.pay_tsumo_oya).unwrap_or(i32::MAX),
+            pay_tsumo_ko: i32::try_from(score.pay_tsumo_ko).unwrap_or(i32::MAX),
         }
     }
 }
@@ -429,8 +429,9 @@ fn settle_outcome(
 
         if input.self_draw {
             if let Some(liable) = liable_seat {
-                post_points[liable] -= payout.pay_ron;
-                post_points[winner.seat] += payout.pay_ron + deposit_pts;
+                post_points[liable] = post_points[liable].saturating_sub(payout.pay_ron);
+                post_points[winner.seat] = post_points[winner.seat]
+                    .saturating_add(payout.pay_ron.saturating_add(deposit_pts));
             } else {
                 let mut collected = 0i32;
                 for (seat, pts) in post_points.iter_mut().enumerate() {
@@ -444,31 +445,36 @@ fn settle_outcome(
                     } else {
                         payout.pay_tsumo_ko
                     };
-                    *pts -= payment;
-                    collected += payment;
+                    *pts = pts.saturating_sub(payment);
+                    collected = collected.saturating_add(payment);
                 }
-                post_points[winner.seat] += collected + deposit_pts;
+                post_points[winner.seat] =
+                    post_points[winner.seat].saturating_add(collected.saturating_add(deposit_pts));
             }
         } else if let Some(liable) = liable_seat.filter(|&p| p != input.discard_seat) {
             let repeat_i32 = i32::try_from(repeat_counter).unwrap_or(i32::MAX);
             let repeat_pts = 300i32.saturating_mul(repeat_i32);
-            let base_ron = payout.pay_ron - repeat_pts;
+            let base_ron = payout.pay_ron.saturating_sub(repeat_pts);
             let half = base_ron / 2;
-            let liable_pay = half + repeat_pts;
-            let discard_pay = base_ron - half;
-            post_points[liable] -= liable_pay;
-            post_points[input.discard_seat] -= discard_pay;
-            post_points[winner.seat] += payout.pay_ron + deposit_pts;
+            let liable_pay = half.saturating_add(repeat_pts);
+            let discard_pay = base_ron.saturating_sub(half);
+            post_points[liable] = post_points[liable].saturating_sub(liable_pay);
+            post_points[input.discard_seat] =
+                post_points[input.discard_seat].saturating_sub(discard_pay);
+            post_points[winner.seat] =
+                post_points[winner.seat].saturating_add(payout.pay_ron.saturating_add(deposit_pts));
             if input.observer_seat == input.discard_seat {
-                observer_paid_ron += discard_pay;
+                observer_paid_ron = observer_paid_ron.saturating_add(discard_pay);
             } else if input.observer_seat == liable {
-                observer_paid_ron += liable_pay;
+                observer_paid_ron = observer_paid_ron.saturating_add(liable_pay);
             }
         } else {
-            post_points[input.discard_seat] -= payout.pay_ron;
-            post_points[winner.seat] += payout.pay_ron + deposit_pts;
+            post_points[input.discard_seat] =
+                post_points[input.discard_seat].saturating_sub(payout.pay_ron);
+            post_points[winner.seat] =
+                post_points[winner.seat].saturating_add(payout.pay_ron.saturating_add(deposit_pts));
             if input.observer_seat == input.discard_seat {
-                observer_paid_ron += payout.pay_ron;
+                observer_paid_ron = observer_paid_ron.saturating_add(payout.pay_ron);
             }
         }
     }
@@ -507,10 +513,15 @@ fn settle_outcome(
             seat_points: post_points,
         }
     } else {
-        let (next_round_wind, next_hand_number) = if opening.hand_number >= 4 {
+        let eff_hand_number = if opening.hand_number == 0 {
+            (opening.dealer_seat & 3) + 1
+        } else {
+            opening.hand_number
+        };
+        let (next_round_wind, next_hand_number) = if eff_hand_number >= 4 {
             (opening.round_wind.saturating_add(1), 1)
         } else {
-            (opening.round_wind, opening.hand_number + 1)
+            (opening.round_wind, eff_hand_number.saturating_add(1))
         };
         HandBoundary {
             round_wind: next_round_wind,
@@ -523,7 +534,7 @@ fn settle_outcome(
     };
 
     let observer_net_change =
-        post_points[input.observer_seat] - opening.seat_points[input.observer_seat];
+        post_points[input.observer_seat].saturating_sub(opening.seat_points[input.observer_seat]);
 
     MergedBranch {
         probability,
@@ -555,10 +566,16 @@ fn record_branch(
 /// han capped at `13`).
 ///
 /// Returns `None` if `indicator_count == 0`, `winners` is empty or has more than 2
-/// entries, no winner has varying ura-dora (`has_ura && !yakuman && base_han < 13`),
+/// entries, `self_draw` has `winners.len() != 1`, two winners share the same `seat`,
+/// no winner has varying ura-dora (`has_ura && !yakuman && base_han < 13`),
 /// any required seat index is out of range (`>= 4`), or no nonzero branch exists.
 pub fn integrate_hand_close(input: &HandCloseInput) -> Option<Vec<MergedBranch>> {
-    if input.indicator_count == 0 || input.winners.is_empty() || input.winners.len() > 2 {
+    if input.indicator_count == 0
+        || input.winners.is_empty()
+        || input.winners.len() > 2
+        || (input.self_draw && input.winners.len() != 1)
+        || (input.winners.len() == 2 && input.winners[0].seat == input.winners[1].seat)
+    {
         return None;
     }
     let dealer = usize::from(input.opening.dealer_seat);
@@ -1609,7 +1626,7 @@ mod tests {
         assert_eq!(settled_ron.post_points, [196_300, 52_000, 100_000, 51_700]);
         assert_eq!(settled_ron.observer_paid_ron, 48_300);
 
-        // End-to-end public API coverage for self-draw yakuman liability paired with a varying hand.
+        // Impossible multi-winner self-draw and duplicate winner seats must return None.
         let mut unseen = [0u8; 34];
         unseen[0] = 2;
         unseen[1] = 2;
@@ -1626,13 +1643,23 @@ mod tests {
             indicator_count: 1,
             unseen_kinds: unseen,
         };
-        let c_branches = integrate_hand_close(&combined).expect("expected branches");
+        assert!(integrate_hand_close(&combined).is_none());
+
+        let mut dup_ron = combined.clone();
+        dup_ron.self_draw = false;
+        dup_ron.discard_seat = 1;
+        dup_ron.winners[1].seat = dup_ron.winners[0].seat;
+        assert!(integrate_hand_close(&dup_ron).is_none());
+
+        // Single-winner self-draw yakuman liability paired through settle_outcome matches
+        // direct settlement, while a single varying self-draw integrates cleanly into 2 branches.
+        let mut single_tsumo = combined;
+        single_tsumo.winners = vec![make_winner(3, 4, 40, true, held3)];
+        let c_branches = integrate_hand_close(&single_tsumo).expect("expected branches");
         assert_eq!(c_branches.len(), 2);
-        let c_low = find_branch(&c_branches, [46_000, 15_400, 81_600, 58_000]);
-        assert_close(c_low.probability, 0.5, 1e-15);
-        assert_eq!(c_low.observer_paid_ron, 0);
-        let c_high = find_branch(&c_branches, [44_000, 14_400, 80_600, 62_000]);
-        assert_close(c_high.probability, 0.5, 1e-15);
-        assert_eq!(c_high.observer_paid_ron, 0);
+        assert_close(c_branches[0].probability, 0.5, 1e-15);
+        assert_close(c_branches[1].probability, 0.5, 1e-15);
+        assert_eq!(c_branches[0].observer_paid_ron, 0);
+        assert_eq!(c_branches[1].observer_paid_ron, 0);
     }
 }

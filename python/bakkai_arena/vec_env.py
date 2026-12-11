@@ -328,7 +328,7 @@ class VecEnv:
         return int(self._native.resolve_mjai_action_id(int(env), int(seat), mjai_json))
 
     def step(self, action_ids: np.ndarray | Sequence[int]) -> list[FinishedMatch]:
-        acts = np.asarray(action_ids, dtype=np.uint16).tolist()
+        acts = _checked_uint_list(action_ids, bits=16, name="action_ids")
         raw = self._native.step(acts)
         return [_finished_from_dict(item) for item in raw]
 
@@ -348,13 +348,37 @@ class VecEnv:
     ) -> "RolloutPool":
         pool = self._native.spawn_rollouts(
             int(env_idx),
-            np.asarray(viewer_seats, dtype=np.uint8).tolist(),
-            np.asarray(root_action_ids, dtype=np.uint16).tolist(),
-            np.asarray(seeds, dtype=np.uint64).tolist(),
+            _checked_uint_list(viewer_seats, bits=8, name="viewer_seats"),
+            _checked_uint_list(root_action_ids, bits=16, name="root_action_ids"),
+            _checked_uint_list(seeds, bits=64, name="seeds"),
             stop_at_kyoku_end=stop_at_kyoku_end,
             threads=threads,
         )
         return RolloutPool(pool)
+
+
+def _checked_uint_list(values: np.ndarray | Sequence[int], *, bits: int, name: str) -> list[int]:
+    """Convert an integer array/sequence into Python ints after verifying bounds ``[0, 2**bits - 1]``."""
+    max_val = (1 << bits) - 1
+    if isinstance(values, np.ndarray):
+        if values.dtype == np.bool_ or not np.issubdtype(values.dtype, np.integer):
+            raise ValueError(f"{name} must contain integer values, got dtype {values.dtype}")
+        if values.size == 0:
+            return []
+        lo = int(values.min())
+        hi = int(values.max())
+        if lo < 0 or hi > max_val:
+            raise ValueError(f"{name} values must be in [0, {max_val}], got range [{lo}, {hi}]")
+        return values.tolist()
+    out: list[int] = []
+    for item in values:
+        if isinstance(item, (bool, np.bool_)) or not isinstance(item, (int, np.integer)):
+            raise ValueError(f"{name} must contain integer values, got {type(item).__name__}")
+        iv = int(item)
+        if iv < 0 or iv > max_val:
+            raise ValueError(f"{name} value {iv} out of range [0, {max_val}]")
+        out.append(iv)
+    return out
 
 
 class RolloutPool:
@@ -379,9 +403,9 @@ class RolloutPool:
     ) -> "RolloutPool":
         pool = _native.NativeRolloutPool.from_riichi_env(
             env,
-            np.asarray(viewer_seats, dtype=np.uint8).tolist(),
-            np.asarray(root_action_ids, dtype=np.uint16).tolist(),
-            np.asarray(seeds, dtype=np.uint64).tolist(),
+            _checked_uint_list(viewer_seats, bits=8, name="viewer_seats"),
+            _checked_uint_list(root_action_ids, bits=16, name="root_action_ids"),
+            _checked_uint_list(seeds, bits=64, name="seeds"),
             skip_single_action=skip_single_action,
             auto_win=auto_win,
             stop_at_kyoku_end=stop_at_kyoku_end,
@@ -402,7 +426,7 @@ class RolloutPool:
         return ArenaBatch(**_unpack_dict(self._native.observe()))
 
     def step(self, action_ids: np.ndarray | list[int]) -> int:
-        acts = np.asarray(action_ids, dtype=np.uint16).tolist()
+        acts = _checked_uint_list(action_ids, bits=16, name="action_ids")
         return int(self._native.step(acts))
 
     def outcomes(self) -> list[BranchOutcome | None]:

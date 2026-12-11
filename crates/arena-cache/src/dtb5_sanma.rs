@@ -178,13 +178,14 @@ pub fn encode_header_v5_sanma(row: &SanmaTrainingRow) -> Result<[u8; HEADER_V5_S
             RiichiState::Established => 2,
         };
         let opp_rank: u8 = (0..3u8).find(|&r| oc[18 + r as usize] > 0.5).unwrap_or(0);
-        let tenpai = rl.shanten == 0 && rl.waits.iter().any(|&w| w);
+        let valid = rl.shanten_valid;
+        let tenpai = valid && rl.shanten == 0 && rl.waits.iter().any(|&w| w);
         h[8 + oi] = (opp_r & 0x3)
             | ((opp_rank & 0x3) << 2)
-            | (u8::from(rl.shanten_valid) << 4)
+            | (u8::from(valid) << 4)
             | (u8::from(tenpai) << 5)
             | (u8::from(oc[27] > 0.5) << 6);
-        h[10 + oi] = rl.shanten.min(8);
+        h[10 + oi] = if valid { rl.shanten.min(8) } else { 0 };
     }
 
     h[12..16].copy_from_slice(&row.inverse_probability.to_le_bytes());
@@ -298,6 +299,9 @@ pub fn encode_var_blob_sanma(row: &SanmaTrainingRow, out: &mut Vec<u8>) -> Resul
     // 4. Structural waits [2, 27] (flat 0..53)
     let mut waits = Vec::new();
     for oi in 0..OPP_COUNT_3P {
+        if !row.reader_labels[oi].shanten_valid {
+            continue;
+        }
         for (t, &w) in row.reader_labels[oi].waits.iter().enumerate() {
             if w {
                 waits.push((oi * SANMA27_COUNT + t) as u8);
@@ -311,6 +315,9 @@ pub fn encode_var_blob_sanma(row: &SanmaTrainingRow, out: &mut Vec<u8>) -> Resul
     let mut shapes = Vec::new();
     for oi in 0..OPP_COUNT_3P {
         let rl = &row.reader_labels[oi];
+        if !rl.shanten_valid {
+            continue;
+        }
         for f29 in 0..SANMA29_COUNT {
             if rl.shape_valid[f29 * 7] {
                 let mut mask = 0u8;
@@ -333,6 +340,9 @@ pub fn encode_var_blob_sanma(row: &SanmaTrainingRow, out: &mut Vec<u8>) -> Resul
     let mut wins: Vec<[u8; 7]> = Vec::new();
     for oi in 0..OPP_COUNT_3P {
         let rl = &row.reader_labels[oi];
+        if !rl.shanten_valid {
+            continue;
+        }
         for f29 in 0..SANMA29_COUNT {
             for method in 0..2 {
                 let idx = f29 * 2 + method;

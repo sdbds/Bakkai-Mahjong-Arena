@@ -517,14 +517,13 @@ pub fn score_wait(
     if tiles.len() + melds.len() * 3 != 13 || wait_kind >= 34 {
         return Err("invalid wait score request");
     }
-    let seen = validate(mode, tiles, melds)?;
+    let mut seen = validate(mode, tiles, melds)?;
+    check_tiles(mode, &mut seen, indicators)?;
     let win_tile = (1..4)
         .chain(0..1)
         .map(|o| wait_kind * 4 + o)
         .find(|&t| mode.allows_physical(t) && !seen[t as usize])
         .ok_or("invalid or exhausted wait tile")?;
-    let mut ind_seen = seen;
-    check_tiles(mode, &mut ind_seen, indicators)?;
     score_checked_with_rule(
         mode,
         tiles,
@@ -565,7 +564,7 @@ pub(crate) fn score_hand_with_rule(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn score_checked_with_rule(
+pub(crate) fn score_checked_with_rule(
     mode: Mode,
     tiles: &[u8],
     melds: &[HandMeld],
@@ -1044,5 +1043,27 @@ mod native_certificate_tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn score_wait_marks_indicators_seen_before_selecting_win_tile() {
+        // 123m 456p 789s 555m 2s wait is 2s, wait instead hold 555m (17, 18, 19) + 123p + 456p + 789s + 5m tanki wait?
+        // 456m? Use 123p (36,40,44) 456p (48,53,56) 789s (96,100,104) 555m (17,18,19) 6m? No, 55m wait:
+        // 123p (36,40,44) 456p (48,53,56) 789s (96,100,104) 34m (8,12) 55m (17,18) waits on 2m/5m;
+        // add 19 (third black 5m) via pon/4m6m: 123p 456p 789s 555m 5m is 13 -> hold 123p 456p 222s 555m (17,18,19) 7s -> waits on 7s.
+        // For tanki/ryanmen on 5m while holding 17, 18, 19: 123p (36,40,44) 456p (48,53,56) 789s (96,100,104) 555m (17,18,19) + 34m? That's 14.
+        // 34m (8,12) + 555m (17,18,19) + 123p (36,40,44) + 789s (96,100,104) + 22p (41,42) = 13 tiles, waiting on 2m, 5m!
+        let tiles = vec![8, 12, 17, 18, 19, 36, 40, 44, 96, 100, 104, 41, 42];
+        let cond = ScoreConditions {
+            riichi: true,
+            player_wind: 1,
+            ..Default::default()
+        };
+        // With red 5m (16) consumed as the dora indicator, no physical 5m (kind 4) copy remains.
+        assert!(score_wait(Mode::Yonma, &tiles, &[], 4, &[16], &cond).is_err());
+        // With an unrelated indicator (z1 = 108), only red 5m (16) remains so scoring succeeds with aka dora.
+        let score = score_wait(Mode::Yonma, &tiles, &[], 4, &[108], &cond).unwrap();
+        assert!(score.is_win);
+        assert!(score.yaku_ids.contains(&yaku::ID_AKADORA));
     }
 }

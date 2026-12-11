@@ -202,8 +202,10 @@ impl RiichiMatch {
             } else if self.scores[1] > self.scores[0] {
                 self.scores[1] += rem_pot;
             } else if self.rules.split_tie_kyotaku {
-                self.scores[0] += rem_pot / 2;
-                self.scores[1] += rem_pot - (rem_pot / 2);
+                let half = rem_pot / 2;
+                self.scores[0] += half;
+                self.scores[1] += half;
+                // Leave any indivisible odd remainder undistributed so tied scores remain a tie.
             }
             self.kyotaku = 0;
         }

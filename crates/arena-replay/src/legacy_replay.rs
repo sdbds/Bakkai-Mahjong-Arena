@@ -10,7 +10,7 @@ use arena_engine::replay_types::{HuleData, LogAction, MjaiEvent};
 use arena_engine::state_3p::{GameState3P, legal_actions::GameState3PLegalActions};
 use arena_engine::state_4p::{GameState, legal_actions::GameStateLegalActions};
 use arena_lut::action::{Action as EnvAction, Action3P, ActionType, Phase};
-use arena_lut::evaluator::HandEvaluator;
+use arena_lut::evaluator::{HandEvaluator, HandEvaluator3P};
 use arena_lut::parser::mjai_to_tid;
 use arena_lut::rule::GameRule;
 use arena_lut::types::{Conditions, Meld, MeldType, WinResult, Wind};
@@ -32,28 +32,35 @@ const MAX_LEGACY_REPLAY_BYTES: u64 = 128 * 1024 * 1024;
 pub struct TileConverter;
 
 impl TileConverter {
-    pub fn parse_tile(t: &str) -> (u8, bool) {
+    fn try_parse_tile(t: &str) -> Option<(u8, bool)> {
         if !t.is_ascii() || t.len() < 2 {
-            return (0, false);
+            return None;
         }
         let bytes = t.as_bytes();
         let num_byte = bytes[0];
         if !num_byte.is_ascii_digit() {
-            return (0, false);
+            return None;
         }
         let raw_num = num_byte - b'0';
-        let is_aka = raw_num == 0;
-        let num = if is_aka { 5 } else { raw_num };
         let suit = &t[1..];
+        let is_aka = raw_num == 0 && matches!(suit, "m" | "p" | "s");
+        if raw_num == 0 && !is_aka {
+            return None;
+        }
+        let num = if is_aka { 5 } else { raw_num };
 
         let id_34 = match suit {
             "m" => num.saturating_sub(1),
             "p" => 9 + num.saturating_sub(1),
             "s" => 18 + num.saturating_sub(1),
             "z" if (1..=7).contains(&num) => 27 + num.saturating_sub(1),
-            _ => 0,
+            _ => return None,
         };
-        (id_34.min(33), is_aka)
+        Some((id_34.min(33), is_aka))
+    }
+
+    pub fn parse_tile(t: &str) -> (u8, bool) {
+        Self::try_parse_tile(t).unwrap_or((0, false))
     }
 
     pub fn parse_tile_34(t: &str) -> (u8, bool) {
@@ -112,16 +119,57 @@ fn parse_mjai_tile(s: &str) -> u8 {
     mjai_to_tid(s).unwrap_or(0)
 }
 
-fn parse_paishan(s: &str) -> Vec<u8> {
-    let mut wall = Vec::new();
-    let mut chars = s.chars();
-    while let (Some(n), Some(s_char)) = (chars.next(), chars.next()) {
-        let mut t_str = String::with_capacity(2);
-        t_str.push(n);
-        t_str.push(s_char);
-        wall.push(TileConverter::parse_tile_136(&t_str));
+fn is_valid_physical_wall(wall: &[u8], expected_wall_len: usize) -> bool {
+    if wall.len() != expected_wall_len {
+        return false;
     }
-    wall
+    let is_sanma = expected_wall_len == 108;
+    let mut used = [false; 136];
+    for &tid in wall {
+        if tid >= 136 || (is_sanma && (4..32).contains(&tid)) || used[tid as usize] {
+            return false;
+        }
+        used[tid as usize] = true;
+    }
+    true
+}
+
+fn parse_paishan(s: &str, expected_wall_len: usize) -> Option<Vec<u8>> {
+    if !s.is_ascii() || s.len() != expected_wall_len.checked_mul(2)? {
+        return None;
+    }
+    let is_sanma = expected_wall_len == 108;
+    let mut used = [false; 136];
+    let mut wall = Vec::with_capacity(expected_wall_len);
+    for chunk in s.as_bytes().chunks_exact(2) {
+        let tok = std::str::from_utf8(chunk).ok()?;
+        let (id_34, is_aka) = TileConverter::try_parse_tile(tok)?;
+        if is_sanma && (1..=7).contains(&id_34) {
+            return None;
+        }
+        let base = id_34.checked_mul(4)?;
+        let order: [u8; 4] = if !is_aka && matches!(id_34, 4 | 13 | 22) {
+            [1, 2, 3, 0]
+        } else {
+            [0, 1, 2, 3]
+        };
+        let tid = order
+            .into_iter()
+            .map(|offset| base + offset)
+            .find(|&candidate| used.get(usize::from(candidate)) == Some(&false))?;
+        used[tid as usize] = true;
+        wall.push(tid);
+    }
+    Some(wall)
+}
+
+fn decode_paishan_wall(p: &str, expected_wall_len: usize) -> Option<Vec<u8>> {
+    if let Ok(decoded) = hex::decode(p)
+        && is_valid_physical_wall(&decoded, expected_wall_len)
+    {
+        return Some(decoded);
+    }
+    parse_paishan(p, expected_wall_len)
 }
 
 // ---------------------------------------------------------------------------
@@ -251,7 +299,11 @@ impl LogKyoku {
             3 => Wind::North,
             _ => Wind::East,
         } as u8;
-        let wall = self.paishan.as_deref().and_then(|p| hex::decode(p).ok());
+        let expected_wall_len = if is_3p { 108 } else { 136 };
+        let wall = self
+            .paishan
+            .as_deref()
+            .and_then(|p| decode_paishan_wall(p, expected_wall_len));
         let doras = self.doras.clone();
         let np = if is_3p { 3usize } else { 4usize };
 
@@ -318,6 +370,7 @@ impl LogKyoku {
                 state,
                 actions: self.actions.clone(),
                 idx: 0,
+                hule_sub_idx: 0,
                 pending_action: None,
                 filter_seat: seat,
                 skip_single_action,
@@ -392,6 +445,7 @@ impl LogKyoku {
                 state,
                 actions: self.actions.clone(),
                 idx: 0,
+                hule_sub_idx: 0,
                 pending_action: None,
                 filter_seat: seat,
                 skip_single_action,
@@ -409,6 +463,7 @@ pub struct KyokuStepIter4P {
     state: GameState,
     actions: Arc<[LogAction]>,
     idx: usize,
+    hule_sub_idx: usize,
     pending_action: Option<(u8, EnvAction)>,
     pub filter_seat: Option<u8>,
     skip_single_action: bool,
@@ -487,6 +542,9 @@ impl KyokuStepIter4P {
             }
 
             if let Some((pid, action)) = self.pending_action.take() {
+                if (pid as usize) >= self.state.players.len() {
+                    return Err(format!("invalid pending action seat {pid}"));
+                }
                 let mut staged_riichi = false;
                 if action.action_type == ActionType::Discard {
                     let p = &mut self.state.players[pid as usize];
@@ -548,6 +606,9 @@ impl KyokuStepIter4P {
                     is_liqi,
                     ..
                 } => {
+                    if *seat >= self.state.players.len() {
+                        return Err(format!("invalid DiscardTile seat {seat}"));
+                    }
                     let pid = *seat as u8;
                     let env_action =
                         EnvAction::new(ActionType::Discard, Some(*tile), Vec::new(), None);
@@ -595,6 +656,9 @@ impl KyokuStepIter4P {
                     tiles,
                     ..
                 } => {
+                    if *seat >= self.state.players.len() {
+                        return Err(format!("invalid ChiPengGang seat {seat}"));
+                    }
                     let pid = *seat as u8;
                     let env_action_type = match meld_type {
                         MeldType::Chi => ActionType::Chi,
@@ -682,15 +746,16 @@ impl KyokuStepIter4P {
                     return Ok(Some((pid, obs, env_action)));
                 }
                 LogAction::Hule { hules } => {
-                    let Some(first) = hules.first() else {
+                    let Some(hule) = hules.get(self.hule_sub_idx) else {
+                        self.hule_sub_idx = 0;
                         self.idx += 1;
                         continue;
                     };
-                    if first.seat >= self.state.players.len() {
+                    if hule.seat >= self.state.players.len() {
                         return Err("invalid Hule seat".to_owned());
                     }
-                    let pid = first.seat as u8;
-                    let is_actual_tsumo = first.zimo && pid == self.state.current_player;
+                    let pid = hule.seat as u8;
+                    let is_actual_tsumo = hule.zimo && pid == self.state.current_player;
                     let atype = if is_actual_tsumo {
                         ActionType::Tsumo
                     } else {
@@ -709,8 +774,12 @@ impl KyokuStepIter4P {
                         &format!("{action:?}"),
                     )
                     .map_err(|e| e.to_string())?;
-                    self.state.apply_log_action(action);
-                    self.idx += 1;
+                    self.hule_sub_idx += 1;
+                    if self.hule_sub_idx >= hules.len() {
+                        self.hule_sub_idx = 0;
+                        self.state.apply_log_action(action);
+                        self.idx += 1;
+                    }
                     if let Some(target) = self.filter_seat
                         && (pid != target
                             || (self.skip_single_action && obs._legal_actions.len() <= 1))
@@ -728,6 +797,7 @@ pub struct KyokuStepIter3P {
     state: GameState3P,
     actions: Arc<[LogAction]>,
     idx: usize,
+    hule_sub_idx: usize,
     pending_action: Option<(u8, EnvAction)>,
     pub filter_seat: Option<u8>,
     skip_single_action: bool,
@@ -811,6 +881,9 @@ impl KyokuStepIter3P {
             }
 
             if let Some((pid, action)) = self.pending_action.take() {
+                if (pid as usize) >= self.state.players.len() {
+                    return Err(format!("invalid pending action seat {pid}"));
+                }
                 let mut staged_riichi = false;
                 if action.action_type == ActionType::Discard {
                     let p = &mut self.state.players[pid as usize];
@@ -867,6 +940,9 @@ impl KyokuStepIter3P {
                     self.idx += 1;
                 }
                 LogAction::BaBei { seat, .. } => {
+                    if *seat >= self.state.players.len() {
+                        return Err(format!("invalid BaBei seat {seat}"));
+                    }
                     let pid = *seat as u8;
                     let env_action = EnvAction::new(ActionType::Kita, None, Vec::new(), None);
                     let obs = get_observation_for_replay_3p(
@@ -893,6 +969,9 @@ impl KyokuStepIter3P {
                     is_liqi,
                     ..
                 } => {
+                    if *seat >= self.state.players.len() {
+                        return Err(format!("invalid DiscardTile seat {seat}"));
+                    }
                     let pid = *seat as u8;
                     let env_action =
                         EnvAction::new(ActionType::Discard, Some(*tile), Vec::new(), None);
@@ -942,6 +1021,9 @@ impl KyokuStepIter3P {
                     tiles,
                     ..
                 } => {
+                    if *seat >= self.state.players.len() {
+                        return Err(format!("invalid ChiPengGang seat {seat}"));
+                    }
                     let pid = *seat as u8;
                     let env_action_type = match meld_type {
                         MeldType::Chi => ActionType::Chi,
@@ -1035,15 +1117,16 @@ impl KyokuStepIter3P {
                     return Ok(Some((pid, obs, action_3p)));
                 }
                 LogAction::Hule { hules } => {
-                    let Some(first) = hules.first() else {
+                    let Some(hule) = hules.get(self.hule_sub_idx) else {
+                        self.hule_sub_idx = 0;
                         self.idx += 1;
                         continue;
                     };
-                    if first.seat >= self.state.players.len() {
+                    if hule.seat >= self.state.players.len() {
                         return Err("invalid Hule seat".to_owned());
                     }
-                    let pid = first.seat as u8;
-                    let is_actual_tsumo = first.zimo && pid == self.state.current_player;
+                    let pid = hule.seat as u8;
+                    let is_actual_tsumo = hule.zimo && pid == self.state.current_player;
                     let atype = if is_actual_tsumo {
                         ActionType::Tsumo
                     } else {
@@ -1062,8 +1145,12 @@ impl KyokuStepIter3P {
                         &format!("{action:?}"),
                     )
                     .map_err(|e| e.to_string())?;
-                    self.state.apply_log_action(action);
-                    self.idx += 1;
+                    self.hule_sub_idx += 1;
+                    if self.hule_sub_idx >= hules.len() {
+                        self.hule_sub_idx = 0;
+                        self.state.apply_log_action(action);
+                        self.idx += 1;
+                    }
                     let action_3p = Action3P::from_action(env_action);
                     if let Some(target) = self.filter_seat
                         && (pid != target
@@ -1142,10 +1229,11 @@ pub struct WinResultContextIterator {
 
 impl WinResultContextIterator {
     pub fn new(kyoku: LogKyoku) -> Self {
+        let expected_wall_len = if kyoku.is_3p() { 108 } else { 136 };
         let wall = kyoku
             .paishan
             .as_deref()
-            .map(parse_paishan)
+            .and_then(|p| decode_paishan_wall(p, expected_wall_len))
             .unwrap_or_default();
         Self {
             current_hands: kyoku.hands.clone(),
@@ -1220,11 +1308,11 @@ impl WinResultContextIterator {
             let action = self.kyoku.actions[self.action_index].clone();
             self.action_index += 1;
 
-            if !matches!(action, LogAction::Hule { .. }) {
-                self.rinshan = vec![false; 4];
-                if !matches!(action, LogAction::BaBei { .. }) {
-                    self.last_action_was_babei = false;
-                }
+            if !matches!(
+                action,
+                LogAction::Hule { .. } | LogAction::BaBei { .. } | LogAction::Dora { .. }
+            ) {
+                self.last_action_was_babei = false;
             }
 
             match action {
@@ -1238,6 +1326,7 @@ impl WinResultContextIterator {
                     if seat >= self.current_hands.len() || seat >= 4 {
                         continue;
                     }
+                    self.rinshan = vec![false; 4];
                     if self.last_action_was_kakan {
                         self.ippatsu = vec![false; 4];
                         self.is_first_turn = vec![false; 4];
@@ -1247,9 +1336,8 @@ impl WinResultContextIterator {
                     }
                     if is_wliqi {
                         self.wliqi[seat] = true;
-                        self.ippatsu[seat] = true;
                     }
-                    if is_liqi {
+                    if is_wliqi || is_liqi {
                         self.liqi[seat] = true;
                         self.ippatsu[seat] = true;
                     } else {
@@ -1274,6 +1362,11 @@ impl WinResultContextIterator {
                 } => {
                     if seat >= self.current_hands.len() || seat >= 4 {
                         continue;
+                    }
+                    for (i, flag) in self.rinshan.iter_mut().enumerate() {
+                        if i != seat {
+                            *flag = false;
+                        }
                     }
                     if self.last_action_was_kakan {
                         self.ippatsu = vec![false; 4];
@@ -1376,6 +1469,9 @@ impl WinResultContextIterator {
                         self.last_action_was_kakan = false;
                         self.last_action_was_babei = false;
                         self.kakan_tile = None;
+                        if tile_raw_id >= 34 {
+                            continue;
+                        }
                         let target_34 = tile_raw_id;
                         for _ in 0..4 {
                             if let Some(pos) = self.current_hands[seat]
@@ -1406,6 +1502,7 @@ impl WinResultContextIterator {
                         let Some(&added_tile) = tiles.first() else {
                             continue;
                         };
+                        self.ippatsu = vec![false; 4];
                         self.last_action_was_kakan = true;
                         self.kakan_tile = Some(added_tile);
                         self.rinshan[seat] = true;
@@ -1471,7 +1568,8 @@ impl WinResultContextIterator {
                         };
                         let mut hand_136 = self.current_hands[seat].clone();
                         let melds_136 = self.melds[seat].clone();
-                        let num_players = self.kyoku.hands.len();
+                        let is_sanma = self.kyoku.is_3p() || num_players == 3;
+                        let ju = (self.kyoku.ju as usize) % num_players;
                         let conditions = Conditions {
                             tsumo: is_zimo,
                             riichi: self.liqi[seat],
@@ -1482,18 +1580,21 @@ impl WinResultContextIterator {
                                 && !self.rinshan[seat],
                             houtei: self.current_left_tile_count == 0
                                 && !is_zimo
-                                && !self.rinshan[seat],
+                                && !self.rinshan[seat]
+                                && !is_chankan
+                                && !self.last_action_was_babei,
                             rinshan: self.rinshan[seat],
                             chankan: is_chankan,
                             tsumo_first_turn: self.is_first_turn[seat] && is_zimo,
                             player_wind: Wind::from(
-                                ((seat + num_players - self.kyoku.ju as usize) % num_players) as u8,
+                                ((seat + num_players - ju) % num_players) as u8,
                             ),
                             round_wind: Wind::from(self.kyoku.chang),
                             riichi_sticks: 0,
                             honba: 0,
                             kita_count: self.kita_counts[seat],
-                            ..Default::default()
+                            is_sanma,
+                            num_players: num_players as u8,
                         };
                         if !is_zimo {
                             hand_136.push(win_tile);
@@ -1510,12 +1611,31 @@ impl WinResultContextIterator {
                         } else {
                             vec![]
                         };
-                        let actual = HandEvaluator::new(hand_136.clone(), melds_136.clone()).calc(
-                            win_tile,
-                            dora_indicators.clone(),
-                            ura_indicators.clone(),
-                            Some(conditions),
-                        );
+                        let actual = if is_sanma {
+                            HandEvaluator3P::with_rule(
+                                hand_136.clone(),
+                                melds_136.clone(),
+                                self.kyoku.rule,
+                            )
+                            .calc(
+                                win_tile,
+                                dora_indicators.clone(),
+                                ura_indicators.clone(),
+                                Some(conditions),
+                            )
+                        } else {
+                            HandEvaluator::with_rule(
+                                hand_136.clone(),
+                                melds_136.clone(),
+                                self.kyoku.rule,
+                            )
+                            .calc(
+                                win_tile,
+                                dora_indicators.clone(),
+                                ura_indicators.clone(),
+                                Some(conditions),
+                            )
+                        };
                         self.pending_win_results.push(WinResultContext {
                             seat: seat as u8,
                             tiles: hand_136,
@@ -1976,9 +2096,11 @@ impl MjaiReplay {
                         if i < builder.end_scores.len() {
                             if is_first_hora {
                                 let riichi_cost = if builder.reach_accepted[i] { 1000 } else { 0 };
-                                builder.end_scores[i] = builder.scores[i] + val - riichi_cost;
+                                builder.end_scores[i] = builder.scores[i]
+                                    .saturating_add(*val)
+                                    .saturating_sub(riichi_cost);
                             } else {
-                                builder.end_scores[i] += val;
+                                builder.end_scores[i] = builder.end_scores[i].saturating_add(*val);
                             }
                         }
                     }
@@ -1997,8 +2119,10 @@ impl MjaiReplay {
                 } else if let Some(d) = delta {
                     for (i, val) in d.iter().enumerate() {
                         if i < builder.end_scores.len() {
-                            let riichi_cost = if builder.reached[i] { 1000 } else { 0 };
-                            builder.end_scores[i] = builder.scores[i] + val - riichi_cost;
+                            let riichi_cost = if builder.reach_accepted[i] { 1000 } else { 0 };
+                            builder.end_scores[i] = builder.scores[i]
+                                .saturating_add(*val)
+                                .saturating_sub(riichi_cost);
                         }
                     }
                 }
@@ -2025,6 +2149,7 @@ pub enum RawAction {
         tiles0: Vec<String>,
         tiles1: Vec<String>,
         tiles2: Vec<String>,
+        #[serde(default)]
         tiles3: Vec<String>,
         chang: u8,
         ju: u8,
@@ -2132,6 +2257,39 @@ pub struct MjSoulReplay {
 }
 
 impl MjSoulReplay {
+    fn validate_kyoku(kyoku: &LogKyoku) -> Result<(), String> {
+        let np = kyoku.hands.len();
+        if (np != 3 && np != 4) || kyoku.scores.len() != np {
+            return Err(format!(
+                "invalid MjSoul round player count: hands={np}, scores={}",
+                kyoku.scores.len()
+            ));
+        }
+        for action in kyoku.actions.iter() {
+            match action {
+                LogAction::DiscardTile { seat, .. }
+                | LogAction::DealTile { seat, .. }
+                | LogAction::BaBei { seat, .. }
+                | LogAction::AnGangAddGang { seat, .. }
+                | LogAction::LiuJu { seat, .. }
+                    if *seat >= np =>
+                {
+                    return Err(format!("invalid MjSoul action seat {seat} for {np}P round"));
+                }
+                LogAction::ChiPengGang { seat, froms, .. }
+                    if *seat >= np || froms.iter().any(|&f| f >= np) =>
+                {
+                    return Err(format!("invalid MjSoul meld seat for {np}P round"));
+                }
+                LogAction::Hule { hules } if hules.iter().any(|h| h.seat >= np) => {
+                    return Err(format!("invalid MjSoul Hule seat for {np}P round"));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     pub fn from_json(path: &str) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| format!("Failed to open file: {e}"))?;
         let reader = BufReader::with_capacity(65536, file);
@@ -2149,7 +2307,9 @@ impl MjSoulReplay {
             serde_json::from_slice(&buffer).map_err(|e| format!("Failed to parse JSON: {e}"))?;
         let mut rounds = Vec::with_capacity(log.rounds.len());
         for r_raw in log.rounds {
-            rounds.push(Self::kyoku_from_raw_actions(r_raw));
+            let kyoku = Self::kyoku_from_raw_actions(r_raw);
+            Self::validate_kyoku(&kyoku)?;
+            rounds.push(kyoku);
         }
         for i in 0..rounds.len().saturating_sub(1) {
             rounds[i].end_scores = rounds[i + 1].scores.clone();
@@ -2175,6 +2335,7 @@ impl MjSoulReplay {
         let mut rounds = Vec::with_capacity(rounds_raw.len());
         for r_raw in rounds_raw {
             let mut kyoku = Self::kyoku_from_raw_actions(r_raw);
+            Self::validate_kyoku(&kyoku)?;
             kyoku.rule = rule;
             rounds.push(kyoku);
         }
@@ -2375,11 +2536,15 @@ impl MjSoulReplay {
                     .iter()
                     .map(|v| TileConverter::parse_tile_136(v))
                     .collect(),
-                tiles3
-                    .iter()
-                    .map(|v| TileConverter::parse_tile_136(v))
-                    .collect(),
             ];
+            if !tiles3.is_empty() {
+                hands.push(
+                    tiles3
+                        .iter()
+                        .map(|v| TileConverter::parse_tile_136(v))
+                        .collect(),
+                );
+            }
             chang = *c;
             ju = *j;
             ben = b.or(*honba).unwrap_or(0);
@@ -2563,5 +2728,133 @@ impl MjSoulReplay {
             },
             RawAction::Other | RawAction::NewRound { .. } => LogAction::Other("Other".to_owned()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tile_converter_rejects_zero_honor_tile() {
+        assert_eq!(TileConverter::parse_tile("0z"), (0, false));
+        assert_eq!(TileConverter::parse_tile("0m"), (4, true));
+        assert_eq!(TileConverter::parse_tile("0p"), (13, true));
+        assert_eq!(TileConverter::parse_tile("0s"), (22, true));
+    }
+
+    #[test]
+    fn win_result_context_handles_wliqi_without_liqi_rinshan_and_large_ju() {
+        let kyoku = LogKyoku {
+            scores: vec![35000, 35000, 35000],
+            doras: vec![108],
+            ura_doras: vec![112],
+            hands: vec![
+                vec![36, 40, 44, 48, 53, 56, 60, 64, 68, 72, 76, 80, 32, 124],
+                vec![37; 13],
+                vec![38; 13],
+            ],
+            chang: 0,
+            ju: 7, // > num_players; must reduce modulo 3 instead of underflowing
+            ben: 0,
+            liqibang: 0,
+            left_tile_count: 10,
+            end_scores: vec![35000, 35000, 35000],
+            wliqi: vec![true, false, false, false],
+            paishan: None,
+            actions: Arc::from(vec![
+                LogAction::DiscardTile {
+                    seat: 0,
+                    tile: 124,
+                    is_liqi: false,
+                    is_wliqi: true,
+                    doras: None,
+                },
+                LogAction::DealTile {
+                    seat: 0,
+                    tile: 120,
+                    doras: None,
+                    left_tile_count: Some(9),
+                },
+                LogAction::BaBei {
+                    seat: 0,
+                    moqie: true,
+                },
+                LogAction::DealTile {
+                    seat: 0,
+                    tile: 33,
+                    doras: None,
+                    left_tile_count: Some(8),
+                },
+                LogAction::Hule {
+                    hules: vec![HuleData {
+                        seat: 0,
+                        hu_tile: 33,
+                        zimo: true,
+                        count: 4,
+                        fu: 30,
+                        fans: vec![],
+                        li_doras: Some(vec![112]),
+                        yiman: false,
+                        point_rong: 0,
+                        point_zimo_qin: 0,
+                        point_zimo_xian: 0,
+                    }],
+                },
+            ]),
+            rule: GameRule::default_sanma_tenhou(),
+            game_end_scores: None,
+        };
+        let mut iter = WinResultContextIterator::new(kyoku);
+        let ctx = iter.do_next().expect("expected win result context");
+        assert!(ctx.conditions.riichi);
+        assert!(ctx.conditions.double_riichi);
+        assert!(ctx.conditions.rinshan);
+        assert!(ctx.conditions.is_sanma);
+        assert_eq!(ctx.conditions.num_players, 3);
+        assert_eq!(ctx.ura_indicators, vec![112]);
+        assert!(ctx.actual.is_win);
+    }
+
+    #[test]
+    fn mjsoul_from_json_value_rejects_out_of_bounds_discard_seat_in_3p() {
+        let val = serde_json::json!([[
+            {
+                "name": "NewRound",
+                "data": {
+                    "scores": [35000, 35000, 35000],
+                    "tiles0": ["1p","2p","3p","4p","5p","6p","7p","8p","9p","1s","2s","3s","9m"],
+                    "tiles1": ["1p","2p","3p","4p","5p","6p","7p","8p","9p","1s","2s","3s","9m"],
+                    "tiles2": ["1p","2p","3p","4p","5p","6p","7p","8p","9p","1s","2s","3s","9m"],
+                    "chang": 0,
+                    "ju": 0,
+                    "liqibang": 0
+                }
+            },
+            {
+                "name": "DiscardTile",
+                "data": { "seat": 3, "tile": "9m" }
+            }
+        ]]);
+        assert!(MjSoulReplay::from_json_value(val).is_err());
+    }
+
+    #[test]
+    fn decode_paishan_wall_rejects_garbage_and_short_inputs() {
+        assert_eq!(decode_paishan_wall("not_hex", 136), None);
+        assert_eq!(decode_paishan_wall("0102", 136), None);
+        assert_eq!(parse_paishan("not_hex", 136), None);
+        assert_eq!(parse_paishan("0102", 136), None);
+        assert_eq!(parse_paishan(&"1m".repeat(136), 136), None);
+        let valid_4p: String = (0..136u8).map(TileConverter::to_string).collect();
+        let wall_4p = decode_paishan_wall(&valid_4p, 136).expect("valid 4P paishan");
+        assert_eq!(wall_4p.len(), 136);
+        assert_eq!(decode_paishan_wall(&valid_4p, 108), None);
+        let valid_3p: String = (0..4u8)
+            .chain(32..136u8)
+            .map(TileConverter::to_string)
+            .collect();
+        let wall_3p = decode_paishan_wall(&valid_3p, 108).expect("valid 3P paishan");
+        assert_eq!(wall_3p.len(), 108);
     }
 }

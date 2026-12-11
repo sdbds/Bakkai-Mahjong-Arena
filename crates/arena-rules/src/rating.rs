@@ -76,14 +76,34 @@ pub fn update_with_math(
     if !c.is_finite() || c <= 0.0 {
         return Err("nonfinite rating update");
     }
-    let exp: Vec<_> = sorted.iter().map(|rating| exp_fn(rating.mu / c)).collect();
-    let sum_q: Vec<f64> = (0..players.len()).map(|q| exp[q..].iter().sum()).collect();
+    if sorted.iter().any(|p| !(p.mu / c).is_finite()) {
+        return Err("nonfinite rating update");
+    }
+    let max_q: Vec<f64> = (0..players.len())
+        .map(|q| {
+            sorted[q..]
+                .iter()
+                .map(|p| p.mu / c)
+                .fold(f64::NEG_INFINITY, f64::max)
+        })
+        .collect();
+    if max_q.iter().any(|m| !m.is_finite()) {
+        return Err("nonfinite rating update");
+    }
+    let sum_q: Vec<f64> = (0..players.len())
+        .map(|q| {
+            sorted[q..]
+                .iter()
+                .map(|p| exp_fn(p.mu / c - max_q[q]))
+                .sum()
+        })
+        .collect();
     let mut updated = players.to_vec();
     for (i, player) in sorted.iter().enumerate() {
         let mut omega = 0.0;
         let mut delta = 0.0;
         for (q, denominator) in sum_q[..=i].iter().enumerate() {
-            let quotient = exp[i] / denominator;
+            let quotient = exp_fn(player.mu / c - max_q[q]) / denominator;
             omega += if i == q { 1.0 - quotient } else { -quotient };
             delta += quotient * (1.0 - quotient);
         }
@@ -118,6 +138,38 @@ mod tests {
                 .all(|r| r.sigma > 0.0 && r.sigma < DEFAULT_SIGMA)
         );
         assert!(update(&players, &[0, 0, 1, 2]).is_err());
+
+        let high = [Rating {
+            mu: 13_000.0,
+            sigma: DEFAULT_SIGMA,
+        }; 4];
+        let post_high = update(&high, &order).unwrap();
+        assert!(
+            post_high
+                .iter()
+                .all(|r| r.mu.is_finite() && r.sigma.is_finite())
+        );
+        assert!(post_high[2].mu > post_high[1].mu);
         assert!(update(&players, &[0, 1, 2]).is_err());
+    }
+
+    #[test]
+    fn plackett_luce_handles_extreme_rating_gap_without_nan() {
+        let players = [
+            Rating {
+                mu: 15_000.0,
+                sigma: DEFAULT_SIGMA,
+            },
+            Rating::default(),
+            Rating::default(),
+            Rating::default(),
+        ];
+        let post = update(&players, &[0, 1, 2, 3]).unwrap();
+        assert!(
+            post.iter()
+                .all(|r| r.mu.is_finite() && r.sigma.is_finite() && r.sigma > 0.0)
+        );
+        assert!(post[1].mu > post[2].mu);
+        assert!(post[2].mu > post[3].mu);
     }
 }

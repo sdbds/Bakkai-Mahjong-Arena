@@ -37,6 +37,7 @@ pub struct SanmaExportStats {
     pub call_response_rows: u64,
     pub kita_events: u64,
     pub kita_declared_rows: u64,
+    pub call_response_rows_rejected: u64,
     pub audit_ron_not_eligible: u64,
 }
 
@@ -316,8 +317,10 @@ fn build_decision_row(
         history_complete: true,
         events,
         candidates: candidates.clone(),
+        // `arena_lut::rule::GameRule` stores per-non-winner tsumo honba unit (100 -> 200 on 3P ron);
+        // tsumo-zon and ron-on-kita are fixed Sanma Tenhou/Majsoul semantics in the engine.
         rule_tsumo_zon: true,
-        rule_honba_200: true,
+        rule_honba_200: st.rule.honba_unit == 100,
         rule_kita_ron_allowed: true,
         domain_is_alt: false,
         opp_tallies,
@@ -719,10 +722,27 @@ pub fn export_bkr_sanma_rows(
     let mut all_rows = Vec::new();
 
     for (k_idx, kyoku) in doc.kyokus.iter().enumerate() {
-        match export_one_sanma_kyoku(game_id, k_idx, kyoku, doc, &mut tracker, opts, stats) {
+        let mut kyoku_tracker = tracker.clone();
+        let mut kyoku_stats = SanmaExportStats::default();
+        let res = export_one_sanma_kyoku(
+            game_id,
+            k_idx,
+            kyoku,
+            doc,
+            &mut kyoku_tracker,
+            opts,
+            &mut kyoku_stats,
+        );
+        stats.call_response_rows_rejected += kyoku_stats.call_response_rows_rejected;
+        stats.audit_ron_not_eligible += kyoku_stats.audit_ron_not_eligible;
+        match res {
             Ok(mut rows) => {
+                tracker = kyoku_tracker;
                 stats.kyokus_processed += 1;
                 stats.rows_emitted += rows.len() as u64;
+                stats.call_response_rows += kyoku_stats.call_response_rows;
+                stats.kita_events += kyoku_stats.kita_events;
+                stats.kita_declared_rows += kyoku_stats.kita_declared_rows;
                 all_rows.append(&mut rows);
             }
             Err(_) => {
@@ -760,7 +780,7 @@ fn export_one_sanma_kyoku(
     let mut after_call_seat: Option<usize> = None;
 
     let mut discard_rows: Vec<SanmaTrainingRow> = Vec::new();
-    let mut call_rows: Vec<SanmaTrainingRow> = Vec::new();
+    let mut call_rows: Vec<(SanmaTrainingRow, bool)> = Vec::new();
     let group = game_id.to_owned();
 
     for (ev_idx, &word) in kyoku.events.iter().enumerate() {
@@ -793,36 +813,49 @@ fn export_one_sanma_kyoku(
                     1.0,
                 )?;
 
-                // Audit: if the next event is a Ron on this discard, verify teacher marked it eligible!
-                if let Some(&next_w) = kyoku.events.get(ev_idx + 1)
-                    && next_w.opcode() == EventOpcode::Hora
-                    && next_w.actor() as usize != actor
-                {
-                    let winner_abs = next_w.actor() as usize;
-                    let winner_oi = (winner_abs + SEAT_COUNT_3P - actor) % SEAT_COUNT_3P - 1;
-                    let disc_f29 = TileFace29::from_tid(tid)?;
-                    let cand_pos = row
-                        .observation
-                        .candidates
-                        .iter()
-                        .position(|c| {
-                            c.face == disc_f29 && c.declares_riichi == word.dahai_riichi()
-                        })
-                        .or_else(|| {
-                            row.observation
+                // Audit: scan forward past consecutive Hora and Dora events to verify every Ron on this discard.
+                for &next_w in &kyoku.events[ev_idx + 1..] {
+                    match next_w.opcode() {
+                        EventOpcode::Dora => continue,
+                        EventOpcode::Hora => {
+                            let winner_abs = next_w.actor() as usize;
+                            if winner_abs == actor || winner_abs >= SEAT_COUNT_3P {
+                                continue;
+                            }
+                            let winner_oi =
+                                (winner_abs + SEAT_COUNT_3P - actor) % SEAT_COUNT_3P - 1;
+                            let disc_f29 = TileFace29::from_tid(tid)?;
+                            let cand_pos = row
+                                .observation
                                 .candidates
                                 .iter()
-                                .position(|c| c.face == disc_f29)
-                        });
-                    let ron_ok = cand_pos
-                        .and_then(|ci| row.ron_target.get(ci))
-                        .map(|r| r[winner_oi])
-                        .unwrap_or_else(|| {
-                            row.reader_labels[winner_oi].base_win_target[disc_f29.index() * 2]
-                        });
-                    if !ron_ok {
-                        stats.audit_ron_not_eligible += 1;
+                                .position(|c| {
+                                    c.face == disc_f29 && c.declares_riichi == word.dahai_riichi()
+                                })
+                                .or_else(|| {
+                                    row.observation
+                                        .candidates
+                                        .iter()
+                                        .position(|c| c.face == disc_f29)
+                                });
+                            let ron_ok = cand_pos
+                                .and_then(|ci| row.ron_target.get(ci))
+                                .map(|r| r[winner_oi])
+                                .unwrap_or_else(|| {
+                                    row.reader_labels[winner_oi].base_win_target
+                                        [disc_f29.index() * 2]
+                                });
+                            if !ron_ok {
+                                stats.audit_ron_not_eligible += 1;
+                            }
+                        }
+                        _ => break,
                     }
+                }
+                if stats.audit_ron_not_eligible > 0 {
+                    return Err(CacheError(format!(
+                        "Sanma ron audit failed at {game_id}:k{k_idx}:e{ev_idx}"
+                    )));
                 }
 
                 discard_rows.push(row);
@@ -857,7 +890,7 @@ fn export_one_sanma_kyoku(
                     for oi in 0..OPP_COUNT_3P {
                         let viewer = (actor + oi + 1) % SEAT_COUNT_3P;
                         let dec_id = format!("{game_id}:k{k_idx}:e{ev_idx}:kita:s{viewer}");
-                        if let Ok(crow) = build_decision_row(
+                        match build_decision_row(
                             dec_id,
                             group.clone(),
                             opts.split,
@@ -872,8 +905,8 @@ fn export_one_sanma_kyoku(
                             opts.window,
                             1.0,
                         ) {
-                            stats.kita_declared_rows += 1;
-                            call_rows.push(crow);
+                            Ok(crow) => call_rows.push((crow, true)),
+                            Err(_) => stats.call_response_rows_rejected += 1,
                         }
                     }
                 }
@@ -906,7 +939,7 @@ fn export_one_sanma_kyoku(
                     for oi in 0..OPP_COUNT_3P {
                         let viewer = (actor + oi + 1) % SEAT_COUNT_3P;
                         let dec_id = format!("{game_id}:k{k_idx}:e{ev_idx}:kakan:s{viewer}");
-                        if let Ok(crow) = build_decision_row(
+                        match build_decision_row(
                             dec_id,
                             group.clone(),
                             opts.split,
@@ -925,7 +958,8 @@ fn export_one_sanma_kyoku(
                             opts.window,
                             1.0,
                         ) {
-                            call_rows.push(crow);
+                            Ok(crow) => call_rows.push((crow, false)),
+                            Err(_) => stats.call_response_rows_rejected += 1,
                         }
                     }
                 }
@@ -994,7 +1028,12 @@ fn export_one_sanma_kyoku(
     if opts.call_response_per_kyoku > 0 && !call_rows.is_empty() {
         let keep = opts.call_response_per_kyoku.min(call_rows.len());
         stats.call_response_rows += keep as u64;
-        out.extend(call_rows.into_iter().take(keep));
+        for (crow, is_kita) in call_rows.into_iter().take(keep) {
+            if is_kita {
+                stats.kita_declared_rows += 1;
+            }
+            out.push(crow);
+        }
     }
     Ok(out)
 }

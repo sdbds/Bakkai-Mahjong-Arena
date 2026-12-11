@@ -59,6 +59,7 @@ pub struct BkrTableState {
     pub pending_pass_tile: Option<(usize, u8)>,
     /// `0`=none, `1`=declared_pending, `2`=accepted, `3`=accepted+ippatsu.
     pub riichi_state: [u8; 4],
+    pub pending_riichi_ippatsu: [bool; 4],
 
     pub public_visible34: [u8; 34],
     pub public_aka_visible: [u8; 3],
@@ -162,6 +163,7 @@ impl BkrTableState {
             temp_pass_mask64: [0; 4],
             pending_pass_tile: None,
             riichi_state: [0; 4],
+            pending_riichi_ippatsu: [false; 4],
             public_visible34,
             public_aka_visible,
             last_actor: kf.dealer,
@@ -251,6 +253,16 @@ impl BkrTableState {
     }
 
     #[inline]
+    fn clear_ippatsu(&mut self) {
+        for state in self.riichi_state.iter_mut().take(self.num_players as usize) {
+            if *state == 3 {
+                *state = 2;
+            }
+        }
+        self.pending_riichi_ippatsu = [false; 4];
+    }
+
+    #[inline]
     fn flush_pending_pass_tile(&mut self) {
         if let Some((actor, t34)) = self.pending_pass_tile.take() {
             self.broadcast_passed_tile(actor, t34);
@@ -275,11 +287,7 @@ impl BkrTableState {
                 self.flush_pending_pass_tile();
                 if self.pending_kita_break_ippatsu {
                     // Kita was not robbed -> break all active ippatsu and mark call/kita interruption.
-                    for s in 0..np {
-                        if self.riichi_state[s] == 3 {
-                            self.riichi_state[s] = 2;
-                        }
-                    }
+                    self.clear_ippatsu();
                     self.any_call_or_kita = true;
                     self.pending_kita_break_ippatsu = false;
                     self.is_post_kita_discard[actor] = true;
@@ -308,7 +316,10 @@ impl BkrTableState {
                 let tsumogiri = word.dahai_tsumogiri();
                 let riichi = word.dahai_riichi();
                 self.flush_pending_pass_tile();
-                self.pending_kita_break_ippatsu = false;
+                if self.pending_kita_break_ippatsu {
+                    self.clear_ippatsu();
+                    self.pending_kita_break_ippatsu = false;
+                }
                 self.is_post_kita_discard[actor] = false;
                 self.remove_concealed(actor, tid, false)?;
                 self.last_drawn_tid[actor] = None;
@@ -317,9 +328,13 @@ impl BkrTableState {
                 self.own_river_mask64[actor] |= 1u64 << t34;
                 if riichi && self.riichi_state[actor] == 0 {
                     self.riichi_state[actor] = 1; // declared pending acceptance
-                } else if self.riichi_state[actor] == 3 {
-                    // Completed own ippatsu turn without winning
-                    self.riichi_state[actor] = 2;
+                    self.pending_riichi_ippatsu[actor] = true;
+                } else {
+                    self.pending_riichi_ippatsu[actor] = false;
+                    if self.riichi_state[actor] == 3 {
+                        // Completed own ippatsu turn without winning
+                        self.riichi_state[actor] = 2;
+                    }
                 }
                 self.rivers[actor].push((tid, tsumogiri, riichi));
                 self.mark_public_visible(tid);
@@ -348,11 +363,7 @@ impl BkrTableState {
                 self.any_call_or_kita = true;
                 self.is_post_kita_discard[actor] = false;
                 // Any call/kan cancels all players' ippatsu!
-                for s in 0..np {
-                    if self.riichi_state[s] == 3 {
-                        self.riichi_state[s] = 2;
-                    }
-                }
+                self.clear_ippatsu();
                 self.temp_pass_mask64[actor] = 0;
                 let mp =
                     MeldPack32::from_payload18(kind, word.payload18(), &self.rule, self.event_idx);
@@ -429,6 +440,9 @@ impl BkrTableState {
                     return Err(format!("kita invalid tid {tid}"));
                 }
                 self.flush_pending_pass_tile();
+                if self.pending_kita_break_ippatsu {
+                    self.clear_ippatsu();
+                }
                 self.remove_concealed(actor, tid, true)?;
                 self.last_drawn_tid[actor] = None;
                 self.kita_copy_masks[actor] |= 1u8 << (tid & 3);
@@ -454,10 +468,19 @@ impl BkrTableState {
                 if actor >= np {
                     return Err(format!("riichi_accepted actor {actor} out of range"));
                 }
+                if self.pending_kita_break_ippatsu {
+                    self.clear_ippatsu();
+                    self.pending_kita_break_ippatsu = false;
+                }
                 self.flush_pending_pass_tile();
                 self.scores[actor] = self.scores[actor].saturating_sub(1000);
                 self.riichi_sticks = self.riichi_sticks.saturating_add(1);
-                self.riichi_state[actor] = 3; // accepted + ippatsu active
+                self.riichi_state[actor] =
+                    if std::mem::take(&mut self.pending_riichi_ippatsu[actor]) {
+                        3 // accepted + ippatsu active
+                    } else {
+                        2 // accepted without ippatsu
+                    };
             }
             EventOpcode::Hora => {
                 self.pending_pass_tile = None;
@@ -473,6 +496,7 @@ impl BkrTableState {
             EventOpcode::Ryukyoku => {
                 self.pending_pass_tile = None;
                 self.pending_kita_break_ippatsu = false;
+                self.pending_riichi_ippatsu = [false; 4];
                 let idx = (word.payload18() & 0xFF) as usize;
                 if let Some(KyokuSettlement::Draw(dr)) = settlements.get(idx) {
                     for s in 0..np {

@@ -241,7 +241,9 @@ fn build_preview(
     let mut karaten = true;
     let mut all_luck_only = true;
     let mut min_tier: Option<&'static str> = None;
+    let mut has_untiered_wait = false;
     let mut max_tier: Option<&'static str> = None;
+    let mut max_wait_han: u32 = 0;
 
     // Track yaku across winning waits: name -> (per-wait (face, han, yakuman), is_assumed_riichi)
     type YakuWaitEntry = (Vec<(String, Option<u32>, Option<u32>)>, bool);
@@ -295,7 +297,7 @@ fn build_preview(
             tsumo_norm.clone()
         };
 
-        let can_ron = ron_norm.has_yaku;
+        let can_ron = ron_norm.has_yaku && !furiten;
         if can_ron || tsumo_norm.has_yaku {
             all_luck_only = false;
         }
@@ -336,8 +338,14 @@ fn build_preview(
         let base_tier = base_val.and_then(|v| score_tier(v, rules));
 
         let candidates = [
-            (payout_ron(&ron_norm), score_tier(&ron_norm, rules)),
-            (payout_ron(&ron_aka), score_tier(&ron_aka, rules)),
+            (
+                (!furiten).then(|| payout_ron(&ron_norm)).flatten(),
+                (!furiten).then(|| score_tier(&ron_norm, rules)).flatten(),
+            ),
+            (
+                (!furiten).then(|| payout_ron(&ron_aka)).flatten(),
+                (!furiten).then(|| score_tier(&ron_aka, rules)).flatten(),
+            ),
             (payout_tsumo(&tsumo_norm), score_tier(&tsumo_norm, rules)),
             (payout_tsumo(&tsumo_aka), score_tier(&tsumo_aka, rules)),
         ];
@@ -353,6 +361,8 @@ fn build_preview(
                 Some(prev) if tier_rank(bt) < tier_rank(prev) => bt,
                 Some(prev) => prev,
             });
+        } else {
+            has_untiered_wait = true;
         }
         if let Some(mt) = wait_max_tier {
             max_tier = Some(match max_tier {
@@ -364,7 +374,11 @@ fn build_preview(
 
         if let Some(bv) = base_val {
             let entries = annotated_yaku_entries(bv, closed, round_wind as u8, seat_wind as u8);
+            let mut wait_han: u32 = 0;
             for (name, han, ym) in entries {
+                if let Some(h) = han {
+                    wait_han = wait_han.saturating_add(h);
+                }
                 let is_riichi_yaku = assume_riichi && !already_riichi && name == "立直";
                 let e = yaku_map
                     .entry(name)
@@ -373,12 +387,13 @@ fn build_preview(
                     e.0.push((face.clone(), han, ym));
                 }
             }
+            max_wait_han = max_wait_han.max(wait_han);
         }
 
         wait_entries.push(json!({
             "tile": face,
             "left": left,
-            "ron": can_ron && !furiten,
+            "ron": can_ron,
             "basePoints": base_points,
             "baseTier": base_tier,
             "maxPoints": max_points,
@@ -386,10 +401,13 @@ fn build_preview(
         }));
     }
 
+    if has_untiered_wait {
+        min_tier = None;
+    }
+
     let mut certain = Vec::new();
     let mut possible = Vec::new();
     let mut certain_han: u32 = 0;
-    let mut possible_han: u32 = 0;
     let mut any_yakuman = false;
     for (name, (occs, is_assumed_riichi)) in yaku_map {
         if occs.iter().any(|(_, _, ym)| ym.is_some()) {
@@ -415,7 +433,6 @@ fn build_preview(
                     .filter(|(_, h, _)| *h > Some(lo))
                     .map(|(f, _, _)| f)
                     .collect();
-                possible_han = possible_han.saturating_add(hi - lo);
                 possible.push(json!({
                     "name": name,
                     "han": hi - lo,
@@ -434,9 +451,6 @@ fn build_preview(
                 }));
             }
         } else {
-            if let Some(h) = max_h {
-                possible_han = possible_han.saturating_add(h);
-            }
             let cond = if is_assumed_riichi {
                 json!({ "kind": "riichi" })
             } else {
@@ -452,8 +466,9 @@ fn build_preview(
         }
     }
 
+    let extra_han = max_wait_han.saturating_sub(certain_han);
     let certain_han_val = (!any_yakuman && certain_han > 0).then_some(certain_han);
-    let possible_han_val = (!any_yakuman && possible_han > 0).then_some(certain_han + possible_han);
+    let possible_han_val = (!any_yakuman && extra_han > 0).then_some(extra_han);
 
     Some(json!({
         "waits": wait_entries,
@@ -801,10 +816,7 @@ mod tests {
             .unwrap_or_else(|| panic!("certain base dora entry {name}: {current}"));
         assert_eq!(base["han"], 1, "base dora from the hand is guaranteed");
         assert!(base["cond"].is_null());
-        assert_eq!(
-            u64_of(&current["possibleHan"]),
-            u64_of(&current["certainHan"]) + 1
-        );
+        assert_eq!(u64_of(&current["possibleHan"]), 1);
     }
 
     #[test]
@@ -925,5 +937,27 @@ mod tests {
         )
         .expect("discard tenpai hint");
         assert_eq!(disc_riichi["previews"]["t_extra"]["furiten"], json!(true));
+    }
+
+    #[test]
+    fn furiten_uses_tsumo_base_and_mutually_exclusive_waits_do_not_sum_possible_han() {
+        let rules = RiichiDuelRules::r1_default();
+        let mut view = view_for(kanchan_5p_hand(), vec![tile(13, 0)], Vec::new());
+        let non_furiten = current_hint(&view, &rules);
+        if let ModeSeatPrivateView::Riichi { doujun_furiten, .. } = &mut view.private {
+            *doujun_furiten = true;
+        }
+        let furiten = current_hint(&view, &rules);
+        assert_eq!(furiten["waits"][0]["ron"], json!(false));
+        assert!(
+            u64_of(&furiten["waits"][0]["basePoints"])
+                > u64_of(&non_furiten["waits"][0]["basePoints"]),
+            "furiten closed hand must report tsumo basePoints (including menzen tsumo)"
+        );
+
+        // Two-sided wait on 3p/6p where 3p has +1 dora and 6p has +1 dora (different indicators):
+        // each wait gets only +1 han above certainHan (never +2 summed across mutually exclusive waits).
+        let both_dora = two_sided_dora_hint(vec![tile(10, 3), tile(13, 3)]);
+        assert_eq!(both_dora["possibleHan"], Value::Null);
     }
 }

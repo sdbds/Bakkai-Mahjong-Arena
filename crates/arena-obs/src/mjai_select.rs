@@ -58,6 +58,11 @@ fn consumed_matches(action_consume: &[u8], expected: &[String], rule: &GameRule)
     false
 }
 
+fn tile_matches_mjai(tile: u8, expected: &str, rule: &GameRule) -> bool {
+    tid_to_mjai_with_rule(tile, rule) == expected
+        || (!expected.ends_with('r') && tid_to_mjai_non_aka(tile) == expected)
+}
+
 /// Select a matching `Action` from `legal_actions` for a parsed MJAI message.
 pub fn select_action<'a>(
     legal_actions: &'a [Action],
@@ -95,13 +100,15 @@ pub fn select_action<'a>(
     let tt = target_type?;
 
     if tt == ActionType::Discard {
+        if parsed.tile_str.is_empty() {
+            return None;
+        }
         let mut candidates: Vec<&Action> = legal_actions
             .iter()
             .filter(|a| {
                 a.action_type == ActionType::Discard
-                    && (parsed.tile_str.is_empty()
-                        || a.tile
-                            .is_some_and(|t| tid_to_mjai_with_rule(t, rule) == parsed.tile_str))
+                    && a.tile
+                        .is_some_and(|t| tid_to_mjai_with_rule(t, rule) == parsed.tile_str)
             })
             .collect();
 
@@ -148,7 +155,7 @@ pub fn select_action<'a>(
                 )
             {
                 if let Some(t) = a.tile {
-                    if tid_to_mjai_with_rule(t, rule) != parsed.tile_str {
+                    if !tile_matches_mjai(t, &parsed.tile_str, rule) {
                         return false;
                     }
                 } else {
@@ -160,10 +167,17 @@ pub fn select_action<'a>(
 
         if !parsed.tile_str.is_empty() {
             if let Some(t) = a.tile {
-                return tid_to_mjai_with_rule(t, rule) == parsed.tile_str;
+                return tile_matches_mjai(t, &parsed.tile_str, rule);
             }
             return false;
         }
-        true
+        !matches!(
+            tt,
+            ActionType::Chi
+                | ActionType::Pon
+                | ActionType::Daiminkan
+                | ActionType::Kakan
+                | ActionType::Ankan
+        )
     })
 }

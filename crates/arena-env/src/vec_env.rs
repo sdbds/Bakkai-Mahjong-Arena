@@ -18,6 +18,26 @@ use arena_obs::v5_tracker::{OnlineV5Tracker, V5DecisionPayload, V5Features};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+fn action_matches_legal(submitted: &Action, legal: &Action, seat: u8) -> bool {
+    if submitted.action_type != legal.action_type || submitted.tile != legal.tile {
+        return false;
+    }
+    if submitted.actor.is_some() && submitted.actor != Some(seat) {
+        return false;
+    }
+    if submitted.consume_tiles.len() != legal.consume_tiles.len() {
+        return false;
+    }
+    if submitted.consume_tiles == legal.consume_tiles {
+        return true;
+    }
+    let mut s = submitted.consume_tiles.clone();
+    let mut l = legal.consume_tiles.clone();
+    s.sort_unstable();
+    l.sort_unstable();
+    s == l
+}
+
 pub const MAX_MELDS: usize = 4;
 pub const MELD_STRIDE: usize = 5;
 pub const MAX_DISCARDS: usize = 28;
@@ -196,18 +216,18 @@ impl MatchStatsAccumulator {
             }
             if self.is_south {
                 let r = self.start_ranks[s];
-                if r == 2 || r == 3 {
-                    self.stats.south_mid_kyokus[s] += 1;
-                    if self.di_in_hand[s] {
-                        self.stats.south_mid_dealins[s] += 1;
-                    }
-                } else if r == np as u8 {
+                if r == np as u8 {
                     self.stats.south_4th_kyokus[s] += 1;
                     if self.win_in_hand[s] {
                         self.stats.south_4th_wins[s] += 1;
                     }
                     if self.di_in_hand[s] {
                         self.stats.south_4th_dealins[s] += 1;
+                    }
+                } else if r == 2 || r == 3 {
+                    self.stats.south_mid_kyokus[s] += 1;
+                    if self.di_in_hand[s] {
+                        self.stats.south_mid_dealins[s] += 1;
                     }
                 }
             }
@@ -1679,6 +1699,12 @@ impl ArenaVecEnv {
             slot.variant.rule(),
         )
         .ok_or_else(|| format!("mjai action not legal for env {env} seat {seat}"))?;
+        if self.config.fuse_riichi_discard && act.action_type == ActionType::Riichi {
+            return Err(
+                "cannot encode standalone MJAI 'reach' when fuse_riichi_discard=true; submit fused riichi+discard"
+                    .to_owned(),
+            );
+        }
         let encoder = ActionEncoder::from_num_players(self.config.num_players() as u8);
         let code = encoder
             .encode_with_rule(act, &self.config.rule, self.config.preserve_aka_actions)
@@ -1789,17 +1815,31 @@ impl ArenaVecEnv {
         }
 
         let config = self.config;
-        let results: Result<Vec<(bool, Option<FinishedMatch>)>, String> = self
+        // Phase 1: Validate all submitted actions against `raw_legals` before mutating any slot.
+        let mut validated: Vec<HashMap<u8, Action>> = Vec::with_capacity(self.slots.len());
+        for (slot, &(env_idx, acts)) in self.slots.iter().zip(env_slices.iter()) {
+            let mut action_map: HashMap<u8, Action> = HashMap::with_capacity(acts.len());
+            for (d, act) in slot.pending.iter().zip(acts.iter()) {
+                let matched = d
+                    .raw_legals
+                    .iter()
+                    .find(|legal| action_matches_legal(act, legal, d.seat))
+                    .ok_or_else(|| {
+                        format!("env {env_idx} seat {}: illegal action {:?}", d.seat, act)
+                    })?;
+                action_map.insert(d.seat, matched.clone());
+            }
+            validated.push(action_map);
+        }
+
+        // Phase 2: Step all active environments in parallel without partial-error corruption.
+        let results: Vec<(bool, Option<FinishedMatch>)> = self
             .slots
             .par_iter_mut()
-            .zip(env_slices.into_par_iter())
-            .map(|(slot, (env_idx, acts))| {
-                if acts.is_empty() {
-                    return Ok((false, take_finished_match(env_idx, slot, &config)));
-                }
-                let mut action_map: HashMap<u8, Action> = HashMap::with_capacity(acts.len());
-                for (d, act) in slot.pending.iter().zip(acts.iter()) {
-                    action_map.insert(d.seat, act.clone());
+            .zip(validated.into_par_iter().enumerate())
+            .map(|(slot, (env_idx, action_map))| {
+                if action_map.is_empty() {
+                    return (false, take_finished_match(env_idx, slot, &config));
                 }
                 step_variant(&mut slot.variant, &action_map);
                 let had_err = slot.variant.last_error().is_some();
@@ -1810,11 +1850,11 @@ impl ArenaVecEnv {
                 if finished.is_none() {
                     slot.pending = build_seat_decisions(&slot.variant, &config);
                 }
-                Ok((had_err, finished))
+                (had_err, finished)
             })
             .collect();
 
-        self.collect_finished_and_maybe_reset(results?)
+        self.collect_finished_and_maybe_reset(results)
     }
 
     fn collect_finished_and_maybe_reset(
@@ -2247,5 +2287,60 @@ mod tests {
         assert_eq!(done2[0].game_id, 1);
         assert_eq!(done2[0].seed, 101);
         assert_eq!(env_cont.games_finished(), 2);
+    }
+
+    #[test]
+    fn sanma_south_last_place_counts_under_south_4th() {
+        let mut acc = MatchStatsAccumulator::new(3);
+        acc.in_hand = true;
+        acc.is_south = true;
+        acc.start_ranks = [1, 2, 3, 0];
+        acc.win_in_hand = [false, false, true, false];
+        acc.di_in_hand = [false, true, true, false];
+        acc.flush_hand();
+        assert_eq!(acc.stats.south_mid_kyokus[1], 1);
+        assert_eq!(acc.stats.south_mid_dealins[1], 1);
+        assert_eq!(acc.stats.south_4th_kyokus[1], 0);
+        assert_eq!(acc.stats.south_4th_kyokus[2], 1);
+        assert_eq!(acc.stats.south_4th_wins[2], 1);
+        assert_eq!(acc.stats.south_4th_dealins[2], 1);
+        assert_eq!(acc.stats.south_mid_kyokus[2], 0);
+    }
+
+    #[test]
+    fn resolve_mjai_rejects_standalone_reach_when_fused_and_step_actions_is_atomic() {
+        let mut tenpai_wall = make_dealer_tenhou_wall();
+        let pos_east = tenpai_wall.iter().position(|&t| t == 109).unwrap();
+        let pos_south = tenpai_wall.iter().position(|&t| t == 112).unwrap();
+        tenpai_wall.swap(pos_east, pos_south);
+        let cfg_fused = ArenaEnvConfig {
+            game_mode: 0,
+            rule: GameRule::default_tenhou(),
+            fuse_riichi_discard: true,
+            stop_on_done: true,
+            ..Default::default()
+        };
+        let env_fused =
+            ArenaVecEnv::new_with_seeds_and_walls(&[7], cfg_fused, vec![tenpai_wall]).unwrap();
+        let err = env_fused
+            .resolve_mjai_action_id(0, 0, r#"{"type":"reach","actor":0}"#)
+            .unwrap_err();
+        assert!(err.contains("fuse_riichi_discard"));
+
+        let cfg = ArenaEnvConfig {
+            game_mode: 0,
+            rule: GameRule::default_tenhou(),
+            stop_on_done: true,
+            ..Default::default()
+        };
+        let mut env = ArenaVecEnv::new_with_seeds(&[7, 8], cfg);
+        let mut a0 = env.slots[0].pending[0].raw_legals[0].clone();
+        a0.actor = None;
+        let a1 = env.slots[1].pending[0].raw_legals[0].clone();
+        let illegal = Action::new(ActionType::Discard, Some(255), vec![], None);
+        let before = env.observe().concealed_tids;
+        assert!(env.step_actions(&[a0.clone(), illegal]).is_err());
+        assert_eq!(env.observe().concealed_tids, before);
+        assert!(env.step_actions(&[a0, a1]).is_ok());
     }
 }

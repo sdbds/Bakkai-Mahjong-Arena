@@ -12,6 +12,8 @@ import json
 import os
 import shutil
 import tempfile
+import threading
+import uuid
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -175,18 +177,41 @@ def regular_hadamard(
 
 def rotate(tensor: torch.Tensor, rot_size: int) -> torch.Tensor:
     """Apply block-diagonal self-inverse Regular Hadamard rotation `H_{rot_size}` along the last axis."""
-    if rot_size == 1:
+    r = int(rot_size)
+    if not _is_power_of_four(r):
+        raise ValueError(f"rot_size must be a power of 4, got {rot_size}")
+    if r == 1:
         return tensor
-    matrix = regular_hadamard(rot_size, tensor.device, tensor.dtype)
+    if tensor.ndim == 0 or tensor.shape[-1] % r != 0:
+        raise ValueError(f"Last dimension of shape {tuple(tensor.shape)} must be divisible by rot_size={r}")
+    matrix = regular_hadamard(r, tensor.device, tensor.dtype)
     shape = tensor.shape
-    blocks = tensor.reshape(-1, shape[-1] // rot_size, rot_size)
+    blocks = tensor.reshape(-1, shape[-1] // r, r)
     return torch.matmul(blocks, matrix).reshape(shape)
 
 
 def quantize_int8_rows(tensor: torch.Tensor, qmax: int = 127) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-row symmetric INT8 quantization (`scales = max(|row|) / qmax`, zero rows safe)."""
     values = tensor.float()
+    if values.ndim != 2:
+        raise ValueError(f"Expected 2D tensor for row quantization, got shape {tuple(values.shape)}")
+    if values.shape[0] == 0:
+        return (
+            torch.empty(values.shape, dtype=torch.int8, device=tensor.device),
+            torch.empty((0,), dtype=torch.float32, device=tensor.device),
+        )
+    if not _is_fake_tensor(values) and not _is_exporting():
+        if not bool(torch.isfinite(values).all()):
+            raise ValueError("quantize_int8_rows requires finite input values (no NaN or Inf)")
+    if values.shape[1] == 0:
+        return (
+            torch.empty(values.shape, dtype=torch.int8, device=tensor.device),
+            torch.ones((values.shape[0],), dtype=torch.float32, device=tensor.device),
+        )
     scales = values.abs().amax(dim=1) / float(qmax)
+    if not _is_fake_tensor(scales) and not _is_exporting():
+        if not bool(torch.isfinite(scales).all()):
+            raise ValueError("quantize_int8_rows produced non-finite quantization scales")
     scales = torch.where(scales > 0, scales, torch.ones_like(scales))
     qdata = torch.round(values / scales[:, None]).clamp(-qmax, qmax).to(torch.int8)
     return qdata, scales
@@ -317,6 +342,11 @@ def quantize_int8_rows_fused(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused Triton per-row symmetric INT8 activation quantizer with 32-row padding for `torch._int_mm`."""
     rows, width = tensor.shape[0], tensor.shape[1]
+    if rows == 0:
+        return (
+            torch.empty((0, int(width)), dtype=torch.int8, device=tensor.device),
+            torch.empty((0,), dtype=torch.float32, device=tensor.device),
+        )
     padded_rows = ((rows + 31) // 32) * 32
     if tensor.is_cuda and _triton_available() and not _is_exporting():
         width_i = int(width)
@@ -878,7 +908,7 @@ def quantize_module_convrot8(
                 f"real floating-point, integer, and boolean tensors only (complex tensors are unsupported)."
             )
         st_obj = t.untyped_storage()
-        if t.numel() == 0 or st_obj.nbytes() == 0:
+        if t.is_meta or t.numel() == 0 or st_obj.nbytes() == 0:
             continue
         storage_group = (t.device.type, t.device.index, int(st_obj.data_ptr()))
         prev = orig_seen_storage.get(storage_group)
@@ -1170,7 +1200,7 @@ def save_convrot8_weights(
                 f"real floating-point, integer, and boolean tensors only (complex tensors are unsupported)."
             )
         st_obj = t.untyped_storage()
-        if t.numel() == 0 or st_obj.nbytes() == 0:
+        if t.is_meta or t.numel() == 0 or st_obj.nbytes() == 0:
             continue
         storage_group = (t.device.type, t.device.index, int(st_obj.data_ptr()))
         prev = orig_seen_storage.get(storage_group)
@@ -1191,7 +1221,12 @@ def save_convrot8_weights(
         )
 
     if extra_manifest:
-        manifest.update(dict(extra_manifest))
+        extra = dict(extra_manifest)
+        reserved_manifest_keys = set(manifest.keys()) | {"shared_module_aliases", "shared_object_aliases"}
+        conflicts = sorted(reserved_manifest_keys.intersection(extra.keys()))
+        if conflicts:
+            raise ValueError(f"extra_manifest cannot override reserved manifest keys: {conflicts}")
+        manifest.update(extra)
 
     raw_sd = q_model.state_dict()
     shared_mod_aliases: dict[str, str] = dict(manifest.get("shared_module_aliases", {}))
@@ -1222,7 +1257,7 @@ def save_convrot8_weights(
             )
         # Skip zero-byte storage so independent empty tensors (data_ptr == 0) never collide.
         st_obj = t.untyped_storage()
-        if t.numel() == 0 or st_obj.nbytes() == 0:
+        if t.is_meta or t.numel() == 0 or st_obj.nbytes() == 0:
             continue
         storage_group = (t.device.type, t.device.index, int(st_obj.data_ptr()))
         prev = seen_storage.get(storage_group)
@@ -1251,7 +1286,7 @@ def save_convrot8_weights(
         if not out_d.exists():
             os.replace(stage_d, out_d)
         else:
-            bak_d = out_d.parent / f".{out_d.name}.bak_{os.getpid()}"
+            bak_d = out_d.parent / f".{out_d.name}.bak-{os.getpid()}-{threading.get_ident()}-{uuid.uuid4().hex[:8]}"
             if bak_d.exists():
                 shutil.rmtree(bak_d, ignore_errors=True)
             os.replace(out_d, bak_d)

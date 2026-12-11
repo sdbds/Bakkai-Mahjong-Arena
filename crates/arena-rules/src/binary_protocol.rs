@@ -308,6 +308,9 @@ pub fn encode_binary_decision(
             for (ci, &ct) in c.consume_ids.iter().take(4).enumerate() {
                 cons[ci] = ct;
             }
+            // Note: for `RiichiDiscard`, `action_id_aka` encodes the terminal `Discard` action
+            // while wire `flags` bit 1 (`0x02`) marks riichi intent (unlike `bkr/state_tracker.rs`
+            // fused IDs). Preserved verbatim for BAP1 wire compatibility with Python clients.
             let act_id = c
                 .actions
                 .last()
@@ -442,13 +445,14 @@ impl BapReceiptPacket {
 }
 
 /// Apply a `24-byte` `BapActionPacket` directly onto `game` with zero JSON serialization,
-/// returning `(BapReceiptPacket, candidate_kind, committed_internal_frames)`.
+/// unconditionally verifying `match_id_hash` and returning
+/// `(BapReceiptPacket, candidate_kind, committed_internal_frames)`.
 pub fn submit_binary_with_frames(
     game: &mut Game,
     match_id: &str,
     pkt: &BapActionPacket,
 ) -> Result<(BapReceiptPacket, String, Vec<serde_json::Value>), &'static str> {
-    submit_binary_bound_with_frames(game, match_id, None, None, false, pkt)
+    submit_binary_bound_with_frames(game, match_id, None, None, true, pkt)
 }
 
 /// Active-seat bitmask visible to `viewer_seat` without revealing other seats' call/ron prompts.

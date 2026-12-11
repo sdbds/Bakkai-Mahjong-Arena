@@ -15,6 +15,7 @@ impl Projector {
             self.pending_kita = Value::Null;
             self.pending_kan = Value::Null;
             self.ippatsu.fill(false);
+            self.pending_kita_break_ippatsu = false;
             self.missed_doujun.fill(false);
             self.missed_riichi.fill(false);
             self.pending_dahai = None;
@@ -115,6 +116,12 @@ impl Projector {
                 .transpose()?;
             let seat = actor.map(|s| self.seat(s));
             let kind = raw["type"].as_str().ok_or("missing engine event type")?;
+            if self.pending_kita_break_ippatsu
+                && !matches!(kind, "hora" | "dora" | "end_kyoku" | "end_game")
+            {
+                self.ippatsu.fill(false);
+                self.pending_kita_break_ippatsu = false;
+            }
             if !matches!(kind, "reach_accepted" | "hora" | "end_kyoku" | "end_game")
                 && let Some((disc_actor, disc_tile)) = self.pending_dahai.take()
             {
@@ -210,6 +217,7 @@ impl Projector {
                 "chi" | "pon" | "daiminkan" => {
                     let actor = actor.ok_or("missing meld actor")?;
                     self.ippatsu.fill(false);
+                    self.pending_kita_break_ippatsu = false;
                     self.missed_doujun[actor] = false;
                     self.first_cycle = false;
                     let seat = self.seat(actor);
@@ -230,6 +238,7 @@ impl Projector {
                 "ankan" | "kakan" => {
                     let actor = actor.ok_or("missing kan actor")?;
                     self.ippatsu.fill(false);
+                    self.pending_kita_break_ippatsu = false;
                     self.first_cycle = false;
                     let seat = self.seat(actor);
                     let id = ids.first().ok_or("missing kan tile")?;
@@ -264,6 +273,10 @@ impl Projector {
                         json!(faces(ids, aka))
                     };
                     self.pending_kan = json!({"kanId":sources.fresh_id()?,"seatId":seat,"kind":kind,"tiles":tiles,"targetMeldId":target.map(|t|t["meldId"].clone())});
+                    if kind == "KanAdded" {
+                        let added_id = *ids.last().ok_or("missing added kan tile")?;
+                        self.pending_dahai = Some((actor, added_id));
+                    }
                     if !frame.players[actor]
                         .melds
                         .iter()
@@ -282,14 +295,12 @@ impl Projector {
                     )?;
                 }
                 "kita" => {
-                    self.ippatsu.fill(false);
+                    let actor = actor.ok_or("missing kita actor")?;
+                    let id = *ids.first().ok_or("missing kita tile")?;
+                    self.pending_kita_break_ippatsu = true;
                     self.first_cycle = false;
-                    self.pending_kita = self.extraction(
-                        actor.ok_or("missing kita actor")?,
-                        *ids.first().ok_or("missing kita tile")?,
-                        aka,
-                        sources,
-                    )?;
+                    self.pending_dahai = Some((actor, id));
+                    self.pending_kita = self.extraction(actor, id, aka, sources)?;
                     emit(
                         &mut events,
                         sources,
@@ -370,13 +381,14 @@ impl Projector {
                         .ok_or("missing draw result")?;
                     drawn += 1;
                     let data = score::draw(frame, native, self.initial, self.n)?;
+                    let cancel_reason = data["reason"].as_str().unwrap_or("triple-ron");
                     if !self.pending_kan.is_null() {
                         emit(
                             &mut events,
                             sources,
                             &hand_id,
                             "KanCancelled",
-                            json!({"seatId":self.pending_kan["seatId"],"kanId":self.pending_kan["kanId"],"reason":"triple-ron"}),
+                            json!({"seatId":self.pending_kan["seatId"],"kanId":self.pending_kan["kanId"],"reason":cancel_reason}),
                             None,
                         )?;
                         self.pending_kan = Value::Null;
@@ -388,7 +400,7 @@ impl Projector {
                                 sources,
                                 &hand_id,
                                 "RiichiCancelled",
-                                json!({"seatId":p["seatId"],"reason":"triple-ron"}),
+                                json!({"seatId":p["seatId"],"reason":cancel_reason}),
                                 None,
                             )?;
                             p["riichi"] = json!("None");

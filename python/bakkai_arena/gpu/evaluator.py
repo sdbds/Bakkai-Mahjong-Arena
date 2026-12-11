@@ -387,8 +387,9 @@ class GpuHandEvaluator:
         self.prefer_cupy = bool(prefer_cupy and _HAS_CUPY and self.device.type == "cuda")
 
         luts = export_luts_numpy()
-        # Upload exact Rust-generated LUTs to target device once
+        # Upload exact Rust-generated LUTs to target device once and pin resolved GPU index.
         self.shanten_lut = torch.from_numpy(luts["shanten_lut"].copy()).to(self.device)
+        self.device = self.shanten_lut.device
         self.suit_cap_lut = torch.from_numpy(luts["suit_cap_lut"].copy()).to(self.device)
         self.hand_lut_i32 = torch.from_numpy(luts["hand_lut"].view(np.int32).copy()).to(self.device)
 
@@ -470,6 +471,32 @@ class GpuHandEvaluator:
         best = torch.where(closed, torch.minimum(best, special), best)
         return (best - 1).to(torch.int8)
 
+    def _to_validated_u8(
+        self,
+        data: torch.Tensor | np.ndarray,
+        name: str,
+        max_val: int = 4,
+    ) -> torch.Tensor:
+        if not isinstance(data, torch.Tensor):
+            arr = np.asarray(data)
+            if arr.dtype.kind not in ("i", "u"):
+                raise ValueError(f"{name} must have an integer dtype, got {arr.dtype}")
+            if arr.size > 0:
+                if arr.dtype.kind == "i" and int(arr.min()) < 0:
+                    raise ValueError(f"{name} values must be in 0..{max_val}")
+                if int(arr.max()) > max_val:
+                    raise ValueError(f"{name} values must be in 0..{max_val}")
+            return torch.from_numpy(np.ascontiguousarray(arr, dtype=np.uint8)).to(device=self.device)
+        if data.dtype == torch.bool or data.is_floating_point() or data.is_complex():
+            raise ValueError(f"{name} must have an integer dtype, got {data.dtype}")
+        t_dev = data.to(device=self.device)
+        if t_dev.numel() > 0:
+            if t_dev.is_signed() and bool((t_dev < 0).any()):
+                raise ValueError(f"{name} values must be in 0..{max_val}")
+            if bool((t_dev > max_val).any()):
+                raise ValueError(f"{name} values must be in 0..{max_val}")
+        return t_dev.to(dtype=torch.uint8).contiguous()
+
     @staticmethod
     def _validate_batch_inputs(
         c: torch.Tensor,
@@ -502,17 +529,14 @@ class GpuHandEvaluator:
         n_melds: torch.Tensor | np.ndarray | None = None,
     ) -> torch.Tensor:
         """Evaluate exact shanten (`-1..=8`) for `B` hands `[B, 34]` on GPU."""
-        c = torch.as_tensor(counts_b34, dtype=torch.uint8, device=self.device).contiguous()
+        c = self._to_validated_u8(counts_b34, "counts_b34", 4)
         if c.ndim != 2 or c.shape[1] != NUM_TILE_TYPES:
             raise ValueError(f"expected (B, 34), got {tuple(c.shape)}")
         b = c.shape[0]
+        nm_t = None if n_melds is None else self._to_validated_u8(n_melds, "n_melds", 4)
+        self._validate_batch_inputs(c, nm_t=nm_t)
         if b == 0:
             return torch.empty((0,), dtype=torch.int8, device=self.device)
-
-        nm_t = None
-        if n_melds is not None:
-            nm_t = torch.as_tensor(n_melds, dtype=torch.uint8, device=self.device).contiguous()
-        self._validate_batch_inputs(c, nm_t=nm_t)
 
         if self.prefer_cupy and c.is_cuda:
             k_shanten, _, _ = _get_cupy_kernels()
@@ -541,17 +565,14 @@ class GpuHandEvaluator:
         n_melds: torch.Tensor | np.ndarray | None = None,
     ) -> torch.Tensor:
         """Evaluate post-discard shanten `[B, 34] int8` (`14` sentinel for absent tiles) on GPU."""
-        c = torch.as_tensor(counts_b34, dtype=torch.uint8, device=self.device).contiguous()
+        c = self._to_validated_u8(counts_b34, "counts_b34", 4)
         if c.ndim != 2 or c.shape[1] != NUM_TILE_TYPES:
             raise ValueError(f"expected (B, 34), got {tuple(c.shape)}")
         b = c.shape[0]
+        nm_t = None if n_melds is None else self._to_validated_u8(n_melds, "n_melds", 4)
+        self._validate_batch_inputs(c, nm_t=nm_t)
         if b == 0:
             return torch.empty((0, 34), dtype=torch.int8, device=self.device)
-
-        nm_t = None
-        if n_melds is not None:
-            nm_t = torch.as_tensor(n_melds, dtype=torch.uint8, device=self.device).contiguous()
-        self._validate_batch_inputs(c, nm_t=nm_t)
 
         if self.prefer_cupy and c.is_cuda:
             _, k_disc, _ = _get_cupy_kernels()
@@ -594,16 +615,15 @@ class GpuHandEvaluator:
         owned_b34: torch.Tensor | np.ndarray | None = None,
     ) -> torch.Tensor:
         """Compute exact 34-tile structural wait masks `[B, 34] bool` for 13-tile hands on GPU."""
-        c = torch.as_tensor(counts_b34, dtype=torch.uint8, device=self.device).contiguous()
+        c = self._to_validated_u8(counts_b34, "counts_b34", 4)
         if c.ndim != 2 or c.shape[1] != NUM_TILE_TYPES:
             raise ValueError(f"expected (B, 34), got {tuple(c.shape)}")
         b = c.shape[0]
+        nm_t = None if n_melds is None else self._to_validated_u8(n_melds, "n_melds", 4)
+        ow_t = None if owned_b34 is None else self._to_validated_u8(owned_b34, "owned_b34", 4)
+        self._validate_batch_inputs(c, nm_t=nm_t, ow_t=ow_t)
         if b == 0:
             return torch.empty((0, 34), dtype=torch.bool, device=self.device)
-
-        nm_t = None if n_melds is None else torch.as_tensor(n_melds, dtype=torch.uint8, device=self.device).contiguous()
-        ow_t = None if owned_b34 is None else torch.as_tensor(owned_b34, dtype=torch.uint8, device=self.device).contiguous()
-        self._validate_batch_inputs(c, nm_t=nm_t, ow_t=ow_t)
 
         if self.prefer_cupy and c.is_cuda:
             _, _, k_wait = _get_cupy_kernels()
@@ -645,22 +665,22 @@ class GpuHandEvaluator:
 
         Wait-for-tenpai / shanten-advancing tile acceptance counts are computed on GPU.
         """
-        c = torch.as_tensor(counts_b34, dtype=torch.uint8, device=self.device).contiguous()
+        c = self._to_validated_u8(counts_b34, "counts_b34", 4)
+        if c.ndim != 2 or c.shape[1] != NUM_TILE_TYPES:
+            raise ValueError(f"expected (B, 34), got {tuple(c.shape)}")
         b = c.shape[0]
-        if visible_b34 is not None:
-            vis_u8 = torch.as_tensor(visible_b34, dtype=torch.uint8, device=self.device).contiguous()
-            self._validate_batch_inputs(c, vis_t=vis_u8)
-        disc_sh = self.batch_discard_shanten(c, n_melds=n_melds)  # [B, 34]
-        if visible_b34 is None:
+        nm_t = None if n_melds is None else self._to_validated_u8(n_melds, "n_melds", 4)
+        vis_u8 = None if visible_b34 is None else self._to_validated_u8(visible_b34, "visible_b34", 4)
+        self._validate_batch_inputs(c, nm_t=nm_t, vis_t=vis_u8)
+        disc_sh = self.batch_discard_shanten(c, n_melds=nm_t)  # [B, 34]
+        if vis_u8 is None:
             rem = (4 - c.to(torch.int16)).clamp_min(0)  # [B, 34]
         else:
-            vis = torch.as_tensor(visible_b34, dtype=torch.int16, device=self.device)
-            rem = (4 - vis).clamp_min(0)
+            rem = (4 - vis_u8.to(torch.int16)).clamp_min(0)
 
         # 1. For tenpai discards (`disc_sh == 0`), exact waits give exact ukeire in one wait pass!
         is_tenpai_disc = disc_sh == 0  # [B, 34]
         ukeire = torch.zeros((b, 34), dtype=torch.uint8, device=self.device)
-        nm_t = None if n_melds is None else torch.as_tensor(n_melds, dtype=torch.uint8, device=self.device)
         if is_tenpai_disc.any():
             rows_idx, k_idx = torch.nonzero(is_tenpai_disc, as_tuple=True)
             sub_hands = c[rows_idx].clone()

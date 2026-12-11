@@ -123,6 +123,25 @@ struct NativeArenaGame {
     pending_bkr_before: Option<(serde_json::Value, Vec<serde_json::Value>)>,
 }
 
+fn parse_or_hash_seed_u64(seed_hex: &str) -> u64 {
+    let trimmed = seed_hex
+        .strip_prefix("0x")
+        .or_else(|| seed_hex.strip_prefix("0X"))
+        .unwrap_or(seed_hex);
+    if !trimmed.is_empty()
+        && trimmed.len() <= 16
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        && let Ok(val) = u64::from_str_radix(trimmed, 16)
+    {
+        return val;
+    }
+    let digest_hex = arena_json::digest_bytes(seed_hex.as_bytes());
+    digest_hex
+        .get(..16)
+        .and_then(|prefix| u64::from_str_radix(prefix, 16).ok())
+        .map_or(0, u64::swap_bytes)
+}
+
 impl NativeArenaGame {
     fn find_candidate_kind(&self, seat: u8, cid: &str) -> String {
         self.game
@@ -135,6 +154,37 @@ impl NativeArenaGame {
             })
             .unwrap_or("")
             .to_owned()
+    }
+
+    fn record_pending_bkr_input(
+        &mut self,
+        snapshot_before: Option<(serde_json::Value, Vec<serde_json::Value>)>,
+        input: CommittedSeatInput,
+        committed_frames: &[serde_json::Value],
+    ) -> Result<(), String> {
+        let Some(rec) = self.bkr_recorder.as_mut() else {
+            return Ok(());
+        };
+        if self.pending_bkr_before.is_none() {
+            self.pending_bkr_before = snapshot_before;
+        }
+        if !self.pending_bkr_inputs.iter().any(|x| x.seat == input.seat) {
+            self.pending_bkr_inputs.push(input);
+        }
+        if !committed_frames.is_empty() {
+            let pending_inputs = std::mem::take(&mut self.pending_bkr_inputs);
+            let pending_before = self.pending_bkr_before.take();
+            if let Some((before_frame, before_menus)) = pending_before {
+                rec.record_transition(
+                    &before_frame,
+                    Some(&before_menus),
+                    &pending_inputs,
+                    committed_frames,
+                    None,
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -180,7 +230,7 @@ impl NativeArenaGame {
         let mode_s = mode.to_owned();
         let round_s = round_mode.to_owned();
         let seed_s = seed_hex.to_owned();
-        let seed_val = u64::from_str_radix(&seed_s, 16).unwrap_or(0);
+        let seed_val = parse_or_hash_seed_u64(&seed_s);
         let mid = match_id
             .map(str::to_owned)
             .unwrap_or_else(|| format!("match-{seed_s}"));
@@ -420,30 +470,17 @@ impl NativeArenaGame {
                 )
                 .map_err(str::to_owned)?;
 
-            if rcpt.accepted
-                && let Some(rec) = self.bkr_recorder.as_mut()
-            {
-                if self.pending_bkr_before.is_none() {
-                    self.pending_bkr_before = snapshot_before;
-                }
-                self.pending_bkr_inputs.push(CommittedSeatInput {
-                    seat: rcpt.seat,
-                    candidate_kind: c_kind,
-                    dt_ms: pkt.dt_ms,
-                    input_source: 0,
-                });
-                if !committed_frames.is_empty() {
-                    let inputs = std::mem::take(&mut self.pending_bkr_inputs);
-                    if let Some((before_frame, before_menus)) = self.pending_bkr_before.take() {
-                        rec.record_transition(
-                            &before_frame,
-                            Some(&before_menus),
-                            &inputs,
-                            &committed_frames,
-                            None,
-                        )?;
-                    }
-                }
+            if rcpt.accepted {
+                self.record_pending_bkr_input(
+                    snapshot_before,
+                    CommittedSeatInput {
+                        seat: rcpt.seat,
+                        candidate_kind: c_kind,
+                        dt_ms: pkt.dt_ms,
+                        input_source: 0,
+                    },
+                    &committed_frames,
+                )?;
             }
             Ok(rcpt.to_bytes())
         });
@@ -496,31 +533,18 @@ impl NativeArenaGame {
             )
             .map_err(val_err)?;
 
-            if receipt["accepted"] == true
-                && let Some(rec) = self.bkr_recorder.as_mut()
-            {
-                if self.pending_bkr_before.is_none() {
-                    self.pending_bkr_before = snapshot_before;
-                }
-                self.pending_bkr_inputs.push(CommittedSeatInput {
-                    seat,
-                    candidate_kind: c_kind,
-                    dt_ms,
-                    input_source: 0,
-                });
-                if !committed_frames.is_empty() {
-                    let inputs = std::mem::take(&mut self.pending_bkr_inputs);
-                    if let Some((before_frame, before_menus)) = self.pending_bkr_before.take() {
-                        rec.record_transition(
-                            &before_frame,
-                            Some(&before_menus),
-                            &inputs,
-                            &committed_frames,
-                            None,
-                        )
-                        .map_err(val_err)?;
-                    }
-                }
+            if receipt["accepted"] == true {
+                self.record_pending_bkr_input(
+                    snapshot_before,
+                    CommittedSeatInput {
+                        seat,
+                        candidate_kind: c_kind,
+                        dt_ms,
+                        input_source: 0,
+                    },
+                    &committed_frames,
+                )
+                .map_err(val_err)?;
             }
             to_json_str(&receipt)
         })
@@ -564,31 +588,18 @@ impl NativeArenaGame {
             )
             .map_err(val_err)?;
 
-            if receipt["accepted"] == true
-                && let Some(rec) = self.bkr_recorder.as_mut()
-            {
-                if self.pending_bkr_before.is_none() {
-                    self.pending_bkr_before = snapshot_before;
-                }
-                self.pending_bkr_inputs.push(CommittedSeatInput {
-                    seat,
-                    candidate_kind: c_kind,
-                    dt_ms: 0,
-                    input_source: 1,
-                });
-                if !committed_frames.is_empty() {
-                    let inputs = std::mem::take(&mut self.pending_bkr_inputs);
-                    if let Some((before_frame, before_menus)) = self.pending_bkr_before.take() {
-                        rec.record_transition(
-                            &before_frame,
-                            Some(&before_menus),
-                            &inputs,
-                            &committed_frames,
-                            None,
-                        )
-                        .map_err(val_err)?;
-                    }
-                }
+            if receipt["accepted"] == true {
+                self.record_pending_bkr_input(
+                    snapshot_before,
+                    CommittedSeatInput {
+                        seat,
+                        candidate_kind: c_kind,
+                        dt_ms: 0,
+                        input_source: 1,
+                    },
+                    &committed_frames,
+                )
+                .map_err(val_err)?;
             }
             to_json_str(&receipt)
         })
@@ -1519,4 +1530,21 @@ fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         m
     )?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_or_hash_seed_u64;
+
+    #[test]
+    fn parse_or_hash_seed_handles_hex_prefix_and_non_hex() {
+        assert_eq!(parse_or_hash_seed_u64("000000000000002a"), 0x2a);
+        assert_eq!(parse_or_hash_seed_u64("0x2a"), 0x2a);
+        assert_eq!(parse_or_hash_seed_u64("0X2A"), 0x2a);
+        let h1 = parse_or_hash_seed_u64("non-hex-seed-alpha");
+        let h2 = parse_or_hash_seed_u64("non-hex-seed-beta");
+        assert_ne!(h1, 0);
+        assert_ne!(h1, h2);
+        assert_ne!(parse_or_hash_seed_u64("+2a"), 0x2a);
+    }
 }

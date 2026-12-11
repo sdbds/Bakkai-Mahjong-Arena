@@ -42,7 +42,7 @@ __device__ __forceinline__ int clamp15(int v) {
 
 extern "C" __global__ void decode_compact_v4_kernel(
     const unsigned char* __restrict__ lut_raw,
-    const unsigned char* __restrict__ headers,      // [B, 87]
+    const unsigned char* __restrict__ headers,      // [B, 214]
     const unsigned char* __restrict__ ev_bytes,     // [B, E_byte_stride]
     const int* __restrict__ ev_lens,                // [B]
     int ev_byte_stride,
@@ -805,11 +805,27 @@ extern "C" __global__ void decode_compact_v4_kernel(
                     if (mk == 0 || mk == 1) awaiting_post[s] = 1;
 
                     if (mk == 0 || mk == 1 || mk == 2) {
-                        if (!has_no_called && nt > 0) {
-                            int called = s_tlist[0];
-                            if (src < 4) {
+                        if (nt > 0 && src < 4) {
+                            if (!has_no_called) {
+                                int called = s_tlist[0];
                                 for (int rv = (int)s_rv_len[src] - 1; rv >= 0; --rv) {
                                     if (s_rv_face[src][rv] == called && !s_rv_claimed[src][rv]) {
+                                        s_rv_claimed[src][rv] = 1;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                for (int rv = (int)s_rv_len[src] - 1; rv >= 0; --rv) {
+                                    if (s_rv_claimed[src][rv]) continue;
+                                    unsigned char rf = s_rv_face[src][rv];
+                                    bool matched = false;
+                                    for (int k = 0; k < nt; ++k) {
+                                        if (s_tlist[k] == rf) {
+                                            matched = true;
+                                            break;
+                                        }
+                                    }
+                                    if (matched) {
                                         s_rv_claimed[src][rv] = 1;
                                         break;
                                     }
@@ -842,6 +858,7 @@ extern "C" __global__ void decode_compact_v4_kernel(
                         for (int o = 0; o < 4; ++o) {
                             if (o != s) {
                                 if (r_riichi_at[o] >= 0) s_par[o] |= kbit;
+                                if (active_riichi[o]) passed_active[o] |= kbit;
                                 s_sl[o] |= kbit;
                                 s_phc[o] |= kbit;
                             }

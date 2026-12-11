@@ -580,6 +580,7 @@ def summarize_career_stats(
     rk_tp = max(0, min(rk_k, int(stats.ryukyoku_tenpai))) if rk_k > 0 else 0
     g_tot = max(0, int(total_games))
     m_cnt = max(0, int(matches_analyzed))
+    tobi_denom = g_tot if g_tot > 0 else m_cnt
     has_v2 = (stats.haipai_dora_sum > 0) or (stats.oya_kyokus > 0) or (stats.tsumo_hit_count > 0)
     v3k = max(0, int(stats.v3_kyokus))
     has_v3 = v3k > 0
@@ -649,7 +650,7 @@ def summarize_career_stats(
             "foldRate": round(fld / fr, 4) if fr > 0 else None,
             "pushRate": round(psh / fr, 4) if fr > 0 else None,
             "pushDealinRate": round(stats.push_deal_ins / psh, 4)
-            if psh > 0 and (stats.haipai_dora_sum > 0 or stats.oya_kyokus > 0 or stats.tsumo_hit_count > 0)
+            if psh > 0 and has_v2
             else None,
             "musujiPushRate": round(stats.musuji_pushes / fr, 4) if fr > 0 and has_v3 else None,
             "musujiPushDealinRate": round(stats.musuji_deal_ins / stats.musuji_pushes, 4)
@@ -659,12 +660,12 @@ def summarize_career_stats(
             "ryukyokuRate": round(rk_k / k, 4) if k > 0 else None,
             "dealinAfterRiichiRate": round(stats.deal_in_after_riichi / rch, 4) if rch > 0 else None,
             "tsumoHitRate": round(stats.tsumo_hit_count / k, 4)
-            if k > 0 and (stats.haipai_dora_sum > 0 or stats.oya_kyokus > 0 or stats.tsumo_hit_count > 0)
+            if k > 0 and has_v2
             else None,
             "avgTsumoHitPts": int(round(stats.tsumo_hit_pts_sum / stats.tsumo_hit_count))
             if stats.tsumo_hit_count > 0
             else None,
-            "tobiRate": round(max(0, int(tobi_count)) / m_cnt, 4) if m_cnt > 0 else None,
+            "tobiRate": round(max(0, int(tobi_count)) / tobi_denom, 4) if tobi_denom > 0 else None,
         },
         "speed": {
             "avgWinTurn": round(stats.win_turn_sum / wins, 2) if wins > 0 and stats.win_turn_sum > 0 else None,
@@ -698,16 +699,16 @@ def summarize_career_stats(
             "avgHaipaiShanten": round(stats.haipai_shanten_sum / v3k, 2) if has_v3 else None,
             "goodHaipaiRate": round(stats.good_haipai_count / v3k, 4) if has_v3 else None,
             "badHaipaiRate": round(stats.bad_haipai_count / v3k, 4) if has_v3 else None,
-            "avgHaipaiDora": round(stats.haipai_dora_sum / k, 2) if k > 0 and stats.haipai_dora_sum > 0 else None,
-            "haipaiDoraBurstRate": round(stats.haipai_dora3_plus / k, 4) if k > 0 and stats.haipai_dora_sum > 0 else None,
+            "avgHaipaiDora": round(stats.haipai_dora_sum / k, 2) if k > 0 and has_v2 else None,
+            "haipaiDoraBurstRate": round(stats.haipai_dora3_plus / k, 4) if k > 0 and has_v2 else None,
             "drawEfficiencyRatio": round(stats.draw_eff_hits / (stats.draw_eff_exp_x10000 / 10_000.0), 2)
             if stats.draw_eff_trials > 0 and stats.draw_eff_exp_x10000 > 0
             else None,
             "ippatsuRate": round(stats.ippatsu_wins / rch, 4)
-            if rch > 0 and (stats.haipai_dora_sum > 0 or stats.oya_kyokus > 0 or stats.tsumo_hit_count > 0)
+            if rch > 0 and has_v2
             else None,
             "ippatsuTsumoRate": round(stats.ippatsu_tsumo_wins / rch, 4)
-            if rch > 0 and (stats.haipai_dora_sum > 0 or stats.oya_kyokus > 0 or stats.tsumo_hit_count > 0)
+            if rch > 0 and has_v2
             else None,
             "uraHitRate": round(stats.ura_hit_wins / stats.ura_eligible_wins, 4)
             if stats.ura_eligible_wins > 0
@@ -958,7 +959,7 @@ def compute_flat_ranking_metrics(
     rk_k = max(0, int(st.ryukyoku_kyokus))
     rk_tp = max(0, min(rk_k, int(st.ryukyoku_tenpai))) if rk_k > 0 else 0
     has_v2 = (st.haipai_dora_sum > 0) or (st.oya_kyokus > 0) or (st.tsumo_hit_count > 0)
-    has_haipai = k > 0 and st.haipai_dora_sum > 0
+    has_haipai = k > 0 and has_v2
     v3k = max(0, int(st.v3_kyokus))
     has_v3 = v3k > 0
     rb = max(0, int(st.riichi_battles))
@@ -1037,8 +1038,8 @@ def compute_flat_ranking_metrics(
         "drawEfficiencyRatio": round(st.draw_eff_hits / (st.draw_eff_exp_x10000 / 10_000.0), 2)
         if st.draw_eff_trials > 0 and st.draw_eff_exp_x10000 > 0
         else None,
-        "ippatsuRate": round(st.ippatsu_wins / rch, 4) if rch > 0 and has_haipai else None,
-        "ippatsuTsumoRate": round(st.ippatsu_tsumo_wins / rch, 4) if rch > 0 and has_haipai else None,
+        "ippatsuRate": round(st.ippatsu_wins / rch, 4) if rch > 0 and has_v2 else None,
+        "ippatsuTsumoRate": round(st.ippatsu_tsumo_wins / rch, 4) if rch > 0 and has_v2 else None,
         "uraHitRate": round(st.ura_hit_wins / st.ura_eligible_wins, 4) if st.ura_eligible_wins > 0 else None,
         "avgUraDora": round(st.ura_dora_sum / st.ura_hit_wins, 2) if st.ura_hit_wins > 0 else None,
         "tsumoHitRate": round(st.tsumo_hit_count / k, 4) if k > 0 and has_v2 else None,
@@ -1199,11 +1200,13 @@ def _extract_match_analytics_from_mjai_py(
     discards_in_kyoku = [0] * np_cnt
     hand_opened = [False] * np_cnt
     riichi_abs = [False] * np_cnt
+    riichi_declared = [False] * np_cnt
     riichi_active = [False] * np_cnt
     pending_reach_decl = [False] * np_cnt
     riichi_recorded = [False] * np_cnt
     tenpai_recorded = [False] * np_cnt
     ippatsu_eligible = [False] * np_cnt
+    pending_kita_clear_ippatsu = False
     riichi_accepted_actors: set[int] = set()
     kyoku_winners: set[int] = set()
     seat_tiles: list[list[str]] = [[] for _ in range(np_cnt)]
@@ -1232,6 +1235,9 @@ def _extract_match_analytics_from_mjai_py(
         if not isinstance(ev, dict):
             continue
         typ = ev.get("type")
+        if pending_kita_clear_ippatsu and typ != "hora":
+            ippatsu_eligible = [False] * np_cnt
+            pending_kita_clear_ippatsu = False
         if typ == "start_kyoku":
             _flush_kyoku_battles()
             kyoku_open = True
@@ -1270,11 +1276,13 @@ def _extract_match_analytics_from_mjai_py(
             discards_in_kyoku = [0] * np_cnt
             hand_opened = [False] * np_cnt
             riichi_abs = [False] * np_cnt
+            riichi_declared = [False] * np_cnt
             riichi_active = [False] * np_cnt
             pending_reach_decl = [False] * np_cnt
             riichi_recorded = [False] * np_cnt
             tenpai_recorded = [False] * np_cnt
             ippatsu_eligible = [False] * np_cnt
+            pending_kita_clear_ippatsu = False
             riichi_accepted_actors = set()
             kyoku_winners = set()
             river_sets = [set() for _ in range(np_cnt)]
@@ -1323,12 +1331,12 @@ def _extract_match_analytics_from_mjai_py(
             t34 = _tile_kind_34(ev.get("pai"))
             tsumogiri = bool(ev.get("tsumogiri", False))
             rdecl = pending_reach_decl[actor]
-            other_r = sum(1 for o in range(np_cnt) if o != actor and riichi_active[o])
+            other_r = sum(1 for o in range(np_cnt) if o != actor and (riichi_active[o] or riichi_declared[o]))
             safe_cnt = sum(
                 1
                 for o in range(np_cnt)
                 if o != actor
-                and riichi_active[o]
+                and (riichi_active[o] or riichi_declared[o])
                 and (t34 in river_sets[o] or t34 in passed_after_r[o])
             )
             last_discard_pushed = other_r > 0 and safe_cnt < other_r
@@ -1359,10 +1367,11 @@ def _extract_match_analytics_from_mjai_py(
 
             river_sets[actor].add(t34)
             for o in range(np_cnt):
-                if o != actor and riichi_active[o]:
+                if o != actor and (riichi_active[o] or riichi_declared[o]):
                     passed_after_r[o].add(t34)
             if rdecl:
-                riichi_active[actor] = True
+                riichi_declared[actor] = True
+                pending_reach_decl[actor] = False
         elif typ in ("chi", "pon", "daiminkan"):
             ippatsu_eligible = [False] * np_cnt
             actor = ev.get("actor")
@@ -1384,10 +1393,10 @@ def _extract_match_analytics_from_mjai_py(
             last_discard_actor = -1
             last_discard_pai = ""
             last_discard_was_push = False
-        elif typ in ("ankan", "kakan", "nukidora"):
+        elif typ in ("ankan", "kakan"):
             ippatsu_eligible = [False] * np_cnt
             actor = ev.get("actor")
-            if isinstance(actor, int) and 0 <= actor < np_cnt and typ in ("ankan", "kakan"):
+            if isinstance(actor, int) and 0 <= actor < np_cnt:
                 stats[actor].kan_count += 1
             if typ == "kakan" and isinstance(actor, int) and 0 <= actor < np_cnt:
                 last_discard_actor = actor
@@ -1397,6 +1406,11 @@ def _extract_match_analytics_from_mjai_py(
                 last_discard_actor = -1
                 last_discard_pai = ""
                 last_discard_was_push = False
+        elif typ in ("nukidora", "kita"):
+            pending_kita_clear_ippatsu = True
+            last_discard_actor = -1
+            last_discard_pai = ""
+            last_discard_was_push = False
         elif typ == "hora":
             actor = ev.get("actor")
             target = ev.get("target", actor)
@@ -1451,6 +1465,7 @@ def _extract_match_analytics_from_mjai_py(
                     else:
                         base_hand_pts = max(0, gain - kyotaku_pts - honba_bonus)
                     kyotaku_pts = 0
+                    honba = 0
                     mangan_floor = 12_000 if actor == oya else 8_000
                     haneman_floor = 18_000 if actor == oya else 12_000
                     yakuman_floor = 48_000 if actor == oya else 32_000

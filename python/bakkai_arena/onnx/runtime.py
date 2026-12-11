@@ -96,6 +96,8 @@ class SharedOnnxRuntime:
         self._providers = list(providers)
         self._slots: OrderedDict[str, _Slot] = OrderedDict()
         self._condition = threading.Condition()
+        self._reader_users = 0
+        self._aux_users = 0
 
         self._reader: ort.InferenceSession | None = None
         self._reader_lock = threading.Lock()
@@ -198,7 +200,11 @@ class SharedOnnxRuntime:
         with self._condition:
             self._closed = True
             self._condition.notify_all()
-            while any(slot.users > 0 for slot in self._slots.values()):
+            while (
+                any(slot.users > 0 for slot in self._slots.values())
+                or self._reader_users > 0
+                or self._aux_users > 0
+            ):
                 self._condition.wait()
             self._slots.clear()
         with self._reader_lock:
@@ -453,25 +459,41 @@ class SharedOnnxRuntime:
 
     def run_reader(self, feeds: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
         """Run the optional shared reader model without batch padding or implicit splitting."""
-        with self._reader_lock:
+        with self._condition:
             if self._closed:
                 raise RuntimeError("SharedOnnxRuntime is closed")
-            if self._reader_file is None:
-                raise ValueError("manifest does not declare a reader")
-            if self._reader is None:
-                self._reader = self._load(self._reader_file)
-            session = self._reader
-        return self._run_unpadded_session(session, feeds, self._reader_row_independent)
+            self._reader_users += 1
+        try:
+            with self._reader_lock:
+                if self._reader_file is None:
+                    raise ValueError("manifest does not declare a reader")
+                if self._reader is None:
+                    self._reader = self._load(self._reader_file)
+                session = self._reader
+            return self._run_unpadded_session(session, feeds, self._reader_row_independent)
+        finally:
+            with self._condition:
+                self._reader_users -= 1
+                if self._closed:
+                    self._condition.notify_all()
 
     def run_aux(self, name: str, feeds: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
         """Run a named auxiliary model declared under `manifest['aux']` without padding or implicit splitting."""
-        with self._aux_lock:
+        with self._condition:
             if self._closed:
                 raise RuntimeError("SharedOnnxRuntime is closed")
-            if name not in self._aux_files:
-                raise KeyError(f"manifest does not declare aux model: {name!r}")
-            path, row_indep = self._aux_files[name]
-            if name not in self._aux_sessions:
-                self._aux_sessions[name] = self._load(path)
-            session = self._aux_sessions[name]
-        return self._run_unpadded_session(session, feeds, row_indep)
+            self._aux_users += 1
+        try:
+            with self._aux_lock:
+                if name not in self._aux_files:
+                    raise KeyError(f"manifest does not declare aux model: {name!r}")
+                path, row_indep = self._aux_files[name]
+                if name not in self._aux_sessions:
+                    self._aux_sessions[name] = self._load(path)
+                session = self._aux_sessions[name]
+            return self._run_unpadded_session(session, feeds, row_indep)
+        finally:
+            with self._condition:
+                self._aux_users -= 1
+                if self._closed:
+                    self._condition.notify_all()

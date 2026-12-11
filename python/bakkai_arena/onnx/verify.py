@@ -24,11 +24,16 @@ def verify_bundle(manifest_path: Path | str) -> int:
         files.append(model)
         if model.get("patch") is not None:
             files.append(model["patch"])
+    root = path.parent.resolve()
     for entry in files:
         name = entry["file"]
-        if Path(name).name != name:
+        if not isinstance(name, str) or not name or Path(name).name != name or name in (".", ".."):
             raise ValueError(f"Expected a local filename: {name}")
-        data = path.parent / name
+        data = (root / name).resolve()
+        try:
+            data.relative_to(root)
+        except ValueError as exc:
+            raise ValueError(f"Bundle file escapes manifest directory: {name}") from exc
         if data.stat().st_size != entry["size_bytes"]:
             raise ValueError(f"{name}: unexpected size")
         with data.open("rb") as stream:

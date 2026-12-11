@@ -25,6 +25,7 @@ Implements **Option 1 (Pure Zero-Server Architecture)**:
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping, Sequence
 import json
 from typing import Any
 
@@ -33,8 +34,34 @@ from .bkr import BkrReplay
 from .rules import GameRule, preset_rule
 
 
+def _require_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be int, got {type(value).__name__}")
+    return value
+
+
+def _require_bool(value: Any, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError(f"{name} must be bool, got {type(value).__name__}")
+    return value
+
+
+def _require_int_list(values: Any, name: str) -> list[int]:
+    if isinstance(values, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(
+        values, Iterable
+    ):
+        raise TypeError(f"{name} must be a sequence of ints, got {type(values).__name__}")
+    return [_require_int(v, f"{name} element") for v in values]
+
+
 class P2pSession:
-    """Transport-agnostic cryptographic P2P match cluster engine."""
+    """Transport-agnostic local multi-node cryptographic P2P match harness.
+
+    Each online human seat runs inside an isolated native ``P2pPeerNode`` endpoint with
+    strictly segregated private keys and hand slots, communicating via authenticated
+    wire messages. Production multi-host deployments should instantiate one Rust
+    ``P2pPeerNode`` per host process.
+    """
 
     def __init__(
         self,
@@ -46,14 +73,35 @@ class P2pSession:
         human_seats: list[int] | None = None,
         seed: int | None = None,
     ) -> None:
+        """Create a new local P2P match harness.
+
+        Args:
+            match_id: Non-coerced string room identifier bound into cryptographic transcripts.
+            num_players: Table size (``3`` or ``4``).
+            round_mode: ``"single"``, ``"east"``, or ``"south"``.
+            rule: Optional :class:`GameRule` instance or preset name.
+            human_seats: Distinct seat indices controlled by online humans.
+            seed: **Deterministic test-only** 64-bit RNG seed (insufficient entropy for
+                production secrecy). Leave ``None`` to seed from the OS CSPRNG.
+        """
+        if not isinstance(match_id, str):
+            raise TypeError(f"match_id must be str, got {type(match_id).__name__}")
+        if not isinstance(round_mode, str):
+            raise TypeError(f"round_mode must be str, got {type(round_mode).__name__}")
+        num_players = _require_int(num_players, "num_players")
+        if seed is not None:
+            seed = _require_int(seed, "seed")
+        validated_humans = (
+            None if human_seats is None else _require_int_list(human_seats, "human_seats")
+        )
         resolved = preset_rule(rule) if isinstance(rule, str) else rule
         self._native = _native.NativeP2pSession(
-            match_id=str(match_id),
-            num_players=int(num_players),
-            round_mode=str(round_mode),
+            match_id=match_id,
+            num_players=num_players,
+            round_mode=round_mode,
             rule=resolved,
-            human_seats=None if human_seats is None else [int(s) for s in human_seats],
-            seed=None if seed is None else int(seed),
+            human_seats=validated_humans,
+            seed=seed,
         )
 
     @property
@@ -100,13 +148,13 @@ class P2pSession:
         return bool(self._native.is_done())
 
     def peer_private_slot_count(self, seat: int) -> int | None:
-        return self._native.peer_private_slot_count(int(seat))
+        return self._native.peer_private_slot_count(_require_int(seat, "seat"))
 
     def slash_log(self) -> list[dict[str, Any]]:
         return json.loads(self._native.slash_log_json())
 
     def current_hand_slots(self, seat: int) -> list[dict[str, Any]]:
-        return json.loads(self._native.current_hand_slots_json(int(seat)))
+        return json.loads(self._native.current_hand_slots_json(_require_int(seat, "seat")))
 
     def step_default(self) -> dict[str, Any]:
         return json.loads(self._native.step_default_json())
@@ -116,28 +164,61 @@ class P2pSession:
         seat: int,
         slot: int,
         claimed_tid: int,
-        unlock_scalar: bytes | list[int],
+        unlock_scalar: bytes | bytearray | memoryview | Sequence[int],
         *,
         tsumogiri: bool = True,
         declare_riichi: bool = False,
     ) -> dict[str, Any]:
-        sb = bytes(unlock_scalar)
+        seat = _require_int(seat, "seat")
+        slot = _require_int(slot, "slot")
+        claimed_tid = _require_int(claimed_tid, "claimed_tid")
+        tsumogiri = _require_bool(tsumogiri, "tsumogiri")
+        declare_riichi = _require_bool(declare_riichi, "declare_riichi")
+        if isinstance(unlock_scalar, (bool, int, str)):
+            raise TypeError(
+                "unlock_scalar must be bytes, bytearray, memoryview, or a sequence of ints, "
+                f"got {type(unlock_scalar).__name__}"
+            )
+        if isinstance(unlock_scalar, (bytes, bytearray)):
+            if len(unlock_scalar) != 48:
+                raise ValueError(f"unlock_scalar must be 48 bytes, got {len(unlock_scalar)}")
+            sb = bytes(unlock_scalar)
+        elif isinstance(unlock_scalar, memoryview):
+            if unlock_scalar.format != "B" or unlock_scalar.ndim != 1:
+                raise TypeError(
+                    "unlock_scalar memoryview must be 1-D unsigned bytes (format 'B')"
+                )
+            if len(unlock_scalar) != 48:
+                raise ValueError(f"unlock_scalar must be 48 bytes, got {len(unlock_scalar)}")
+            sb = unlock_scalar.tobytes()
+        elif isinstance(unlock_scalar, Sequence):
+            if len(unlock_scalar) > 48:
+                raise ValueError(f"unlock_scalar must be 48 bytes, got {len(unlock_scalar)}")
+            validated_scalar = [_require_int(x, "unlock_scalar element") for x in unlock_scalar]
+            if len(validated_scalar) != 48:
+                raise ValueError(f"unlock_scalar must be 48 bytes, got {len(validated_scalar)}")
+            sb = bytes(validated_scalar)
+        else:
+            raise TypeError(
+                "unlock_scalar must be bytes, bytearray, memoryview, or a sequence of ints, "
+                f"got {type(unlock_scalar).__name__}"
+            )
         return json.loads(
             self._native.submit_discard_json(
-                int(seat),
-                int(slot),
-                int(claimed_tid),
+                seat,
+                slot,
+                claimed_tid,
                 sb,
-                tsumogiri=bool(tsumogiri),
-                declare_riichi=bool(declare_riichi),
+                tsumogiri=tsumogiri,
+                declare_riichi=declare_riichi,
             )
         )
 
     def disconnect_peer(self, crashed_seat: int, voter_seats: list[int]) -> dict[str, Any]:
         return json.loads(
             self._native.disconnect_peer_json(
-                int(crashed_seat),
-                [int(s) for s in voter_seats],
+                _require_int(crashed_seat, "crashed_seat"),
+                _require_int_list(voter_seats, "voter_seats"),
             )
         )
 

@@ -586,7 +586,7 @@ pub fn tensors(context: &ReaderContext, row: &TrainingRow) -> Result<Value> {
         "shanten_valid".into(),
         json!({"shape": [3], "data": all.iter().map(|r| &r["shanten_valid"]).collect::<Vec<_>>()}),
     );
-    for task in ["base_win", "yaku", "shape", "han", "yakuman"] {
+    for task in ["base_win", "yaku", "shape", "han", "yakuman", "fu"] {
         let shape = match task {
             "yaku" => vec![3, 37, 2, 35],
             "shape" => vec![3, 37, 7],

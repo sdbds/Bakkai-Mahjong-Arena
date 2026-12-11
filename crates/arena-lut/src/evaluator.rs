@@ -389,7 +389,14 @@ pub fn evaluate_from_tiles_and_codes(
 ) -> WinResult {
     // O(1) early reject before touching melds or allocating!
     let n_meld = melds_136.len();
-    let cur_total: u8 = concealed_counts.iter().sum::<u8>() + (n_meld as u8 * 3);
+    if !is_valid_hand_counts(concealed_counts, n_meld) {
+        return WinResult::default();
+    }
+    let cur_total: usize = concealed_counts
+        .iter()
+        .map(|&c| usize::from(c))
+        .sum::<usize>()
+        + n_meld * 3;
     let w34 = (win_tile_136 / 4) as usize;
     if w34 >= 34 {
         return WinResult::default();
@@ -400,9 +407,9 @@ pub fn evaluate_from_tiles_and_codes(
         if c14[w34] >= 4 {
             return WinResult::default();
         }
-        c14[w34] += 1;
+        c14[w34] = c14[w34].saturating_add(1);
         codes14[(w34 / 9).min(3)] += POW34[w34];
-    } else if cur_total != 14 {
+    } else if cur_total != 14 || c14[w34] == 0 {
         return WinResult::default();
     }
 
@@ -415,7 +422,7 @@ pub fn evaluate_from_tiles_and_codes(
     let mut aka_dora_count = 0u8;
     for &t in concealed_136 {
         if rule.is_aka_tile(t) {
-            aka_dora_count += 1;
+            aka_dora_count = aka_dora_count.saturating_add(1);
         }
     }
     let mut full_counts = *concealed_counts;
@@ -425,12 +432,12 @@ pub fn evaluate_from_tiles_and_codes(
         let mut t34s = Vec::with_capacity(m.tiles.len());
         for &t in &m.tiles {
             if rule.is_aka_tile(t) {
-                aka_dora_count += 1;
+                aka_dora_count = aka_dora_count.saturating_add(1);
             }
             let k = t / 4;
             t34s.push(k);
             if (k as usize) < 34 {
-                full_counts[k as usize] += 1;
+                full_counts[k as usize] = full_counts[k as usize].saturating_add(1);
             }
         }
         if nm.meld_type == MeldType::Chi {
@@ -494,13 +501,13 @@ fn evaluate_hand_core(
         if c14[w] >= 4 {
             return WinResult::default();
         }
-        c14[w] += 1;
-        full14[w] += 1;
+        c14[w] = c14[w].saturating_add(1);
+        full14[w] = full14[w].saturating_add(1);
         codes14[(w / 9).min(3)] += POW34[w];
         if rule.is_aka_tile(win_tile_136) {
-            aka_dora += 1;
+            aka_dora = aka_dora.saturating_add(1);
         }
-    } else if current_total != 14 {
+    } else if current_total != 14 || c14[w] == 0 {
         return WinResult::default();
     }
 
@@ -550,9 +557,9 @@ fn evaluate_hand_core(
     for &ind_136 in dora_indicators {
         let d34 = next_dora(ind_136 / 4);
         if (d34 as usize) < 34 {
-            dora_count += full14[d34 as usize];
+            dora_count = dora_count.saturating_add(full14[d34 as usize]);
             if is_3p && d34 == 30 {
-                dora_count += conditions.kita_count;
+                dora_count = dora_count.saturating_add(conditions.kita_count);
             }
         }
     }
@@ -562,9 +569,9 @@ fn evaluate_hand_core(
         for &ind_136 in ura_indicators {
             let d34 = next_dora(ind_136 / 4);
             if (d34 as usize) < 34 {
-                ura_dora_count += full14[d34 as usize];
+                ura_dora_count = ura_dora_count.saturating_add(full14[d34 as usize]);
                 if is_3p && d34 == 30 {
-                    ura_dora_count += conditions.kita_count;
+                    ura_dora_count = ura_dora_count.saturating_add(conditions.kita_count);
                 }
             }
         }
@@ -730,6 +737,9 @@ pub(crate) fn calculate_yaku_lut_extended(
     is_kokushi: bool,
 ) -> YakuResult {
     let w = usize::from(win_tile_34);
+    if w >= 34 || c14[w] == 0 {
+        return YakuResult::default();
+    }
     let n_meld = melds_34.len();
 
     let mut present_mask = 0u64;
@@ -774,12 +784,12 @@ pub(crate) fn calculate_yaku_lut_extended(
         if is_kokushi {
             let is_13_wait = res.yaku_ids.contains(&ID_TENHO) || c14[w] == 2;
             if is_13_wait {
-                res.han += 26;
-                res.yakuman_count += 2;
+                res.han = res.han.saturating_add(26);
+                res.yakuman_count = res.yakuman_count.saturating_add(2);
                 res.yaku_ids.push(ID_KOKUSHI_13);
             } else {
-                res.han += 13;
-                res.yakuman_count += 1;
+                res.han = res.han.saturating_add(13);
+                res.yakuman_count = res.yakuman_count.saturating_add(1);
                 res.yaku_ids.push(ID_KOKUSHI);
             }
             return res;
@@ -793,20 +803,20 @@ pub(crate) fn calculate_yaku_lut_extended(
             res.fu = 25;
             res.yaku_ids.push(ID_CHITOITSU);
             if !has_yaochu {
-                res.han += 1;
+                res.han = res.han.saturating_add(1);
                 res.yaku_ids.push(ID_TANYAO);
             }
             if suits_present == 1 {
                 if !has_honor {
-                    res.han += 6;
+                    res.han = res.han.saturating_add(6);
                     res.yaku_ids.push(ID_CHINITSU);
                 } else {
-                    res.han += 3;
+                    res.han = res.han.saturating_add(3);
                     res.yaku_ids.push(ID_HONITSU);
                 }
             }
             if !has_tanyao_tile {
-                res.han += 2;
+                res.han = res.han.saturating_add(2);
                 res.yaku_ids.push(ID_HONROUTO);
             }
             apply_static_yaku(&mut res, ctx);
@@ -1138,7 +1148,7 @@ pub(crate) fn calculate_yaku_lut_extended(
                     apply_static_yaku(&mut res, ctx);
 
                     if (ctx.is_menzen || ctx.allow_kuitan) && !has_yaochu {
-                        res.han += 1;
+                        res.han = res.han.saturating_add(1);
                         res.yaku_ids.push(ID_TANYAO);
                     }
 
@@ -1149,7 +1159,7 @@ pub(crate) fn calculate_yaku_lut_extended(
                         && honor_pung_mask == 0
                         && pair_fu == 0;
                     if is_pinfu {
-                        res.han += 1;
+                        res.han = res.han.saturating_add(1);
                         res.yaku_ids.push(ID_PINFU);
                         res.fu = if ctx.is_tsumo { 20 } else { 30 };
                     } else {
@@ -1180,29 +1190,29 @@ pub(crate) fn calculate_yaku_lut_extended(
 
                     // Yakuhai: Haku, Hatsu, Chun, Round Wind, Seat Wind
                     if haku_k {
-                        res.han += 1;
+                        res.han = res.han.saturating_add(1);
                         res.yaku_ids.push(ID_HAKU);
                     }
                     if hatsu_k {
-                        res.han += 1;
+                        res.han = res.han.saturating_add(1);
                         res.yaku_ids.push(ID_HATSU);
                     }
                     if chun_k {
-                        res.han += 1;
+                        res.han = res.han.saturating_add(1);
                         res.yaku_ids.push(ID_CHUN);
                     }
                     if let Some(rw) = opts.round_wind
                         && (27..=30).contains(&rw)
                         && (all_honor_pungs & (1u64 << rw)) != 0
                     {
-                        res.han += 1;
+                        res.han = res.han.saturating_add(1);
                         res.yaku_ids.push(ID_BAKAZE);
                     }
                     if let Some(sw) = opts.seat_wind
                         && (27..=30).contains(&sw)
                         && (all_honor_pungs & (1u64 << sw)) != 0
                     {
-                        res.han += 1;
+                        res.han = res.han.saturating_add(1);
                         res.yaku_ids.push(ID_JIKAZE);
                     }
 
@@ -1210,36 +1220,36 @@ pub(crate) fn calculate_yaku_lut_extended(
                     if !ym_daisangen {
                         let d_k = u8::from(haku_k) + u8::from(hatsu_k) + u8::from(chun_k);
                         if d_k == 2 && (31..=33).contains(&head_kind) {
-                            res.han += 2;
+                            res.han = res.han.saturating_add(2);
                             res.yaku_ids.push(ID_SHOSANGEN);
                         }
                     }
 
                     // Toitoi
                     if no_chows {
-                        res.han += 2;
+                        res.han = res.han.saturating_add(2);
                         res.yaku_ids.push(ID_TOITOI);
                     }
 
                     // San Ankou
                     if ankou == 3 {
-                        res.han += 2;
+                        res.han = res.han.saturating_add(2);
                         res.yaku_ids.push(ID_SANANKOU);
                     }
 
                     // San Kantsu
                     if n_kan == 3 {
-                        res.han += 2;
+                        res.han = res.han.saturating_add(2);
                         res.yaku_ids.push(ID_SANKANTSU);
                     }
 
                     // Iipeiko / Ryanpeikou
                     if ctx.is_menzen {
                         if total_peikou == 2 {
-                            res.han += 3;
+                            res.han = res.han.saturating_add(3);
                             res.yaku_ids.push(ID_RYANPEIKO);
                         } else if total_peikou == 1 {
-                            res.han += 1;
+                            res.han = res.han.saturating_add(1);
                             res.yaku_ids.push(ID_IPEIKO);
                         }
                     }
@@ -1249,7 +1259,7 @@ pub(crate) fn calculate_yaku_lut_extended(
                         || (((all_chow >> 9) & 0b1001001) == 0b1001001)
                         || (((all_chow >> 18) & 0b1001001) == 0b1001001);
                     if ittsu {
-                        res.han += if ctx.is_menzen { 2 } else { 1 };
+                        res.han = res.han.saturating_add(if ctx.is_menzen { 2 } else { 1 });
                         res.yaku_ids.push(ID_ITTSU);
                     }
 
@@ -1263,7 +1273,7 @@ pub(crate) fn calculate_yaku_lut_extended(
                         }
                     }
                     if sanshoku_chow {
-                        res.han += if ctx.is_menzen { 2 } else { 1 };
+                        res.han = res.han.saturating_add(if ctx.is_menzen { 2 } else { 1 });
                         res.yaku_ids.push(ID_SANSHOKU);
                     }
 
@@ -1298,7 +1308,7 @@ pub(crate) fn calculate_yaku_lut_extended(
                                 opts.sanshoku_tsuukan_han.saturating_sub(1)
                             };
                             if han_add > 0 {
-                                res.han += han_add;
+                                res.han = res.han.saturating_add(han_add);
                                 res.yaku_ids
                                     .push(crate::duel_value::ID_LOCAL_SANSHOKU_TSUUKAN);
                             }
@@ -1315,30 +1325,30 @@ pub(crate) fn calculate_yaku_lut_extended(
                         }
                     }
                     if sanshoku_pung {
-                        res.han += 2;
+                        res.han = res.han.saturating_add(2);
                         res.yaku_ids.push(ID_SANSHOKU_DOKO);
                     }
 
                     // Honitsu / Chinitsu
                     if suits_present == 1 {
                         if !has_honor {
-                            res.han += if ctx.is_menzen { 6 } else { 5 };
+                            res.han = res.han.saturating_add(if ctx.is_menzen { 6 } else { 5 });
                             res.yaku_ids.push(ID_CHINITSU);
                         } else {
-                            res.han += if ctx.is_menzen { 3 } else { 2 };
+                            res.han = res.han.saturating_add(if ctx.is_menzen { 3 } else { 2 });
                             res.yaku_ids.push(ID_HONITSU);
                         }
                     }
 
                     // Honroutou / Junchan / Chanta
                     if !has_tanyao_tile {
-                        res.han += 2;
+                        res.han = res.han.saturating_add(2);
                         res.yaku_ids.push(ID_HONROUTO);
                     } else if all_num_terminal {
-                        res.han += if ctx.is_menzen { 3 } else { 2 };
+                        res.han = res.han.saturating_add(if ctx.is_menzen { 3 } else { 2 });
                         res.yaku_ids.push(ID_JUNCHAN);
                     } else if all_outside && has_honor {
-                        res.han += if ctx.is_menzen { 2 } else { 1 };
+                        res.han = res.han.saturating_add(if ctx.is_menzen { 2 } else { 1 });
                         res.yaku_ids.push(ID_CHANTA);
                     }
 
@@ -1355,51 +1365,51 @@ pub(crate) fn calculate_yaku_lut_extended(
 
 fn apply_static_yaku(res: &mut YakuResult, ctx: &YakuContext) {
     if ctx.is_reach && !ctx.is_daburu_reach {
-        res.han += 1;
+        res.han = res.han.saturating_add(1);
         res.yaku_ids.push(ID_RIICHI);
     }
     if ctx.is_daburu_reach {
-        res.han += 2;
+        res.han = res.han.saturating_add(2);
         res.yaku_ids.push(ID_DOUBLE_RIICHI);
     }
     if ctx.is_ippatsu {
-        res.han += 1;
+        res.han = res.han.saturating_add(1);
         res.yaku_ids.push(ID_IPPATSU);
     }
     if ctx.is_menzen && ctx.is_tsumo {
-        res.han += 1;
+        res.han = res.han.saturating_add(1);
         res.yaku_ids.push(ID_TSUMO);
     }
     if ctx.is_haitei && ctx.is_tsumo {
-        res.han += 1;
+        res.han = res.han.saturating_add(1);
         res.yaku_ids.push(ID_HAITEI);
     }
     if ctx.is_houtei && !ctx.is_tsumo {
-        res.han += 1;
+        res.han = res.han.saturating_add(1);
         res.yaku_ids.push(ID_HOUTEI);
     }
     if ctx.is_rinshan && ctx.is_tsumo {
-        res.han += 1;
+        res.han = res.han.saturating_add(1);
         res.yaku_ids.push(ID_RINSHAN);
     }
     if ctx.is_chankan && !ctx.is_tsumo {
-        res.han += 1;
+        res.han = res.han.saturating_add(1);
         res.yaku_ids.push(ID_CHANKAN);
     }
     if ctx.dora_count > 0 {
-        res.han += ctx.dora_count;
+        res.han = res.han.saturating_add(ctx.dora_count);
         res.yaku_ids.push(ID_DORA);
     }
     if ctx.aka_dora > 0 {
-        res.han += ctx.aka_dora;
+        res.han = res.han.saturating_add(ctx.aka_dora);
         res.yaku_ids.push(ID_AKADORA);
     }
     if ctx.ura_dora_count > 0 {
-        res.han += ctx.ura_dora_count;
+        res.han = res.han.saturating_add(ctx.ura_dora_count);
         res.yaku_ids.push(ID_URADORA);
     }
     if ctx.nukidora_count > 0 {
-        res.han += ctx.nukidora_count;
+        res.han = res.han.saturating_add(ctx.nukidora_count);
         res.yaku_ids.push(ID_NUKIDORA);
     }
 }
@@ -1407,4 +1417,57 @@ fn apply_static_yaku(res: &mut YakuResult, ctx: &YakuContext) {
 /// Re-export yaku module helper name compatibility.
 pub fn yaku_is_scoring_id(id: u32) -> bool {
     yaku::get_yaku_by_id(id).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hand_add_and_dora_accumulation_saturate() {
+        let mut h = Hand::default();
+        for _ in 0..300 {
+            h.add(0);
+        }
+        assert_eq!(h.counts[0], u8::MAX);
+
+        // 14-tile winning hand: 123m 456m 789m 234p 55p (win on 5p = 53)
+        let tiles_136 = vec![0, 4, 8, 12, 17, 20, 24, 28, 32, 40, 44, 48, 53, 54];
+        let he = HandEvaluator::new(tiles_136, vec![]);
+        let many_dora = vec![48u8; 200]; // indicator 4p -> 5p (2 copies each => 400 -> saturates to u8::MAX)
+        let many_ura = vec![48u8; 200];
+        let cond = Conditions {
+            tsumo: true,
+            riichi: true,
+            ..Default::default()
+        };
+        let res = he.calc(53, many_dora, many_ura, Some(cond));
+        assert!(res.is_win);
+        assert_eq!(res.han, u32::from(u8::MAX));
+    }
+
+    #[test]
+    fn direct_14_tile_eval_rejects_absent_or_meld_only_win_tile() {
+        // Open pon of 1m (0,1,2) + 11 concealed tiles: 456m 789m 234p 55p
+        let concealed = vec![12, 17, 20, 24, 28, 32, 40, 44, 48, 53, 54];
+        let melds = vec![Meld::new(MeldType::Pon, vec![0, 1, 2], true, 1, Some(0))];
+        let he = HandEvaluator::new(concealed, melds);
+        let cond = Conditions {
+            tsumo: false,
+            riichi: false,
+            ..Default::default()
+        };
+        // Absent tile (9s = 104) must not win.
+        assert!(!he.calc(104, vec![], vec![], Some(cond)).is_win);
+        // Tile present solely in open meld (1m = 3) must not win.
+        assert!(!he.calc(3, vec![], vec![], Some(cond)).is_win);
+
+        // Chiitoitsu 14-tile hand with absent win tile must also be rejected.
+        let chiitoi = vec![0, 1, 4, 5, 8, 9, 12, 13, 40, 41, 76, 77, 108, 109];
+        let he_c = HandEvaluator::new(chiitoi, vec![]);
+        let res_bad = he_c.calc(132, vec![], vec![], None);
+        assert!(!res_bad.is_win);
+        let res_ok = he_c.calc(108, vec![], vec![], None);
+        assert!(res_ok.is_win);
+    }
 }

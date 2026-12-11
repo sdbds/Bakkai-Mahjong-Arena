@@ -442,9 +442,16 @@ class MjaiBotAdapter:
                 res = self.bot.react(line)
                 if res:
                     out_raw = str(res)
-            return json.loads(out_raw) if out_raw else {"type": "none"}
+            parsed = json.loads(out_raw) if out_raw else {"type": "none"}
+            if not isinstance(parsed, dict):
+                raise ValueError("expected JSON object from MJAI bot")
+            return parsed
         out = self.bot(events)
-        return dict(out) if out is not None else {"type": "none"}
+        if out is None:
+            return {"type": "none"}
+        if not isinstance(out, dict):
+            raise ValueError("expected dict action from MJAI bot")
+        return dict(out)
 
     @staticmethod
     def match_mjai_action_to_candidate(
@@ -472,7 +479,7 @@ class MjaiBotAdapter:
             for c in opts:
                 if c.kind == "AbortNine":
                     return c.id
-        elif t in ("kita", "nuki"):
+        elif t in ("kita", "nuki", "nukidora"):
             for c in opts:
                 if c.kind == "Kita":
                     return c.id
@@ -522,18 +529,28 @@ class MjaiBotAdapter:
         self._mjai_cursor = int(view.get("nextLogIndex", self._mjai_cursor))
 
         act = self._invoke_bot(events)
+        cands = req["candidates"]
+
+        def _cand_kind(cand: Any) -> str:
+            return cand.kind if isinstance(cand, CandidateOption) else str(cand.get("kind", ""))
+
+        def _cand_id(cand: Any) -> str:
+            return cand.id if isinstance(cand, CandidateOption) else str(cand.get("id", ""))
+
         declared_reach = False
-        if act.get("type") == "reach":
+        can_riichi = any(_cand_kind(c) == "RiichiDiscard" for c in cands)
+        if act.get("type") == "reach" and can_riichi:
             declared_reach = True
-            self._skip_next_own_reach = True
             act = self._invoke_bot([{"type": "reach", "actor": self.seat}])
 
         cid = self.match_mjai_action_to_candidate(
             act,
-            req["candidates"],
+            cands,
             req["defaultCandidateId"],
             declared_reach=declared_reach,
         )
+        if declared_reach and any(_cand_id(c) == cid and _cand_kind(c) == "RiichiDiscard" for c in cands):
+            self._skip_next_own_reach = True
         return int(req["revision"]), cid
 
     def flush_events(self, game: Any) -> list[dict[str, Any]]:

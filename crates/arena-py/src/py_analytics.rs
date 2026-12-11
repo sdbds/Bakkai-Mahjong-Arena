@@ -764,7 +764,7 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
     let mut any_riichi_accepted = false;
     let mut discards_in_kyoku = vec![0i64; np_cnt];
     let mut hand_opened = vec![false; np_cnt];
-    let mut riichi_abs = vec![false; np_cnt];
+    let mut riichi_declared_or_active = vec![false; np_cnt];
     let mut riichi_active = vec![false; np_cnt];
     let mut is_double_riichi = vec![false; np_cnt];
     let mut pending_reach_decl = vec![false; np_cnt];
@@ -800,6 +800,9 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
     let mut last_discard_was_push = false;
     let mut last_discard_was_musuji = false;
     let mut last_event_was_kakan = false;
+    let mut last_event_was_ankan = false;
+    let mut last_event_was_kita = false;
+    let mut pending_kita_clear_ippatsu = false;
     let mut kyoku_open = false;
 
     let mut cur_scores = vec![if is_sanma { 35_000i64 } else { 25_000i64 }; np_cnt];
@@ -832,6 +835,10 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
         let Some(typ) = ev.get("type").and_then(Value::as_str) else {
             continue;
         };
+        if pending_kita_clear_ippatsu && typ != "hora" {
+            ippatsu_eligible.fill(false);
+            pending_kita_clear_ippatsu = false;
+        }
         match typ {
             "start_kyoku" => {
                 flush_kyoku_battles(
@@ -964,7 +971,7 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
                 any_riichi_accepted = false;
                 discards_in_kyoku.fill(0);
                 hand_opened.fill(false);
-                riichi_abs.fill(false);
+                riichi_declared_or_active.fill(false);
                 riichi_active.fill(false);
                 is_double_riichi.fill(false);
                 pending_reach_decl.fill(false);
@@ -988,6 +995,9 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
                 last_discard_was_push = false;
                 last_discard_was_musuji = false;
                 last_event_was_kakan = false;
+                last_event_was_ankan = false;
+                last_event_was_kita = false;
+                pending_kita_clear_ippatsu = false;
             }
             "dora" => {
                 if let Some(dm) = ev.get("dora_marker").and_then(Value::as_str)
@@ -1072,6 +1082,8 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
                 last_discard_was_push = false;
                 last_discard_was_musuji = false;
                 last_event_was_kakan = false;
+                last_event_was_ankan = false;
+                last_event_was_kita = false;
             }
             "reach" => {
                 if let Some(actor) = seat_index_opt(ev, "actor", np_cnt) {
@@ -1080,7 +1092,7 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
             }
             "reach_accepted" => {
                 if let Some(actor) = seat_index_opt(ev, "actor", np_cnt) {
-                    riichi_abs[actor] = true;
+                    riichi_declared_or_active[actor] = true;
                     riichi_active[actor] = true;
                     pending_reach_decl[actor] = false;
                     kyotaku_pts += 1000;
@@ -1147,7 +1159,7 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
                 let mut safe_cnt = 0usize;
                 let mut any_musuji = false;
                 for o in 0..np_cnt {
-                    if o != actor && riichi_active[o] {
+                    if o != actor && riichi_declared_or_active[o] {
                         other_r += 1;
                         let code = t34.map_or(SUJI_MUSUJI, |k| {
                             classify_suji_code(k, river_masks[o], passed_after_r[o])
@@ -1164,10 +1176,11 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
                     if discards_in_kyoku[actor] == 0 && !any_call_so_far {
                         is_double_riichi[actor] = true;
                     }
-                    riichi_abs[actor] = true;
+                    riichi_declared_or_active[actor] = true;
+                    pending_reach_decl[actor] = false;
                 }
-                let facing = (0..np_cnt).any(|o| o != actor && riichi_abs[o]);
-                let own_locked = riichi_abs[actor] && !rdecl;
+                let facing = (0..np_cnt).any(|o| o != actor && riichi_declared_or_active[o]);
+                let own_locked = riichi_declared_or_active[actor] && !rdecl;
                 let is_push = rdecl || last_discard_pushed;
                 let is_musuji_push = rdecl || (other_r > 0 && any_musuji);
 
@@ -1299,18 +1312,17 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
                 last_discard_was_push = facing && !own_locked && is_push;
                 last_discard_was_musuji = facing && !own_locked && is_push && is_musuji_push;
                 last_event_was_kakan = false;
+                last_event_was_ankan = false;
+                last_event_was_kita = false;
 
                 if let Some(k) = t34 {
                     let bit = 1u64 << k;
                     river_masks[actor] |= bit;
                     for o in 0..np_cnt {
-                        if o != actor && riichi_active[o] {
+                        if o != actor && riichi_declared_or_active[o] {
                             passed_after_r[o] |= bit;
                         }
                     }
-                }
-                if rdecl {
-                    riichi_active[actor] = true;
                 }
             }
             "chi" | "pon" | "daiminkan" => {
@@ -1333,28 +1345,40 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
                             MeldType::Daiminkan
                         }
                     };
+                    let claimed = ev
+                        .get("pai")
+                        .and_then(Value::as_str)
+                        .and_then(parse_mjai_tile);
+                    let need_consumed = if typ == "daiminkan" { 3 } else { 2 };
+                    let parsed_cons: Option<Vec<(usize, bool)>> = ev
+                        .get("consumed")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| {
+                            if arr.len() == need_consumed {
+                                arr.iter()
+                                    .map(|cv| cv.as_str().and_then(parse_mjai_tile))
+                                    .collect()
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(ref items) = parsed_cons {
+                        for &(k, _) in items {
+                            public_counts[k] = public_counts[k].saturating_add(1);
+                        }
+                    }
                     if hand_valid[actor] {
-                        let claimed = ev
-                            .get("pai")
-                            .and_then(Value::as_str)
-                            .and_then(parse_mjai_tile);
-                        let consumed = ev.get("consumed").and_then(Value::as_array);
-                        let need_consumed = if typ == "daiminkan" { 3 } else { 2 };
-                        if let (Some((ck, cred)), Some(cons_arr)) = (claimed, consumed)
-                            && cons_arr.len() == need_consumed
-                        {
+                        if let (Some((ck, cred)), Some(items)) = (claimed, parsed_cons) {
                             let claimed_tid =
                                 last_discard_tid.unwrap_or_else(|| copy_pool.alloc(ck, cred));
                             let mut mtids = Vec::with_capacity(need_consumed + 1);
                             mtids.push(claimed_tid);
                             let mut ok = true;
-                            for cv in cons_arr {
-                                if let Some((k, is_red)) = cv.as_str().and_then(parse_mjai_tile)
-                                    && closed_counts[actor][k] > 0
+                            for (k, is_red) in items {
+                                if closed_counts[actor][k] > 0
                                     && let Some(tid) = take_tid(&mut closed_tids[actor], k, is_red)
                                 {
                                     closed_counts[actor][k] -= 1;
-                                    public_counts[k] = public_counts[k].saturating_add(1);
                                     mtids.push(tid);
                                 } else {
                                     ok = false;
@@ -1394,26 +1418,49 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
                 last_discard_was_push = false;
                 last_discard_was_musuji = false;
                 last_event_was_kakan = false;
+                last_event_was_ankan = false;
+                last_event_was_kita = false;
             }
             "ankan" => {
                 ippatsu_eligible.fill(false);
                 any_call_so_far = true;
+                let mut ankan_actor: Option<usize> = None;
+                let mut ankan_tid: Option<u8> = None;
                 if let Some(actor) = seat_index_opt(ev, "actor", np_cnt) {
+                    ankan_actor = Some(actor);
                     stats[actor].kan_count += 1;
                     after_kan_or_kita[actor] = true;
+                    let parsed_cons: Option<Vec<(usize, bool)>> = ev
+                        .get("consumed")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| {
+                            if arr.len() == 4 {
+                                arr.iter()
+                                    .map(|cv| cv.as_str().and_then(parse_mjai_tile))
+                                    .collect()
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(ref items) = parsed_cons {
+                        for &(k, _) in items {
+                            public_counts[k] = public_counts[k].saturating_add(1);
+                        }
+                        if let Some(&(k0, is_red0)) = items.first() {
+                            ankan_tid = Some(
+                                (k0 * 4 + usize::from(matches!(k0, 4 | 13 | 22) && !is_red0)) as u8,
+                            );
+                        }
+                    }
                     if hand_valid[actor] {
-                        if let Some(cons_arr) = ev.get("consumed").and_then(Value::as_array)
-                            && cons_arr.len() == 4
-                        {
+                        if let Some(items) = parsed_cons {
                             let mut mtids = Vec::with_capacity(4);
                             let mut ok = true;
-                            for cv in cons_arr {
-                                if let Some((k, is_red)) = cv.as_str().and_then(parse_mjai_tile)
-                                    && closed_counts[actor][k] > 0
+                            for (k, is_red) in items {
+                                if closed_counts[actor][k] > 0
                                     && let Some(tid) = take_tid(&mut closed_tids[actor], k, is_red)
                                 {
                                     closed_counts[actor][k] -= 1;
-                                    public_counts[k] = public_counts[k].saturating_add(1);
                                     mtids.push(tid);
                                 } else {
                                     ok = false;
@@ -1422,6 +1469,7 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
                             }
                             if ok {
                                 mtids.sort_unstable();
+                                ankan_tid = mtids.first().copied();
                                 melds[actor].push(Meld::new(
                                     MeldType::Ankan,
                                     mtids,
@@ -1438,11 +1486,13 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
                         }
                     }
                 }
-                last_discard_actor = None;
-                last_discard_tid = None;
+                last_discard_actor = ankan_actor;
+                last_discard_tid = ankan_tid;
                 last_discard_was_push = false;
                 last_discard_was_musuji = false;
                 last_event_was_kakan = false;
+                last_event_was_ankan = ankan_actor.is_some();
+                last_event_was_kita = false;
             }
             "kakan" => {
                 ippatsu_eligible.fill(false);
@@ -1456,12 +1506,14 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
                         .and_then(Value::as_str)
                         .and_then(parse_mjai_tile)
                     {
+                        public_counts[k] = public_counts[k].saturating_add(1);
+                        let fallback_tid =
+                            (k * 4 + usize::from(matches!(k, 4 | 13 | 22) && !is_red)) as u8;
                         if hand_valid[actor]
                             && closed_counts[actor][k] > 0
                             && let Some(tid) = take_tid(&mut closed_tids[actor], k, is_red)
                         {
                             closed_counts[actor][k] -= 1;
-                            public_counts[k] = public_counts[k].saturating_add(1);
                             kakan_tid = Some(tid);
                             if let Some(pon) = melds[actor].iter_mut().find(|m| {
                                 m.meld_type == MeldType::Pon
@@ -1473,8 +1525,11 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
                             } else {
                                 hand_valid[actor] = false;
                             }
-                        } else if hand_valid[actor] {
-                            hand_valid[actor] = false;
+                        } else {
+                            if hand_valid[actor] {
+                                hand_valid[actor] = false;
+                            }
+                            kakan_tid = Some(fallback_tid);
                         }
                     }
                     last_discard_actor = Some(actor);
@@ -1482,35 +1537,61 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
                     last_discard_was_push = false;
                     last_discard_was_musuji = false;
                     last_event_was_kakan = true;
+                    last_event_was_ankan = false;
+                    last_event_was_kita = false;
+                } else {
+                    last_discard_actor = None;
+                    last_discard_tid = None;
+                    last_discard_was_push = false;
+                    last_discard_was_musuji = false;
+                    last_event_was_kakan = false;
+                    last_event_was_ankan = false;
+                    last_event_was_kita = false;
                 }
             }
-            "nukidora" => {
-                ippatsu_eligible.fill(false);
+            "nukidora" | "kita" => {
+                // Robbing kita preserves ippatsu under unified Tenhou rules; defer clearing until
+                // the next non-hora event (typically the replacement tsumo).
+                pending_kita_clear_ippatsu = true;
                 any_call_so_far = true;
                 if let Some(actor) = seat_index_opt(ev, "actor", np_cnt) {
                     kita_count[actor] = kita_count[actor].saturating_add(1);
                     after_kan_or_kita[actor] = true;
-                    if hand_valid[actor] {
-                        let k = ev
-                            .get("pai")
-                            .and_then(Value::as_str)
-                            .and_then(parse_mjai_tile)
-                            .map_or(30usize, |(kind, _)| kind);
+                    let k = ev
+                        .get("pai")
+                        .and_then(Value::as_str)
+                        .and_then(parse_mjai_tile)
+                        .map_or(30usize, |(kind, _)| kind);
+                    public_counts[k] = public_counts[k].saturating_add(1);
+                    let kita_tid = if hand_valid[actor] {
                         if closed_counts[actor][k] > 0
-                            && take_tid(&mut closed_tids[actor], k, false).is_some()
+                            && let Some(tid) = take_tid(&mut closed_tids[actor], k, false)
                         {
                             closed_counts[actor][k] -= 1;
-                            public_counts[k] = public_counts[k].saturating_add(1);
+                            Some(tid)
                         } else {
                             hand_valid[actor] = false;
+                            Some((k * 4) as u8)
                         }
-                    }
+                    } else {
+                        Some((k * 4) as u8)
+                    };
+                    last_discard_actor = Some(actor);
+                    last_discard_tid = kita_tid;
+                    last_discard_was_push = false;
+                    last_discard_was_musuji = false;
+                    last_event_was_kakan = false;
+                    last_event_was_ankan = false;
+                    last_event_was_kita = true;
+                } else {
+                    last_discard_actor = None;
+                    last_discard_tid = None;
+                    last_discard_was_push = false;
+                    last_discard_was_musuji = false;
+                    last_event_was_kakan = false;
+                    last_event_was_ankan = false;
+                    last_event_was_kita = false;
                 }
-                last_discard_actor = None;
-                last_discard_tid = None;
-                last_discard_was_push = false;
-                last_discard_was_musuji = false;
-                last_event_was_kakan = false;
             }
             "hora" => {
                 let actor_opt = seat_index_opt(ev, "actor", np_cnt);
@@ -1574,12 +1655,17 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
                             let cond = Conditions {
                                 tsumo: is_tsumo,
                                 riichi: riichi_active[actor],
-                                double_riichi: is_double_riichi[actor],
+                                double_riichi: riichi_active[actor] && is_double_riichi[actor],
                                 ippatsu: riichi_active[actor] && ippatsu_eligible[actor],
                                 haitei: is_tsumo && live_wall == 0 && !after_kan_or_kita[actor],
-                                houtei: !is_tsumo && live_wall == 0 && !last_event_was_kakan,
+                                houtei: !is_tsumo
+                                    && live_wall == 0
+                                    && !last_event_was_kakan
+                                    && !last_event_was_ankan
+                                    && !last_event_was_kita,
                                 rinshan: is_tsumo && after_kan_or_kita[actor],
-                                chankan: !is_tsumo && last_event_was_kakan,
+                                chankan: !is_tsumo
+                                    && (last_event_was_kakan || last_event_was_ankan),
                                 tsumo_first_turn: is_tsumo
                                     && discards_in_kyoku[actor] == 0
                                     && !any_call_so_far,
@@ -1674,7 +1760,13 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
                             (gain - kyotaku_pts - honba_bonus).max(0)
                         };
                         kyotaku_pts = 0;
-                        let (mangan_fl, haneman_fl, yakuman_fl) = if actor == oya {
+                        let (mangan_fl, haneman_fl, yakuman_fl) = if is_sanma && is_tsumo {
+                            if actor == oya {
+                                (8_000, 12_000, 32_000)
+                            } else {
+                                (6_000, 9_000, 24_000)
+                            }
+                        } else if actor == oya {
                             (12_000, 18_000, 48_000)
                         } else {
                             (8_000, 12_000, 32_000)
@@ -1746,11 +1838,17 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
                 }
                 if matches!(reason.as_str(), "exhaustive_draw" | "fanpai" | "") {
                     for s in 0..np_cnt {
-                        let paid_tenpai = deltas
-                            .and_then(|arr| arr.get(s))
-                            .and_then(Value::as_i64)
-                            .is_some_and(|d| d > 0);
-                        if paid_tenpai || riichi_active[s] {
+                        let seat_delta = deltas.and_then(|arr| arr.get(s)).and_then(Value::as_i64);
+                        let paid_tenpai = seat_delta.is_some_and(|d| d > 0);
+                        let expected_13 = (4usize.saturating_sub(n_melds[s])) * 3 + 1;
+                        let tenpai_on_zero_delta = seat_delta.is_none_or(|d| d == 0)
+                            && hand_valid[s]
+                            && closed_tids[s].len() == expected_13
+                            && {
+                                let codes = encode34(&closed_counts[s]);
+                                luts().is_tenpai(&closed_counts[s], &codes, n_melds[s], is_sanma)
+                            };
+                        if paid_tenpai || riichi_active[s] || tenpai_on_zero_delta {
                             stats[s].ryukyoku_tenpai += 1;
                             if !tenpai_recorded[s] {
                                 tenpai_recorded[s] = true;
@@ -2024,5 +2122,148 @@ mod tests {
         assert_eq!(stats[0].pinfu_wins, 1);
         assert_eq!(stats[0].tanpin_wins, 1);
         assert_eq!(pairs, vec![(1, 0, 1, 2000)]);
+    }
+
+    #[test]
+    fn test_riichi_declaration_ron_does_not_count_as_deal_in_after_riichi() {
+        let events = vec![
+            serde_json::json!({"type": "start_kyoku", "oya": 0, "honba": 0, "kyotaku": 0, "scores": [25000, 25000, 25000, 25000]}),
+            serde_json::json!({"type": "reach", "actor": 0}),
+            serde_json::json!({"type": "dahai", "actor": 0, "pai": "5p", "tsumogiri": false}),
+            serde_json::json!({"type": "hora", "actor": 1, "target": 0, "deltas": [-8000, 8000, 0, 0]}),
+            serde_json::json!({"type": "end_kyoku"}),
+        ];
+        let (stats, _) = extract_match_analytics_core(&events, 4);
+        assert_eq!(stats[0].riichi, 0);
+        assert_eq!(stats[0].deal_ins, 1);
+        assert_eq!(stats[0].deal_in_after_riichi, 0);
+    }
+
+    #[test]
+    fn test_sanma_kita_ippatsu_preservation_no_chankan_and_tsumo_floors() {
+        let hand0 = [
+            "1m", "1m", "1m", "2p", "3p", "4p", "5p", "6p", "7p", "7s", "8s", "9s", "N",
+        ];
+        let hand1 = [
+            "1p", "1p", "1p", "2p", "3p", "4p", "5s", "6s", "7s", "E", "S", "W", "N",
+        ];
+        let hand2 = [
+            "9p", "9p", "9p", "2s", "3s", "4s", "8p", "8p", "8p", "P", "P", "F", "F",
+        ];
+        // Robbing `kita` during ippatsu preserves ippatsu.
+        let rob_riichi = vec![
+            serde_json::json!({"type": "start_kyoku", "oya": 0, "honba": 0, "kyotaku": 0, "scores": [35000, 35000, 35000], "tehais": [hand0, hand1, hand2]}),
+            serde_json::json!({"type": "tsumo", "actor": 0, "pai": "9m"}),
+            serde_json::json!({"type": "reach", "actor": 0}),
+            serde_json::json!({"type": "dahai", "actor": 0, "pai": "9m", "tsumogiri": true}),
+            serde_json::json!({"type": "reach_accepted", "actor": 0}),
+            serde_json::json!({"type": "kita", "actor": 1, "pai": "N"}),
+            serde_json::json!({"type": "hora", "actor": 0, "target": 1, "deltas": [8000, -8000, 0]}),
+            serde_json::json!({"type": "end_kyoku"}),
+        ];
+        let (st_riichi, _) = extract_match_analytics_core(&rob_riichi, 3);
+        assert_eq!(st_riichi[0].riichi_wins, 1);
+        assert_eq!(st_riichi[0].ippatsu_wins, 1);
+        assert_eq!(st_riichi[0].yaku_eval_wins, 1);
+
+        // Robbing `kita` without another yaku does NOT award chankan.
+        let rob_dama = vec![
+            serde_json::json!({"type": "start_kyoku", "oya": 0, "honba": 0, "kyotaku": 0, "scores": [35000, 35000, 35000], "tehais": [hand0, hand1, hand2]}),
+            serde_json::json!({"type": "kita", "actor": 1, "pai": "N"}),
+            serde_json::json!({"type": "hora", "actor": 0, "target": 1, "deltas": [2000, -2000, 0]}),
+            serde_json::json!({"type": "end_kyoku"}),
+        ];
+        let (st_dama, _) = extract_match_analytics_core(&rob_dama, 3);
+        assert_eq!(st_dama[0].yaku_eval_wins, 0);
+
+        // Replacement tsumo after `kita` clears ippatsu for subsequent discards.
+        let after_repl = vec![
+            serde_json::json!({"type": "start_kyoku", "oya": 0, "honba": 0, "kyotaku": 0, "scores": [35000, 35000, 35000], "tehais": [hand0, hand1, hand2]}),
+            serde_json::json!({"type": "tsumo", "actor": 0, "pai": "9m"}),
+            serde_json::json!({"type": "reach", "actor": 0}),
+            serde_json::json!({"type": "dahai", "actor": 0, "pai": "9m", "tsumogiri": true}),
+            serde_json::json!({"type": "reach_accepted", "actor": 0}),
+            serde_json::json!({"type": "kita", "actor": 1, "pai": "N"}),
+            serde_json::json!({"type": "tsumo", "actor": 1, "pai": "N"}),
+            serde_json::json!({"type": "dahai", "actor": 1, "pai": "N", "tsumogiri": true}),
+            serde_json::json!({"type": "hora", "actor": 0, "target": 1, "deltas": [8000, -8000, 0]}),
+            serde_json::json!({"type": "end_kyoku"}),
+        ];
+        let (st_repl, _) = extract_match_analytics_core(&after_repl, 3);
+        assert_eq!(st_repl[0].ippatsu_wins, 0);
+
+        // Sanma tsumo-loss floors: dealer 8k/12k/32k, non-dealer 6k/9k/24k.
+        let floors = vec![
+            serde_json::json!({"type": "start_kyoku", "oya": 0, "honba": 0, "kyotaku": 0}),
+            serde_json::json!({"type": "hora", "actor": 0, "target": 0, "tsumo": true, "deltas": [8000, -4000, -4000]}),
+            serde_json::json!({"type": "start_kyoku", "oya": 0, "honba": 0, "kyotaku": 0}),
+            serde_json::json!({"type": "hora", "actor": 0, "target": 0, "tsumo": true, "deltas": [12000, -6000, -6000]}),
+            serde_json::json!({"type": "start_kyoku", "oya": 0, "honba": 0, "kyotaku": 0}),
+            serde_json::json!({"type": "hora", "actor": 0, "target": 0, "tsumo": true, "deltas": [32000, -16000, -16000]}),
+            serde_json::json!({"type": "start_kyoku", "oya": 0, "honba": 0, "kyotaku": 0}),
+            serde_json::json!({"type": "hora", "actor": 1, "target": 1, "tsumo": true, "deltas": [-4000, 6000, -2000]}),
+            serde_json::json!({"type": "start_kyoku", "oya": 0, "honba": 0, "kyotaku": 0}),
+            serde_json::json!({"type": "hora", "actor": 1, "target": 1, "tsumo": true, "deltas": [-6000, 9000, -3000]}),
+            serde_json::json!({"type": "start_kyoku", "oya": 0, "honba": 0, "kyotaku": 0}),
+            serde_json::json!({"type": "hora", "actor": 1, "target": 1, "tsumo": true, "deltas": [-16000, 24000, -8000]}),
+            // Sanma Ron retains full 12k/8k floors (6000 ko ron is not mangan).
+            serde_json::json!({"type": "start_kyoku", "oya": 0, "honba": 0, "kyotaku": 0}),
+            serde_json::json!({"type": "hora", "actor": 1, "target": 2, "tsumo": false, "deltas": [0, 6000, -6000]}),
+        ];
+        let (st_fl, _) = extract_match_analytics_core(&floors, 3);
+        assert_eq!(
+            (
+                st_fl[0].mangan_wins,
+                st_fl[0].haneman_wins,
+                st_fl[0].yakuman_wins
+            ),
+            (3, 2, 1)
+        );
+        assert_eq!(
+            (
+                st_fl[1].mangan_wins,
+                st_fl[1].haneman_wins,
+                st_fl[1].yakuman_wins
+            ),
+            (3, 2, 1)
+        );
+    }
+
+    #[test]
+    fn test_masked_opponent_call_updates_public_counts_and_all_tenpai_ryukyoku() {
+        let tenpai = [
+            "2m", "3m", "4m", "5m", "6m", "7m", "2p", "3p", "4p", "6s", "7s", "8p", "8p",
+        ];
+        let noten = [
+            "1m", "9m", "1p", "9p", "1s", "9s", "E", "S", "W", "N", "P", "F", "C",
+        ];
+        let masked = ["?"; 13];
+        // Without opponent pon on 5s (seat 0 waits on 5s/8s: 8 unseen out of 123).
+        let base_evs = vec![
+            serde_json::json!({"type": "start_kyoku", "oya": 0, "scores": [25000, 25000, 25000, 25000], "tehais": [tenpai, masked, noten, masked]}),
+            serde_json::json!({"type": "dahai", "actor": 2, "pai": "5s", "tsumogiri": false}),
+            serde_json::json!({"type": "tsumo", "actor": 0, "pai": "1p"}),
+        ];
+        // With masked opponent pon consuming two more 5s (5 unseen out of 120).
+        let pon_evs = vec![
+            serde_json::json!({"type": "start_kyoku", "oya": 0, "scores": [25000, 25000, 25000, 25000], "tehais": [tenpai, masked, noten, masked]}),
+            serde_json::json!({"type": "dahai", "actor": 2, "pai": "5s", "tsumogiri": false}),
+            serde_json::json!({"type": "pon", "actor": 1, "target": 2, "pai": "5s", "consumed": ["5s", "5s"]}),
+            serde_json::json!({"type": "tsumo", "actor": 0, "pai": "1p"}),
+        ];
+        let (st_base, _) = extract_match_analytics_core(&base_evs, 4);
+        let (st_pon, _) = extract_match_analytics_core(&pon_evs, 4);
+        assert!(st_pon[0].draw_eff_exp_x10000 < st_base[0].draw_eff_exp_x10000);
+
+        // Zero-delta exhaustive draw counts visible non-riichi tenpai seat, skips noten seat.
+        let draw_evs = vec![
+            serde_json::json!({"type": "start_kyoku", "oya": 0, "scores": [25000, 25000, 25000, 25000], "tehais": [tenpai, masked, noten, masked]}),
+            serde_json::json!({"type": "ryukyoku", "reason": "exhaustive_draw", "deltas": [0, 0, 0, 0]}),
+        ];
+        let (st_draw, _) = extract_match_analytics_core(&draw_evs, 4);
+        assert_eq!(st_draw[0].ryukyoku_tenpai, 1);
+        assert_eq!(st_draw[0].tenpai_kyokus, 1);
+        assert_eq!(st_draw[2].ryukyoku_tenpai, 0);
+        assert_eq!(st_draw[2].tenpai_kyokus, 0);
     }
 }

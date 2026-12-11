@@ -45,6 +45,8 @@ pub struct Observation3P {
     pub last_tedashis: [Option<u8>; 3],
     pub last_discard: Option<u32>,
     #[serde(default)]
+    pub kita_tiles: [Vec<u32>; 3],
+    #[serde(default)]
     pub drawn_tile: Option<u8>,
     #[serde(default)]
     pub forced_tedashi: bool,
@@ -153,6 +155,7 @@ impl Observation3P {
             riichi_sutehais,
             last_tedashis,
             last_discard,
+            kita_tiles: Default::default(),
             drawn_tile,
             forced_tedashi: false,
             rule,
@@ -295,9 +298,9 @@ impl Observation3P {
     pub fn encode_furiten_ron_possibility(&self) -> Vec<f32> {
         const NUM_YAKU: usize = 21;
         let mut out = vec![1.0f32; NP * NUM_YAKU];
-        for player_idx in 0..NP {
+        for (rel_idx, &abs_idx) in self.rel_order().iter().enumerate() {
             let mut consecutive = 0usize;
-            for &flag in self.tsumogiri_flags[player_idx].iter().rev() {
+            for &flag in self.tsumogiri_flags[abs_idx].iter().rev() {
                 if flag {
                     consecutive += 1;
                 } else {
@@ -305,7 +308,7 @@ impl Observation3P {
                 }
             }
             if consecutive >= 3 {
-                let start = player_idx * NUM_YAKU;
+                let start = rel_idx * NUM_YAKU;
                 out[start..start + NUM_YAKU].fill(0.0);
             }
         }
@@ -320,20 +323,20 @@ impl Observation3P {
             buf[idx] = val;
             buf[idx + 1] = val;
         };
-        for player_idx in 0..NP {
-            let melds = &self.melds[player_idx];
-            let discards = &self.discards[player_idx];
+        for (rel_idx, &abs_idx) in self.rel_order().iter().enumerate() {
+            let melds = &self.melds[abs_idx];
+            let discards = &self.discards[abs_idx];
 
             set_pair(
                 &mut out,
-                player_idx,
+                rel_idx,
                 0,
                 yaku_checker::check_tanyao(melds).to_f32(),
             );
             for (yi, &tt) in [31, 32, 33].iter().enumerate() {
                 set_pair(
                     &mut out,
-                    player_idx,
+                    rel_idx,
                     1 + yi,
                     yaku_checker::check_yakuhai(tt, melds, discards, &self.dora_indicators)
                         .to_f32(),
@@ -342,96 +345,96 @@ impl Observation3P {
             let rw = 27 + self.round_wind as usize;
             set_pair(
                 &mut out,
-                player_idx,
+                rel_idx,
                 4,
                 yaku_checker::check_yakuhai(rw, melds, discards, &self.dora_indicators).to_f32(),
             );
-            let seat = (player_idx as u8 + NP as u8 - self.oya) % NP as u8;
+            let seat = (abs_idx as u8 + NP as u8 - self.oya) % NP as u8;
             let sw = 27 + seat as usize;
             set_pair(
                 &mut out,
-                player_idx,
+                rel_idx,
                 5,
                 yaku_checker::check_yakuhai(sw, melds, discards, &self.dora_indicators).to_f32(),
             );
             let (honitsu, chinitsu) = yaku_checker::check_flush(melds);
-            set_pair(&mut out, player_idx, 6, honitsu.to_f32());
-            set_pair(&mut out, player_idx, 7, chinitsu.to_f32());
+            set_pair(&mut out, rel_idx, 6, honitsu.to_f32());
+            set_pair(&mut out, rel_idx, 7, chinitsu.to_f32());
             set_pair(
                 &mut out,
-                player_idx,
+                rel_idx,
                 8,
                 yaku_checker::check_toitoi(melds).to_f32(),
             );
             set_pair(
                 &mut out,
-                player_idx,
+                rel_idx,
                 9,
                 yaku_checker::check_chiitoitsu(melds).to_f32(),
             );
             set_pair(
                 &mut out,
-                player_idx,
+                rel_idx,
                 10,
                 yaku_checker::check_shousangen(melds, discards, &self.dora_indicators).to_f32(),
             );
             set_pair(
                 &mut out,
-                player_idx,
+                rel_idx,
                 11,
                 yaku_checker::check_daisangen(melds, discards, &self.dora_indicators).to_f32(),
             );
             set_pair(
                 &mut out,
-                player_idx,
+                rel_idx,
                 12,
                 yaku_checker::check_tsuuiisou(melds).to_f32(),
             );
             set_pair(
                 &mut out,
-                player_idx,
+                rel_idx,
                 13,
                 yaku_checker::check_chinroutou(melds).to_f32(),
             );
             set_pair(
                 &mut out,
-                player_idx,
+                rel_idx,
                 14,
                 yaku_checker::check_honroutou(melds).to_f32(),
             );
             set_pair(
                 &mut out,
-                player_idx,
+                rel_idx,
                 15,
                 yaku_checker::check_kokushi(melds, discards, &self.dora_indicators).to_f32(),
             );
             set_pair(
                 &mut out,
-                player_idx,
+                rel_idx,
                 16,
                 yaku_checker::check_chanta(melds).to_f32(),
             );
             set_pair(
                 &mut out,
-                player_idx,
+                rel_idx,
                 17,
                 yaku_checker::check_junchan(melds).to_f32(),
             );
             set_pair(
                 &mut out,
-                player_idx,
+                rel_idx,
                 18,
                 yaku_checker::check_sanshoku_doujun(melds).to_f32(),
             );
             set_pair(
                 &mut out,
-                player_idx,
+                rel_idx,
                 19,
                 yaku_checker::check_iipeikou(melds).to_f32(),
             );
             set_pair(
                 &mut out,
-                player_idx,
+                rel_idx,
                 20,
                 yaku_checker::check_ittsu(melds).to_f32(),
             );
@@ -447,8 +450,18 @@ impl Observation3P {
         }
         for mlist in &self.melds {
             for m in mlist {
-                all_visible.extend(m.tiles.iter().map(|&x| u32::from(x)));
+                let mut skipped_called = false;
+                for &x in &m.tiles {
+                    if !skipped_called && m.called_tile == Some(x) {
+                        skipped_called = true;
+                        continue;
+                    }
+                    all_visible.push(u32::from(x));
+                }
             }
+        }
+        for klist in &self.kita_tiles {
+            all_visible.extend(klist.iter().copied());
         }
         all_visible.extend(self.dora_indicators.iter().copied());
 
@@ -472,14 +485,15 @@ impl Observation3P {
     /// 3 x 7 x 27 kawa overview — fixed `rule.is_aka_tile` instead of `20|24|28`.
     pub fn encode_kawa_overview(&self) -> Vec<f32> {
         let mut out = vec![0.0f32; NP * 7 * TILE_DIM_3P];
-        for (player_idx, discards) in self.discards.iter().enumerate() {
+        for (rel_idx, &abs_idx) in self.rel_order().iter().enumerate() {
+            let discards = &self.discards[abs_idx];
             let mut tile_counts = [0u8; TILE_DIM_3P];
             let mut aka_flags = [false; 3];
             for &tile in discards {
                 let tile34 = (tile / 4) as usize;
                 if let Some(idx) = tile34_to_compact(tile34) {
                     let count_idx = tile_counts[idx].min(3) as usize;
-                    out[(player_idx * 7 + count_idx) * TILE_DIM_3P + idx] = 1.0;
+                    out[(rel_idx * 7 + count_idx) * TILE_DIM_3P + idx] = 1.0;
                     tile_counts[idx] = tile_counts[idx].saturating_add(1);
                 }
                 if is_aka_u32(tile, &self.rule) {
@@ -494,12 +508,12 @@ impl Observation3P {
             if aka_flags[1]
                 && let Some(idx) = tile34_to_compact(13)
             {
-                out[(player_idx * 7 + 5) * TILE_DIM_3P + idx] = 1.0;
+                out[(rel_idx * 7 + 5) * TILE_DIM_3P + idx] = 1.0;
             }
             if aka_flags[2]
                 && let Some(idx) = tile34_to_compact(22)
             {
-                out[(player_idx * 7 + 6) * TILE_DIM_3P + idx] = 1.0;
+                out[(rel_idx * 7 + 6) * TILE_DIM_3P + idx] = 1.0;
             }
         }
         out
@@ -524,17 +538,19 @@ impl Observation3P {
                 ActionType::Riichi => arr[0] = 1.0,
                 ActionType::Chi => {
                     let tiles = &action.0.consume_tiles;
-                    if tiles.len() == 2 {
+                    if let Some(called) = action.0.tile
+                        && tiles.len() == 2
+                    {
+                        let c = called / 4;
                         let t0 = tiles[0] / 4;
                         let t1 = tiles[1] / 4;
-                        let diff = (i32::from(t1) - i32::from(t0)).abs();
-                        if diff == 1 {
-                            if t0 < t1 {
-                                arr[1] = 1.0;
-                            } else {
-                                arr[3] = 1.0;
-                            }
-                        } else if diff == 2 {
+                        let lo = t0.min(t1);
+                        let hi = t0.max(t1);
+                        if c < lo {
+                            arr[1] = 1.0;
+                        } else if c > hi {
+                            arr[3] = 1.0;
+                        } else {
                             arr[2] = 1.0;
                         }
                     }
@@ -560,11 +576,8 @@ impl Observation3P {
             .iter()
             .map(|&ind| get_next_tile_sanma(ind) / 4)
             .collect();
-        let mut opp_idx = 0;
-        for pid in 0..NP {
-            if pid == self.player_id as usize {
-                continue;
-            }
+        for (opp_idx, offset) in (1..NP).enumerate() {
+            let pid = (self.player_id as usize + offset) % NP;
             if let Some(tile) = self.riichi_sutehais[pid] {
                 if let Some(compact) = tile34_to_compact((tile / 4) as usize) {
                     out[opp_idx * 3] = compact as f32 / 26.0;
@@ -580,7 +593,6 @@ impl Observation3P {
                     0.0
                 };
             }
-            opp_idx += 1;
         }
         out
     }
@@ -593,11 +605,8 @@ impl Observation3P {
             .iter()
             .map(|&ind| get_next_tile_sanma(ind) / 4)
             .collect();
-        let mut opp_idx = 0;
-        for pid in 0..NP {
-            if pid == self.player_id as usize {
-                continue;
-            }
+        for (opp_idx, offset) in (1..NP).enumerate() {
+            let pid = (self.player_id as usize + offset) % NP;
             if let Some(tile) = self.last_tedashis[pid] {
                 if let Some(compact) = tile34_to_compact((tile / 4) as usize) {
                     out[opp_idx * 3] = compact as f32 / 26.0;
@@ -613,7 +622,6 @@ impl Observation3P {
                     0.0
                 };
             }
-            opp_idx += 1;
         }
         out
     }
@@ -755,22 +763,26 @@ impl Observation3P {
             );
         }
 
-        let mut tiles_used = 0usize;
-        for discs in &self.discards {
-            tiles_used += discs.len();
-        }
-        for mlist in &self.melds {
-            for meld in mlist {
+        let self_pid = self.player_id as usize;
+        let mut tiles_used = 14usize;
+        for seat in 0..NP {
+            let hand_len = if seat == self_pid || !self.hands[seat].is_empty() {
+                self.hands[seat].len()
+            } else {
+                13usize.saturating_sub(3 * self.melds[seat].len())
+            };
+            tiles_used += hand_len;
+            tiles_used += self.discards[seat].len();
+            tiles_used += self.kita_tiles[seat].len();
+            for meld in &self.melds[seat] {
                 tiles_used += meld.tiles.len();
                 if meld.called_tile.is_some() {
-                    tiles_used -= 1;
+                    tiles_used = tiles_used.saturating_sub(1);
                 }
             }
         }
-        tiles_used += self.hands[self.player_id as usize].len();
-        tiles_used += self.dora_indicators.len();
-        let tiles_left = (TOTAL_TILES as i32 - tiles_used as i32).max(0) as f32;
-        broadcast_scalar(buf, TILE_DIM_3P, ch_offset, 30, tiles_left / 70.0);
+        let tiles_left = (TOTAL_TILES as usize).saturating_sub(tiles_used) as f32;
+        broadcast_scalar(buf, TILE_DIM_3P, ch_offset, 30, tiles_left / 55.0);
 
         if self.riichi_declared[self.player_id as usize] {
             broadcast_scalar(buf, TILE_DIM_3P, ch_offset, 31, 1.0);
@@ -848,32 +860,39 @@ impl Observation3P {
             53,
             f32::from(self.kyoku_index) / 8.0,
         );
-        let round_progress = f32::from(self.round_wind) * 4.0 + f32::from(self.kyoku_index);
-        broadcast_scalar(buf, TILE_DIM_3P, ch_offset, 54, round_progress / 7.0);
+        let round_progress = f32::from(self.round_wind) * 3.0 + f32::from(self.kyoku_index);
+        broadcast_scalar(buf, TILE_DIM_3P, ch_offset, 54, round_progress / 5.0);
 
         let mut dora_counts = [0u8; NP];
         for (player_idx, dc) in dora_counts.iter_mut().enumerate() {
             for meld in &self.melds[player_idx] {
                 for &tile in &meld.tiles {
+                    if self.rule.is_aka_tile(tile) {
+                        *dc = dc.saturating_add(1);
+                    }
                     for &dora_ind in &self.dora_indicators {
                         if (tile / 4) == (get_next_tile_sanma(dora_ind) / 4) {
-                            *dc += 1;
+                            *dc = dc.saturating_add(1);
                         }
                     }
                 }
             }
-            for &tile in &self.discards[player_idx] {
+            for _ in &self.kita_tiles[player_idx] {
+                *dc = dc.saturating_add(1);
                 for &dora_ind in &self.dora_indicators {
-                    if ((tile / 4) as u8) == (get_next_tile_sanma(dora_ind) / 4) {
-                        *dc += 1;
+                    if get_next_tile_sanma(dora_ind) / 4 == 30 {
+                        *dc = dc.saturating_add(1);
                     }
                 }
             }
         }
-        for &tile in &self.hands[self.player_id as usize] {
+        for &tile in &self.hands[self_pid] {
+            if is_aka_u32(tile, &self.rule) {
+                dora_counts[self_pid] = dora_counts[self_pid].saturating_add(1);
+            }
             for &dora_ind in &self.dora_indicators {
                 if ((tile / 4) as u8) == (get_next_tile_sanma(dora_ind) / 4) {
-                    dora_counts[self.player_id as usize] += 1;
+                    dora_counts[self_pid] = dora_counts[self_pid].saturating_add(1);
                 }
             }
         }
@@ -900,28 +919,40 @@ impl Observation3P {
         let mut seen = [0u8; TILE_DIM_3P];
         for &t in &self.hands[self.player_id as usize] {
             if let Some(idx) = tile34_to_compact((t as usize) / 4) {
-                seen[idx] += 1;
+                seen[idx] = seen[idx].saturating_add(1);
             }
         }
         for mlist in &self.melds {
             for m in mlist {
+                let mut skipped_called = false;
                 for &t in &m.tiles {
-                    if let Some(idx) = tile34_to_compact((t as usize) / 4) {
-                        seen[idx] += 1;
+                    if !skipped_called && m.called_tile == Some(t) {
+                        skipped_called = true;
+                        continue;
                     }
+                    if let Some(idx) = tile34_to_compact((t as usize) / 4) {
+                        seen[idx] = seen[idx].saturating_add(1);
+                    }
+                }
+            }
+        }
+        for klist in &self.kita_tiles {
+            for &t in klist {
+                if let Some(idx) = tile34_to_compact((t as usize) / 4) {
+                    seen[idx] = seen[idx].saturating_add(1);
                 }
             }
         }
         for dlist in &self.discards {
             for &t in dlist {
                 if let Some(idx) = tile34_to_compact((t as usize) / 4) {
-                    seen[idx] += 1;
+                    seen[idx] = seen[idx].saturating_add(1);
                 }
             }
         }
         for &t in &self.dora_indicators {
             if let Some(idx) = tile34_to_compact((t as usize) / 4) {
-                seen[idx] += 1;
+                seen[idx] = seen[idx].saturating_add(1);
             }
         }
         for (i, &s) in seen.iter().enumerate() {
@@ -1086,7 +1117,11 @@ pub fn build_observation_3p(state: &mut GameState3P, player_id: u8) -> Observati
     let new_events = state.take_new_mjai_events(player_id);
 
     let p = &state.players[pid];
-    let wmask = luts().wait_mask_34_3p(&p.counts34, &p.base5_codes, p.melds.len(), &p.counts34);
+    let wmask = if p.hand.len() + p.melds.len() * 3 == 13 {
+        luts().wait_mask_34_3p(&p.counts34, &p.base5_codes, p.melds.len(), &p.counts34)
+    } else {
+        0
+    };
     let mut waits = Vec::with_capacity(wmask.count_ones() as usize);
     let mut rem = wmask;
     while rem != 0 {
@@ -1138,6 +1173,13 @@ pub fn build_observation_3p(state: &mut GameState3P, player_id: u8) -> Observati
         state.rule,
     );
     obs.tsumogiri_flags = tsumogiri_flags;
+    obs.kita_tiles = std::array::from_fn(|i| {
+        state.players[i]
+            .kita_tiles
+            .iter()
+            .map(|&x| u32::from(x))
+            .collect()
+    });
     obs.forced_tedashi = state.rule.dealer_first_discard_is_tedashi
         && player_id == state.oya
         && state.is_first_turn
@@ -1182,20 +1224,24 @@ pub fn get_observation_for_replay_3p(
         && env_action.action_type == ActionType::Discard
         && state.players[pid as usize].riichi_declared
     {
+        let mut saved_events = std::mem::take(&mut obs.events);
         state.players[pid as usize].riichi_declared = false;
-        let new_obs = build_observation_3p(state, pid);
+        let mut new_obs = build_observation_3p(state, pid);
         let is_legal_retry = new_obs
             ._legal_actions
             .iter()
             .any(|a| a.0.action_type == ActionType::Discard && a.0.tile == env_action.tile);
         if is_legal_retry {
+            saved_events.extend(new_obs.events);
+            new_obs.events = saved_events;
             obs = new_obs;
             exists = true;
         } else {
-            state.players[pid as usize].riichi_declared = original_riichi;
+            obs.events = saved_events;
         }
     }
 
+    state.players[pid as usize].riichi_declared = original_riichi;
     state.phase = original_phase;
     state.active_players = original_active;
     state.current_claims = original_claims;

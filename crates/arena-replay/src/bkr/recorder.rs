@@ -45,6 +45,9 @@ pub struct BkrRecorder {
     tracked_hands: [Vec<u8>; 4],
     /// Tracked active `MeldPack32`s per seat (for lossless `Pon -> Kakan` physical copy upgrade).
     tracked_melds: [Vec<MeldPack32>; 4],
+    /// Unresolved `Kita` word `(event_idx, actor, tid, dt_10ms)` awaiting the next transition frame
+    /// so cross-frame `KitaRobbed` wins retroactively patch the `robbed` flag.
+    pending_kita: Option<(usize, u8, u8, u16)>,
 
     completed_scores: Option<[i32; 4]>,
     completed_ranks: Option<[u8; 4]>,
@@ -103,6 +106,7 @@ impl BkrRecorder {
             current_hand_key: None,
             tracked_hands: std::array::from_fn(|_| Vec::with_capacity(14)),
             tracked_melds: std::array::from_fn(|_| Vec::with_capacity(4)),
+            pending_kita: None,
             completed_scores: None,
             completed_ranks: None,
         }
@@ -121,7 +125,7 @@ impl BkrRecorder {
             GameStateVariant::FourPlayer(s) => (s.game_mode, s.rule),
             GameStateVariant::ThreePlayer(s) => (s.game_mode, s.rule),
         };
-        let mut rec = Self::new(
+        let mut rec = Self::try_new(
             game_mode,
             rule,
             seed,
@@ -129,7 +133,7 @@ impl BkrRecorder {
             started_at_ms,
             config,
             metadata,
-        );
+        )?;
         let init_frame = game.read();
         rec.ingest_frame(&init_frame, None, &[], None)?;
         Ok(rec)
@@ -204,6 +208,29 @@ impl BkrRecorder {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        if !is_new_hand
+            && let Some((word_idx, k_actor, k_tid, k_dt_10ms)) = self.pending_kita.take()
+        {
+            let robbed_now = hand_results.iter().any(|r| {
+                r["type"] == "win"
+                    && r["sourceSeat"].as_u64() == Some(k_actor as u64)
+                    && r["winningTileId"].as_u64() == Some(k_tid as u64)
+            });
+            if robbed_now {
+                if let Some(word) = self
+                    .kyokus
+                    .last_mut()
+                    .and_then(|k| k.events.get_mut(word_idx))
+                {
+                    *word = EventWord32::kita(k_actor, k_tid, true, k_dt_10ms);
+                }
+            } else if frame["responseWindow"].as_bool() == Some(true)
+                && events.is_empty()
+                && hand_results.is_empty()
+            {
+                self.pending_kita = Some((word_idx, k_actor, k_tid, k_dt_10ms));
+            }
+        }
         let mut win_cursor = 0usize;
 
         for ev_wrap in events {
@@ -218,6 +245,12 @@ impl BkrRecorder {
                 })
                 .unwrap_or_default();
 
+            if !matches!(
+                ev_type,
+                "dora" | "hora" | "start_game" | "start_kyoku" | "end_kyoku" | "end_game" | "reach"
+            ) {
+                self.pending_kita = None;
+            }
             match ev_type {
                 "start_game" | "start_kyoku" | "end_kyoku" | "end_game" | "reach" => {}
                 "tsumo" => {
@@ -254,7 +287,7 @@ impl BkrRecorder {
                     if dt_ms > 10_230 {
                         self.push_word(EventWord32::time_ext(actor, dt_ms))?;
                     }
-                    let dt_10ms = ((dt_ms + 5) / 10).min(1023) as u16;
+                    let dt_10ms = (dt_ms.saturating_add(5) / 10).min(1023) as u16;
                     self.push_word(EventWord32::dahai(
                         actor,
                         tid,
@@ -291,8 +324,12 @@ impl BkrRecorder {
                             && r["sourceSeat"].as_u64() == Some(actor as u64)
                             && r["winningTileId"].as_u64() == Some(tid as u64)
                     });
-                    let dt_10ms = ((dt_ms + 5) / 10).min(16383) as u16;
+                    let dt_10ms = (dt_ms.saturating_add(5) / 10).min(16383) as u16;
+                    let word_idx = self.current_event_len();
                     self.push_word(EventWord32::kita(actor, tid, robbed, dt_10ms))?;
+                    if !robbed {
+                        self.pending_kita = Some((word_idx, actor, tid, dt_10ms));
+                    }
                 }
                 "chi" | "pon" | "daiminkan" | "ankan" | "kakan" => {
                     let actor = self.parse_seat(&mjai["actor"], "meld missing actor")?;
@@ -389,14 +426,15 @@ impl BkrRecorder {
                     } else {
                         self.parse_seat(&mjai["target"], "hora invalid target")?
                     };
-                    let win_res = hand_results
+                    let (matched_idx, win_res) = hand_results
                         .iter()
+                        .enumerate()
                         .skip(win_cursor)
-                        .find(|r| {
+                        .find(|(_, r)| {
                             r["type"] == "win" && r["winnerSeat"].as_u64() == Some(winner as u64)
                         })
                         .ok_or("frame handResults missing win entry for hora")?;
-                    win_cursor += 1;
+                    win_cursor = matched_idx + 1;
 
                     let win_tid = win_res["winningTileId"]
                         .as_u64()
@@ -608,13 +646,22 @@ impl BkrRecorder {
             }
         }
 
-        // Initial dora indicator: first tile of `visibleIndicatorIds`
+        // Initial dora indicators: exclude any `dora` events already bundled into this frame,
+        // and cap to 3 matching the fixed `KyokuKeyframe::init_dora_tids: [u8; 3]` header field.
+        let fresh_dora_events = frame["events"].as_array().map_or(0, |evs| {
+            evs.iter().filter(|e| e["mjai"]["type"] == "dora").count()
+        });
         let init_dora_tids: Vec<u8> = frame["wall"]["visibleIndicatorIds"]
             .as_array()
             .map(|arr| {
+                let init_count = arr
+                    .len()
+                    .saturating_sub(fresh_dora_events)
+                    .max(usize::from(!arr.is_empty()))
+                    .min(3);
                 arr.iter()
-                    .take(1)
-                    .filter_map(|v| v.as_u64().map(|n| n as u8))
+                    .take(init_count)
+                    .filter_map(|v| v.as_u64().filter(|&n| n < 136).map(|n| n as u8))
                     .collect()
             })
             .unwrap_or_default();
@@ -627,6 +674,7 @@ impl BkrRecorder {
         for m in &mut self.tracked_melds {
             m.clear();
         }
+        self.pending_kita = None;
 
         let (cut_dice, cut_side, cut_stack_from_right) = cut_opening.unwrap_or(([0, 0], 0, 0));
 
@@ -710,7 +758,7 @@ impl BkrRecorder {
         }
 
         if passed_ron != 0 || passed_meld != 0 {
-            let dt_10ms = ((max_dt_ms + 5) / 10).min(1023) as u16;
+            let dt_10ms = (max_dt_ms.saturating_add(5) / 10).min(1023) as u16;
             self.push_word(EventWord32::call_pass_meta(
                 discarder,
                 discard_tid,

@@ -213,7 +213,7 @@ pub fn evaluate(input: &HandInput, ctx: &DuelValueContext) -> HandValue {
         full_counts[k] += 1;
         codes[(k / 9).min(3)] += POW34[k];
         if is_aka_tile_for_ctx(t, ctx) {
-            aka_dora += 1;
+            aka_dora = aka_dora.saturating_add(1);
         }
     }
 
@@ -235,9 +235,9 @@ pub fn evaluate(input: &HandInput, ctx: &DuelValueContext) -> HandValue {
         full_counts[w] += 1;
         codes[(w / 9).min(3)] += POW34[w];
         if is_aka_tile_for_ctx(input.win_tile, ctx) {
-            aka_dora += 1;
+            aka_dora = aka_dora.saturating_add(1);
         }
-    } else if current_total != 14 || full_counts[w] == 0 {
+    } else if current_total != 14 || concealed_counts[w] == 0 {
         return HandValue::default();
     }
 
@@ -280,14 +280,14 @@ pub fn evaluate(input: &HandInput, ctx: &DuelValueContext) -> HandValue {
     let mut dora_count = 0u8;
     for &ind in &input.dora_indicators {
         let d34 = standard_next_dora_tile(ind.kind().get()) as usize;
-        dora_count += full_counts[d34];
+        dora_count = dora_count.saturating_add(full_counts[d34]);
     }
 
     let mut ura_dora_count = 0u8;
     if ctx.ura_dora_enabled {
         for &ind in &input.ura_indicators {
             let d34 = standard_next_dora_tile(ind.kind().get()) as usize;
-            ura_dora_count += full_counts[d34];
+            ura_dora_count = ura_dora_count.saturating_add(full_counts[d34]);
         }
     }
 
@@ -978,5 +978,32 @@ mod tests {
         assert!(v_with_local.yaku_ids.contains(&ID_LOCAL_SANSHOKU_TSUUKAN));
         assert!(v_with_local.yaku_ids.contains(&ID_IPEIKO));
         assert!(!v_with_local.yaku_ids.contains(&ID_PINFU));
+    }
+
+    #[test]
+    fn direct_14_tile_duel_value_rejects_meld_only_win_tile() {
+        let t = |raw: u8| Tile136::new(raw).expect("valid tile");
+        let input = HandInput {
+            concealed_tiles: vec![
+                t(12),
+                t(17),
+                t(20),
+                t(24),
+                t(28),
+                t(32),
+                t(40),
+                t(44),
+                t(48),
+                t(53),
+                t(54),
+            ],
+            melds: vec![Meld::new(MeldType::Pon, vec![0, 1, 2], true, 1, Some(0))],
+            win_tile: t(3), // 1m exists only inside the open pon
+            dora_indicators: Vec::new(),
+            ura_indicators: Vec::new(),
+        };
+        let v = evaluate(&input, &DuelValueContext::default());
+        assert!(!v.has_shape);
+        assert!(!v.has_yaku);
     }
 }

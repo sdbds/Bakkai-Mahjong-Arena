@@ -153,6 +153,7 @@ pub struct Projector {
     pending_kan: Value,
     added: HashMap<String, Tile>,
     ippatsu: Vec<bool>,
+    pending_kita_break_ippatsu: bool,
     missed_doujun: Vec<bool>,
     missed_riichi: Vec<bool>,
     pending_dahai: Option<(usize, Tile)>,
@@ -194,6 +195,7 @@ impl Projector {
             pending_kan: Value::Null,
             added: HashMap::new(),
             ippatsu: vec![false; n],
+            pending_kita_break_ippatsu: false,
             missed_doujun: vec![false; n],
             missed_riichi: vec![false; n],
             pending_dahai: None,
@@ -277,18 +279,11 @@ impl Projector {
             let frame = Frame::parse(value, &self.mode, self.n)?;
             let (base, events) = self.apply(&frame, sources)?;
             if let Some((disc_actor, disc_tile)) = self.pending_dahai.take() {
-                if index + 1 == frames.len() && frame.phase == "playing" {
-                    let has_ron: Vec<bool> = menus
-                        .iter()
-                        .map(|m| {
-                            m.as_array()
-                                .is_some_and(|arr| arr.iter().any(|c| c["kind"] == "Ron"))
-                        })
-                        .collect();
-                    self.mark_missed_discard(&frame, disc_actor, disc_tile, &has_ron)?;
-                    if has_ron.iter().any(|&b| b) {
-                        self.pending_dahai = Some((disc_actor, disc_tile));
-                    }
+                if index + 1 == frames.len() && frame.phase == "playing" && frame.response_window {
+                    // Defer missed-ron furiten until the response window actually finishes so
+                    // seats that already submitted `Ron` (whose active menu is now empty) are
+                    // not falsely marked furiten mid-window.
+                    self.pending_dahai = Some((disc_actor, disc_tile));
                 } else {
                     self.mark_missed_discard(&frame, disc_actor, disc_tile, &vec![false; self.n])?;
                 }
@@ -420,11 +415,10 @@ impl Projector {
             if s == actor || exclude_ron.get(s).copied().unwrap_or(false) {
                 continue;
             }
-            if frame.players[s].drawn_id.is_some() {
-                continue;
-            }
             if self.wait_kinds_for(mode, s, frame)?.contains(&kind) {
-                self.missed_doujun[s] = true;
+                if frame.players[s].drawn_id.is_none() {
+                    self.missed_doujun[s] = true;
+                }
                 if frame.players[s].riichi_state == "established" {
                     self.missed_riichi[s] = true;
                 }

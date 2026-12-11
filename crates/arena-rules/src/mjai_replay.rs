@@ -301,7 +301,12 @@ impl MjaiReplay {
                 continue;
             }
             let player = self.seat(seat)?;
-            let score = HandEvaluator::new(player.hand.clone(), player.melds.clone()).calc(
+            let score = HandEvaluator::with_rule(
+                player.hand.clone(),
+                player.melds.clone(),
+                self.state.rule,
+            )
+            .calc(
                 tile,
                 self.state.wall.dora_indicators.clone(),
                 vec![],
@@ -309,7 +314,7 @@ impl MjaiReplay {
                     chankan: true,
                     riichi: player.riichi_declared,
                     double_riichi: player.double_riichi_declared,
-                    ippatsu: player.ippatsu_cycle,
+                    ippatsu: false,
                     player_wind: Wind::from((seat as u8 + 4 - self.state.oya) % 4),
                     round_wind: Wind::from(self.state.round_wind),
                     riichi_sticks: self.state.riichi_sticks,

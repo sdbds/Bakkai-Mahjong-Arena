@@ -23,6 +23,8 @@ BETA_DEFAULT: float = SIGMA_DEFAULT / 2.0
 TAU_DEFAULT: float = SIGMA_DEFAULT / 100.0
 KAPPA_DEFAULT: float = 1e-4
 Z_DEFAULT: float = 3.0
+MAX_EXACT_TIE_GROUP_SIZE: int = 6
+MAX_EXACT_TIE_ORDERS: int = 720
 
 # Calibrated low-variance default for pinned benchmark anchor bots (mu=25.0, sigma=2.5 -> ordinal=17.5).
 ANCHOR_PINNED_MU: float = 25.0
@@ -54,6 +56,8 @@ def _plackett_luce_strict(
     """Compute Plackett-Luce ``(omega, delta)`` for a single strict ranking ``order``
     where ``order[0]`` is 1st place and ``order[-1]`` is last place.
     """
+    if not math.isfinite(c) or c <= 0.0:
+        raise ValueError(f"scale parameter c must be finite and > 0, got {c!r}")
     k = len(order)
     scaled = [mus[i] / c for i in range(k)]
     max_s = max(scaled) if scaled else 0.0
@@ -89,6 +93,17 @@ def _consistent_orders(ranks: Sequence[int]) -> list[tuple[int, ...]]:
     for idx, rk in enumerate(ranks):
         groups.setdefault(int(rk), []).append(idx)
     sorted_groups = [groups[r] for r in sorted(groups.keys())]
+    total_orders = 1
+    for g in sorted_groups:
+        if len(g) > MAX_EXACT_TIE_GROUP_SIZE:
+            raise ValueError(
+                f"tie group size {len(g)} exceeds exact enumeration limit {MAX_EXACT_TIE_GROUP_SIZE}"
+            )
+        total_orders *= math.factorial(len(g))
+        if total_orders > MAX_EXACT_TIE_ORDERS:
+            raise ValueError(
+                f"tie permutation count exceeds exact enumeration limit {MAX_EXACT_TIE_ORDERS}"
+            )
     # For Mahjong (3 or 4 players), product of group permutations has size at most 24.
     group_perms = [list(permutations(g)) for g in sorted_groups]
     orders: list[tuple[int, ...]] = []
@@ -133,15 +148,34 @@ def rate_ffa(
     if len(pin_flags) != k:
         raise ValueError(f"pinned length {len(pin_flags)} != ratings length {k}")
 
-    mus = [float(r.mu) for r in ratings]
+    if not math.isfinite(beta) or beta < 0.0:
+        raise ValueError(f"beta must be finite and >= 0, got {beta!r}")
+    if not math.isfinite(tau) or tau < 0.0:
+        raise ValueError(f"tau must be finite and >= 0, got {tau!r}")
+    if not math.isfinite(kappa) or kappa <= 0.0:
+        raise ValueError(f"kappa must be finite and > 0, got {kappa!r}")
+
+    mus: list[float] = []
+    sigmas: list[float] = []
+    for i, r in enumerate(ratings):
+        mu = float(r.mu)
+        sigma = float(r.sigma)
+        if not math.isfinite(mu):
+            raise ValueError(f"rating[{i}].mu must be finite, got {r.mu!r}")
+        if not math.isfinite(sigma) or sigma <= 0.0:
+            raise ValueError(f"rating[{i}].sigma must be finite and > 0, got {r.sigma!r}")
+        mus.append(mu)
+        sigmas.append(sigma)
     # Add skill dynamics tau^2 to non-pinned players' variance prior to update
     tau_sq = tau * tau
     variances = [
-        (float(r.sigma) ** 2) if pin_flags[i] else (float(r.sigma) ** 2 + tau_sq)
-        for i, r in enumerate(ratings)
+        (sigmas[i] ** 2) if pin_flags[i] else (sigmas[i] ** 2 + tau_sq)
+        for i in range(k)
     ]
     beta_sq = beta * beta
     c = math.sqrt(sum(v + beta_sq for v in variances))
+    if not math.isfinite(c) or c <= 0.0:
+        raise ValueError(f"scale parameter c must be finite and > 0, got {c!r}")
 
     orders = _consistent_orders(ranks_1based)
     inv_n = 1.0 / len(orders)

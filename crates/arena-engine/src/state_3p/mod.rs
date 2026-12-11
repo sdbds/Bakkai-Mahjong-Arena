@@ -326,63 +326,21 @@ impl GameState3P {
                         }
                     }
                     ActionType::Ankan => {
+                        // Declaring Ankan breaks first-turn and ippatsu immediately before Chankan checks
+                        // (unified Tenhou / Mahjong Soul / M-League rule).
+                        self.is_first_turn = false;
+                        for p in &mut self.players {
+                            p.ippatsu_cycle = false;
+                        }
                         let tile = act.tile.or(act.consume_tiles.first().copied()).unwrap_or(0);
                         let mut chankan_ronners = Vec::new();
                         if self.rule.allows_ron_on_ankan_for_kokushi_musou {
-                            let lut = luts();
-                            let tile_class = tile / 4;
                             for i in 0..NP as u8 {
-                                if i == pid {
-                                    continue;
-                                }
-                                let p = &self.players[i as usize];
-                                if p.missed_agari_riichi || p.missed_agari_doujun {
-                                    continue;
-                                }
-                                let wmask = lut.wait_mask_34_3p(
-                                    &p.counts34,
-                                    &p.base5_codes,
-                                    p.melds.len(),
-                                    &p.counts34,
-                                );
-                                if (wmask & (1u64 << tile_class)) == 0
-                                    || (wmask & p.discard_mask34) != 0
-                                {
-                                    continue;
-                                }
-                                let p_wind = (i + NP as u8 - self.oya) % NP as u8;
-                                let cond = Conditions {
-                                    tsumo: false,
-                                    riichi: p.riichi_declared,
-                                    chankan: true,
-                                    player_wind: Wind::from(p_wind),
-                                    round_wind: Wind::from(self.round_wind),
-                                    is_sanma: true,
-                                    num_players: NP as u8,
-                                    kita_count: p.kita_tiles.len() as u8,
-                                    ..Default::default()
-                                };
-                                let res = evaluate_from_tiles_and_codes(
-                                    &p.hand,
-                                    &p.counts34,
-                                    &p.base5_codes,
-                                    &p.melds,
-                                    &self.rule,
-                                    tile,
-                                    &self.wall.dora_indicators,
-                                    &[],
-                                    cond,
-                                    true,
-                                );
-                                if res.is_win && (res.yaku.contains(&42) || res.yaku.contains(&49))
+                                if i != pid
+                                    && let Some(ron) = self.ankan_chankan_ron_claim(i, tile)
                                 {
                                     chankan_ronners.push(i);
-                                    self.current_claims.entry(i).or_default().push(Action::new(
-                                        ActionType::Ron,
-                                        Some(tile),
-                                        vec![],
-                                        Some(i),
-                                    ));
+                                    self.current_claims.entry(i).or_default().push(ron);
                                 }
                             }
                         }
@@ -397,12 +355,49 @@ impl GameState3P {
                         }
                     }
                     ActionType::Kakan => {
+                        // Declaring Kakan breaks first-turn and ippatsu immediately before Chankan checks
+                        // (unified Tenhou / Mahjong Soul / M-League rule).
+                        self.is_first_turn = false;
+                        for p in &mut self.players {
+                            p.ippatsu_cycle = false;
+                        }
                         let tile = act.tile.or(act.consume_tiles.first().copied()).unwrap_or(0);
                         let p_idx = pid as usize;
 
                         self.players[p_idx].remove_hand_tile(tile);
+                        let mut pon_cons: Option<[u8; 3]> = None;
+                        let mut pon_source: Option<u8> = None;
                         for m in self.players[p_idx].melds.iter_mut() {
                             if m.meld_type == MeldType::Pon && m.tiles[0] / 4 == tile / 4 {
+                                pon_source =
+                                    u8::try_from(m.from_who).ok().filter(|&s| s < NP as u8);
+                                let mut ordered = [0u8; 3];
+                                let mut idx = 0usize;
+                                if let Some(called) = m.called_tile
+                                    && m.tiles.contains(&called)
+                                {
+                                    ordered[0] = called;
+                                    idx = 1;
+                                    let mut skipped_called = false;
+                                    for &t in &m.tiles {
+                                        if !skipped_called && t == called {
+                                            skipped_called = true;
+                                            continue;
+                                        }
+                                        if idx < 3 {
+                                            ordered[idx] = t;
+                                            idx += 1;
+                                        }
+                                    }
+                                } else {
+                                    for &t in m.tiles.iter().take(3) {
+                                        ordered[idx] = t;
+                                        idx += 1;
+                                    }
+                                }
+                                if idx == 3 {
+                                    pon_cons = Some(ordered);
+                                }
                                 m.meld_type = MeldType::Kakan;
                                 m.tiles.push(tile);
                                 m.tiles.sort();
@@ -410,80 +405,30 @@ impl GameState3P {
                             }
                         }
 
-                        let mut consumed = [0u8; 3];
-                        for (idx, &t) in act.consume_tiles.iter().take(3).enumerate() {
-                            consumed[idx] = t;
-                        }
+                        let consumed = pon_cons.unwrap_or_else(|| {
+                            let mut fallback = [0u8; 3];
+                            for (idx, &t) in act.consume_tiles.iter().take(3).enumerate() {
+                                fallback[idx] = t;
+                            }
+                            fallback
+                        });
                         self.push_event(EngineEvent::Kakan {
                             actor: pid,
                             pai: tile,
                             consumed,
+                            source_seat: pon_source,
                         });
                         // Defer draining `pending_kan_dora_count` into `_resolve_kan` so Chankan
                         // checks/wins do not observe an unflipped prior kan-dora (Tenhou timing).
 
                         let tile = act.tile.or(act.consume_tiles.first().copied()).unwrap_or(0);
-                        let tile_class = tile / 4;
-                        let lut = luts();
                         let mut chankan_ronners = Vec::new();
                         for i in 0..NP as u8 {
-                            if i == pid {
-                                continue;
-                            }
-                            let p = &self.players[i as usize];
-                            if p.missed_agari_riichi || p.missed_agari_doujun {
-                                continue;
-                            }
-                            let wmask = lut.wait_mask_34_3p(
-                                &p.counts34,
-                                &p.base5_codes,
-                                p.melds.len(),
-                                &p.counts34,
-                            );
-                            if (wmask & (1u64 << tile_class)) == 0
-                                || (wmask & p.discard_mask34) != 0
+                            if i != pid
+                                && let Some(ron) = self.kakan_chankan_ron_claim(i, tile)
                             {
-                                continue;
-                            }
-                            let p_wind = (i + NP as u8 - self.oya) % NP as u8;
-                            let cond = Conditions {
-                                tsumo: false,
-                                riichi: p.riichi_declared,
-                                double_riichi: p.double_riichi_declared,
-                                ippatsu: p.ippatsu_cycle,
-                                player_wind: Wind::from(p_wind),
-                                round_wind: Wind::from(self.round_wind),
-                                chankan: true,
-                                haitei: false,
-                                houtei: false,
-                                rinshan: false,
-                                tsumo_first_turn: false,
-                                riichi_sticks: self.riichi_sticks,
-                                honba: u32::from(self.honba),
-                                kita_count: p.kita_tiles.len() as u8,
-                                is_sanma: true,
-                                num_players: NP as u8,
-                            };
-                            let res = evaluate_from_tiles_and_codes(
-                                &p.hand,
-                                &p.counts34,
-                                &p.base5_codes,
-                                &p.melds,
-                                &self.rule,
-                                tile,
-                                &self.wall.dora_indicators,
-                                &[],
-                                cond,
-                                true,
-                            );
-                            if res.is_win && (res.yakuman || res.han >= 1) {
                                 chankan_ronners.push(i);
-                                self.current_claims.entry(i).or_default().push(Action::new(
-                                    ActionType::Ron,
-                                    Some(tile),
-                                    vec![],
-                                    Some(i),
-                                ));
+                                self.current_claims.entry(i).or_default().push(ron);
                             }
                         }
 
@@ -1019,7 +964,8 @@ impl GameState3P {
 
                 if let Some((pk_pid, pk_act)) = self.pending_kan.take() {
                     if pk_act.action_type == ActionType::Kita {
-                        // All players passed on kita ron — break ippatsu now
+                        // All players passed on kita ron — break first-turn and ippatsu now
+                        self.is_first_turn = false;
                         for p in &mut self.players {
                             p.ippatsu_cycle = false;
                         }
@@ -1142,6 +1088,160 @@ impl GameState3P {
                 if self.turn_count >= NP as u32 {
                     self.is_first_turn = false;
                 }
+            }
+        }
+    }
+
+    fn ankan_chankan_ron_claim(&self, i: u8, tile: u8) -> Option<Action> {
+        if !self.rule.allows_ron_on_ankan_for_kokushi_musou {
+            return None;
+        }
+        let p = &self.players[i as usize];
+        if p.missed_agari_riichi || p.missed_agari_doujun {
+            return None;
+        }
+        let tile_class = tile / 4;
+        let wmask = luts().wait_mask_34_3p(&p.counts34, &p.base5_codes, p.melds.len(), &p.counts34);
+        if (wmask & (1u64 << tile_class)) == 0 || (wmask & p.discard_mask34) != 0 {
+            return None;
+        }
+        let p_wind = (i + NP as u8 - self.oya) % NP as u8;
+        let cond = Conditions {
+            tsumo: false,
+            riichi: p.riichi_declared,
+            chankan: true,
+            player_wind: Wind::from(p_wind),
+            round_wind: Wind::from(self.round_wind),
+            is_sanma: true,
+            num_players: NP as u8,
+            kita_count: p.kita_tiles.len() as u8,
+            ..Default::default()
+        };
+        let res = evaluate_from_tiles_and_codes(
+            &p.hand,
+            &p.counts34,
+            &p.base5_codes,
+            &p.melds,
+            &self.rule,
+            tile,
+            &self.wall.dora_indicators,
+            &[],
+            cond,
+            true,
+        );
+        if res.is_win && (res.yaku.contains(&42) || res.yaku.contains(&49)) {
+            Some(Action::new(ActionType::Ron, Some(tile), vec![], Some(i)))
+        } else {
+            None
+        }
+    }
+
+    fn kakan_chankan_ron_claim(&self, i: u8, tile: u8) -> Option<Action> {
+        let p = &self.players[i as usize];
+        if p.missed_agari_riichi || p.missed_agari_doujun {
+            return None;
+        }
+        let tile_class = tile / 4;
+        let wmask = luts().wait_mask_34_3p(&p.counts34, &p.base5_codes, p.melds.len(), &p.counts34);
+        if (wmask & (1u64 << tile_class)) == 0 || (wmask & p.discard_mask34) != 0 {
+            return None;
+        }
+        let p_wind = (i + NP as u8 - self.oya) % NP as u8;
+        let cond = Conditions {
+            tsumo: false,
+            riichi: p.riichi_declared,
+            double_riichi: p.double_riichi_declared,
+            ippatsu: p.ippatsu_cycle,
+            player_wind: Wind::from(p_wind),
+            round_wind: Wind::from(self.round_wind),
+            chankan: true,
+            haitei: false,
+            houtei: false,
+            rinshan: false,
+            tsumo_first_turn: false,
+            riichi_sticks: self.riichi_sticks,
+            honba: u32::from(self.honba),
+            kita_count: p.kita_tiles.len() as u8,
+            is_sanma: true,
+            num_players: NP as u8,
+        };
+        let res = evaluate_from_tiles_and_codes(
+            &p.hand,
+            &p.counts34,
+            &p.base5_codes,
+            &p.melds,
+            &self.rule,
+            tile,
+            &self.wall.dora_indicators,
+            &[],
+            cond,
+            true,
+        );
+        if res.is_win && (res.yakuman || res.han >= 1) {
+            Some(Action::new(ActionType::Ron, Some(tile), vec![], Some(i)))
+        } else {
+            None
+        }
+    }
+
+    /// Recompute `current_claims` and `active_players` for every seat other than `viewer_seat`
+    /// (and the acting discarder/kan/kita declarer) during `Phase::WaitResponse`, preserving
+    /// `viewer_seat`'s claims (and `ippatsu_cycle`) without mutating furiten flags or emitting
+    /// events. Matches live play by storing only non-Pass claim actions in `current_claims`;
+    /// `Pass` is appended dynamically by `_get_legal_actions_internal`.
+    pub fn recompute_opponent_claims(&mut self, viewer_seat: u8) {
+        if self.phase != Phase::WaitResponse {
+            return;
+        }
+        let viewer_claims = self.current_claims.remove(&viewer_seat);
+        self.current_claims.clear();
+        if let Some(claims) = viewer_claims
+            && !claims.is_empty()
+        {
+            self.current_claims.insert(viewer_seat, claims);
+        }
+
+        if let Some((actor, action_type, tile)) = self.pending_kan.as_ref().map(|(actor, act)| {
+            let tile = self
+                .last_discard
+                .filter(|&(ld_pid, _)| ld_pid == *actor)
+                .map(|(_, t)| t)
+                .or(act.tile)
+                .or_else(|| act.consume_tiles.first().copied())
+                .unwrap_or(0);
+            (*actor, act.action_type, tile)
+        }) {
+            for i in 0..NP as u8 {
+                if i == viewer_seat || i == actor {
+                    continue;
+                }
+                let claim = match action_type {
+                    ActionType::Ankan => self.ankan_chankan_ron_claim(i, tile),
+                    ActionType::Kakan => self.kakan_chankan_ron_claim(i, tile),
+                    ActionType::Kita => self.kita_ron_claim(i, tile).0,
+                    _ => None,
+                };
+                if let Some(ron) = claim {
+                    self.current_claims.insert(i, vec![ron]);
+                }
+            }
+        } else if let Some((discarder, tile)) = self.last_discard {
+            for i in 0..NP as u8 {
+                if i == viewer_seat || i == discarder {
+                    continue;
+                }
+                let (legals, _missed_agari) =
+                    self._get_claim_actions_for_player(i, discarder, tile);
+                if !legals.is_empty() {
+                    self.current_claims.insert(i, legals);
+                }
+            }
+        }
+
+        self.active_players.clear();
+        for i in 0..NP as u8 {
+            if self.current_claims.get(&i).is_some_and(|v| !v.is_empty()) {
+                self.active_players.push(i);
             }
         }
     }
@@ -1768,19 +1868,25 @@ impl GameState3P {
     }
 
     pub fn _get_ura_markers(&self) -> Vec<String> {
-        let mut markers = Vec::new();
-        for i in 0..self.wall.dora_indicators.len() {
+        let count = self
+            .wall
+            .dora_indicators
+            .len()
+            .min(self.wall.ura_indicator_tiles.len());
+        let mut markers = Vec::with_capacity(count);
+        for i in 0..count {
             markers.push(self.fmt_tile(self.wall.ura_indicator_tiles[i]));
         }
         markers
     }
 
     fn _get_ura_indicators(&self) -> Vec<u8> {
-        let mut indicators = Vec::new();
-        for i in 0..self.wall.dora_indicators.len() {
-            indicators.push(self.wall.ura_indicator_tiles[i]);
-        }
-        indicators
+        let count = self
+            .wall
+            .dora_indicators
+            .len()
+            .min(self.wall.ura_indicator_tiles.len());
+        self.wall.ura_indicator_tiles[..count].to_vec()
     }
 
     pub(crate) fn _process_end_game(&mut self) {

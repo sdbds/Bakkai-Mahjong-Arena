@@ -119,6 +119,7 @@ struct TenHand {
     sealed_wall: Vec<Tile136>,
     inventory: TileInventory,
 
+    round_wind: Wind,
     dora_revealed: usize,
     total_kans: u8,
     is_rinshan_turn: bool,
@@ -212,6 +213,7 @@ impl TenHand {
             dead_replacements: Vec::new(),
             sealed_wall,
             inventory,
+            round_wind: Self::round_wind_for_hand(rules, hand_index),
             dora_revealed: 1,
             total_kans: 0,
             is_rinshan_turn: false,
@@ -235,6 +237,27 @@ impl TenHand {
         hand.draw_phase_a(dealer)?;
         hand.verify_inventory()?;
         Ok(hand)
+    }
+
+    fn round_wind_for_hand(rules: &TenDuelRules, hand_index: u32) -> Wind {
+        if rules.round_wind_fixed_east {
+            Wind::East
+        } else {
+            match (hand_index / 2) % 4 {
+                0 => Wind::East,
+                1 => Wind::South,
+                2 => Wind::West,
+                _ => Wind::North,
+            }
+        }
+    }
+
+    fn reveal_kan_dora(&mut self, public_events: &mut Vec<PublicEvent>) {
+        if self.dora_revealed < self.omote_dora_pool.len() {
+            let ind = self.omote_dora_pool[self.dora_revealed];
+            self.dora_revealed += 1;
+            public_events.push(PublicEvent::DoraRevealed { indicator: ind });
+        }
     }
 
     fn dora_indicators(&self) -> Vec<Tile136> {
@@ -391,7 +414,7 @@ impl TenHand {
             rinshan,
             chankan: false,
             tsumo_first_turn: false,
-            round_wind: Some(Wind::East),
+            round_wind: Some(self.round_wind),
             seat_wind: Some(self.seat_wind(seat)),
             is_dealer: seat == self.dealer,
             allow_kuitan: true,
@@ -621,6 +644,9 @@ impl TenHand {
         responder: DuelSeat,
         tile: Tile136,
     ) -> Vec<DuelAction> {
+        if self.live_wall.is_empty() {
+            return Vec::new();
+        }
         let st = &self.seats[responder.index()];
         let mut actions = Vec::new();
         let k = tile.kind();
@@ -703,6 +729,7 @@ impl TenHand {
         &self,
         rules: &TenDuelRules,
         attacker: DuelSeat,
+        draws_used_in_cycle: u8,
     ) -> Vec<DuelAction> {
         let st = &self.seats[attacker.index()];
         let mut actions = Vec::new();
@@ -715,16 +742,20 @@ impl TenHand {
                 tile: drawn,
                 riichi: false,
             });
-            let mut kc = [0u8; 34];
-            for &t in &st.hand {
-                kc[t.kind().as_usize()] += 1;
-            }
-            for (k, &cnt) in kc.iter().enumerate() {
-                if cnt == 4
-                    && let Some(kind) = TileKind::new(k as u8)
-                    && self.can_phase_b_ankan(rules, attacker, kind)
-                {
-                    actions.push(DuelAction::Ankan { kind });
+            if rules.phase_b_fifth_draw_ankan_extra_draw
+                || draws_used_in_cycle < rules.attacker_draws_per_round
+            {
+                let mut kc = [0u8; 34];
+                for &t in &st.hand {
+                    kc[t.kind().as_usize()] += 1;
+                }
+                for (k, &cnt) in kc.iter().enumerate() {
+                    if cnt == 4
+                        && let Some(kind) = TileKind::new(k as u8)
+                        && self.can_phase_b_ankan(rules, attacker, kind)
+                    {
+                        actions.push(DuelAction::Ankan { kind });
+                    }
                 }
             }
         }
@@ -933,16 +964,30 @@ impl DuelMode for TenMatch {
                 }
             }
             TenPhase::PhaseBDefenderGuess { defender, .. } if defender == seat => {
-                let valid_kinds = TileKind::ALL.to_vec();
+                let valid_kinds = if self.rules.allow_repeat_prior_wrong_guess {
+                    TileKind::ALL.to_vec()
+                } else {
+                    TileKind::ALL
+                        .iter()
+                        .copied()
+                        .filter(|k| {
+                            (self.current_hand.prior_wrong_guess_mask & (1u64 << k.get())) == 0
+                        })
+                        .collect()
+                };
                 Some(RequestPrompt::GuessTwoKinds { valid_kinds })
             }
-            TenPhase::PhaseBAttackerDraw { attacker, .. } if attacker == seat => {
-                Some(RequestPrompt::Discrete {
-                    actions: self
-                        .current_hand
-                        .legal_phase_b_attacker_actions(&self.rules, attacker),
-                })
-            }
+            TenPhase::PhaseBAttackerDraw {
+                attacker,
+                draws_used_in_cycle,
+                ..
+            } if attacker == seat => Some(RequestPrompt::Discrete {
+                actions: self.current_hand.legal_phase_b_attacker_actions(
+                    &self.rules,
+                    attacker,
+                    draws_used_in_cycle,
+                ),
+            }),
             _ => None,
         }
     }
@@ -1124,12 +1169,7 @@ impl DuelMode for TenMatch {
                             self.current_hand.seats[idx].melds.push(meld.clone());
                             self.current_hand.total_kans += 1;
                             public_events.push(PublicEvent::MeldDeclared { seat, meld });
-                            if self.current_hand.dora_revealed < 5 {
-                                let ind = self.current_hand.omote_dora_pool
-                                    [self.current_hand.dora_revealed];
-                                self.current_hand.dora_revealed += 1;
-                                public_events.push(PublicEvent::DoraRevealed { indicator: ind });
-                            }
+                            self.current_hand.reveal_kan_dora(public_events);
                             let rin = self
                                 .current_hand
                                 .rinshan_wall
@@ -1185,6 +1225,7 @@ impl DuelMode for TenMatch {
                                 seat,
                                 meld: updated,
                             });
+                            self.current_hand.reveal_kan_dora(public_events);
                             let rin = self
                                 .current_hand
                                 .rinshan_wall
@@ -1277,6 +1318,7 @@ impl DuelMode for TenMatch {
                                 public_events,
                             )?;
                             self.current_hand.total_kans += 1;
+                            self.current_hand.reveal_kan_dora(public_events);
                             let rin = self
                                 .current_hand
                                 .rinshan_wall
@@ -1373,9 +1415,11 @@ impl DuelMode for TenMatch {
                     defender,
                     draws_used_in_cycle,
                 } if attacker == seat => {
-                    let legal = self
-                        .current_hand
-                        .legal_phase_b_attacker_actions(&self.rules, attacker);
+                    let legal = self.current_hand.legal_phase_b_attacker_actions(
+                        &self.rules,
+                        attacker,
+                        draws_used_in_cycle,
+                    );
                     if !legal.contains(&action) {
                         return Err(DuelError::IllegalAction);
                     }
@@ -1429,12 +1473,7 @@ impl DuelMode for TenMatch {
                                 seat: attacker,
                                 meld,
                             });
-                            if self.current_hand.dora_revealed < 5 {
-                                let ind = self.current_hand.omote_dora_pool
-                                    [self.current_hand.dora_revealed];
-                                self.current_hand.dora_revealed += 1;
-                                public_events.push(PublicEvent::DoraRevealed { indicator: ind });
-                            }
+                            self.current_hand.reveal_kan_dora(public_events);
                             let rin = self
                                 .current_hand
                                 .rinshan_wall
@@ -1655,7 +1694,7 @@ impl TenMatch {
             seats: [make_seat(DuelSeat::Seat0), make_seat(DuelSeat::Seat1)],
             finished: self.is_finished(),
             mode: ModePublicView::Ten {
-                round_wind: Wind::East,
+                round_wind: self.current_hand.round_wind,
                 hand_number: self.hand_index,
                 phase_a_turns,
                 live_wall_remaining,

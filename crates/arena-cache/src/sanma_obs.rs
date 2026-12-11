@@ -184,6 +184,14 @@ impl InventorySanma {
                     )));
                 }
             }
+            if t == 4 || t == 13 {
+                let su = if t == 4 { 0 } else { 1 };
+                if vis[t].saturating_sub(red_vis[su]) > 3 {
+                    return Err(CacheError(format!(
+                        "Sanma inventory exceeds 3 non-red copies of Tile27({t})"
+                    )));
+                }
+            }
             Ok(())
         };
 
@@ -213,11 +221,11 @@ impl InventorySanma {
             mark(f)?;
         }
 
-        // Handle pending CallResponse declarations (KanDeclared or KitaDeclared at the tail of events)
+        // Handle pending CallResponse declarations (skip trailing Dora / Riichi metadata events)
         let mut pending_kita_count = 0u8;
         let mut pending_kan_present = false;
         if obs.phase == DecisionPhase::CallResponse
-            && let Some(last) = obs.events.last()
+            && let Some(last) = last_turn_event_index(&obs.events).and_then(|i| obs.events.get(i))
         {
             match last {
                 PublicEventSanma::KitaDeclared { .. } => {
@@ -291,4 +299,17 @@ impl PublicObservationSanma {
     pub fn tile_type_from_u8(raw: u8) -> Result<Tile27> {
         Tile27::new(raw)
     }
+}
+
+/// Index of the most recent turn-advancing Sanma public event, skipping trailing `Dora`,
+/// `RiichiDeclared`, and `RiichiEstablished` metadata events.
+pub(crate) fn last_turn_event_index(events: &[PublicEventSanma]) -> Option<usize> {
+    events.iter().rposition(|ev| {
+        !matches!(
+            ev,
+            PublicEventSanma::Dora { .. }
+                | PublicEventSanma::RiichiDeclared { .. }
+                | PublicEventSanma::RiichiEstablished { .. }
+        )
+    })
 }

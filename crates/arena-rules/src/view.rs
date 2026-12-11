@@ -95,7 +95,7 @@ fn hand(v: &Value, mode: Mode) -> bool {
     }
     record(v, &keys)
         && id(&v["handId"])
-        && int(&v["roundWind"], 0, 2)
+        && int(&v["roundWind"], 0, 3)
         && int(&v["handNumber"], 1, mode.seat_count() as i64)
         && seat(&v["dealerSeat"], mode)
         && int(&v["honba"], 0, MAX)
@@ -604,7 +604,18 @@ pub fn validate_event(e: &Value, mode: Mode, viewer: usize) -> Result<(), &'stat
                 record(d, &["seatId", "kanId", "reason"])
                     && s(&d["seatId"])
                     && id(&d["kanId"])
-                    && d["reason"] == "triple-ron"
+                    && matches!(
+                        d["reason"].as_str(),
+                        Some(
+                            "exhaustive"
+                                | "nagashi"
+                                | "nine-kinds"
+                                | "four-riichi"
+                                | "four-winds"
+                                | "four-kans"
+                                | "triple-ron"
+                        )
+                    )
             }
             Some("KitaDeclared" | "KitaCommitted" | "KitaRobbed") => extraction(d, mode, true),
             Some("RiichiEstablished") => {
@@ -613,7 +624,19 @@ pub fn validate_event(e: &Value, mode: Mode, viewer: usize) -> Result<(), &'stat
             Some("RiichiCancelled") => {
                 record(d, &["seatId", "reason"])
                     && s(&d["seatId"])
-                    && matches!(d["reason"].as_str(), Some("ron" | "triple-ron"))
+                    && matches!(
+                        d["reason"].as_str(),
+                        Some(
+                            "ron"
+                                | "exhaustive"
+                                | "nagashi"
+                                | "nine-kinds"
+                                | "four-riichi"
+                                | "four-winds"
+                                | "four-kans"
+                                | "triple-ron"
+                        )
+                    )
             }
             Some("DoraRevealed") => {
                 record(d, &["indicator", "wallOffset"])

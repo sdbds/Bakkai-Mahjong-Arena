@@ -633,3 +633,573 @@ def test_cli_flags_and_repo_engineering_files(monkeypatch: pytest.MonkeyPatch) -
     assert "RUST_TOOLCHAIN=1.92.0" in dockerfile
     assert "--default-toolchain stable" not in dockerfile
     assert "orjson" not in dockerfile
+
+
+def test_h1_cross_mode_ws_handshake_no_rating_write_and_enqueue_rejected(tmp_path: Path) -> None:
+    app = create_arena_app(
+        data_dir=tmp_path / "h1_mode_guard",
+        config=ArenaServerConfig(
+            mode="yonma",
+            allow_open_registration=True,
+            anchor_fill_after_sec=60.0,
+        ),
+    )
+    store: ArenaStore = app.state.store
+    coord: ArenaCoordinator = app.state.coordinator
+
+    with TestClient(app) as client:
+        reg = client.post(
+            "/api/bots/register",
+            json={"name": "SanmaOnlyBot", "protocolHint": "json", "modeHint": "sanma"},
+        )
+        assert reg.status_code == 200
+        bot_id = reg.json()["bot"]["botId"]
+        api_key = reg.json()["apiKey"]
+        before_seen = store.get_bot(bot_id, mode="sanma").last_seen_ms
+
+        # 1. Cross-mode WS handshake returns 4403 and must NOT insert a yonma bot_ratings row or bump last_seen_ms
+        time.sleep(0.01)
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            with client.websocket_connect(
+                "/ws/play?wire=json&mode=yonma&auto_queue=false",
+                headers={"Authorization": f"Bearer {api_key}"},
+            ):
+                pass
+        assert exc_info.value.code == 4403
+        with store._lock:
+            yonma_row = store._conn.execute(
+                "SELECT 1 FROM bot_ratings WHERE bot_id = ? AND mode = 'yonma'",
+                (bot_id,),
+            ).fetchone()
+        assert yonma_row is None
+        assert store.get_bot(bot_id, mode="sanma").last_seen_ms == before_seen
+
+        # 2. Connecting in sanma mode and sending cross-mode enqueue is rejected without mutating mode or auto_queue
+        with client.websocket_connect(
+            "/ws/play?wire=json&mode=sanma&auto_queue=false",
+            headers={"Authorization": f"Bearer {api_key}"},
+        ) as ws:
+            welcome = ws.receive_json()
+            assert welcome["type"] == "welcome" and welcome["mode"] == "sanma"
+            ws.send_json({"type": "enqueue", "mode": "yonma"})
+            reply = ws.receive_json()
+            assert reply["type"] == "enqueued"
+            assert reply["queued"] is False
+            assert reply["mode"] == "sanma"
+            assert "sanma mode only" in reply.get("error", "")
+            conn = coord.connections[bot_id]
+            assert conn.mode == "sanma"
+            assert conn.auto_queue is False
+            assert not coord.is_queued(bot_id, "yonma")
+            assert not coord.is_queued(bot_id, "sanma")
+            assert coord.enqueue_bot(bot_id, mode="yonma") is False
+
+        # 3. Direct spawn_room rejects single-mode bot in mismatched arena mode
+        sanma_prof = store.get_bot(bot_id, mode="sanma")
+        anchors = [
+            store.get_bot("anchor-fast-shanten"),
+            store.get_bot("anchor-shanten-dama"),
+            store.get_bot("anchor-tsumogiri"),
+        ]
+        with pytest.raises(ValueError, match="sanma mode only"):
+            asyncio.run(coord.spawn_room([sanma_prof, *anchors], mode="yonma"))
+
+
+def test_m1_admin_token_lockout_blocks_valid_token_before_compare(tmp_path: Path) -> None:
+    app = create_arena_app(
+        data_dir=tmp_path / "m1_admin_rl",
+        config=ArenaServerConfig(admin_token="top-secret-token"),
+    )
+    with TestClient(app) as client:
+        for _ in range(15):
+            resp = client.post(
+                "/api/admin/mlai/sync",
+                headers={"X-Admin-Token": "wrong-guess"},
+                json={"mode": "yonma", "bots": []},
+            )
+            assert resp.status_code == 403
+        # Once locked out, even the real admin token must receive 429
+        locked_valid = client.post(
+            "/api/admin/mlai/sync",
+            headers={"X-Admin-Token": "top-secret-token"},
+            json={"mode": "yonma", "bots": []},
+        )
+        assert locked_valid.status_code == 429
+
+
+def test_m2_spectator_summary_masks_response_window_and_freezes_mid_kyoku_clocks(tmp_path: Path) -> None:
+    store = ArenaStore(tmp_path / "m2_spec_mask")
+    try:
+        anchors = [
+            store.get_bot("anchor-fast-shanten"),
+            store.get_bot("anchor-shanten-dama"),
+            store.get_bot("anchor-tsumogiri"),
+            store.get_bot("anchor-tsumogiri"),
+        ]
+        ready = [9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
+        noten = [9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21, 27]
+        hands = [
+            [k * 4 for k in noten],
+            [k * 4 + 1 for k in ready],
+            [k * 4 + 2 for k in ready],
+            [k * 4 + 3 for k in ready],
+        ]
+        wall: list[int] = []
+        for start, end in ((0, 4), (4, 8), (8, 12), (12, 13)):
+            for h in hands:
+                wall.extend(h[start:end])
+        wall.append(96)
+        used = set(wall)
+        wall.extend(t for t in range(136) if t not in used)
+
+        game = ba.ArenaGame(mode="yonma", round_mode="single", wall=wall, match_id="m-spec-mask")
+        room = ActiveRoomState(
+            match_id="m-spec-mask",
+            mode="yonma",
+            round_mode="single",
+            rule_preset="tenhou",
+            seed_hex="0000000000000042",
+            started_at_ms=1000,
+            game=game,
+            seat_profiles=anchors,
+            bank_remaining_ms=[15_000, 15_000, 15_000, 15_000],
+            timeouts=[0, 0, 0, 0],
+        )
+        s_before = room.spectator_summary()
+        assert s_before["snapshot"]["responseWindow"] is False
+        assert s_before["snapshot"]["activeSeats"] == []
+        assert [s["bankMs"] for s in s_before["seats"]] == [15_000] * 4
+
+        # Mutate mid-kyoku bank/timeouts and enter WaitResponse
+        room.bank_remaining_ms[1] = 4_321
+        room.timeouts[1] = 2
+        c_disc = next(c for c in game.candidates(0) if c["kind"] == "Discard" and c["tileId"] == 72)
+        assert game.submit(0, 0, c_disc["id"])["accepted"] is True
+        assert game.snapshot()["responseWindow"] is True
+
+        s_during = room.spectator_summary()
+        assert s_during["snapshot"]["responseWindow"] is False
+        assert s_during["snapshot"]["activeSeats"] == []
+        assert [s["bankMs"] for s in s_during["seats"]] == [15_000] * 4
+        assert [s["timeouts"] for s in s_during["seats"]] == [0] * 4
+
+        # Fresh room queried for the very first time during WaitResponse also strips pause/seat tells
+        room_cold = ActiveRoomState(
+            match_id="m-spec-cold",
+            mode="yonma",
+            round_mode="single",
+            rule_preset="tenhou",
+            seed_hex="0000000000000042",
+            started_at_ms=1000,
+            game=game,
+            seat_profiles=anchors,
+            bank_remaining_ms=[15_000, 4_321, 15_000, 15_000],
+            timeouts=[0, 2, 0, 0],
+        )
+        s_cold = room_cold.spectator_summary()
+        assert s_cold["snapshot"]["responseWindow"] is False
+        assert s_cold["snapshot"]["activeSeats"] == []
+    finally:
+        store.close()
+
+
+def test_m4_forwarded_headers_require_trusted_proxy_and_use_rightmost() -> None:
+    from starlette.requests import Request
+    from bakkai_arena.server.app import _client_ip, _is_https_request, _resolve_public_base_url
+    from bakkai_arena.server.oauth import OAuthConfig
+
+    def _make_req(peer: str, headers: dict[str, str], scheme: str = "http") -> Request:
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/status",
+            "query_string": b"",
+            "scheme": scheme,
+            "client": (peer, 12345),
+            "server": ("internal.local", 8765),
+            "headers": [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()],
+        }
+        return Request(scope)
+
+    cfg = ArenaServerConfig(trusted_proxies=("127.0.0.1", "172.18.0.0/16"), oauth=OAuthConfig())
+
+    untrusted = _make_req(
+        "203.0.113.9",
+        {
+            "host": "arena.example.com",
+            "x-forwarded-for": "198.51.100.7",
+            "x-forwarded-proto": "https",
+            "x-forwarded-host": "evil.example.com",
+        },
+    )
+    assert _client_ip(untrusted, cfg) == "203.0.113.9"
+    assert _is_https_request(untrusted, cfg) is False
+    assert _resolve_public_base_url(untrusted, cfg) == "http://arena.example.com"
+
+    trusted = _make_req(
+        "172.18.0.5",
+        {
+            "host": "internal.local:8765",
+            "x-forwarded-for": "10.0.0.1, 198.51.100.42",
+            "x-forwarded-proto": "http, https",
+            "x-forwarded-host": "spoof.example, real.example.com",
+        },
+    )
+    assert _client_ip(trusted, cfg) == "198.51.100.42"
+    assert _is_https_request(trusted, cfg) is True
+    assert _resolve_public_base_url(trusted, cfg) == "https://real.example.com"
+
+    bad_xfh = _make_req(
+        "127.0.0.1",
+        {
+            "host": "safe.example.com",
+            "x-forwarded-host": "evil.com@attacker.example/path",
+        },
+    )
+    assert _resolve_public_base_url(bad_xfh, cfg) == "http://safe.example.com"
+
+
+def test_m6_duplicate_bot_id_aggregates_openskill_deltas(tmp_path: Path) -> None:
+    import math
+    from bakkai_arena.server.openskill import OpenSkillRating, rate_ffa
+
+    store = ArenaStore(tmp_path / "m6_dup_bot")
+    try:
+        b_dup, _ = store.register_bot("DupBot")
+        b_o1, _ = store.register_bot("OppBot1")
+        b_o2, _ = store.register_bot("OppBot2")
+        pre = [OpenSkillRating(mu=b_dup.mu, sigma=b_dup.sigma) for _ in range(4)]
+        post = rate_ffa(pre, [1, 2, 3, 4])
+        expected_mu = pre[0].mu + (post[0].mu - pre[0].mu) + (post[3].mu - pre[0].mu)
+        pre_var = pre[0].sigma ** 2
+        expected_var = pre_var + (post[0].sigma ** 2 - pre_var) + (post[3].sigma ** 2 - pre_var)
+        expected_sigma = min(pre[0].sigma, math.sqrt(expected_var))
+
+        store.record_finished_match(
+            match_id="m-dup-1",
+            mode="yonma",
+            round_mode="single",
+            rule_preset="tenhou",
+            seed_hex="0000000000000001",
+            started_at_ms=1000,
+            ended_at_ms=2000,
+            total_steps=20,
+            seat_bot_ids=[b_dup.bot_id, b_o1.bot_id, b_o2.bot_id, b_dup.bot_id],
+            scores=[45_000, 28_000, 17_000, 10_000],
+            ranks_1based=[1, 2, 3, 4],
+            payoffs_pt=[55_000, 8_000, -23_000, -40_000],
+            seat_timeouts=[0, 0, 0, 0],
+            bkr_bytes=b"",
+        )
+        after = store.get_bot(b_dup.bot_id, mode="yonma")
+        assert after is not None
+        assert after.games_played == 2
+        assert after.mu == pytest.approx(expected_mu, rel=1e-9, abs=1e-9)
+        assert after.sigma == pytest.approx(expected_sigma, rel=1e-9, abs=1e-9)
+        assert after.mu != pytest.approx(post[3].mu, abs=1e-3)
+    finally:
+        store.close()
+
+
+def test_m8_illegal_mjai_reach_not_echoed_and_non_dict_reply_not_disconnect(tmp_path: Path) -> None:
+    async def _run() -> None:
+        store = ArenaStore(tmp_path / "m8_mjai")
+        try:
+            coord = ArenaCoordinator(store, ArenaServerConfig(mode="yonma", round_mode="single"))
+            p_bot, _ = store.register_bot("BadMjaiBot", protocol_hint="mjai")
+            anchors = [
+                store.get_bot("anchor-fast-shanten"),
+                store.get_bot("anchor-shanten-dama"),
+                store.get_bot("anchor-tsumogiri"),
+            ]
+            # Fixed non-tenpai opening hand so RiichiDiscard is NOT legal on turn 0
+            noten = [0, 8, 16, 24, 32, 36, 44, 52, 60, 72, 80, 108, 112]
+            used = set(noten) | {116}
+            rest = [t for t in range(136) if t not in used]
+            hands = [noten, rest[0:13], rest[13:26], rest[26:39]]
+            wall: list[int] = []
+            for start, end in ((0, 4), (4, 8), (8, 12), (12, 13)):
+                for h in hands:
+                    wall.extend(h[start:end])
+            wall.append(116)
+            used2 = set(wall)
+            wall.extend(t for t in range(136) if t not in used2)
+
+            game = ba.ArenaGame(mode="yonma", round_mode="single", wall=wall, match_id="m-bad-reach")
+            assert not any(c["kind"] == "RiichiDiscard" for c in game.candidates(0))
+
+            class _IllegalReachWs:
+                def __init__(self, reply_text: str) -> None:
+                    self.sent: list[dict[str, Any]] = []
+                    self.reply_text = reply_text
+                    self.conn: RemoteBotConnection | None = None
+
+                async def send_text(self, payload: str) -> None:
+                    self.sent.append(json.loads(payload))
+                    assert self.conn is not None
+                    if len(self.sent) == 1:
+                        self.conn.deliver_reply(self.reply_text)
+
+                async def close(self, code: int = 1000, reason: str = "") -> None:
+                    pass
+
+            ws1 = _IllegalReachWs('{"type":"reach","actor":0}')
+            conn1 = RemoteBotConnection(profile=p_bot, wire_mode="mjai", ws=ws1, active_match_id="m-bad-reach", active_seat=0)
+            ws1.conn = conn1
+            coord.connections[p_bot.bot_id] = conn1
+            room1 = ActiveRoomState(
+                match_id="m-bad-reach",
+                mode="yonma",
+                round_mode="single",
+                rule_preset="tenhou",
+                seed_hex="01",
+                started_at_ms=0,
+                game=game,
+                seat_profiles=[p_bot, *anchors],
+                bank_remaining_ms=[5000] * 4,
+                timeouts=[0] * 4,
+            )
+            await coord._prompt_and_commit_seat(room1, 0, 0)
+            # Server must NOT echo a synthetic reach batch or set mjai_skip_own_reach
+            assert len(ws1.sent) == 1
+            assert room1.mjai_skip_own_reach[0] is False
+
+            # Non-dict JSON reply ("[]") must raise ValueError handled as non-transport error (no AttributeError auto-win)
+            seen_auto_win: list[bool] = []
+            orig_fb = coord._apply_disconnect_fallback
+
+            def _spy_fb(room: ActiveRoomState, rev: int, seat: int, *, allow_auto_win: bool = True) -> None:
+                seen_auto_win.append(allow_auto_win)
+                orig_fb(room, rev, seat, allow_auto_win=allow_auto_win)
+
+            coord._apply_disconnect_fallback = _spy_fb  # type: ignore[method-assign]
+            game2 = ba.ArenaGame(mode="yonma", round_mode="single", wall=wall, match_id="m-nondict")
+            ws2 = _IllegalReachWs("[]")
+            conn2 = RemoteBotConnection(profile=p_bot, wire_mode="mjai", ws=ws2, active_match_id="m-nondict", active_seat=0)
+            ws2.conn = conn2
+            coord.connections[p_bot.bot_id] = conn2
+            room2 = ActiveRoomState(
+                match_id="m-nondict",
+                mode="yonma",
+                round_mode="single",
+                rule_preset="tenhou",
+                seed_hex="01",
+                started_at_ms=0,
+                game=game2,
+                seat_profiles=[p_bot, *anchors],
+                bank_remaining_ms=[5000] * 4,
+                timeouts=[0] * 4,
+            )
+            await coord._prompt_and_commit_seat(room2, 0, 0)
+            assert seen_auto_win == [False]
+            assert room2.timeouts[0] == 1
+        finally:
+            store.close()
+
+    asyncio.run(_run())
+
+
+def test_l1_invalid_season_periods_return_400(tmp_path: Path) -> None:
+    app = create_arena_app(data_dir=tmp_path / "l1_periods")
+    with TestClient(app) as client:
+        for bad in ("s0000", "s1969", "s9999", "s²⁰²⁴"):
+            r1 = client.get("/api/rankings/metrics", params={"mode": "yonma", "period": bad})
+            assert r1.status_code == 400, f"expected 400 for period={bad!r}, got {r1.status_code}"
+            r2 = client.get("/api/rankings/metrics/avgRank", params={"mode": "yonma", "period": bad})
+            assert r2.status_code == 400, f"expected 400 for single metric period={bad!r}, got {r2.status_code}"
+
+
+def test_l2_require_account_coexists_with_admin_token_and_closed_auth_register(tmp_path: Path) -> None:
+    # 1. Closed mode disables POST /api/auth/register (403)
+    app_closed = create_arena_app(
+        data_dir=tmp_path / "l2_closed",
+        config=ArenaServerConfig(admin_token="adm-only", require_account=False, allow_open_registration=False),
+    )
+    with TestClient(app_closed) as client:
+        r_auth = client.post("/api/auth/register", json={"username": "BlockedUser", "password": "strong-password-1"})
+        assert r_auth.status_code == 403
+
+    # 2. require_account=True + admin_token set lets normal signed-in users register bots without X-Admin-Token
+    app_acct = create_arena_app(
+        data_dir=tmp_path / "l2_acct_admin",
+        config=ArenaServerConfig(admin_token="adm-secret", require_account=True),
+    )
+    with TestClient(app_acct) as client:
+        assert client.post("/api/bots/register", json={"name": "AnonNope"}).status_code == 401
+        r_user = client.post("/api/auth/register", json={"username": "RegularDev", "password": "strong-password-1"})
+        assert r_user.status_code == 200
+        hdr = {"Authorization": f"Bearer {r_user.json()['sessionToken']}"}
+
+        # Signed-in user succeeds without knowing X-Admin-Token
+        ok_bot = client.post("/api/bots/register", headers=hdr, json={"name": "UserOwnBot"})
+        assert ok_bot.status_code == 200
+
+        # Supplying an invalid X-Admin-Token is still rejected with 403
+        bad_hdr = {**hdr, "X-Admin-Token": "wrong"}
+        assert client.post("/api/bots/register", headers=bad_hdr, json={"name": "BadAdminHdrBot"}).status_code == 403
+
+        # Validation error (description > 100 chars) returns 400, not 409
+        bad_desc = client.post(
+            "/api/bots/register",
+            headers=hdr,
+            json={"name": "LongDescSanma", "modeHint": "sanma", "description": "x" * 101},
+        )
+        assert bad_desc.status_code == 400
+
+
+def test_disabled_bot_and_anchors_excluded_from_matchmaking_and_spawn(tmp_path: Path) -> None:
+    from bakkai_arena.server.store import BUILTIN_ANCHORS
+
+    async def _run() -> None:
+        store = ArenaStore(tmp_path / "disabled_mm")
+        coord = ArenaCoordinator(
+            store,
+            ArenaServerConfig(mode="yonma", round_mode="single", anchor_fill_after_sec=0.0),
+        )
+        try:
+            class _DummyWs:
+                async def send_text(self, _t: str) -> None:
+                    pass
+
+                async def close(self, code: int = 1000, reason: str = "") -> None:
+                    pass
+
+            active_bot, _ = store.register_bot("ActiveBot", protocol_hint="json", mode_hint="yonma")
+            await coord.attach_connection(
+                RemoteBotConnection(profile=active_bot, wire_mode="json", ws=_DummyWs(), auto_queue=True)
+            )
+            for anchor_id, *_ in BUILTIN_ANCHORS:
+                store.update_bot_profile(anchor_id, is_disabled=True, is_admin=True)
+
+            await coord._try_form_matches("yonma")
+            assert coord.active_rooms == {}
+            assert active_bot.bot_id in coord.ladder_queues["yonma"]
+
+            disabled_anchor = store.get_bot(BUILTIN_ANCHORS[0][0], mode="yonma")
+            assert disabled_anchor is not None and disabled_anchor.is_disabled is True
+            assert (
+                await coord.spawn_room(
+                    [active_bot, disabled_anchor, disabled_anchor, disabled_anchor],
+                    mode="yonma",
+                    require_queued=True,
+                )
+                is None
+            )
+            with pytest.raises(ValueError, match="disabled"):
+                await coord.spawn_room(
+                    [active_bot, disabled_anchor, disabled_anchor, disabled_anchor],
+                    mode="yonma",
+                    require_queued=False,
+                )
+
+            # Re-enable one anchor; disable a queued bot in the store (leaving cached conn profile stale)
+            enabled_anchor = store.update_bot_profile(BUILTIN_ANCHORS[0][0], is_disabled=False, is_admin=True)
+            coord.leave_queue(active_bot.bot_id)
+            disabled_bot, _ = store.register_bot("DisabledBot", protocol_hint="json", mode_hint="yonma")
+            await coord.attach_connection(
+                RemoteBotConnection(profile=disabled_bot, wire_mode="json", ws=_DummyWs(), auto_queue=True)
+            )
+            store.update_bot_profile(disabled_bot.bot_id, is_disabled=True, is_admin=True)
+
+            await coord._try_form_matches("yonma")
+            assert disabled_bot.bot_id not in coord.ladder_queues["yonma"]
+            assert coord.active_rooms == {}
+            assert (
+                await coord.spawn_room(
+                    [disabled_bot, enabled_anchor, enabled_anchor, enabled_anchor],
+                    mode="yonma",
+                    require_queued=True,
+                )
+                is None
+            )
+            with pytest.raises(ValueError, match="disabled"):
+                await coord.spawn_room(
+                    [disabled_bot, enabled_anchor, enabled_anchor, enabled_anchor],
+                    mode="yonma",
+                    require_queued=False,
+                )
+        finally:
+            await coord.stop()
+            store.close()
+
+    asyncio.run(_run())
+
+
+def test_touch_bot_mode_does_not_mutate_disabled_bot(tmp_path: Path) -> None:
+    store = ArenaStore(tmp_path / "touch_disabled")
+    try:
+        bot, _ = store.register_bot("DisabledTouchBot", protocol_hint="json", mode_hint="yonma")
+        store.update_bot_profile(bot.bot_id, is_disabled=True, is_admin=True)
+        with store._lock, store._conn:
+            store._conn.execute("UPDATE bots SET last_seen_ms = ? WHERE bot_id = ?", (12345, bot.bot_id))
+            sanma_before = store._conn.execute(
+                "SELECT 1 FROM bot_ratings WHERE bot_id = ? AND mode = 'sanma'",
+                (bot.bot_id,),
+            ).fetchone()
+        assert sanma_before is None
+        write_gen_before = store._write_gen
+
+        prof = store.touch_bot_mode(bot.bot_id, "sanma")
+        assert prof is not None
+        assert prof.is_disabled is True
+        assert store._write_gen == write_gen_before
+        with store._lock:
+            row = store._conn.execute(
+                "SELECT last_seen_ms FROM bots WHERE bot_id = ?",
+                (bot.bot_id,),
+            ).fetchone()
+            sanma_after = store._conn.execute(
+                "SELECT 1 FROM bot_ratings WHERE bot_id = ? AND mode = 'sanma'",
+                (bot.bot_id,),
+            ).fetchone()
+        assert row is not None and int(row["last_seen_ms"]) == 12345
+        assert sanma_after is None
+    finally:
+        store.close()
+
+
+def test_upsert_oauth_user_allow_create_false_blocks_only_new_users(tmp_path: Path) -> None:
+    from bakkai_arena.server.oauth import OAuthProfile
+
+    store = ArenaStore(tmp_path / "oauth_gate")
+    try:
+        profile = OAuthProfile(
+            provider="github",
+            provider_user_id="gh-user-42",
+            username="octocat42",
+            display_name="Octo Cat",
+        )
+        with pytest.raises(PermissionError, match="account registration is disabled"):
+            store.upsert_oauth_user(profile, allow_create=False)
+
+        existing_user, _ = store.register_user("ExistingOAuth", "strong-password-1")
+        linked_user, link_tok, created_link = store.upsert_oauth_user(
+            profile,
+            link_user_id=existing_user.user_id,
+            allow_create=False,
+        )
+        assert linked_user.user_id == existing_user.user_id
+        assert created_link is False
+        assert link_tok
+
+        signed_in_user, login_tok, created_login = store.upsert_oauth_user(
+            profile,
+            allow_create=False,
+        )
+        assert signed_in_user.user_id == existing_user.user_id
+        assert created_login is False
+        assert login_tok
+    finally:
+        store.close()
+
+
+def test_read_gzip_limited_rejects_negative_max_bytes(tmp_path: Path) -> None:
+    import gzip
+
+    from bakkai_arena.bkr import _read_gzip_limited
+
+    gz_path = tmp_path / "sample.gz"
+    with gzip.open(gz_path, "wb") as fh:
+        fh.write(b"hello")
+    with pytest.raises(ValueError, match="non-negative"):
+        _read_gzip_limited(gz_path, max_bytes=-1)

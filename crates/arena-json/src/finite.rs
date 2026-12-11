@@ -38,13 +38,15 @@ impl<S: Serializer> Serializer for Checked<S> {
         if !value.is_finite() {
             return Err(ser::Error::custom("non-finite JSON number"));
         }
-        self.0.serialize_f32(value)
+        let normalized = if value == 0.0 { 0.0 } else { value };
+        self.0.serialize_f32(normalized)
     }
     fn serialize_f64(self, value: f64) -> Result<S::Ok, S::Error> {
         if !value.is_finite() {
             return Err(ser::Error::custom("non-finite JSON number"));
         }
-        self.0.serialize_f64(value)
+        let normalized = if value == 0.0 { 0.0 } else { value };
+        self.0.serialize_f64(normalized)
     }
     fn serialize_none(self) -> Result<S::Ok, S::Error> {
         self.0.serialize_none()

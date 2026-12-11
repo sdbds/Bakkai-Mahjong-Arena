@@ -4,11 +4,13 @@ to the Bakkai AI Arena (`bakkai_arena.server.client`).
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import subprocess
 import time
 from typing import Any, Awaitable, Callable
+import urllib.parse
 import urllib.request
 
 from ..protocol import (
@@ -32,6 +34,11 @@ def register_bot_http(
     user_agent: str = DEFAULT_HTTP_USER_AGENT,
 ) -> dict[str, Any]:
     """Register a bot via `POST /api/bots/register` and return ``{"bot": ..., "apiKey": ...}``."""
+    parsed = urllib.parse.urlparse(server_http_url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(
+            f"server_http_url must use http or https scheme with a valid host, got {server_http_url!r}"
+        )
     url = server_http_url.rstrip("/") + "/api/bots/register"
     payload = json.dumps({"name": name, "protocolHint": protocol_hint}).encode("utf-8")
     headers = {
@@ -71,8 +78,25 @@ class SubprocessMjaiBot:
         return out_line
 
     def close(self) -> None:
+        for stream in (self.proc.stdin, self.proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
         if self.proc.poll() is None:
-            self.proc.terminate()
+            try:
+                self.proc.terminate()
+            except OSError:
+                pass
+            try:
+                self.proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
+                self.proc.wait(timeout=2.0)
 
 
 def _ws_connect_kwargs(api_key: str, *, max_size: int = 4 * 1024 * 1024) -> dict[str, Any]:
@@ -104,6 +128,9 @@ async def run_bap1_bot(
     When ``max_matches is None`` (long-running daemon mode), receipts are streamed to ``on_receipt``
     if supplied and the internal list only retains at most the latest match so memory stays bounded.
     """
+    if max_matches is not None and max_matches <= 0:
+        return []
+
     import websockets
 
     sep = "&" if "?" in ws_url else "?"
@@ -167,10 +194,16 @@ async def _feed_mjai_bot(bot: Any, events: list[dict[str, Any]]) -> str:
         return '{"type":"none"}'
     if hasattr(bot, "react") and callable(bot.react):
         reply_str = '{"type":"none"}'
+        is_async_react = inspect.iscoroutinefunction(bot.react) or inspect.iscoroutinefunction(
+            getattr(bot.react, "__call__", None)
+        )
         for ev in events:
             line = json.dumps(ev, separators=(",", ":"))
-            res = bot.react(line)
-            out = await res if inspect.isawaitable(res) else res
+            if is_async_react:
+                out = await bot.react(line)
+            else:
+                res = await asyncio.to_thread(bot.react, line)
+                out = await res if inspect.isawaitable(res) else res
             if out:
                 reply_str = str(out)
         return reply_str
@@ -189,6 +222,9 @@ async def run_mjai_bot(
     """Connect a Mortal / MJAI bot (with single-event ``.react(line) -> str`` or ``fn(events) -> dict``)
     to ``/ws/mjai`` on the Arena server.
     """
+    if max_matches is not None and max_matches <= 0:
+        return 0
+
     import websockets
 
     sep = "&" if "?" in ws_url else "?"

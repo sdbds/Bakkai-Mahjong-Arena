@@ -993,3 +993,213 @@ fn minefield_regressions_wall_exhaustion_rollback_and_ruleset_validation() {
         "Ron request must remain intact after rollback"
     );
 }
+
+#[test]
+fn h29_h30_m24_minefield_ura_settlement_tenpai_timeout_and_auto_riichi_deposit() {
+    let m2_lock = [
+        t(0, 0),
+        t(1, 0),
+        t(2, 0),
+        t(18, 0),
+        t(19, 0),
+        t(20, 0),
+        t(24, 0),
+        t(25, 0),
+        t(26, 0),
+        t(10, 0),
+        t(11, 0),
+        t(4, 1),
+        t(4, 2),
+    ];
+    let s0_non_tenpai = [
+        t(0, 1),
+        t(2, 1),
+        t(5, 0),
+        t(7, 1),
+        t(8, 0),
+        t(13, 1),
+        t(15, 0),
+        t(17, 0),
+        t(21, 0),
+        t(23, 0),
+        t(27, 0),
+        t(29, 0),
+        t(31, 0),
+    ];
+    let mut placed_ura = Vec::new();
+    for (i, &tile) in s0_non_tenpai.iter().enumerate() {
+        placed_ura.push((i, tile));
+    }
+    placed_ura.push((13, t(12, 0))); // 4p (2 han without ura -> blocked by mangan threshold)
+    placed_ura.push((14, t(9, 0))); // 1p (4 han 30 fu without ura -> passes, +2 ura 5m => Haneman 12,000)
+    for (i, &tile) in m2_lock.iter().enumerate() {
+        placed_ura.push((34 + i, tile));
+    }
+    placed_ura.push((68, t(7, 0))); // omote indicator 8m -> 9m (0 dora)
+    placed_ura.push((69, t(3, 0))); // ura indicator 4m -> 5m (2 ura dora in m2_lock)
+    let w_ura = build_wall(&placed_ura);
+
+    let rules = MinefieldDuelRules::casual_duo_v1_draft();
+    let mut m_ura = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Minefield(rules.clone()),
+        WallFeed::Fixed(vec![w_ura, w_ura, w_ura, w_ura]),
+    )
+    .unwrap();
+    let r0 = m_ura.request(DuelSeat::Seat0).unwrap();
+    let r1 = m_ura.request(DuelSeat::Seat1).unwrap();
+    m_ura
+        .submit(
+            DuelSeat::Seat0,
+            r0.id,
+            DuelAction::LockHand13 {
+                tiles: s0_non_tenpai.to_vec(),
+            },
+        )
+        .unwrap();
+    m_ura
+        .submit(
+            DuelSeat::Seat1,
+            r1.id,
+            DuelAction::LockHand13 {
+                tiles: m2_lock.to_vec(),
+            },
+        )
+        .unwrap();
+    let d0 = m_ura.request(DuelSeat::Seat0).unwrap();
+    m_ura
+        .submit(
+            DuelSeat::Seat0,
+            d0.id,
+            DuelAction::Discard {
+                tile: t(9, 0),
+                riichi: false,
+            },
+        )
+        .unwrap();
+    let ron1 = m_ura.request(DuelSeat::Seat1).expect("1p must offer Ron");
+    m_ura
+        .submit(DuelSeat::Seat1, ron1.id, DuelAction::Ron)
+        .unwrap();
+    assert_eq!(m_ura.public_view().seats[0].score, 38_000);
+    assert_eq!(m_ura.public_view().seats[1].score, 62_000);
+
+    // H30: timeout during Building with allow_noten_lock = false selects a tenpai subset when available.
+    let low_non_tenpai = [
+        t(0, 0),
+        t(2, 0),
+        t(4, 1),
+        t(6, 0),
+        t(8, 0),
+        t(9, 0),
+        t(11, 0),
+        t(13, 1),
+        t(15, 0),
+        t(17, 0),
+        t(18, 0),
+        t(20, 0),
+        t(22, 1),
+    ];
+    let high_triplets = [
+        t(24, 0),
+        t(24, 1),
+        t(24, 2),
+        t(25, 0),
+        t(25, 1),
+        t(25, 2),
+        t(26, 0),
+        t(26, 1),
+        t(26, 2),
+        t(27, 0),
+        t(27, 1),
+        t(27, 2),
+        t(28, 0),
+        t(28, 1),
+        t(28, 2),
+        t(29, 0),
+        t(29, 1),
+        t(29, 2),
+        t(30, 0),
+        t(30, 1),
+        t(30, 2),
+    ];
+    let mut placed_to = Vec::new();
+    for (i, &tile) in low_non_tenpai.iter().enumerate() {
+        placed_to.push((i, tile));
+    }
+    for (i, &tile) in high_triplets.iter().enumerate() {
+        placed_to.push((13 + i, tile));
+    }
+    let w_to = build_wall(&placed_to);
+    let mut m_to = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Minefield(MinefieldDuelRules {
+            allow_noten_lock: false,
+            ..rules.clone()
+        }),
+        WallFeed::Fixed(vec![w_to, w_to, w_to, w_to]),
+    )
+    .unwrap();
+    let r0 = m_to.request(DuelSeat::Seat0).unwrap();
+    m_to.timeout(DuelSeat::Seat0, r0.id)
+        .expect("timeout with allow_noten_lock=false must pick a tenpai subset instead of wedging");
+    match m_to.view(DuelSeat::Seat0).private {
+        ModeSeatPrivateView::Minefield { locked_hand, .. } => {
+            assert_eq!(locked_hand.len(), 13);
+            assert!(
+                !arena_lut::duel_value::structural_waits(&locked_hand, &[]).is_empty(),
+                "timeout fallback must lock a valid tenpai hand when the pool contains one"
+            );
+        }
+        _ => unreachable!(),
+    }
+
+    // M24: auto_riichi_deposit deducts from both seats into kyotaku and awards the pot on Ron.
+    let mut m_dep = DuelMatch::open_unfrozen_for_test(
+        DuelRuleset::Minefield(MinefieldDuelRules {
+            auto_riichi_deposit: 1_000,
+            ..rules
+        }),
+        WallFeed::Fixed(vec![w_ura, w_ura, w_ura, w_ura]),
+    )
+    .unwrap();
+    let r0 = m_dep.request(DuelSeat::Seat0).unwrap();
+    let r1 = m_dep.request(DuelSeat::Seat1).unwrap();
+    m_dep
+        .submit(
+            DuelSeat::Seat0,
+            r0.id,
+            DuelAction::LockHand13 {
+                tiles: s0_non_tenpai.to_vec(),
+            },
+        )
+        .unwrap();
+    m_dep
+        .submit(
+            DuelSeat::Seat1,
+            r1.id,
+            DuelAction::LockHand13 {
+                tiles: m2_lock.to_vec(),
+            },
+        )
+        .unwrap();
+    assert_eq!(m_dep.public_view().kyotaku, 2);
+    assert_eq!(m_dep.public_view().seats[0].score, 49_000);
+    assert_eq!(m_dep.public_view().seats[1].score, 49_000);
+    let d0 = m_dep.request(DuelSeat::Seat0).unwrap();
+    m_dep
+        .submit(
+            DuelSeat::Seat0,
+            d0.id,
+            DuelAction::Discard {
+                tile: t(9, 0),
+                riichi: false,
+            },
+        )
+        .unwrap();
+    let ron1 = m_dep.request(DuelSeat::Seat1).unwrap();
+    m_dep
+        .submit(DuelSeat::Seat1, ron1.id, DuelAction::Ron)
+        .unwrap();
+    assert_eq!(m_dep.public_view().kyotaku, 0);
+    assert_eq!(m_dep.public_view().seats[0].score, 37_000);
+    assert_eq!(m_dep.public_view().seats[1].score, 63_000);
+}

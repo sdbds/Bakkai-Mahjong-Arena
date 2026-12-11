@@ -7,9 +7,10 @@ use arena_lut::types::{Conditions, INITIAL_HAND_SIZE, Meld, MeldType, TILES_3P, 
 use crate::replay_types::{LogAction, MjaiEvent};
 use crate::state_3p::GameState3P;
 use crate::state_3p::legal_actions::GameState3PLegalActions;
+use crate::state_4p::event_handler::{record_pao_if_triggered, yakuman_fan_value};
 
-fn parse_mjai_tile(s: &str) -> u8 {
-    mjai_to_tid(s).unwrap_or(0)
+fn parse_mjai_tile(s: &str) -> Option<u8> {
+    mjai_to_tid(s)
 }
 
 pub trait GameState3PEventHandler {
@@ -42,22 +43,28 @@ impl GameState3PEventHandler for GameState3P {
                     }
                 }
             }
-            // R5-11: In pure MJAI replay (no `step(Pass)`), finalize deferred Kokushi-chankan `Ankan`.
-            if let Some((pk_pid, pk_act)) = self.pending_kan.take()
-                && pk_act.action_type == ActionType::Ankan
-            {
-                let pid = pk_pid as usize;
-                if pid < self.players.len() {
-                    for &t in &pk_act.consume_tiles {
-                        self.players[pid].remove_hand_tile(t);
+            // R5-11: In pure MJAI replay (no `step(Pass)`), finalize deferred Kokushi-chankan `Ankan`
+            // and retire unrobbed 3P `Kita` first-turn / ippatsu windows.
+            if let Some((pk_pid, pk_act)) = self.pending_kan.take() {
+                if pk_act.action_type == ActionType::Ankan {
+                    let pid = pk_pid as usize;
+                    if pid < self.players.len() {
+                        for &t in &pk_act.consume_tiles {
+                            self.players[pid].remove_hand_tile(t);
+                        }
+                        self.players[pid].melds.push(Meld {
+                            meld_type: MeldType::Ankan,
+                            tiles: pk_act.consume_tiles,
+                            opened: false,
+                            from_who: -1,
+                            called_tile: None,
+                        });
                     }
-                    self.players[pid].melds.push(Meld {
-                        meld_type: MeldType::Ankan,
-                        tiles: pk_act.consume_tiles,
-                        opened: false,
-                        from_who: -1,
-                        called_tile: None,
-                    });
+                } else if pk_act.action_type == ActionType::Kita {
+                    self.is_first_turn = false;
+                    for p in &mut self.players {
+                        p.ippatsu_cycle = false;
+                    }
                 }
             }
         }
@@ -68,10 +75,10 @@ impl GameState3PEventHandler for GameState3P {
                 | MjaiEvent::Kan { .. }
                 | MjaiEvent::Ankan { .. }
                 | MjaiEvent::Kakan { .. }
-                | MjaiEvent::Kita { .. }
         ) {
             self.is_first_turn = false;
-            // R5-12: Any open call, kan, or kita breaks every player's ippatsu cycle.
+            // R5-12: Any open call or kan breaks every player's ippatsu cycle immediately.
+            // (3P Kita preserves ippatsu while a robbed-Kita Ron window is open.)
             for p in &mut self.players {
                 p.ippatsu_cycle = false;
             }
@@ -131,7 +138,7 @@ impl GameState3PEventHandler for GameState3P {
                 self.riichi_sutehais = [None; 3];
                 self.last_tedashis = [None; 3];
                 self.wall.tiles = vec![0; TILES_3P - INITIAL_HAND_SIZE * 3];
-                self.wall.dora_indicators = vec![parse_mjai_tile(&dora_marker)];
+                self.wall.dora_indicators = parse_mjai_tile(&dora_marker).into_iter().collect();
                 self.wall.rinshan_draw_count = 0;
                 self.wall.pending_kan_dora_count = 0;
                 // Match _initialize_round: 14 = dead wall (rinshan + dora stacks).
@@ -152,7 +159,9 @@ impl GameState3PEventHandler for GameState3P {
                 for (i, hand_strs) in tehais.iter().take(self.players.len()).enumerate() {
                     let mut hand = Vec::new();
                     for tile_str in hand_strs {
-                        hand.push(parse_mjai_tile(tile_str));
+                        if let Some(tid) = parse_mjai_tile(tile_str) {
+                            hand.push(tid);
+                        }
                     }
                     hand.sort();
                     self.players[i].hand = hand;
@@ -164,12 +173,17 @@ impl GameState3PEventHandler for GameState3P {
                     return;
                 }
                 let tile = parse_mjai_tile(&pai);
+                let prev_player = self.current_player;
                 self.current_player = actor as u8;
-                self.drawn_tile = Some(tile);
-                // R4-11: Propagate deferred kan/kita->tsumo rinshan status into `is_rinshan_flag`.
-                self.is_rinshan_flag = std::mem::replace(&mut self.is_after_kan, false);
-                self.players[actor].add_hand_tile(tile);
-                self.players[actor].hand.sort();
+                self.drawn_tile = tile;
+                // R4-11: Propagate deferred kan/kita->tsumo rinshan status into `is_rinshan_flag`
+                // only when the same seat draws (matching 4P and `LogAction::DealTile`).
+                self.is_rinshan_flag =
+                    std::mem::replace(&mut self.is_after_kan, false) && prev_player == actor as u8;
+                if let Some(t) = tile {
+                    self.players[actor].add_hand_tile(t);
+                    self.players[actor].hand.sort();
+                }
                 self.players[actor].forbidden_discards.clear();
                 if !self.wall.tiles.is_empty() {
                     self.wall.tiles.pop();
@@ -187,7 +201,24 @@ impl GameState3PEventHandler for GameState3P {
                 if actor >= self.players.len() {
                     return;
                 }
-                let tile = parse_mjai_tile(&pai);
+                let Some(tile) = parse_mjai_tile(&pai) else {
+                    self.drawn_tile = None;
+                    self.is_rinshan_flag = false;
+                    self.is_after_kan = false;
+                    self.turn_count += 1;
+                    if self.turn_count >= self.players.len() as u32 {
+                        self.is_first_turn = false;
+                    }
+                    self.players[actor].ippatsu_cycle = false;
+                    self.players[actor].missed_agari_doujun = false;
+                    self.players[actor].riichi_stage = false;
+                    self.current_claims.clear();
+                    self.active_players.clear();
+                    self.current_player = u8::MAX;
+                    self.phase = Phase::WaitAct;
+                    self.needs_tsumo = true;
+                    return;
+                };
                 self.current_player = actor as u8;
                 let is_riichi_discard = self.players[actor].riichi_stage;
                 self.players[actor].remove_hand_tile(tile);
@@ -200,6 +231,7 @@ impl GameState3PEventHandler for GameState3P {
                 // R4-11: Clear rinshan/after-kan flags BEFORE claim evaluation so Houtei Ron is enabled.
                 self.is_rinshan_flag = false;
                 self.is_after_kan = false;
+                let was_first_turn = self.is_first_turn;
                 self.turn_count += 1;
                 if self.turn_count >= self.players.len() as u32 {
                     self.is_first_turn = false;
@@ -212,7 +244,7 @@ impl GameState3PEventHandler for GameState3P {
                 if self.players[actor].riichi_stage {
                     self.riichi_sutehais[actor] = Some(tile);
                     self.players[actor].riichi_declared = true;
-                    if self.is_first_turn {
+                    if was_first_turn {
                         self.players[actor].double_riichi_declared = true;
                     }
                     self.players[actor].riichi_declaration_index =
@@ -255,17 +287,31 @@ impl GameState3PEventHandler for GameState3P {
             }
             MjaiEvent::Pon {
                 actor,
+                target,
                 pai,
                 consumed,
-                ..
             } => {
                 if actor >= self.players.len() || consumed.len() < 2 {
                     return;
                 }
-                let tile = parse_mjai_tile(&pai);
+                let (Some(tile), Some(c1), Some(c2)) = (
+                    parse_mjai_tile(&pai),
+                    parse_mjai_tile(&consumed[0]),
+                    parse_mjai_tile(&consumed[1]),
+                ) else {
+                    return;
+                };
+                let np = self.players.len();
+                let from_who = if target < np {
+                    self.players[target].nagashi_eligible = false;
+                    target as i8
+                } else {
+                    if let Some((discarder_pid, _)) = self.last_discard {
+                        self.players[discarder_pid as usize].nagashi_eligible = false;
+                    }
+                    -1
+                };
                 self.current_player = actor as u8;
-                let c1 = parse_mjai_tile(&consumed[0]);
-                let c2 = parse_mjai_tile(&consumed[1]);
                 let form_tiles = vec![tile, c1, c2];
 
                 for t in &[c1, c2] {
@@ -276,9 +322,10 @@ impl GameState3PEventHandler for GameState3P {
                     meld_type: MeldType::Pon,
                     tiles: form_tiles,
                     opened: true,
-                    from_who: -1,
+                    from_who,
                     called_tile: Some(tile),
                 });
+                record_pao_if_triggered(&mut self.players[actor], tile, target, np);
                 self.drawn_tile = None;
                 self.is_rinshan_flag = false;
                 self.is_after_kan = false;
@@ -294,18 +341,32 @@ impl GameState3PEventHandler for GameState3P {
             }
             MjaiEvent::Chi {
                 actor,
+                target,
                 pai,
                 consumed,
-                ..
             } => {
                 if actor >= self.players.len() || consumed.len() < 2 {
                     return;
                 }
                 // Chi shouldn't happen in 3P, but handle gracefully
-                let tile = parse_mjai_tile(&pai);
+                let (Some(tile), Some(c1), Some(c2)) = (
+                    parse_mjai_tile(&pai),
+                    parse_mjai_tile(&consumed[0]),
+                    parse_mjai_tile(&consumed[1]),
+                ) else {
+                    return;
+                };
+                let np = self.players.len();
+                let from_who = if target < np {
+                    self.players[target].nagashi_eligible = false;
+                    target as i8
+                } else {
+                    if let Some((discarder_pid, _)) = self.last_discard {
+                        self.players[discarder_pid as usize].nagashi_eligible = false;
+                    }
+                    -1
+                };
                 self.current_player = actor as u8;
-                let c1 = parse_mjai_tile(&consumed[0]);
-                let c2 = parse_mjai_tile(&consumed[1]);
                 let form_tiles = vec![tile, c1, c2];
 
                 for t in &[c1, c2] {
@@ -316,7 +377,7 @@ impl GameState3PEventHandler for GameState3P {
                     meld_type: MeldType::Chi,
                     tiles: form_tiles,
                     opened: true,
-                    from_who: -1,
+                    from_who,
                     called_tile: Some(tile),
                 });
                 self.drawn_tile = None;
@@ -328,22 +389,39 @@ impl GameState3PEventHandler for GameState3P {
             }
             MjaiEvent::Kan {
                 actor,
+                target,
                 pai,
                 consumed,
-                ..
             } => {
                 if actor >= self.players.len() {
                     return;
                 }
-                let tile = parse_mjai_tile(&pai);
+                let Some(tile) = parse_mjai_tile(&pai) else {
+                    return;
+                };
+                let Some(consumed_tids) = consumed
+                    .iter()
+                    .map(|c| parse_mjai_tile(c))
+                    .collect::<Option<Vec<u8>>>()
+                else {
+                    return;
+                };
+                let np = self.players.len();
+                let from_who = if target < np {
+                    self.players[target].nagashi_eligible = false;
+                    target as i8
+                } else {
+                    if let Some((discarder_pid, _)) = self.last_discard {
+                        self.players[discarder_pid as usize].nagashi_eligible = false;
+                    }
+                    -1
+                };
                 self.current_player = actor as u8;
-                let mut tiles = vec![tile];
-                for c in &consumed {
-                    tiles.push(parse_mjai_tile(c));
-                }
+                let mut tiles = Vec::with_capacity(1 + consumed_tids.len());
+                tiles.push(tile);
+                tiles.extend_from_slice(&consumed_tids);
 
-                for c in &consumed {
-                    let tv = parse_mjai_tile(c);
+                for tv in consumed_tids {
                     self.players[actor].remove_hand_tile(tv);
                 }
 
@@ -351,9 +429,10 @@ impl GameState3PEventHandler for GameState3P {
                     meld_type: MeldType::Daiminkan,
                     tiles,
                     opened: true,
-                    from_who: -1,
+                    from_who,
                     called_tile: Some(tile),
                 });
+                record_pao_if_triggered(&mut self.players[actor], tile, target, np);
                 self.current_player = actor as u8;
                 self.is_rinshan_flag = false;
                 self.is_after_kan = true;
@@ -366,7 +445,13 @@ impl GameState3PEventHandler for GameState3P {
                 if actor >= self.players.len() {
                     return;
                 }
-                let tiles: Vec<u8> = consumed.iter().map(|c| parse_mjai_tile(c)).collect();
+                let Some(tiles) = consumed
+                    .iter()
+                    .map(|c| parse_mjai_tile(c))
+                    .collect::<Option<Vec<u8>>>()
+                else {
+                    return;
+                };
                 self.current_player = actor as u8;
                 self.is_rinshan_flag = false;
                 self.is_after_kan = true;
@@ -461,7 +546,9 @@ impl GameState3PEventHandler for GameState3P {
                 if actor >= self.players.len() {
                     return;
                 }
-                let tile = parse_mjai_tile(&pai);
+                let Some(tile) = parse_mjai_tile(&pai) else {
+                    return;
+                };
                 self.players[actor].remove_hand_tile(tile);
                 for m in self.players[actor].melds.iter_mut() {
                     if m.meld_type == MeldType::Pon
@@ -583,8 +670,36 @@ impl GameState3PEventHandler for GameState3P {
                 }
             }
             MjaiEvent::Dora { dora_marker } => {
-                let tile = parse_mjai_tile(&dora_marker);
-                self.wall.dora_indicators.push(tile);
+                if let Some(pk_pid) = self
+                    .pending_kan
+                    .as_ref()
+                    .filter(|(_, act)| act.action_type == ActionType::Kita)
+                    .map(|(pk_pid, _)| *pk_pid)
+                {
+                    for (seat_u8, claims) in self.current_claims.drain() {
+                        if claims.iter().any(|a| a.action_type == ActionType::Ron)
+                            && let Some(p) = self.players.get_mut(seat_u8 as usize)
+                        {
+                            p.missed_agari_doujun = true;
+                            if p.riichi_declared {
+                                p.missed_agari_riichi = true;
+                            }
+                        }
+                    }
+                    self.pending_kan = None;
+                    self.is_first_turn = false;
+                    for p in &mut self.players {
+                        p.ippatsu_cycle = false;
+                    }
+                    self.phase = Phase::WaitAct;
+                    self.active_players.clear();
+                    self.current_player = pk_pid;
+                }
+                if let Some(tile) = parse_mjai_tile(&dora_marker)
+                    && self.wall.dora_indicators.len() < 5
+                {
+                    self.wall.dora_indicators.push(tile);
+                }
             }
             MjaiEvent::Kita { actor } => {
                 if actor >= self.players.len() {
@@ -639,14 +754,23 @@ impl GameState3PEventHandler for GameState3P {
                         self.active_players = claim_active;
                     } else {
                         self.pending_kan = None;
+                        self.is_first_turn = false;
+                        for p in &mut self.players {
+                            p.ippatsu_cycle = false;
+                        }
                         self.phase = Phase::WaitAct;
                         self.active_players.clear();
-                        self.current_player = u8::MAX;
+                        self.current_player = actor as u8;
                     }
                 } else {
+                    self.pending_kan = None;
+                    self.is_first_turn = false;
+                    for p in &mut self.players {
+                        p.ippatsu_cycle = false;
+                    }
                     self.phase = Phase::WaitAct;
                     self.active_players.clear();
-                    self.current_player = u8::MAX;
+                    self.current_player = actor as u8;
                 }
                 self.needs_tsumo = true;
             }
@@ -702,18 +826,21 @@ impl GameState3PEventHandler for GameState3P {
                     self.riichi_sutehais[s] = Some(t);
                 }
                 self.drawn_tile = None;
+                self.is_rinshan_flag = false;
+                self.players[s].ippatsu_cycle = false;
                 // Reset same-turn furiten after own discard.
                 self.players[s].missed_agari_doujun = false;
 
-                self.players[s].riichi_declared =
-                    self.players[s].riichi_declared || *is_liqi || *is_wliqi;
-                if *is_wliqi {
-                    self.players[s].double_riichi_declared = true;
-                }
                 if *is_liqi || *is_wliqi {
+                    if !self.players[s].riichi_declared {
+                        self.players[s].riichi_declared = true;
+                        if *is_wliqi {
+                            self.players[s].double_riichi_declared = true;
+                        }
+                        self.riichi_pending_acceptance = Some(s as u8);
+                    }
                     self.players[s].riichi_declaration_index =
-                        Some(self.players[s].discards.len() - 1);
-                    self.riichi_pending_acceptance = Some(s as u8);
+                        Some(self.players[s].discards.len().saturating_sub(1));
                 }
                 // Track nagashi eligibility: discard must be terminal/honor
                 self.players[s].nagashi_eligible &= arena_lut::types::is_terminal_tile(t);
@@ -728,19 +855,27 @@ impl GameState3PEventHandler for GameState3P {
                 self.is_after_kan = false;
             }
             LogAction::DealTile { seat, tile, .. } => {
+                let was_after_kan = std::mem::replace(&mut self.is_after_kan, false);
+                if was_after_kan {
+                    // Rinshan draw after unrobbed kan/kita clears ippatsu for all seats.
+                    for p in &mut self.players {
+                        p.ippatsu_cycle = false;
+                    }
+                }
                 // Accept pending riichi deposit (discard was not ronned)
                 if let Some(rp) = self.riichi_pending_acceptance.take() {
                     self.players[rp as usize].score -= 1000;
+                    self.players[rp as usize].ippatsu_cycle = true;
                     self.riichi_sticks += 1;
                 }
                 self.players[*seat].add_hand_tile(*tile);
                 self.drawn_tile = Some(*tile);
+                let prev_player = self.current_player;
                 self.current_player = *seat as u8;
                 self.phase = Phase::WaitAct;
                 self.active_players = vec![self.current_player];
-                self.is_rinshan_flag = self.is_after_kan && *seat == self.current_player as usize;
+                self.is_rinshan_flag = was_after_kan && *seat == prev_player as usize;
                 self.needs_tsumo = false;
-                self.is_after_kan = false;
                 self.players[*seat].hand.sort();
                 if !self.wall.tiles.is_empty() {
                     self.wall.tiles.pop();
@@ -757,6 +892,9 @@ impl GameState3PEventHandler for GameState3P {
                 if let Some(rp) = self.riichi_pending_acceptance.take() {
                     self.players[rp as usize].score -= 1000;
                     self.riichi_sticks += 1;
+                }
+                for p in &mut self.players {
+                    p.ippatsu_cycle = false;
                 }
                 // Discard was called → discarder loses nagashi eligibility
                 if let Some((discarder_pid, _)) = self.last_discard {
@@ -834,6 +972,12 @@ impl GameState3PEventHandler for GameState3P {
                 tiles,
                 ..
             } => {
+                if tiles.is_empty() {
+                    return;
+                }
+                for p in &mut self.players {
+                    p.ippatsu_cycle = false;
+                }
                 if *meld_type == MeldType::Ankan {
                     let t_val = tiles[0] / 4;
                     for _ in 0..4 {
@@ -879,12 +1023,20 @@ impl GameState3PEventHandler for GameState3P {
                 self.last_discard = Some((*seat as u8, tiles[0]));
             }
             LogAction::Dora { dora_marker } => {
-                self.wall.dora_indicators.push(*dora_marker);
+                if self.is_after_kan {
+                    for p in &mut self.players {
+                        p.ippatsu_cycle = false;
+                    }
+                }
+                if self.wall.dora_indicators.len() < 5 {
+                    self.wall.dora_indicators.push(*dora_marker);
+                }
             }
             LogAction::BaBei { seat, .. } => {
-                // Accept pending riichi deposit (discard was not ronned)
+                // Accept pending riichi deposit (discard was not ronned); preserve ippatsu until unrobbed DealTile/Dora.
                 if let Some(rp) = self.riichi_pending_acceptance.take() {
                     self.players[rp as usize].score -= 1000;
+                    self.players[rp as usize].ippatsu_cycle = true;
                     self.riichi_sticks += 1;
                 }
                 // Remove a North tile from hand and add to kita_tiles
@@ -915,11 +1067,21 @@ impl GameState3PEventHandler for GameState3P {
                     self.riichi_pending_acceptance = None;
                 }
 
+                let mut order: Vec<usize> = (0..hules.len()).collect();
+                let np_usize = usize::from(np);
+                if first_is_ron && let Some((discarder, _)) = self.last_discard {
+                    let d = usize::from(discarder) % np_usize;
+                    order
+                        .sort_by_key(|&idx| (hules[idx].seat % np_usize + np_usize - d) % np_usize);
+                }
+
                 let honba = self.honba;
+                let honba_unit = self.rule.honba_unit as i32;
                 let riichi_on_table = self.riichi_sticks;
                 let mut honba_taken = false;
 
-                for h in hules {
+                for &idx in &order {
+                    let h = &hules[idx];
                     let winner = h.seat;
                     // Detect chankan-on-Kita: zimo=true but winner != current player
                     let is_tsumo = h.zimo && h.seat as u8 == self.current_player;
@@ -934,11 +1096,7 @@ impl GameState3PEventHandler for GameState3P {
 
                         if h.yiman {
                             for &yid in &h.fans {
-                                let val: i32 = if [47, 48, 49, 50].contains(&yid) {
-                                    2
-                                } else {
-                                    1
-                                };
+                                let val = yakuman_fan_value(&self.rule, yid);
                                 total_yakuman_val += val;
                                 if let Some(&liable) = self.players[winner].pao.get(&(yid as u8)) {
                                     pao_yakuman_val += val;
@@ -948,50 +1106,46 @@ impl GameState3PEventHandler for GameState3P {
                         }
 
                         if pao_yakuman_val > 0 {
-                            // PAO tsumo: pao payer pays the full tsumo total
-                            // for the liable portion.
                             let tsumo_total: i32 = if is_oya {
-                                // Oya: each ko pays xian, total = xian * (np-1)
                                 h.point_zimo_xian as i32 * (np as i32 - 1)
                             } else {
-                                // Ko: oya pays qin, each other ko pays xian
                                 h.point_zimo_qin as i32 + h.point_zimo_xian as i32 * (np as i32 - 2)
                             };
-                            let pao_amt = if total_yakuman_val > 0 {
-                                tsumo_total * pao_yakuman_val / total_yakuman_val
-                            } else {
-                                tsumo_total
-                            };
-                            let non_pao_amt = tsumo_total - pao_amt;
+                            let honba_total = honba as i32 * (np as i32 - 1) * honba_unit;
 
                             if let Some(pp) = pao_payer {
-                                self.players[pp as usize].score -= pao_amt;
-                                self.players[winner].score += pao_amt;
-                            }
+                                if self.rule.yakuman_pao_is_liability_only {
+                                    let pao_amt = if total_yakuman_val > 0 {
+                                        tsumo_total * pao_yakuman_val / total_yakuman_val
+                                    } else {
+                                        tsumo_total
+                                    };
+                                    let non_pao_amt = tsumo_total - pao_amt;
+                                    self.players[pp as usize].score -= pao_amt + honba_total;
+                                    self.players[winner].score += pao_amt + honba_total;
 
-                            // Non-PAO part split normally
-                            if non_pao_amt > 0 {
-                                for i in 0..np as usize {
-                                    if i != winner {
-                                        let share = if is_oya {
-                                            non_pao_amt / (np as i32 - 1)
-                                        } else if (i as u8) == self.oya {
-                                            // Approximate: qin share
-                                            h.point_zimo_qin as i32 * non_pao_amt / tsumo_total
-                                        } else {
-                                            h.point_zimo_xian as i32 * non_pao_amt / tsumo_total
-                                        };
-                                        self.players[i].score -= share;
-                                        self.players[winner].score += share;
+                                    if non_pao_amt > 0 && tsumo_total > 0 {
+                                        for i in 0..np as usize {
+                                            if i != winner {
+                                                let share = if is_oya {
+                                                    non_pao_amt / (np as i32 - 1)
+                                                } else if (i as u8) == self.oya {
+                                                    h.point_zimo_qin as i32 * non_pao_amt
+                                                        / tsumo_total
+                                                } else {
+                                                    h.point_zimo_xian as i32 * non_pao_amt
+                                                        / tsumo_total
+                                                };
+                                                self.players[i].score -= share;
+                                                self.players[winner].score += share;
+                                            }
+                                        }
                                     }
+                                } else {
+                                    let full_amt = tsumo_total + honba_total;
+                                    self.players[pp as usize].score -= full_amt;
+                                    self.players[winner].score += full_amt;
                                 }
-                            }
-
-                            // Honba paid by pao payer
-                            if let Some(pp) = pao_payer {
-                                let honba_total = honba as i32 * (np as i32 - 1) * 100;
-                                self.players[pp as usize].score -= honba_total;
-                                self.players[winner].score += honba_total;
                             }
                         } else {
                             // Standard tsumo distribution (no pao)
@@ -1004,14 +1158,14 @@ impl GameState3PEventHandler for GameState3P {
                                     } else {
                                         h.point_zimo_xian
                                     };
-                                    let pay = base_pay as i32 + honba as i32 * 100;
+                                    let pay = base_pay as i32 + honba as i32 * honba_unit;
                                     self.players[i].score -= pay;
                                     self.players[winner].score += pay;
                                 }
                             }
                         }
                     } else if let Some((discarder, _)) = self.last_discard {
-                        // Ron
+                        // Ron (honba goes to first winner in head-bump order)
                         let ron_honba = if !honba_taken {
                             honba_taken = true;
                             honba
@@ -1019,18 +1173,13 @@ impl GameState3PEventHandler for GameState3P {
                             0
                         };
 
-                        // Check PAO for ron
                         let mut pao_payer = None;
                         let mut pao_yakuman_val: i32 = 0;
                         let mut total_yakuman_val: i32 = 0;
 
                         if h.yiman {
                             for &yid in &h.fans {
-                                let val: i32 = if [47, 48, 49, 50].contains(&yid) {
-                                    2
-                                } else {
-                                    1
-                                };
+                                let val = yakuman_fan_value(&self.rule, yid);
                                 total_yakuman_val += val;
                                 if let Some(&liable) = self.players[winner].pao.get(&(yid as u8)) {
                                     pao_yakuman_val += val;
@@ -1039,32 +1188,35 @@ impl GameState3PEventHandler for GameState3P {
                             }
                         }
 
-                        if pao_yakuman_val > 0 {
-                            let pp = pao_payer.unwrap_or(discarder);
+                        let honba_pts = ron_honba as i32 * (np as i32 - 1) * honba_unit;
+                        if let Some(pp) = pao_payer
+                            && pao_yakuman_val > 0
+                        {
                             let ron_total = h.point_rong as i32;
-                            let pao_amt = ron_total * pao_yakuman_val / total_yakuman_val;
-                            let honba_pts = ron_honba as i32 * (np as i32 - 1) * 100;
-
-                            // PAO ron: split between pao payer and discarder
-                            let pao_share = pao_amt / 2 + honba_pts;
-                            let discarder_share = ron_total - pao_amt / 2;
+                            let split_base = if self.rule.yakuman_pao_is_liability_only
+                                && total_yakuman_val > 0
+                            {
+                                ron_total * pao_yakuman_val / total_yakuman_val
+                            } else {
+                                ron_total
+                            };
+                            let pao_share = split_base / 2 + honba_pts;
+                            let discarder_share = ron_total - split_base / 2;
 
                             self.players[pp as usize].score -= pao_share;
                             self.players[discarder as usize].score -= discarder_share;
                             self.players[winner].score += pao_share + discarder_share;
                         } else {
-                            // Standard ron
-                            let pay =
-                                h.point_rong as i32 + ron_honba as i32 * (np as i32 - 1) * 100;
+                            let pay = h.point_rong as i32 + honba_pts;
                             self.players[discarder as usize].score -= pay;
                             self.players[winner].score += pay;
                         }
                     }
                 }
 
-                // Distribute riichi sticks to first winner
-                if !hules.is_empty() {
-                    let winner = hules[0].seat;
+                // Distribute riichi sticks to first winner (in head-bump order for multi-ron)
+                if let Some(&first_idx) = order.first() {
+                    let winner = hules[first_idx].seat;
                     self.players[winner].score += riichi_on_table as i32 * 1000;
                     self.riichi_sticks = 0;
                 }
@@ -1125,8 +1277,9 @@ impl GameState3PEventHandler for GameState3P {
                     }
                     let num_tp = tenpai.iter().filter(|&&t| t).count();
                     if num_tp > 0 && num_tp < 3 {
-                        let pk = 2000 / num_tp as i32;
-                        let pn = 2000 / (3 - num_tp) as i32;
+                        let pool = self.rule.effective_tenpai_pool(np);
+                        let pk = pool / num_tp as i32;
+                        let pn = pool / (3 - num_tp) as i32;
                         for (i, tp) in tenpai.iter().enumerate() {
                             let delta = if *tp { pk } else { -pn };
                             self.players[i].score += delta;
@@ -1145,5 +1298,139 @@ impl GameState3PEventHandler for GameState3P {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arena_lut::rule::GameRule;
+
+    use super::*;
+    use crate::replay_types::HuleData;
+
+    #[test]
+    fn h9_h11_h13_m20_m21_l22_3p_event_handler_regressions() {
+        // H9: masked tiles are omitted from hands and dora indicators.
+        let mut st = GameState3P::new(0, false, Some(911), 0, GameRule::default_sanma_tenhou());
+        st.apply_mjai_event(MjaiEvent::StartKyoku {
+            bakaze: "E".into(),
+            kyoku: 1,
+            honba: 0,
+            kyoutaku: 0,
+            oya: 0,
+            scores: vec![35_000; 3],
+            dora_marker: "?".into(),
+            tehais: vec![vec!["?".into(); 13]; 3],
+        });
+        assert!(st.wall.dora_indicators.is_empty());
+        assert!(st.players[0].hand.is_empty());
+        assert_eq!(st.players[0].counts34[0], 0);
+
+        // H11: West seat (3rd discard) keeps double_riichi_declared.
+        st.is_first_turn = true;
+        st.turn_count = 2;
+        st.players[2].hand = vec![0, 32, 36, 40, 44, 48, 52, 56, 60, 72, 76, 80, 108, 109];
+        st.players[2].sync_cache();
+        st.apply_mjai_event(MjaiEvent::Reach { actor: 2 });
+        st.apply_mjai_event(MjaiEvent::Dahai {
+            actor: 2,
+            pai: "1m".into(),
+            tsumogiri: true,
+        });
+        assert!(st.players[2].double_riichi_declared);
+        assert!(!st.is_first_turn);
+
+        // H13: robbed 3P Kita preserves ippatsu_cycle during WaitResponse and clears on Dora.
+        let mut sk = GameState3P::new(0, false, Some(912), 0, GameRule::default_sanma_tenhou());
+        sk.players[0].hand = vec![120, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84];
+        sk.players[0].sync_cache();
+        sk.players[1].hand = vec![121, 36, 40, 44, 48, 52, 56, 72, 76, 80, 124, 125, 126];
+        sk.players[1].sync_cache();
+        sk.players[1].riichi_declared = true;
+        sk.players[1].ippatsu_cycle = true;
+        sk.apply_mjai_event(MjaiEvent::Kita { actor: 0 });
+        assert_eq!(sk.phase, Phase::WaitResponse);
+        assert!(sk.players[1].ippatsu_cycle);
+        sk.apply_mjai_event(MjaiEvent::Dora {
+            dora_marker: "1p".into(),
+        });
+        assert!(!sk.players[1].ippatsu_cycle);
+        assert!(!sk.is_first_turn);
+
+        // M21: Tsumo by a different seat after is_after_kan must not set is_rinshan_flag.
+        sk.is_after_kan = true;
+        sk.current_player = 0;
+        sk.apply_mjai_event(MjaiEvent::Tsumo {
+            actor: 1,
+            pai: "1s".into(),
+        });
+        assert!(!sk.is_rinshan_flag);
+
+        // M20: duplicate is_liqi DiscardTile does not re-arm riichi_pending_acceptance;
+        // multi-ron head-bump order mod 3 with custom honba_unit.
+        let rule = GameRule {
+            honba_unit: 300,
+            ..GameRule::default_sanma_tenhou()
+        };
+        let mut lg = GameState3P::new(0, false, Some(913), 0, rule);
+        lg.players[0].riichi_declared = true;
+        lg.riichi_pending_acceptance = None;
+        lg.apply_log_action(&LogAction::DiscardTile {
+            seat: 0,
+            tile: 36,
+            is_liqi: true,
+            is_wliqi: false,
+            doras: None,
+        });
+        assert_eq!(lg.riichi_pending_acceptance, None);
+        for p in &mut lg.players {
+            p.score = 35_000;
+        }
+        lg.last_discard = Some((1, 36));
+        lg.honba = 1;
+        lg.riichi_sticks = 1;
+        lg.apply_log_action(&LogAction::Hule {
+            hules: vec![
+                HuleData {
+                    seat: 0,
+                    hu_tile: 36,
+                    zimo: false,
+                    count: 0,
+                    fu: 30,
+                    fans: vec![1],
+                    li_doras: None,
+                    yiman: false,
+                    point_rong: 8_000,
+                    point_zimo_qin: 0,
+                    point_zimo_xian: 0,
+                },
+                HuleData {
+                    seat: 2,
+                    hu_tile: 36,
+                    zimo: false,
+                    count: 0,
+                    fu: 30,
+                    fans: vec![1],
+                    li_doras: None,
+                    yiman: false,
+                    point_rong: 8_000,
+                    point_zimo_qin: 0,
+                    point_zimo_xian: 0,
+                },
+            ],
+        });
+        // Closest seat after discarder 1 in 3P is seat 2: gets honba (2 * 300) + riichi stick (1000).
+        assert_eq!(lg.players[2].score, 44_600);
+        assert_eq!(lg.players[0].score, 43_000);
+
+        // L22: replay Dora events cap at 5 indicators and _get_ura_markers bounds length safely.
+        for _ in 0..8 {
+            lg.apply_mjai_event(MjaiEvent::Dora {
+                dora_marker: "9p".into(),
+            });
+        }
+        assert_eq!(lg.wall.dora_indicators.len(), 5);
+        lg.wall.dora_indicators.extend_from_slice(&[0, 4, 8]);
+        assert!(lg._get_ura_markers().len() <= lg.wall.ura_indicator_tiles.len());
     }
 }

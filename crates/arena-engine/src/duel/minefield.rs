@@ -22,6 +22,205 @@ use super::{
     MinefieldDuelRules,
 };
 
+const YAOCHU_KINDS: [usize; 13] = [0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33];
+
+fn materialize_kind_counts(pool: &[Tile136], counts: &[u8; 34]) -> Option<Vec<Tile136>> {
+    let mut need = *counts;
+    let total: usize = need.iter().map(|&c| usize::from(c)).sum();
+    let mut out = Vec::with_capacity(total);
+    for &tile in pool {
+        let k = tile.kind().as_usize();
+        if need[k] > 0 {
+            need[k] -= 1;
+            out.push(tile);
+        }
+    }
+    if out.len() == total && !duel_value::structural_waits(&out, &[]).is_empty() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn find_standard_tenpai_melds(
+    melds: &[[usize; 3]],
+    start: usize,
+    melds_left: usize,
+    rem: &mut [u8; 34],
+    used: &mut [u8; 34],
+    budget: &mut usize,
+    want_four: bool,
+) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    if melds_left == 0 {
+        if want_four {
+            for tanki in 0..34 {
+                if rem[tanki] >= 1 && used[tanki] < 3 {
+                    used[tanki] += 1;
+                    return true;
+                }
+            }
+            return false;
+        }
+        for pair_k in 0..34 {
+            if rem[pair_k] < 2 {
+                continue;
+            }
+            rem[pair_k] -= 2;
+            used[pair_k] += 2;
+            // Shanpon wait (exclude 4-of-a-kind where `a == pair_k`)
+            for a in 0..34 {
+                if a != pair_k && rem[a] >= 2 && (used[pair_k] < 4 || used[a] + 2 < 4) {
+                    used[a] += 2;
+                    return true;
+                }
+            }
+            // Ryanmen / penchan wait
+            for suit in 0..3 {
+                for r in 0..8 {
+                    let a = suit * 9 + r;
+                    let b = a + 1;
+                    if rem[a] >= 1 && rem[b] >= 1 {
+                        let low_ok = r > 0 && used[a - 1] < 4;
+                        let high_ok = r + 2 < 9 && used[b + 1] < 4;
+                        if low_ok || high_ok {
+                            used[a] += 1;
+                            used[b] += 1;
+                            return true;
+                        }
+                    }
+                }
+            }
+            // Kanchan wait
+            for suit in 0..3 {
+                for r in 0..7 {
+                    let a = suit * 9 + r;
+                    let b = a + 2;
+                    if rem[a] >= 1 && rem[b] >= 1 && used[a + 1] < 4 {
+                        used[a] += 1;
+                        used[b] += 1;
+                        return true;
+                    }
+                }
+            }
+            used[pair_k] -= 2;
+            rem[pair_k] += 2;
+        }
+        return false;
+    }
+    for i in start..melds.len() {
+        let [a, b, c] = melds[i];
+        let can_take = if a == c {
+            rem[a] >= 3
+        } else {
+            rem[a] >= 1 && rem[b] >= 1 && rem[c] >= 1
+        };
+        if !can_take {
+            continue;
+        }
+        rem[a] -= 1;
+        rem[b] -= 1;
+        rem[c] -= 1;
+        used[a] += 1;
+        used[b] += 1;
+        used[c] += 1;
+        if find_standard_tenpai_melds(melds, i, melds_left - 1, rem, used, budget, want_four) {
+            return true;
+        }
+        used[a] -= 1;
+        used[b] -= 1;
+        used[c] -= 1;
+        rem[a] += 1;
+        rem[b] += 1;
+        rem[c] += 1;
+    }
+    false
+}
+
+/// Deterministically find a valid 13-tile tenpai subset (with at least one non-exhausted wait)
+/// from a canonically sorted Minefield build pool, if any exists.
+fn find_tenpai_subset_13(pool: &[Tile136]) -> Option<Vec<Tile136>> {
+    let mut avail = [0u8; 34];
+    for &tile in pool {
+        let k = tile.kind().as_usize();
+        avail[k] = avail[k].saturating_add(1);
+    }
+
+    // 1. Kokushi Musou tenpai (13-wait or 1-wait).
+    let present_yaochu: Vec<usize> = YAOCHU_KINDS
+        .iter()
+        .copied()
+        .filter(|&k| avail[k] >= 1)
+        .collect();
+    if present_yaochu.len() == 13 {
+        let mut used = [0u8; 34];
+        for k in present_yaochu {
+            used[k] = 1;
+        }
+        if let Some(out) = materialize_kind_counts(pool, &used) {
+            return Some(out);
+        }
+    } else if present_yaochu.len() == 12
+        && let Some(&pair_k) = present_yaochu.iter().find(|&&k| avail[k] >= 2)
+    {
+        let mut used = [0u8; 34];
+        for k in present_yaochu {
+            used[k] = 1;
+        }
+        used[pair_k] = 2;
+        if let Some(out) = materialize_kind_counts(pool, &used) {
+            return Some(out);
+        }
+    }
+
+    // 2. Chiitoitsu tenpai (6 distinct pairs + 1 distinct tanki tile).
+    let pairs: Vec<usize> = (0..34).filter(|&k| avail[k] >= 2).collect();
+    if pairs.len() >= 6
+        && let Some(tanki) = (0..34).find(|&k| avail[k] >= 1 && !pairs[..6].contains(&k))
+    {
+        let mut used = [0u8; 34];
+        for &pk in &pairs[..6] {
+            used[pk] = 2;
+        }
+        used[tanki] = 1;
+        if let Some(out) = materialize_kind_counts(pool, &used) {
+            return Some(out);
+        }
+    }
+
+    // 3. Standard tenpai (4 melds + tanki, or 3 melds + pair + taatsu).
+    let mut melds = Vec::new();
+    for k in 0..34 {
+        if avail[k] >= 3 {
+            melds.push([k, k, k]);
+        }
+        if k < 27 && k % 9 <= 6 && avail[k] >= 1 && avail[k + 1] >= 1 && avail[k + 2] >= 1 {
+            melds.push([k, k + 1, k + 2]);
+        }
+    }
+    for (melds_left, want_four) in [(4usize, true), (3usize, false)] {
+        let mut rem = avail;
+        let mut used = [0u8; 34];
+        let mut budget = 200_000usize;
+        if find_standard_tenpai_melds(
+            &melds,
+            0,
+            melds_left,
+            &mut rem,
+            &mut used,
+            &mut budget,
+            want_four,
+        ) && let Some(out) = materialize_kind_counts(pool, &used)
+        {
+            return Some(out);
+        }
+    }
+    None
+}
+
 /// Explicitly separated Ron-eligibility checks (never conflated into a single boolean).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RonEligibility {
@@ -130,6 +329,7 @@ impl MinefieldHand {
         hand_number: u8,
         hand_index: u32,
         dealer: DuelSeat,
+        kyotaku: u32,
         public_events: &mut Vec<PublicEvent>,
     ) -> Result<Self, DuelError> {
         Self::validate_rules(rules)?;
@@ -159,7 +359,7 @@ impl MinefieldHand {
             hand_index,
             dealer,
             honba: 0,
-            kyotaku: 0,
+            kyotaku,
             dora_indicators: vec![dora_indicator],
         });
 
@@ -276,7 +476,12 @@ impl MinefieldHand {
                 HandValue::default(),
             );
         }
-        let value = self.evaluate_ron(rules, responder, tile, rules.ura_dora_counts_for_threshold);
+        let value = self.evaluate_ron(
+            rules,
+            responder,
+            tile,
+            rules.ura_dora_counts_for_threshold && st.riichi,
+        );
         let kiriage = KiriagePolicy {
             four_han_30_fu: rules.kiriage_four_han_30_fu,
             three_han_60_fu: rules.kiriage_three_han_60_fu,
@@ -301,8 +506,9 @@ impl MinefieldHand {
         seat: DuelSeat,
         tiles: &[Tile136],
         by_timeout: bool,
+        allow_noten_override: bool,
         public_events: &mut Vec<PublicEvent>,
-    ) -> Result<(), DuelError> {
+    ) -> Result<bool, DuelError> {
         let idx = seat.index();
         if self.seats[idx].locked {
             return Err(DuelError::StaleRequest);
@@ -319,7 +525,7 @@ impl MinefieldHand {
             seen[t.as_usize()] = true;
         }
         let waits = duel_value::structural_waits(tiles, &[]);
-        if !rules.allow_noten_lock && waits.is_empty() {
+        if !rules.allow_noten_lock && !allow_noten_override && waits.is_empty() {
             return Err(DuelError::IllegalAction);
         }
 
@@ -352,15 +558,17 @@ impl MinefieldHand {
 
         public_events.push(PublicEvent::SeatLockedHand { seat, by_timeout });
 
+        let mut auto_riichi_activated = false;
         if self.seats[0].locked && self.seats[1].locked {
             if rules.auto_riichi_on_turn_one {
                 self.seats[0].riichi = true;
                 self.seats[1].riichi = true;
+                auto_riichi_activated = true;
             }
             self.phase = MinefieldPhase::DiscardTurn { seat: self.dealer };
         }
         self.verify_inventory()?;
-        Ok(())
+        Ok(auto_riichi_activated)
     }
 }
 
@@ -370,6 +578,7 @@ pub(crate) struct MinefieldMatch {
     initial_dealer: DuelSeat,
     dealer: DuelSeat,
     scores: [i32; 2],
+    kyotaku: u32,
     hand_number: u8,
     hand_index: u32,
     current_hand: MinefieldHand,
@@ -386,17 +595,28 @@ impl MinefieldMatch {
         MinefieldHand::validate_rules(&rules)?;
         let scores = [rules.starting_score, rules.starting_score];
         let wall = wall_source.next_wall()?;
-        let current_hand = MinefieldHand::open(&rules, wall, 0, 0, initial_dealer, public_events)?;
+        let current_hand =
+            MinefieldHand::open(&rules, wall, 0, 0, initial_dealer, 0, public_events)?;
         Ok(Self {
             rules,
             initial_dealer,
             dealer: initial_dealer,
             scores,
+            kyotaku: 0,
             hand_number: 0,
             hand_index: 0,
             current_hand,
             finished_result: None,
         })
+    }
+
+    fn apply_auto_riichi_deposits(&mut self, activated: bool) {
+        if activated && self.rules.auto_riichi_deposit > 0 {
+            let dep = self.rules.auto_riichi_deposit;
+            self.scores[0] = self.scores[0].saturating_sub(dep);
+            self.scores[1] = self.scores[1].saturating_sub(dep);
+            self.kyotaku = self.kyotaku.saturating_add(2);
+        }
     }
 
     fn settle_hand_and_advance(
@@ -412,12 +632,26 @@ impl MinefieldMatch {
             hand_index: self.hand_index,
             score_deltas: deltas,
             scores_after: self.scores,
-            kyotaku_after: 0,
+            kyotaku_after: self.kyotaku,
             summary,
         });
 
-        let is_final_hand = self.hand_number + 1 >= self.rules.max_hands;
+        let is_final_hand = self.hand_number.saturating_add(1) >= self.rules.max_hands;
         if is_final_hand && (self.rules.east4_no_renchan || self.scores[0] != self.scores[1]) {
+            if self.kyotaku > 0 && self.rules.auto_riichi_deposit > 0 {
+                let pot = (self.kyotaku as i32).saturating_mul(self.rules.auto_riichi_deposit);
+                if self.scores[0] > self.scores[1] {
+                    self.scores[0] += pot;
+                } else if self.scores[1] > self.scores[0] {
+                    self.scores[1] += pot;
+                } else {
+                    let half = pot / 2;
+                    self.scores[0] += half;
+                    self.scores[1] += half;
+                    // Leave any indivisible odd remainder undistributed so tied scores remain a tie.
+                }
+                self.kyotaku = 0;
+            }
             let winner = if self.scores[0] > self.scores[1] {
                 Some(DuelSeat::Seat0)
             } else if self.scores[1] > self.scores[0] {
@@ -443,8 +677,8 @@ impl MinefieldMatch {
         }
 
         self.dealer = self.dealer.other();
-        self.hand_number += 1;
-        self.hand_index += 1;
+        self.hand_number = self.hand_number.saturating_add(1);
+        self.hand_index = self.hand_index.saturating_add(1);
         let next_wall = wall_source.next_wall()?;
         self.current_hand = MinefieldHand::open(
             &self.rules,
@@ -452,6 +686,7 @@ impl MinefieldMatch {
             self.hand_number,
             self.hand_index,
             self.dealer,
+            self.kyotaku,
             public_events,
         )?;
         Ok(())
@@ -490,8 +725,16 @@ impl MinefieldMatch {
                 let DuelAction::LockHand13 { tiles } = action else {
                     return Err(DuelError::IllegalAction);
                 };
-                self.current_hand
-                    .lock_hand(&self.rules, seat, &tiles, false, public_events)
+                let activated = self.current_hand.lock_hand(
+                    &self.rules,
+                    seat,
+                    &tiles,
+                    false,
+                    false,
+                    public_events,
+                )?;
+                self.apply_auto_riichi_deposits(activated);
+                Ok(())
             }
             MinefieldPhase::DiscardTurn { seat: active } if active == seat => {
                 let DuelAction::Discard {
@@ -563,8 +806,9 @@ impl MinefieldMatch {
                     let final_val = if self.rules.ura_dora_counts_for_threshold {
                         value
                     } else {
+                        let include_ura = self.current_hand.seats[responder.index()].riichi;
                         self.current_hand
-                            .evaluate_ron(&self.rules, responder, tile, false)
+                            .evaluate_ron(&self.rules, responder, tile, include_ura)
                     };
                     let kiriage = KiriagePolicy {
                         four_han_30_fu: self.rules.kiriage_four_han_30_fu,
@@ -577,8 +821,11 @@ impl MinefieldMatch {
                         kiriage,
                         true,
                     ) as i32;
+                    let pot_bonus =
+                        (self.kyotaku as i32).saturating_mul(self.rules.auto_riichi_deposit);
+                    self.kyotaku = 0;
                     let mut deltas = [0i32; 2];
-                    deltas[responder.index()] = pay;
+                    deltas[responder.index()] = pay.saturating_add(pot_bonus);
                     deltas[discarder.index()] = -pay;
                     self.settle_hand_and_advance(
                         deltas,
@@ -698,16 +945,33 @@ impl DuelMode for MinefieldMatch {
         if st.locked {
             return Err(DuelError::StaleRequest);
         }
-        // Deterministic referee fallback: lock first 13 canonically sorted tiles from this seat's pool.
+        // Deterministic referee fallback: prefer the first 13 canonically sorted tiles when legal;
+        // if `!allow_noten_lock` rejects them, search for a deterministic 13-tile tenpai subset,
+        // and force-lock the prefix only when zero tenpai subset exists so timeouts cannot wedge.
         let lock_len = draft.rules.locked_hand_size as usize;
-        let default_tiles = st
+        let first_tiles = st
             .build_pool
             .get(..lock_len)
             .ok_or(DuelError::InvalidRuleset)?
             .to_vec();
-        draft
-            .current_hand
-            .lock_hand(&draft.rules, seat, &default_tiles, true, public_events)?;
+        let (chosen_tiles, allow_noten_override) = if draft.rules.allow_noten_lock
+            || !duel_value::structural_waits(&first_tiles, &[]).is_empty()
+        {
+            (first_tiles, false)
+        } else if let Some(tenpai_tiles) = find_tenpai_subset_13(&st.build_pool) {
+            (tenpai_tiles, false)
+        } else {
+            (first_tiles, true)
+        };
+        let activated = draft.current_hand.lock_hand(
+            &draft.rules,
+            seat,
+            &chosen_tiles,
+            true,
+            allow_noten_override,
+            public_events,
+        )?;
+        draft.apply_auto_riichi_deposits(activated);
         *self = draft;
         Ok(())
     }
@@ -744,7 +1008,7 @@ impl DuelMode for MinefieldMatch {
             hand_index: self.hand_index,
             dealer: self.current_hand.dealer,
             honba: 0,
-            kyotaku: 0,
+            kyotaku: self.kyotaku,
             seats: [make_seat(DuelSeat::Seat0), make_seat(DuelSeat::Seat1)],
             finished: self.is_finished(),
             mode: ModePublicView::Minefield {

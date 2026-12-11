@@ -1,11 +1,12 @@
 use crate::{
     hand_analysis::{
-        AnalyzeRequest, HandMeld, HandScore, ScoreConditions, analyze_hand, score_wait,
+        AnalyzeRequest, HandMeld, HandScore, ScoreConditions, analyze_hand, score_checked_with_rule,
     },
     notation::{Face, MeldKind},
     profiles::Mode,
     projection::score::annotate_yaku,
 };
+use arena_lut::rule::GameRule;
 use arena_lut::yaku::{
     ID_AKADORA, ID_DORA, ID_DOUBLE_RIICHI, ID_NUKIDORA, ID_RIICHI, ID_TSUMO, ID_URADORA,
     get_yaku_by_id,
@@ -209,6 +210,55 @@ fn build_hint_yaku(
     })
 }
 
+fn clone_hand_score(s: &HandScore) -> HandScore {
+    HandScore {
+        is_win: s.is_win,
+        yakuman: s.yakuman,
+        han: s.han,
+        fu: s.fu,
+        ron_agari: s.ron_agari,
+        tsumo_agari_oya: s.tsumo_agari_oya,
+        tsumo_agari_ko: s.tsumo_agari_ko,
+        yaku_ids: s.yaku_ids.clone(),
+    }
+}
+
+fn score_rank(
+    mode: Mode,
+    seat_wind: u8,
+    tsumo: bool,
+    s: &HandScore,
+) -> (bool, Option<ScoreTier>, u32, u32) {
+    (
+        s.is_win,
+        ScoreTier::from_score(s),
+        points_of(mode, seat_wind, s, tsumo).unwrap_or(0),
+        s.han,
+    )
+}
+
+fn pick_higher_score(
+    mode: Mode,
+    seat_wind: u8,
+    tsumo: bool,
+    a: HandScore,
+    b: HandScore,
+) -> HandScore {
+    if score_rank(mode, seat_wind, tsumo, &b) > score_rank(mode, seat_wind, tsumo, &a) {
+        b
+    } else {
+        a
+    }
+}
+
+fn default_hint_rule(mode: Mode) -> GameRule {
+    if mode == Mode::Sanma {
+        GameRule::default_sanma_tenhou()
+    } else {
+        GameRule::default_tenhou()
+    }
+}
+
 pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &'static str> {
     if req.tiles.len() + req.melds.len() * 3 != 13 {
         return Ok(None);
@@ -226,6 +276,14 @@ pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &
         owned_seen[id as usize] = true;
         known_counts[(id / 4) as usize] += 1;
     }
+    let mut ind_seen = owned_seen;
+    for &id in &req.indicators {
+        if !req.mode.allows_physical(id) || ind_seen[id as usize] {
+            return Err("invalid or repeated indicator physical tile");
+        }
+        ind_seen[id as usize] = true;
+    }
+    let rule = default_hint_rule(req.mode);
     let mut all_seen = owned_seen;
     let mut dedup_visible = Vec::new();
     for &id in req.visible_tiles.iter().chain(req.indicators.iter()) {
@@ -272,7 +330,7 @@ pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &
         .chain(req.melds.iter().flat_map(|m| m.tile_ids.iter()))
     {
         in_hand_dora += dora_per_kind[(id / 4) as usize];
-        if [16, 52, 88].contains(&id) {
+        if rule.is_aka_tile(id) {
             in_hand_aka += 1;
         }
     }
@@ -288,6 +346,7 @@ pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &
         max_tsumo: HandScore,
         dora_han: u32,
         aka_han: u32,
+        max_aka_han: u32,
         base_win: bool,
         max_win: bool,
         min_tier: Option<ScoreTier>,
@@ -328,64 +387,61 @@ pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &
             ..cond_max_ron.clone()
         };
 
-        let base_ron = score_wait(
-            req.mode,
-            &req.tiles,
-            &req.melds,
-            wait_kind,
-            &req.indicators,
-            &cond_base_ron,
-        )?;
-        let base_tsumo = score_wait(
-            req.mode,
-            &req.tiles,
-            &req.melds,
-            wait_kind,
-            &req.indicators,
-            &cond_base_tsumo,
-        )?;
-        let max_ron = if max_riichi == in_riichi {
-            HandScore {
-                is_win: base_ron.is_win,
-                yakuman: base_ron.yakuman,
-                han: base_ron.han,
-                fu: base_ron.fu,
-                ron_agari: base_ron.ron_agari,
-                tsumo_agari_oya: base_ron.tsumo_agari_oya,
-                tsumo_agari_ko: base_ron.tsumo_agari_ko,
-                yaku_ids: base_ron.yaku_ids.clone(),
-            }
-        } else {
-            score_wait(
+        let base_win_tile = (0..4u8)
+            .map(|o| wait_kind * 4 + o)
+            .find(|&t| req.mode.allows_physical(t) && !rule.is_aka_tile(t) && !all_seen[t as usize])
+            .or_else(|| {
+                (0..4u8).map(|o| wait_kind * 4 + o).find(|&t| {
+                    req.mode.allows_physical(t) && rule.is_aka_tile(t) && !all_seen[t as usize]
+                })
+            })
+            .or_else(|| {
+                (0..4u8).map(|o| wait_kind * 4 + o).find(|&t| {
+                    req.mode.allows_physical(t) && !rule.is_aka_tile(t) && !owned_seen[t as usize]
+                })
+            })
+            .or_else(|| {
+                (0..4u8).map(|o| wait_kind * 4 + o).find(|&t| {
+                    req.mode.allows_physical(t) && rule.is_aka_tile(t) && !owned_seen[t as usize]
+                })
+            })
+            .ok_or("invalid or exhausted wait tile")?;
+        let aka_win_tile = (0..4u8)
+            .map(|o| wait_kind * 4 + o)
+            .find(|&t| req.mode.allows_physical(t) && rule.is_aka_tile(t) && !all_seen[t as usize]);
+        let eval_tile = |wt: u8, cond: &ScoreConditions| {
+            score_checked_with_rule(
                 req.mode,
                 &req.tiles,
                 &req.melds,
-                wait_kind,
+                wt,
                 &req.indicators,
-                &cond_max_ron,
-            )?
+                &[],
+                cond,
+                rule,
+            )
         };
-        let max_tsumo = if max_riichi == in_riichi {
-            HandScore {
-                is_win: base_tsumo.is_win,
-                yakuman: base_tsumo.yakuman,
-                han: base_tsumo.han,
-                fu: base_tsumo.fu,
-                ron_agari: base_tsumo.ron_agari,
-                tsumo_agari_oya: base_tsumo.tsumo_agari_oya,
-                tsumo_agari_ko: base_tsumo.tsumo_agari_ko,
-                yaku_ids: base_tsumo.yaku_ids.clone(),
-            }
+
+        let base_ron = eval_tile(base_win_tile, &cond_base_ron)?;
+        let base_tsumo = eval_tile(base_win_tile, &cond_base_tsumo)?;
+        let mut max_ron = if max_riichi == in_riichi {
+            clone_hand_score(&base_ron)
         } else {
-            score_wait(
-                req.mode,
-                &req.tiles,
-                &req.melds,
-                wait_kind,
-                &req.indicators,
-                &cond_max_tsumo,
-            )?
+            eval_tile(base_win_tile, &cond_max_ron)?
         };
+        let mut max_tsumo = if max_riichi == in_riichi {
+            clone_hand_score(&base_tsumo)
+        } else {
+            eval_tile(base_win_tile, &cond_max_tsumo)?
+        };
+        if let Some(awt) = aka_win_tile
+            && awt != base_win_tile
+        {
+            let aka_ron = eval_tile(awt, &cond_max_ron)?;
+            let aka_tsumo = eval_tile(awt, &cond_max_tsumo)?;
+            max_ron = pick_higher_score(req.mode, req.seat_wind, false, max_ron, aka_ron);
+            max_tsumo = pick_higher_score(req.mode, req.seat_wind, true, max_tsumo, aka_tsumo);
+        }
 
         let ron = !furiten && base_ron.is_win;
         let (base_points, base_tier) = if ron {
@@ -439,13 +495,10 @@ pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &
             None
         };
 
-        let win_tile = (1..4)
-            .chain(0..1)
-            .map(|o| wait_kind * 4 + o)
-            .find(|&t| req.mode.allows_physical(t) && !owned_seen[t as usize])
-            .unwrap_or(wait_kind * 4 + 1);
         let dora_han = in_hand_dora + dora_per_kind[wait_kind as usize];
-        let aka_han = in_hand_aka + u32::from([16, 52, 88].contains(&win_tile));
+        let base_is_aka = rule.is_aka_tile(base_win_tile);
+        let aka_han = in_hand_aka + u32::from(base_is_aka);
+        let max_aka_han = in_hand_aka + u32::from(base_is_aka || aka_win_tile.is_some());
         let base_win = ron || base_tsumo.is_win;
         let max_win = max_points.is_some();
 
@@ -466,6 +519,7 @@ pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &
             max_tsumo,
             dora_han,
             aka_han,
+            max_aka_han,
             base_win,
             max_win,
             min_tier,
@@ -490,15 +544,32 @@ pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &
     });
 
     if is_yakuman_certain {
-        let first = &evals[0];
-        let source = if !furiten && first.base_ron.is_win {
-            &first.base_ron
-        } else {
-            &first.base_tsumo
-        };
+        fn source_of(e: &WaitEval, furiten: bool) -> &crate::hand_analysis::HandScore {
+            if !furiten && e.base_ron.is_win {
+                &e.base_ron
+            } else {
+                &e.base_tsumo
+            }
+        }
+        let mut yakuman_ids = Vec::new();
+        let mut seen_ym = BTreeSet::new();
+        for e in &evals {
+            for &id in &source_of(e, furiten).yaku_ids {
+                if id >= 35 && seen_ym.insert(id) {
+                    yakuman_ids.push(id);
+                }
+            }
+        }
+        yakuman_ids.sort_by_key(|&id| sort_key_for_yaku(id));
         let mut certain = Vec::new();
-        for &id in &source.yaku_ids {
-            if id >= 35 {
+        let mut possible = Vec::new();
+        for id in yakuman_ids {
+            let matching_faces: Vec<String> = evals
+                .iter()
+                .filter(|e| source_of(e, furiten).yaku_ids.contains(&id))
+                .map(|e| e.face.clone())
+                .collect();
+            if matching_faces.len() == evals.len() {
                 certain.push(build_hint_yaku(
                     id,
                     closed,
@@ -507,12 +578,23 @@ pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &
                     [None, None, None, None],
                     None,
                 )?);
+            } else {
+                possible.push(build_hint_yaku(
+                    id,
+                    closed,
+                    req.round_wind,
+                    req.seat_wind,
+                    [None, None, None, None],
+                    Some(YakuCondition::Tiles {
+                        tiles: matching_faces,
+                    }),
+                )?);
             }
         }
         return Ok(Some(TenpaiPreview {
             waits,
             certain,
-            possible: Vec::new(),
+            possible,
             certain_han: None,
             possible_han: None,
             min_tier,
@@ -678,13 +760,13 @@ pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &
         let max_aka = evals
             .iter()
             .filter(|e| e.max_win)
-            .map(|e| e.aka_han)
+            .map(|e| e.max_aka_han)
             .max()
             .unwrap_or(0);
         if max_aka > certain_aka {
             let aka_faces: Vec<String> = evals
                 .iter()
-                .filter(|e| e.max_win && e.aka_han > certain_aka)
+                .filter(|e| e.max_win && e.max_aka_han > certain_aka)
                 .map(|e| e.face.clone())
                 .collect();
             let cond = (aka_faces.len() < evals.len())
@@ -793,9 +875,10 @@ pub fn compute_tenpai_hint(input: &TenpaiHintInput) -> Result<Option<TenpaiHint>
             if full_analysis.shanten <= 0 {
                 type DiscardEvalKey = (u8, bool, bool);
                 type DiscardEvalPair = (Option<TenpaiPreview>, Option<TenpaiPreview>);
+                let rule = default_hint_rule(input.mode);
                 let mut eval_cache: BTreeMap<DiscardEvalKey, DiscardEvalPair> = BTreeMap::new();
                 for candidate in &input.discard_candidates {
-                    let is_aka = [16, 52, 88].contains(&candidate.tile_id);
+                    let is_aka = rule.is_aka_tile(candidate.tile_id);
                     let key = (candidate.tile_id / 4, is_aka, candidate.riichi_allowed);
                     let (dama_opt, riichi_opt) = if let Some(cached) = eval_cache.get(&key) {
                         cached.clone()
@@ -811,7 +894,7 @@ pub fn compute_tenpai_hint(input: &TenpaiHintInput) -> Result<Option<TenpaiHint>
                         let mut river_kinds = input.own_river_kinds.clone();
                         river_kinds.push(discarded / 4);
 
-                        let allow_riichi = candidate.riichi_allowed || can_riichi_by_rule;
+                        let allow_riichi = candidate.riichi_allowed && can_riichi_by_rule;
                         let dama = evaluate_preview(&PreviewRequest {
                             mode: input.mode,
                             round_wind: input.round_wind,
@@ -967,7 +1050,7 @@ mod tests {
         assert_eq!(preview.min_tier, Some(ScoreTier::Mangan));
         assert_eq!(preview.max_tier, Some(ScoreTier::Baiman));
         assert_eq!(preview.certain_han, Some(5));
-        assert_eq!(preview.possible_han, Some(4));
+        assert_eq!(preview.possible_han, Some(5));
         assert!(preview.luck);
         assert!(!preview.furiten);
         assert!(!preview.karaten);
@@ -1018,6 +1101,14 @@ mod tests {
                 HintYaku {
                     name: "三色同順".into(),
                     han: Some(2),
+                    yakuman: None,
+                    cond: Some(YakuCondition::Tiles {
+                        tiles: vec!["s5".into()]
+                    }),
+                },
+                HintYaku {
+                    name: "赤ドラ".into(),
+                    han: Some(1),
                     yakuman: None,
                     cond: Some(YakuCondition::Tiles {
                         tiles: vec!["s5".into()]
@@ -1078,9 +1169,9 @@ mod tests {
         let req = base_req(Mode::Yonma, "m234p456s3334567", &["p4"]);
         let preview = evaluate_preview(&req).unwrap().expect("tenpai");
         assert_eq!(preview.min_tier, None);
-        assert_eq!(preview.max_tier, Some(ScoreTier::Mangan));
+        assert_eq!(preview.max_tier, Some(ScoreTier::Haneman));
         assert_eq!(preview.certain_han, Some(2));
-        assert_eq!(preview.possible_han, Some(3));
+        assert_eq!(preview.possible_han, Some(4));
 
         type WaitSummary<'a> = (&'a str, Option<u32>, Option<u32>, Option<ScoreTier>);
         let waits_summary: Vec<WaitSummary<'_>> = preview
@@ -1093,7 +1184,7 @@ mod tests {
             vec![
                 ("s2", Some(3900), Some(8000), Some(ScoreTier::Mangan)),
                 ("s4", Some(2600), Some(7900), None),
-                ("s5", Some(3900), Some(8000), Some(ScoreTier::Mangan)),
+                ("s5", Some(3900), Some(12000), Some(ScoreTier::Haneman)),
                 ("s7", Some(2600), Some(7900), None),
                 ("s8", Some(3900), Some(8000), Some(ScoreTier::Mangan)),
             ]
@@ -1126,6 +1217,14 @@ mod tests {
                     yakuman: None,
                     cond: Some(YakuCondition::Tiles {
                         tiles: vec!["s2".into(), "s5".into(), "s8".into()]
+                    }),
+                },
+                HintYaku {
+                    name: "赤ドラ".into(),
+                    han: Some(1),
+                    yakuman: None,
+                    cond: Some(YakuCondition::Tiles {
+                        tiles: vec!["s5".into()]
                     }),
                 },
             ]
@@ -1192,9 +1291,9 @@ mod tests {
         // Row 5: Riichi declaration preview locking 1m (d0)
         let riichi_1m = &hint.riichi_previews["d0"];
         assert_eq!(riichi_1m.min_tier, None);
-        assert_eq!(riichi_1m.max_tier, Some(ScoreTier::Mangan));
+        assert_eq!(riichi_1m.max_tier, Some(ScoreTier::Haneman));
         assert_eq!(riichi_1m.certain_han, Some(3));
-        assert_eq!(riichi_1m.possible_han, Some(2));
+        assert_eq!(riichi_1m.possible_han, Some(3));
         let riichi_waits: Vec<(&str, Option<u32>, Option<u32>)> = riichi_1m
             .waits
             .iter()
@@ -1205,7 +1304,7 @@ mod tests {
             vec![
                 ("s2", Some(7700), Some(8000)),
                 ("s4", Some(5200), Some(7900)),
-                ("s5", Some(7700), Some(8000)),
+                ("s5", Some(7700), Some(12000)),
                 ("s7", Some(5200), Some(7900)),
                 ("s8", Some(7700), Some(8000)),
             ]
@@ -1248,6 +1347,14 @@ mod tests {
                     yakuman: None,
                     cond: Some(YakuCondition::Tiles {
                         tiles: vec!["s2".into(), "s5".into(), "s8".into()]
+                    }),
+                },
+                HintYaku {
+                    name: "赤ドラ".into(),
+                    han: Some(1),
+                    yakuman: None,
+                    cond: Some(YakuCondition::Tiles {
+                        tiles: vec!["s5".into()]
                     }),
                 },
             ]
@@ -1418,5 +1525,58 @@ mod tests {
                 .any(|y| y.name == "立直" && y.cond.is_none())
         );
         assert!(!cur.luck);
+    }
+
+    #[test]
+    fn mixed_yakuman_waits_split_certain_and_possible_and_respects_riichi_allowed() {
+        // Shanpon wait on z4 (Daisuushii) and z5 (Shousuushii), open Pon of z1/z2/z3, pair z4z4 z5z5?
+        // With z111 z222 z333 z44 + m22 -> open, waits on z4 (Daisuushii) or m2 (Shousuushii).
+        let req = base_req(Mode::Yonma, "m22z44,z111-,z222-,z333-", &["p1"]);
+        let preview = evaluate_preview(&req).unwrap().expect("tenpai");
+        assert!(preview.certain.is_empty());
+        assert!(preview.possible.iter().any(|y| y.name == "大四喜"));
+        assert!(preview.possible.iter().any(|y| y.name == "小四喜"));
+
+        // Visible red 5s (tid 88) removes aka uplift on s5 in row 3 hand.
+        let mut req_seen_aka = base_req(Mode::Yonma, "m234p456s3334567", &["p4"]);
+        req_seen_aka.visible_tiles.push(88);
+        let seen_preview = evaluate_preview(&req_seen_aka).unwrap().expect("tenpai");
+        assert_eq!(seen_preview.max_tier, Some(ScoreTier::Mangan));
+        assert!(!seen_preview.possible.iter().any(|y| y.name == "赤ドラ"));
+
+        // Candidate with riichi_allowed = false must not report Riichi as possible.
+        let (concealed, drawn, melds, indicators) =
+            parse_hand_with_draw(Mode::Yonma, "m334455p22345s34", "p9", &["p1"]);
+        let hint = compute_tenpai_hint(&TenpaiHintInput {
+            mode: Mode::Yonma,
+            round_wind: 0,
+            seat_wind: 1,
+            wall_remaining: 40,
+            player_score: 25000,
+            concealed,
+            drawn: Some(drawn.clone()),
+            melds,
+            kita_count: 0,
+            indicators,
+            visible_outside_own: Vec::new(),
+            own_river_kinds: Vec::new(),
+            missed_agari: false,
+            riichi_established: false,
+            double_riichi: false,
+            ippatsu_eligible: false,
+            discard_candidates: vec![DiscardCandidate {
+                tile_ref: "d0".into(),
+                tile_id: drawn.1,
+                riichi_allowed: false,
+            }],
+        })
+        .unwrap()
+        .expect("hint");
+        assert!(
+            !hint.previews["d0"]
+                .possible
+                .iter()
+                .any(|y| y.name == "立直")
+        );
     }
 }

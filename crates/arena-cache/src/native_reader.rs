@@ -233,16 +233,20 @@ impl PublicTimeline {
             .chunks_exact(34 * TILE_V6_DIM)
             .map(|seat| seat.chunks_exact(TILE_V6_DIM).collect::<Vec<_>>())
             .collect();
-        let candidates: Vec<Vec<f32>> = if p.candidates.is_empty() {
-            vec![vec![0.0f32; 36]]
+        let (candidates, candidate_valid): (Vec<Vec<f32>>, Vec<bool>) = if p.candidates.is_empty() {
+            (vec![vec![0.0f32; 36]], vec![false])
         } else {
-            p.candidates.iter().map(|k| k.features().to_vec()).collect()
+            (
+                p.candidates.iter().map(|k| k.features().to_vec()).collect(),
+                vec![true; p.candidates.len()],
+            )
         };
         let inputs = json!({
             "tiles": tiles,
             "global_ctx": v6.global_ctx.as_slice(),
             "opp_ctx": v6.opp_ctx.iter().map(|r| r.as_slice()).collect::<Vec<_>>(),
             "candidates": candidates,
+            "candidate_valid": candidate_valid,
             "events": v6.events.iter().map(|e| e.as_slice()).collect::<Vec<_>>(),
             "event_valid": vec![1.0f32; v6.events.len()],
             "prefix": v6.prefix_summary,

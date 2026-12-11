@@ -49,63 +49,17 @@ impl GameState3P {
 
         // Check opponents for chankan-style ron on kita using O(1) LUT + self.rule
         let np: u8 = 3;
-        let lut = luts();
-        let tile_class = tile / 4;
         let mut chankan_ronners = Vec::new();
 
         for i in 0..np {
             if i == pid {
                 continue;
             }
-            let p = &self.players[i as usize];
-            if p.missed_agari_riichi || p.missed_agari_doujun {
-                continue;
-            }
-            let wmask =
-                lut.wait_mask_34_3p(&p.counts34, &p.base5_codes, p.melds.len(), &p.counts34);
-            if (wmask & (1u64 << tile_class)) == 0 {
-                continue;
-            }
-            if (wmask & p.discard_mask34) != 0 {
-                continue;
-            }
-
-            let cond = Conditions {
-                tsumo: false,
-                riichi: p.riichi_declared,
-                double_riichi: p.double_riichi_declared,
-                ippatsu: p.ippatsu_cycle,
-                chankan: false, // Kita does not award chankan yaku
-                player_wind: Wind::from((i + np - self.oya) % np),
-                round_wind: Wind::from(self.round_wind),
-                riichi_sticks: self.riichi_sticks,
-                honba: u32::from(self.honba),
-                is_sanma: true,
-                num_players: np,
-                kita_count: p.kita_tiles.len() as u8,
-                ..Default::default()
-            };
-            let res = evaluate_from_tiles_and_codes(
-                &p.hand,
-                &p.counts34,
-                &p.base5_codes,
-                &p.melds,
-                &self.rule,
-                tile,
-                &self.wall.dora_indicators,
-                &[],
-                cond,
-                true,
-            );
-            if res.is_win && (res.yakuman || res.han >= 1) {
+            let (claim, missed_shape) = self.kita_ron_claim(i, tile);
+            if let Some(ron) = claim {
                 chankan_ronners.push(i);
-                self.current_claims.entry(i).or_default().push(Action::new(
-                    ActionType::Ron,
-                    Some(tile),
-                    vec![],
-                    Some(i),
-                ));
-            } else if res.has_win_shape {
+                self.current_claims.entry(i).or_default().push(ron);
+            } else if missed_shape {
                 self.players[i as usize].missed_agari_doujun = true;
             }
         }
@@ -120,6 +74,55 @@ impl GameState3P {
                 p.ippatsu_cycle = false;
             }
             self.resolve_kita_rinshan(pid);
+        }
+    }
+
+    pub(crate) fn kita_ron_claim(&self, i: u8, tile: u8) -> (Option<Action>, bool) {
+        let np: u8 = 3;
+        let p = &self.players[i as usize];
+        if p.missed_agari_riichi || p.missed_agari_doujun {
+            return (None, false);
+        }
+        let tile_class = tile / 4;
+        let wmask = luts().wait_mask_34_3p(&p.counts34, &p.base5_codes, p.melds.len(), &p.counts34);
+        if (wmask & (1u64 << tile_class)) == 0 || (wmask & p.discard_mask34) != 0 {
+            return (None, false);
+        }
+
+        let cond = Conditions {
+            tsumo: false,
+            riichi: p.riichi_declared,
+            double_riichi: p.double_riichi_declared,
+            ippatsu: p.ippatsu_cycle,
+            chankan: false, // Kita does not award chankan yaku
+            player_wind: Wind::from((i + np - self.oya) % np),
+            round_wind: Wind::from(self.round_wind),
+            riichi_sticks: self.riichi_sticks,
+            honba: u32::from(self.honba),
+            is_sanma: true,
+            num_players: np,
+            kita_count: p.kita_tiles.len() as u8,
+            ..Default::default()
+        };
+        let res = evaluate_from_tiles_and_codes(
+            &p.hand,
+            &p.counts34,
+            &p.base5_codes,
+            &p.melds,
+            &self.rule,
+            tile,
+            &self.wall.dora_indicators,
+            &[],
+            cond,
+            true,
+        );
+        if res.is_win && (res.yakuman || res.han >= 1) {
+            (
+                Some(Action::new(ActionType::Ron, Some(tile), vec![], Some(i))),
+                false,
+            )
+        } else {
+            (None, res.has_win_shape)
         }
     }
 

@@ -82,6 +82,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional URL prefix when served behind a reverse proxy (e.g. /arena)",
     )
     p.add_argument(
+        "--trusted-proxies",
+        default=os.environ.get("ARENA_TRUSTED_PROXIES", "127.0.0.1,::1"),
+        help="Comma-separated trusted reverse-proxy IPs or CIDRs allowed to supply forwarded headers",
+    )
+    p.add_argument(
+        "--spectator-delay-sec",
+        type=float,
+        default=float(os.environ.get("ARENA_SPECTATOR_DELAY_SEC", "0.0")),
+        help="Optional delay in seconds applied to live spectator room snapshots (default: 0.0)",
+    )
+    p.add_argument(
         "--require-account",
         action="store_true",
         default=os.environ.get("ARENA_REQUIRE_ACCOUNT", "").strip().lower() in ("1", "true", "yes", "on"),
@@ -138,6 +149,10 @@ def config_from_args(args: argparse.Namespace) -> ArenaServerConfig:
         admin_token=args.admin_token,
         allow_open_registration=bool(args.allow_open_registration),
         root_path=args.root_path,
+        trusted_proxies=tuple(
+            entry.strip() for entry in str(args.trusted_proxies or "").split(",") if entry.strip()
+        ),
+        spectator_delay_sec=max(0.0, float(args.spectator_delay_sec)),
         require_account=bool(args.require_account),
         max_bots_per_user=max(1, int(args.max_bots_per_user)),
         max_bots_per_mode=int(args.max_bots_per_mode) if int(args.max_bots_per_mode) > 0 else None,
