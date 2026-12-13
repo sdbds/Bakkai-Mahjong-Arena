@@ -88,6 +88,10 @@ docker compose up -d --build
 
 ### 3. 🔐 无中心 P2P 协议与房主掉线容灾（`crates/arena-p2p` & `bakkai_arena.p2p`）
 
+东风战和半庄与本地裁判共用终场规则。`sudden_death=True` 时，若换庄进入延长场且无人达到目标分，最多延长一个场风；庄家领先终止由 `agari_yame` 控制。
+
+Rust 调用方注意：`MentalDeckPeer::new` 现与 `try_new` 一样返回 `Result<Self, MentalDeckError>`。请使用 `MentalDeckPeer::try_new(...)?` 或显式处理错误，不再依赖无效座位触发 panic。Python 的 `P2pSession` 接口不变。
+
 > [!NOTE]
 > **实验性功能 / 局后审计模式**：Stage A 置换证明尚未实现；针对 Stage A 换牌攻击的牌山完整性目前在局末通过全牌山双射审计验证，而非实时 Bayer-Groth 零知识洗牌证明。
 
@@ -111,6 +115,7 @@ docker compose up -d --build
 - **精确 O(1) 查找表**：内置 `SHANTEN_LUT`（`17.43 MiB`）、`SUIT_CAP_LUT`（`1.86 MiB`）与 `HAND_LUT`（`238 KiB`）。
 - **`GpuHandEvaluator`**：逐位精确的 GPU 批量向听数、34 路切牌向听数、听牌掩码与进张数（Ukeire）评估器。
 - **`GpuMahjaxEnv`**：**实验性门前清（`menzen`）高吞吐沙盒**（38 个动作，不含吃/碰/杠副露，采用简化门清计分——`IS_OFFICIAL_REFEREE = False`；正式全规则裁决请使用 `RiichiEnv` / `VecEnv` / `ArenaGame`）。
+- 开启 `auto_reset=True` 时，`step()` 返回的 `obs.done` 标记刚结束的牌桌。发生重置时从 `obs.terminal_scores[obs.done]` 取终局分数；`obs.scores` 和合法动作已经属于新局。未发生重置时 `terminal_scores` 为 `None`。
 
 ---
 
@@ -120,6 +125,8 @@ docker compose up -d --build
 - **受 MahJax 启发的位压缩原语**：预计算 Base-5 `[u32; 4]` 配牌关键帧（`KyokuKeyframe`，`256 B`）、定长 `u32` `EventWord32` 指令、无损物理 `MeldPack32`（`u32`）、`DecompPack32[4]` 花色拆解、`YakuMask64`（`u64`）与 `TileSet64`（`u64` 听牌 / 振听安全 / 碰 / 吃 / 杠 / 绝张位掩码）。
 - **录制开关与可选 `384 B` 对齐 `SidecarFrame`**：`ArenaGame(..., record_bkr=True, record_pass_meta=False, include_sidecar=False)` 支持按需录制 `CallPassMeta`（`record_pass_meta`）以及可选的 64 字节对齐尾部侧车段 `SidecarFrame`（`384 B/帧`），可通过 `BkrReplay.extract_sidecar()` 或 Rayon 并行 `batch_extract_bkr_sidecars(...)` 零拷贝映射至 NumPy（`SIDECAR_DTYPE`）/ PyTorch / CUDA，亦支持 `BkrReplay.export_dtb4(...)` 直接导出。
 - **外部格式桥接**：可选导入/导出适配 **MJAI** `.jsonl`/`.jsonl.gz`、**天凤** `<mjloggm>` XML 及 **雀魂**（`MjSoulReplay`）。
+- **训练帧兼容性**：带内联侧车的新文件标记为 BKR 1.1，紧凑文件仍为 1.0，帧布局不变。读取旧版 1.0 侧车时自动从事件重建加杠、九种九牌和多人荣和等决策帧，不改写原文件。同一张牌的多个荣和帧共用结算前的 `event_idx`、分数和供托。使用 `with_sidecar()` 可生成支持零拷贝的新版本。
+- **三麻 DTB5 导出**：固定使用食断、筒索各一张赤五。其他赤牌配置或禁食断的 BKR 仍可复盘，但不能导出为当前 DTB5。导入 MJAI 时若牌谱中未出现所有赤牌，请显式传入实际规则，例如 `BkrReplay.from_mjai(events, rule="sanma_tenhou")`。
 
 ---
 

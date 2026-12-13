@@ -88,6 +88,10 @@ Built-in presets for **4-Player (`yonma`)** and **3-Player (`sanma`)**:
 
 ### 3. 🔐 Server-less P2P Protocol & Host-Disconnect Failover (`crates/arena-p2p` & `bakkai_arena.p2p`)
 
+East and South matches use the local referee's match-end rules. With `sudden_death=True`, a dealer rotation below the target score can extend play by up to one wind. The `agari_yame` setting controls early termination when the dealer leads.
+
+Rust migration: `MentalDeckPeer::new` now returns `Result<Self, MentalDeckError>`, just like `try_new`. Use `MentalDeckPeer::try_new(...)?` or handle the error explicitly instead of relying on a panic for invalid seats. Python's `P2pSession` API is unchanged.
+
 > [!NOTE]
 > **Experimental / Post-Kyoku Audited**: Stage A permutation proofs are not yet implemented; deck integrity against Stage A substitution is verified post-kyoku rather than via a live Bayer-Groth ZK shuffle proof.
 
@@ -111,6 +115,7 @@ Built-in presets for **4-Player (`yonma`)** and **3-Player (`sanma`)**:
 - **Exact O(1) Lookup Tables**: `SHANTEN_LUT` (`17.43 MiB`), `SUIT_CAP_LUT` (`1.86 MiB`), and `HAND_LUT` (`238 KiB`).
 - **`GpuHandEvaluator`**: Bit-exact GPU batched shanten, 34-way discard shanten, wait masks, and ukeire.
 - **`GpuMahjaxEnv`**: **Experimental closed-hand (`menzen`) throughput sandbox** (38 actions, no Chi/Pon/Kan open melds, simplified closed-hand scoring — `IS_OFFICIAL_REFEREE = False`; use `RiichiEnv` / `VecEnv` / `ArenaGame` for official full-rule adjudication).
+- With `auto_reset=True`, `step()` flags ended tables in `obs.done`. After a reset, read `obs.terminal_scores[obs.done]` for final scores. The regular scores and legal actions already describe the next hand. Without a reset, `terminal_scores` is `None`.
 
 ---
 
@@ -120,6 +125,8 @@ Built-in presets for **4-Player (`yonma`)** and **3-Player (`sanma`)**:
 - **MahJax-Inspired Bit-Packed Primitives**: Precomputes Base-5 `[u32; 4]` haipai keyframes (`KyokuKeyframe`, `256 B`), fixed `u32` `EventWord32` instructions, lossless physical `MeldPack32` (`u32`), `DecompPack32[4]` suit decompositions, `YakuMask64` (`u64`), and `TileSet64` (`u64` wait / furiten-safe / pon / chi / kan / exhausted bitmasks).
 - **Recorder Switches & Optional `384 B` Aligned `SidecarFrame`**: `ArenaGame(..., record_bkr=True, record_pass_meta=False, include_sidecar=False)` supports configurable `CallPassMeta` recording (`record_pass_meta`) and an optional 64-byte aligned `SidecarFrame` tail section (`384 B/frame`) mapped zero-copy into NumPy (`SIDECAR_DTYPE`) / PyTorch / CUDA via `BkrReplay.extract_sidecar()` or Rayon-parallel `batch_extract_bkr_sidecars(...)`, plus direct `BkrReplay.export_dtb4(...)`.
 - **External Format Bridges**: Optional import/export adapters for **MJAI** `.jsonl`/`.jsonl.gz`, **Tenhou** `<mjloggm>` XML, and **Majsoul** (`MjSoulReplay`).
+- **Training frame compatibility**: New inline sidecars use BKR 1.1. Compact files stay at 1.0, and the frame layout is unchanged. The reader rebuilds old 1.0 sidecars from events to recover added-kan, nine-terminals and multi-Ron decisions without modifying the source. Winners on one discard share the pre-settlement `event_idx`, scores and riichi sticks. Use `with_sidecar()` to create a new zero-copy version.
+- **Sanma DTB5 export**: The current teacher requires open tanyao and one red five each in pinzu and souzu. Other BKR rule sets remain replayable but cannot be exported to DTB5. For MJAI logs that do not show every red five, pass the actual rule explicitly, e.g. `BkrReplay.from_mjai(events, rule="sanma_tenhou")`.
 
 ---
 

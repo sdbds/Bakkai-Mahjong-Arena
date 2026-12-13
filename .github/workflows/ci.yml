@@ -102,5 +102,8 @@ jobs:
           WHEEL=$(ls dist/*.whl | head -n 1)
           python -m pip install "./${WHEEL}[arena,dev]"
 
-      - name: Run pytest suite
-        run: pytest -m "not slow and not cuda"
+      - name: Run README Python examples against the installed wheel
+        run: pytest -v tests/test_readme_examples.py
+
+      - name: Run remaining pytest suite
+        run: pytest -m "not slow and not cuda" --ignore=tests/test_readme_examples.py

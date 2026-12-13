@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import bakkai_arena as ba
 
 
@@ -13,6 +15,33 @@ def test_all_presets_load_and_roundtrip_json() -> None:
         d = ba.rule_to_dict(r)
         r2 = ba.rule_from_dict(d)
         assert r == r2
+
+
+@pytest.mark.parametrize("preset", ba.PRESETS)
+def test_double_wind_override_roundtrips_without_mutating_preset(preset: str) -> None:
+    original = ba.preset_rule(preset)
+    before = original.to_json()
+    changed = ba.custom_rule(preset, double_wind_4fu=not original.double_wind_4fu)
+    assert changed.double_wind_4fu is not original.double_wind_4fu
+    assert ba.custom_rule(original, double_wind_4fu=changed.double_wind_4fu) == changed
+    assert original.to_json() == before
+    assert ba.custom_rule(changed, double_wind_4fu=original.double_wind_4fu).to_json() == before
+    assert ("double_wind_4fu" in ba.rule_to_dict(changed)) == (not changed.double_wind_4fu)
+
+
+def test_custom_double_wind_pair_changes_the_scored_fu() -> None:
+    # South pair on the South seat in the South round: 28 + 2 vs 28 + 4 before rounding.
+    hand, _ = ba.parse_hand("13m444p234678s22z")
+    cond = ba.Conditions(tsumo=True, player_wind=ba.SOUTH, round_wind=ba.SOUTH)
+    for enabled, expected_fu in [(False, 30), (True, 40)]:
+        rule = ba.custom_rule("tenhou", double_wind_4fu=enabled)
+        win = ba.HandEvaluator(hand, [], rule=rule).calc(ba.parse_tile("2m"), conditions=cond)
+        assert win.is_win and win.fu == expected_fu
+
+
+def test_custom_rule_rejects_misspelled_field() -> None:
+    with pytest.raises(ValueError, match="unknown GameRule fields.*double_wind_4uf"):
+        ba.custom_rule("tenhou", double_wind_4uf=False)
 
 
 def test_kiriage_mangan_tenhou_vs_mleague() -> None:

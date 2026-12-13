@@ -34,8 +34,9 @@ maturin develop --release --locked --extras arena,dev
 
 ```bash
 # Rust workspace lints and unit/integration tests
-cargo clippy --workspace --exclude arena-py --all-targets --locked -- -D clippy::correctness
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings -D clippy::allow_attributes_without_reason
 cargo test --workspace --exclude arena-py --locked
+cargo test -p arena-py --lib --locked  # Requires a linkable Python runtime
 
 # Python SDK & arena server tests
 pytest -m "not slow and not cuda"
@@ -46,6 +47,25 @@ If you modify Rust code in `crates/`, rebuild the extension before running `pyte
 ```bash
 maturin develop --release --locked
 ```
+
+### Incremental Rust Audit
+
+CI runs the same [pinned ohmyrust scanner](https://github.com/agnogad/ohmyrust/blob/cef2cfad6eb46ae067082b5cf0d89f9810903cf9/skills/ohmyrust/scripts/audit.mjs)
+on the PR base (or the previous main revision) and the working tree. All unwaived
+errors block the build. Existing warnings may move, but a new warning cannot be
+offset by deleting another. For files flagged for clone density, the count must
+not grow. Use a local lint reason when an exception is necessary; avoid broad waivers.
+
+To check locally, supply the scanner and a clean source snapshot of the base revision:
+
+```bash
+node --test .ohmyrust/check.test.mjs
+node .ohmyrust/check.mjs /path/to/audit.mjs /path/to/base-tree
+```
+
+For changes to rollout branching, `cargo run --release --locked -p arena-env --example bench_rollout_spawn`
+reports single-threaded spawn-and-drop timings with and without event history.
+Compare runs on the same machine with the same build profile.
 
 ## Pull Request Guidelines
 

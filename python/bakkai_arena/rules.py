@@ -49,8 +49,10 @@ def custom_rule(preset: str | GameRule = "tenhou", **overrides: Any) -> GameRule
             kuitan_allowed=False,
         )
     """
-    base = preset_rule(preset) if isinstance(preset, str) else GameRule.from_json(preset.to_json())
-    data = json.loads(base.to_json())
+    base = preset_rule(preset) if isinstance(preset, str) else preset
+    data = rule_to_dict(base)
+    # Compact rule JSON omits this field when true, but it is always configurable.
+    data["double_wind_4fu"] = base.double_wind_4fu
     unknown = set(overrides).difference(data)
     if unknown:
         raise ValueError(f"unknown GameRule fields: {sorted(unknown)}; valid fields: {sorted(data)}")
@@ -64,7 +66,7 @@ def custom_rule(preset: str | GameRule = "tenhou", **overrides: Any) -> GameRule
             data[k] = [int(x) for x in uma_list]
         else:
             data[k] = v
-    return GameRule.from_json(json.dumps(data))
+    return rule_from_dict(data)
 
 
 def rule_to_dict(rule: GameRule) -> dict[str, Any]:
