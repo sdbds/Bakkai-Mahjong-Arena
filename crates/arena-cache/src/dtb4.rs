@@ -307,11 +307,20 @@ pub fn write_compact_v4_packet<W: Write>(
             }
             if cand_len > 0 && labels.complete_for(&p.candidates)? {
                 ron_present = true;
+                let mut label_lut = [None::<usize>; 74];
+                for (li, l) in labels.candidates.iter().enumerate() {
+                    let slot =
+                        l.action_key.face.index() + 37 * usize::from(l.action_key.declares_riichi);
+                    if slot < 74 {
+                        label_lut[slot] = Some(li);
+                    }
+                }
                 for (a, key) in p.candidates.iter().enumerate() {
-                    let label = labels
-                        .candidates
-                        .iter()
-                        .find(|l| &l.action_key == key)
+                    let slot = key.face.index() + 37 * usize::from(key.declares_riichi);
+                    let label = label_lut
+                        .get(slot)
+                        .and_then(|&opt| opt)
+                        .and_then(|li| labels.candidates.get(li))
                         .ok_or_else(|| err("missing candidate in complete ron labels"))?;
                     let eligible = label
                         .eligible

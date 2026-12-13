@@ -8,8 +8,9 @@
 use rayon::prelude::*;
 
 use crate::evaluator::HandEvaluator;
-use crate::lut::{POW34, encode34, luts};
+use crate::lut::{CompactMeld, POW34, encode34, fast_score_14, luts};
 use crate::rule::GameRule;
+use crate::score::calculate_score;
 use crate::types::{Conditions, Meld, MeldType, Wind};
 use crate::yaku::{ID_PINFU, ID_TANYAO};
 
@@ -164,6 +165,62 @@ fn tactical_melds_to_core(melds: &[TacticalMeld]) -> Vec<Meld> {
     out
 }
 
+#[inline]
+fn is_green_f37(f37: u8) -> bool {
+    matches!(f37, 19 | 20 | 21 | 23 | 25 | 32)
+}
+
+#[inline]
+fn tactical_melds_to_compact(melds: &[TacticalMeld]) -> ([CompactMeld; 4], usize) {
+    let mut out = [CompactMeld {
+        kind: 0,
+        tile_kind: 0,
+        has_red: false,
+        non_green_or_red5s: false,
+    }; 4];
+    let n = melds.len().min(4);
+    for (i, m) in melds.iter().take(n).enumerate() {
+        let len = usize::from(m.len).min(4);
+        let mut min_t34 = 33u8;
+        let mut has_red = false;
+        let mut non_green = false;
+        for &f37 in &m.faces37[..len] {
+            let t34 = face37_to_t34(f37) as u8;
+            if t34 < min_t34 {
+                min_t34 = t34;
+            }
+            if f37 >= 34 {
+                has_red = true;
+            }
+            if !is_green_f37(f37) {
+                non_green = true;
+            }
+        }
+        out[i] = CompactMeld {
+            kind: m.kind,
+            tile_kind: if len > 0 { min_t34 } else { 0 },
+            has_red,
+            non_green_or_red5s: non_green,
+        };
+    }
+    (out, n)
+}
+
+#[inline]
+fn add_melds_to_owned(counts34: &[u8; 34], melds: &[TacticalMeld]) -> [u8; 34] {
+    let mut owned = *counts34;
+    for m in melds {
+        let len = usize::from(m.len).min(4);
+        for &f37 in &m.faces37[..len] {
+            let t = face37_to_t34(f37);
+            if t < 34 {
+                owned[t] = owned[t].saturating_add(1).min(4);
+            }
+        }
+    }
+    owned
+}
+
 /// Exact unseen ukeire (and tenpai wait bitmask if `cur_sh <= 0`) for ANY shanten level (`cur_sh >= 0`).
 pub fn exact_ukeire_4p(
     counts34: &[u8; 34],
@@ -172,9 +229,22 @@ pub fn exact_ukeire_4p(
     cur_sh: i8,
     unseen34: &[u8; 34],
 ) -> (u32, u64) {
+    exact_ukeire_4p_owned(counts34, codes, n_meld, cur_sh, counts34, unseen34)
+}
+
+/// Exact unseen ukeire using full `owned34` (concealed + melds) so 5th-copy pseudo-waits are excluded,
+/// accelerated by [`crate::lut::SingleSuitShantenCache`].
+pub fn exact_ukeire_4p_owned(
+    counts34: &[u8; 34],
+    codes: &[u32; 4],
+    n_meld: usize,
+    cur_sh: i8,
+    owned34: &[u8; 34],
+    unseen34: &[u8; 34],
+) -> (u32, u64) {
     let lut = luts();
     if cur_sh <= 0 {
-        let wmask = lut.wait_mask_34(counts34, codes, n_meld, counts34);
+        let wmask = lut.wait_mask_34(counts34, codes, n_meld, owned34);
         let mut uk = 0u32;
         let mut rem = wmask;
         while rem != 0 {
@@ -219,25 +289,19 @@ pub fn exact_ukeire_4p(
         }
     }
 
+    let cache = lut.shanten_cache(counts34, codes, n_meld);
     let mut uk = 0u32;
     let mut rem_mask = cand_mask;
-    let mut c_work = *counts34;
-    let mut codes_work = *codes;
     while rem_mask != 0 {
         let dt = rem_mask.trailing_zeros() as usize;
         rem_mask &= rem_mask - 1;
         let rem = unseen34[dt];
-        if rem == 0 || c_work[dt] >= 4 {
+        if rem == 0 || counts34[dt] >= 4 || owned34[dt] >= 4 {
             continue;
         }
-        c_work[dt] += 1;
-        let suit = (dt / 9).min(3);
-        codes_work[suit] += POW34[dt];
-        if lut.shanten(&c_work, &codes_work, n_meld) < cur_sh {
+        if cache.shanten_after_add(lut, counts34, codes, dt) < cur_sh {
             uk += u32::from(rem);
         }
-        c_work[dt] -= 1;
-        codes_work[suit] -= POW34[dt];
     }
     (uk, 0)
 }
@@ -928,26 +992,50 @@ fn eval_standing_hand(
     let lut = luts();
     let codes = encode34(c_hand);
     let n_meld = melds_all.len();
+    let owned = add_melds_to_owned(c_hand, melds_all);
     let post_sh = lut.shanten(c_hand, &codes, n_meld);
-    let (uk, wmask) = exact_ukeire_4p(c_hand, &codes, n_meld, post_sh, unseen34);
+    let (uk, wmask) = exact_ukeire_4p_owned(c_hand, &codes, n_meld, post_sh, &owned, unseen34);
 
     let mut live_waits = 0u32;
     let mut max_pts = 0u32;
     let mut tenpai_has_yaku = false;
     if post_sh <= 0 && wmask != 0 {
         live_waits = uk;
-        let t136 = counts_aka_to_tiles136(c_hand, aka_h);
-        let r_melds = tactical_melds_to_core(melds_all);
-        let he = HandEvaluator::new(t136, r_melds);
+        let (cmelds, cm_len) = tactical_melds_to_compact(melds_all);
+        let concealed_reds = u8::from(aka_h[0]) + u8::from(aka_h[1]) + u8::from(aka_h[2]);
+        let p_wind = cond.player_wind as u8;
+        let r_wind = cond.round_wind as u8;
+        let is_oya = p_wind == 0;
+        let _ = dora_ind_136;
         let mut rem = wmask;
         while rem != 0 {
             let w = rem.trailing_zeros() as usize;
             rem &= rem - 1;
-            let w136 = (w * 4) as u8 + u8::from(w == 4 || w == 13 || w == 22);
-            let res = he.calc_ref(w136, dora_ind_136, &[], cond);
-            if res.is_win {
+            let out = fast_score_14(
+                lut,
+                c_hand,
+                &codes,
+                concealed_reds,
+                aka_h[2],
+                &cmelds[..cm_len],
+                w as u8,
+                false,
+                dora_mult,
+                cond.tsumo,
+                cond.riichi,
+                cond.double_riichi,
+                p_wind,
+                r_wind,
+            );
+            if out.is_win {
                 tenpai_has_yaku = true;
-                max_pts = max_pts.max(res.ron_agari);
+                let eff_han = if out.yakuman_mult > 0 {
+                    out.yakuman_mult.saturating_mul(13)
+                } else {
+                    out.han
+                };
+                let sc = calculate_score(eff_han, out.fu as u8, is_oya, cond.tsumo, 0, 4);
+                max_pts = max_pts.max(sc.pay_ron);
             }
         }
     }
@@ -973,25 +1061,20 @@ fn eval_call_with_discard(
 ) -> (i8, u32, f32, u32, u32, u32) {
     let lut = luts();
     let n_meld = melds_after.len();
-    let mut c_work = *c_after;
-    let mut codes_work = encode34(c_after);
+    let codes_after = encode34(c_after);
+    let cache = lut.shanten_cache(c_after, &codes_after, n_meld);
     let mut disc_sh = [99i8; 34];
     let mut best_sh = 99i8;
     let mut any = false;
 
     for d in 0..34 {
-        if c_work[d] == 0 || ((kuikae_mask >> d) & 1) != 0 {
+        if c_after[d] == 0 || ((kuikae_mask >> d) & 1) != 0 {
             continue;
         }
         any = true;
-        c_work[d] -= 1;
-        let sd = (d / 9).min(3);
-        codes_work[sd] -= POW34[d];
-        let sh = lut.shanten(&c_work, &codes_work, n_meld);
+        let sh = cache.shanten_after_sub(lut, c_after, &codes_after, d);
         disc_sh[d] = sh;
         best_sh = best_sh.min(sh);
-        c_work[d] += 1;
-        codes_work[sd] += POW34[d];
     }
 
     if !any {
@@ -1131,11 +1214,20 @@ pub fn compute_call_lookahead(inp: &CallLookaheadInput) -> [[f32; 10]; 5] {
     let n_meld = inp.own_melds.len();
     let own_open_melds = inp.own_melds.iter().filter(|m| m.is_open()).count();
 
+    let base_owned = add_melds_to_owned(&inp.counts34, &inp.own_melds);
     // Baseline current hand ukeire
     let mut cur_sh = inp.cur_sh;
     let cur_uk: u32 = if inp.is_call_response {
         let codes = encode34(&inp.counts34);
-        exact_ukeire_4p(&inp.counts34, &codes, n_meld, cur_sh.max(0), &inp.unseen34).0
+        exact_ukeire_4p_owned(
+            &inp.counts34,
+            &codes,
+            n_meld,
+            cur_sh.max(0),
+            &base_owned,
+            &inp.unseen34,
+        )
+        .0
     } else {
         let mut legal_disc = [false; 34];
         legal_disc.copy_from_slice(&inp.mask46[..34]);
@@ -1150,37 +1242,38 @@ pub fn compute_call_lookahead(inp: &CallLookaheadInput) -> [[f32; 10]; 5] {
         }
         let has_legal = (0..34).any(|d| legal_disc[d] && inp.counts34[d] > 0);
 
-        let mut c_work = inp.counts34;
-        let mut codes_work = encode34(&inp.counts34);
+        let codes_base = encode34(&inp.counts34);
+        let cache = lut.shanten_cache(&inp.counts34, &codes_base, n_meld);
         let mut d_shs = [99i8; 34];
         let mut best_d_sh = 99i8;
         for d in 0..34 {
-            if c_work[d] > 0 && (!has_legal || legal_disc[d]) {
-                c_work[d] -= 1;
-                let sd = (d / 9).min(3);
-                codes_work[sd] -= POW34[d];
-                let sh_d = lut.shanten(&c_work, &codes_work, n_meld);
+            if inp.counts34[d] > 0 && (!has_legal || legal_disc[d]) {
+                let sh_d = cache.shanten_after_sub(lut, &inp.counts34, &codes_base, d);
                 d_shs[d] = sh_d;
                 best_d_sh = best_d_sh.min(sh_d);
-                c_work[d] += 1;
-                codes_work[sd] += POW34[d];
             }
         }
+        let mut c_work = inp.counts34;
+        let mut owned_work = base_owned;
+        let mut codes_work = codes_base;
         let mut best_uk = 1u32;
         for d in 0..34 {
             if d_shs[d] == best_d_sh {
                 c_work[d] -= 1;
+                owned_work[d] = owned_work[d].saturating_sub(1);
                 let sd = (d / 9).min(3);
                 codes_work[sd] -= POW34[d];
-                let (uk_d, _) = exact_ukeire_4p(
+                let (uk_d, _) = exact_ukeire_4p_owned(
                     &c_work,
                     &codes_work,
                     n_meld,
                     best_d_sh.max(0),
+                    &owned_work,
                     &inp.unseen34,
                 );
                 best_uk = best_uk.max(uk_d);
                 c_work[d] += 1;
+                owned_work[d] = base_owned[d];
                 codes_work[sd] += POW34[d];
             }
         }

@@ -114,7 +114,7 @@ class TsumogiriAgent:
         n, a = batch.legal_mask.shape
         if n == 0:
             return np.empty((0,), dtype=np.uint16)
-        is_3p = a in (ACTION_SPACE_3P, ACTION_SPACE_3P_AKA)
+        is_3p = batch.scores.shape[1] == 3
         win_id = 56 if is_3p else 79
         pass_id = 58 if is_3p else 81
 
@@ -125,44 +125,53 @@ class TsumogiriAgent:
         can_pass = batch.legal_mask[:, pass_id]
         out = np.where(can_pass, pass_id, out)
 
-        # Discard drawn tile when in WaitAct (honor explicit aka slots when preserve_aka_actions=True)
+        # Discard drawn tile when in WaitAct (honor explicit aka slots when preserve_aka_actions=True,
+        # including multi-aka rules and fuse_riichi_discard=True where 3P action space is 97 or 99)
         has_drawn = (batch.phase == 0) & (batch.drawn_tile >= 0)
         if has_drawn.any():
-            drawn_tid = batch.drawn_tile
+            drawn_tid = batch.drawn_tile.astype(np.int64)
             drawn_kind = np.clip(drawn_tid // 4, 0, 33)
             disc_id = _TILE34_TO_COMPACT27[drawn_kind] if is_3p else drawn_kind
-            if is_3p and a >= ACTION_SPACE_3P_AKA:
-                aka_exact = np.where(drawn_tid == 52, 60, np.where(drawn_tid == 88, 61, -1))
-                aka_kind = np.where(drawn_kind == 13, 60, np.where(drawn_kind == 22, 61, -1))
+            has_3p_aka_slots = is_3p and a in (ACTION_SPACE_3P_AKA, ACTION_SPACE_3P_AKA + 37)
+            if has_3p_aka_slots:
+                aka_slot = np.where(drawn_kind == 13, 60, np.where(drawn_kind == 22, 61, -1))
             elif not is_3p:
-                aka_exact = np.where(
-                    drawn_tid == 16,
-                    34,
-                    np.where(drawn_tid == 52, 35, np.where(drawn_tid == 88, 36, -1)),
-                )
-                aka_kind = np.where(
+                aka_slot = np.where(
                     drawn_kind == 4,
                     34,
                     np.where(drawn_kind == 13, 35, np.where(drawn_kind == 22, 36, -1)),
                 )
             else:
-                aka_exact = np.full(n, -1, dtype=np.int64)
-                aka_kind = np.full(n, -1, dtype=np.int64)
+                aka_slot = np.full(n, -1, dtype=np.int64)
 
-            aka_exact_safe = np.clip(aka_exact, 0, a - 1)
-            use_aka_exact = has_drawn & (aka_exact >= 0) & batch.legal_mask[rows, aka_exact_safe]
-            disc_id = np.where(use_aka_exact, aka_exact, disc_id)
+            # Determine exact red-five identity for arbitrary multi-aka rules (`copy < aka_suit`):
+            # within concealed tiles of the same 5-kind, the lowest `hand_aka[suit]` tids are always red.
+            aka_suit = np.where(drawn_kind == 4, 0, np.where(drawn_kind == 13, 1, np.where(drawn_kind == 22, 2, -1)))
+            tids = batch.concealed_tids.astype(np.int64)
+            has_tids = (tids >= 0).any(axis=1)
+            smaller_same = ((tids >= 0) & ((tids // 4) == drawn_kind[:, None]) & (tids < drawn_tid[:, None])).sum(
+                axis=1
+            )
+            suit_aka_cnt = batch.hand_aka[rows, np.clip(aka_suit, 0, 2)].astype(np.int64)
+            drawn_is_aka = np.where(
+                has_tids,
+                (aka_suit >= 0) & (smaller_same < suit_aka_cnt),
+                (drawn_tid == 16) | (drawn_tid == 52) | (drawn_tid == 88),
+            )
+
+            aka_slot_safe = np.clip(aka_slot, 0, a - 1)
+            use_aka_exact = has_drawn & (aka_slot >= 0) & drawn_is_aka & batch.legal_mask[rows, aka_slot_safe]
+            disc_id = np.where(use_aka_exact, aka_slot, disc_id)
 
             valid_disc = has_drawn & (disc_id >= 0)
             safe_id = np.clip(disc_id, 0, a - 1)
             legal_drawn = valid_disc & batch.legal_mask[rows, safe_id]
 
             # Fallback for custom multi-aka rules when only the red-five slot is legal
-            aka_kind_safe = np.clip(aka_kind, 0, a - 1)
             use_aka_fallback = (
-                has_drawn & (~legal_drawn) & (aka_kind >= 0) & batch.legal_mask[rows, aka_kind_safe]
+                has_drawn & (~legal_drawn) & (aka_slot >= 0) & batch.legal_mask[rows, aka_slot_safe]
             )
-            out = np.where(legal_drawn, safe_id, np.where(use_aka_fallback, aka_kind, out))
+            out = np.where(legal_drawn, safe_id, np.where(use_aka_fallback, aka_slot, out))
 
         # Always take legal Ron / Tsumo win
         can_win = batch.legal_mask[:, win_id]
@@ -475,12 +484,14 @@ def _run_vec_pass(
         record_mjai_log=False,
         threads=int(threads),
         seed_stride=int(seed_stride),
+        stop_on_done=True,
     )
     np_players = vec.num_players
     if len(agents) != np_players:
         raise ValueError(f"game_mode={game_mode!r} requires {np_players} agents, got {len(agents)}")
 
     collected: dict[int, tuple[FinishedMatch, tuple[int, ...]]] = {}
+    launched = eff_envs
     decisions = 0
 
     def seat_map_for_gid(gid: int) -> tuple[int, ...]:
@@ -502,7 +513,7 @@ def _run_vec_pass(
         else:
             actions = np.argmax(batch.legal_mask, axis=1).astype(np.uint16)
 
-            # Only query agents for active games with `game_id < target_games` (avoids short-game bias & wasted work)
+            # Query agents for active games (`stop_on_done=True` ensures no overflow slots run)
             active_mask = batch.game_id < target_games
             if active_mask.any():
                 decisions += int(active_mask.sum())
@@ -521,10 +532,16 @@ def _run_vec_pass(
                         actions[sub_rows] = invoke_agent(agents[ag_idx], sub_batch)
 
             done_matches = vec.step(actions)
+        to_reset: list[int] = []
         for fm in done_matches:
             gid = int(fm.game_id)
             if gid < target_games and gid not in collected:
                 collected[gid] = (fm, seat_map_for_gid(gid))
+            if launched < target_games:
+                to_reset.append(int(fm.env))
+                launched += 1
+        if to_reset:
+            vec.reset_envs(to_reset)
 
     missing = [gid for gid in range(target_games) if gid not in collected]
     if missing:

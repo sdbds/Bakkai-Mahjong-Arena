@@ -36,7 +36,7 @@ pub fn calculate_score_with_options(
     kiriage_mangan: bool,
     honba_unit: u32,
 ) -> Score {
-    let np = num_players as u32;
+    let np = u32::from(num_players.max(2));
     let mut s = if han >= 5 {
         let base_points = match han {
             5 => 2000,
@@ -63,7 +63,9 @@ pub fn calculate_score_with_options(
     };
 
     if is_tsumo {
-        s.pay_tsumo_oya += honba * honba_unit;
+        if !is_oya {
+            s.pay_tsumo_oya += honba * honba_unit;
+        }
         s.pay_tsumo_ko += honba * honba_unit;
         s.total += honba * honba_unit * (np - 1);
     } else {

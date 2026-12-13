@@ -40,7 +40,7 @@ __device__ __forceinline__ int clamp15(int v) {
     return v < 0 ? 0 : (v < 15 ? v : 15);
 }
 
-extern "C" __global__ void decode_compact_v4_kernel(
+extern "C" __global__ __launch_bounds__(128, 6) void decode_compact_v4_kernel(
     const unsigned char* __restrict__ lut_raw,
     const unsigned char* __restrict__ headers,      // [B, 214]
     const unsigned char* __restrict__ ev_bytes,     // [B, E_byte_stride]
@@ -104,7 +104,7 @@ extern "C" __global__ void decode_compact_v4_kernel(
     const int tid = threadIdx.x;
     const unsigned char* hdr = headers + (size_t)r * 214;
 
-    // Shared memory state for row r (~5.6 KiB total -> high occupancy, zero local spills!)
+    // Persistent shared memory state for row r (~2.55 KiB, read during Phase D tile scatter).
     __shared__ unsigned char s_count[4][34];
     __shared__ unsigned char s_ep[4][34];
     __shared__ unsigned char s_lp[4][34];
@@ -125,35 +125,19 @@ extern "C" __global__ void decode_compact_v4_kernel(
     __shared__ unsigned char s_river_red5[4][3];
     __shared__ unsigned char s_river_red5_hand[4][3];
     __shared__ unsigned char s_unclaimed_r5[4][3];
-    __shared__ unsigned char s_unclaimed_cnt[34];
-    __shared__ unsigned char s_uncl_seat[4][34];
-    __shared__ unsigned char s_vism_seat[4][34];
 
-    __shared__ unsigned char s_discards[4];
     __shared__ short s_riichi_at[4];
     __shared__ unsigned char s_riichi_tile[4];
-    __shared__ unsigned char s_riichi_tsumo[4];
     __shared__ unsigned char s_last_hand[4];
     __shared__ unsigned char s_last_meld_disc[4];
-    __shared__ unsigned char s_streak[4];
-    __shared__ unsigned short s_recent_rate_f16[4];
-    __shared__ unsigned short s_recent_fill_f16[4];
-
-    __shared__ unsigned char s_first_meld_g[4];
-    __shared__ unsigned char s_last_meld_g[4];
-    __shared__ unsigned char s_dslm[4];
-    __shared__ unsigned char s_plms[4];
 
     __shared__ unsigned char s_dora_ind[34];
     __shared__ unsigned char s_dora_cnt[34];
-    __shared__ unsigned char s_dora_ind_len;
     __shared__ unsigned char s_ind_red5[3];
 
     __shared__ unsigned char s_vis_melds[34];
     __shared__ unsigned char s_meld_red5[4][3];
     __shared__ unsigned char s_meld_cnt[4];
-    __shared__ unsigned char s_open_meld_cnt[4];
-    __shared__ unsigned char s_meld_vis_dora[4];
     __shared__ unsigned char s_pend_ckan_seat;
 
     __shared__ unsigned char s_opp_m_tot[3][34];
@@ -167,33 +151,87 @@ extern "C" __global__ void decode_compact_v4_kernel(
     __shared__ unsigned char s_pub_vis[34];
     __shared__ unsigned char s_unseen[34];
 
-    // River & meld scratch for single-pass event replay (<=48 discards/seat, <=4 melds/seat x <=4 tiles)
-    __shared__ unsigned char s_rv_len[4];
-    __shared__ unsigned char s_rv_face[4][48];
-    __shared__ unsigned char s_rv_claimed[4][48];
+    // Union replay-only scratch (~1.1 KiB, dead after Phase C) with 1-opponent coalesced writeback staging
+    // (34 * 92 * 2 B = 6,256 B = 391 uint4 + 34 * 5 B = 170 B -> ~9.0 KiB total SMEM, 2.5x occupancy lift!).
+    struct ReplayScratch {
+        unsigned char uncl_seat[4][34];
+        unsigned char vism_seat[4][34];
+        unsigned char discards[4];
+        unsigned char riichi_tsumo[4];
+        unsigned char streak[4];
+        unsigned short recent_rate_f16[4];
+        unsigned short recent_fill_f16[4];
+        unsigned char first_meld_g[4];
+        unsigned char last_meld_g[4];
+        unsigned char dslm[4];
+        unsigned char plms[4];
+        unsigned char dora_ind_len;
+        unsigned char open_meld_cnt[4];
+        unsigned char meld_vis_dora[4];
+        unsigned char rv_len[4];
+        unsigned char rv_face[4][48];
+        unsigned char rv_claimed[4][48];
+        unsigned char m_len[4];
+        unsigned char m_mk[4][4];
+        unsigned char m_nt[4][4];
+        unsigned char m_cidx[4][4];
+        unsigned char m_tiles[4][4][4];
+        unsigned char r_vis_melds[34];
+        unsigned char r_taken[34];
+        unsigned char br_ring[4][6];
+        int br_total[4];
+        unsigned char tlist[16];
+        unsigned char pend_kan_tlist[16];
+        unsigned char extra_faces[16];
+        unsigned char rem_pon[16];
+        unsigned long long tf_opp[3];
+        int pend_kan_s;
+        int pend_kan_nt;
+        int last_ev_kan_mk;
+    };
+    struct TileStage {
+        uint4 tile_v4[391];
+        unsigned char cs_buf[170];
+    };
+    __shared__ union {
+        ReplayScratch rp;
+        TileStage st;
+    } s_u;
 
-    __shared__ unsigned char s_m_len[4];
-    __shared__ unsigned char s_m_mk[4][4];
-    __shared__ unsigned char s_m_nt[4][4];
-    __shared__ unsigned char s_m_cidx[4][4];
-    __shared__ unsigned char s_m_tiles[4][4][4];
-
-    // R7-O3: Thread-0 scratch & cross-thread handoff in __shared__ (eliminates local-memory spills).
-    __shared__ unsigned char s_r_vis_melds[34];
-    __shared__ unsigned char s_r_taken[34];
-    __shared__ unsigned char s_br_ring[4][6];
-    __shared__ int s_br_total[4];
-    __shared__ unsigned char s_tlist[16];
-    __shared__ unsigned char s_pend_kan_tlist[16];
-    __shared__ unsigned char s_extra_faces[16];
-    __shared__ unsigned char s_rem_pon[16];
-    __shared__ unsigned long long s_tf_opp[3];
-    __shared__ int s_pend_kan_s;
-    __shared__ int s_pend_kan_nt;
-    __shared__ int s_last_ev_kan_mk;
-    // Coalesced global writeback staging: [3 * 34 * 92] uint16 = 1173 uint4 (18.77 KiB) + [3 * 34 * 5] uint8 (510 B).
-    __shared__ uint4 s_tile_v4[1173];
-    __shared__ unsigned char s_cs_buf[510];
+    #define s_uncl_seat s_u.rp.uncl_seat
+    #define s_vism_seat s_u.rp.vism_seat
+    #define s_discards s_u.rp.discards
+    #define s_riichi_tsumo s_u.rp.riichi_tsumo
+    #define s_streak s_u.rp.streak
+    #define s_recent_rate_f16 s_u.rp.recent_rate_f16
+    #define s_recent_fill_f16 s_u.rp.recent_fill_f16
+    #define s_first_meld_g s_u.rp.first_meld_g
+    #define s_last_meld_g s_u.rp.last_meld_g
+    #define s_dslm s_u.rp.dslm
+    #define s_plms s_u.rp.plms
+    #define s_dora_ind_len s_u.rp.dora_ind_len
+    #define s_open_meld_cnt s_u.rp.open_meld_cnt
+    #define s_meld_vis_dora s_u.rp.meld_vis_dora
+    #define s_rv_len s_u.rp.rv_len
+    #define s_rv_face s_u.rp.rv_face
+    #define s_rv_claimed s_u.rp.rv_claimed
+    #define s_m_len s_u.rp.m_len
+    #define s_m_mk s_u.rp.m_mk
+    #define s_m_nt s_u.rp.m_nt
+    #define s_m_cidx s_u.rp.m_cidx
+    #define s_m_tiles s_u.rp.m_tiles
+    #define s_r_vis_melds s_u.rp.r_vis_melds
+    #define s_r_taken s_u.rp.r_taken
+    #define s_br_ring s_u.rp.br_ring
+    #define s_br_total s_u.rp.br_total
+    #define s_tlist s_u.rp.tlist
+    #define s_pend_kan_tlist s_u.rp.pend_kan_tlist
+    #define s_extra_faces s_u.rp.extra_faces
+    #define s_rem_pon s_u.rp.rem_pon
+    #define s_tf_opp s_u.rp.tf_opp
+    #define s_pend_kan_s s_u.rp.pend_kan_s
+    #define s_pend_kan_nt s_u.rp.pend_kan_nt
+    #define s_last_ev_kan_mk s_u.rp.last_ev_kan_mk
 
     // Zero shared arrays collaboratively
     for (int i = tid; i < 4 * 34; i += blockDim.x) {
@@ -213,7 +251,6 @@ extern "C" __global__ void decode_compact_v4_kernel(
         for (int rl = 0; rl < 3; ++rl) s_opp_chi_pos[o][rl][t] = 0;
     }
     if (tid < 34) {
-        s_unclaimed_cnt[tid] = 0;
         s_dora_ind[tid] = 0;
         s_dora_cnt[tid] = 0;
         s_vis_melds[tid] = 0;
@@ -1279,7 +1316,6 @@ extern "C" __global__ void decode_compact_v4_kernel(
                + (int)s_uncl_seat[2][tid] + (int)s_uncl_seat[3][tid];
         int vm = (int)s_vism_seat[0][tid] + (int)s_vism_seat[1][tid]
                + (int)s_vism_seat[2][tid] + (int)s_vism_seat[3][tid];
-        s_unclaimed_cnt[tid] = (unsigned char)uc;
         s_vis_melds[tid] = (unsigned char)vm;
         int pv = (int)s_dora_ind[tid] + uc + vm;
         int un = 4 - (int)s_own_hand[tid] - pv;
@@ -1439,157 +1475,197 @@ extern "C" __global__ void decode_compact_v4_kernel(
     }
     __syncthreads();
 
-    // Parallelize across all 102 (oi, t) pairs in SMEM, then flush to global memory with 100% coalesced uint4 stores!
-    if (tiles_out != nullptr) {
+    // Stage 1 opponent at a time (34 * 92 * 2 B = 6,256 B = 391 uint4) in SMEM union,
+    // flushing to global memory with 100% coalesced uint4 stores!
+    if (tiles_out != nullptr || count_support_out != nullptr) {
         const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
-        for (int i = tid; i < 1173; i += blockDim.x) {
-            s_tile_v4[i] = zero4;
-        }
-        __syncthreads();
-    }
-    if (tid < 102 && (tiles_out != nullptr || count_support_out != nullptr)) {
-        int oi = tid / 34;
-        int t = tid % 34;
-        int s = oi + 1;
-        unsigned char un = s_unseen[t];
-        if (tiles_out != nullptr) {
-            unsigned short* tl = reinterpret_cast<unsigned short*>(s_tile_v4) + (oi * 34 + t) * 92;
-
-            // 0..12: static tile identity
-            for (int c = 0; c < 12; ++c) tl[c] = lut->tile_id_12[t][c];
-            int seat_w = (s + 4 - dealer) & 3;
-            if (t == 27 + seat_w) tl[12] = 0x3C00;
-            if (t == 27 + round_w) tl[13] = 0x3C00;
-            tl[14] = lut->div4[clamp15((int)s_dora_cnt[t])];
-
-            tl[15] = lut->div4[clamp15((int)un)];
-            if (un == 0) tl[16] = 0x3C00;
-            if (un == 1) tl[17] = 0x3C00;
-            for (int k = 0; k < 4; ++k) {
-                if (lut->near_valid[k][t]) {
-                    tl[18 + k] = lut->div4[clamp15((int)s_unseen[lut->near_src[k][t]])];
+        for (int oi = 0; oi < 3; ++oi) {
+            if (tiles_out != nullptr) {
+                for (int i = tid; i < 391; i += blockDim.x) {
+                    s_u.st.tile_v4[i] = zero4;
                 }
+                __syncthreads();
             }
-            tl[22] = lut->div4[clamp15((int)s_own_hand[t])];
-            tl[23] = lut->div4[clamp15((int)s_pub_vis[t])];
-            tl[24] = lut->div4[clamp15((int)s_dora_ind[t])];
+            if (tid < 34) {
+                int t = tid;
+                int s = oi + 1;
+                unsigned char un = s_unseen[t];
+                if (tiles_out != nullptr) {
+                    unsigned short* tl = reinterpret_cast<unsigned short*>(s_u.st.tile_v4) + t * 92;
 
-            unsigned char cnt_o = s_count[s][t];
-            tl[25] = lut->div4[clamp15((int)cnt_o)];
-            const unsigned long long t_bit = 1ULL << t;
-            if ((s_hand_cut[s] & t_bit) != 0ULL) tl[26] = 0x3C00;
-            if ((s_draw_cut[s] & t_bit) != 0ULL) tl[27] = 0x3C00;
-            unsigned char ep = s_ep[s][t];
-            tl[28] = lut->div24[ep];
-            if (ep > 0 && ep <= 6) tl[29] = 0x3C00;
-            tl[30] = lut->div24[s_lp[s][t]];
-            tl[31] = lut->div70[s_eg[s][t]];
-            tl[32] = lut->div70[s_lg[s][t]];
-            if ((s_aor[s] & t_bit) != 0ULL) tl[33] = 0x3C00;
-            if ((s_par[s] & t_bit) != 0ULL) tl[34] = 0x3C00;
-            if ((s_sl[s]  & t_bit) != 0ULL) tl[35] = 0x3C00;
-            if ((s_phc[s] & t_bit) != 0ULL) tl[36] = 0x3C00;
-            if (s_riichi_at[s] >= 0 && (s_ppr[s] & t_bit) != 0ULL) tl[37] = 0x3C00;
-            if ((s_bfm[s] & t_bit) != 0ULL) tl[38] = 0x3C00;
-            if ((s_afm[s] & t_bit) != 0ULL) tl[39] = 0x3C00;
-            if ((s_alm[s] & t_bit) != 0ULL) tl[40] = 0x3C00;
+                    // 0..12: static tile identity
+                    for (int c = 0; c < 12; ++c) tl[c] = lut->tile_id_12[t][c];
+                    int seat_w = (s + 4 - dealer) & 3;
+                    if (t == 27 + seat_w) tl[12] = 0x3C00;
+                    if (t == 27 + round_w) tl[13] = 0x3C00;
+                    tl[14] = lut->div4[clamp15((int)s_dora_cnt[t])];
 
-            int tot_rv = (int)s_count[0][t] + (int)s_count[1][t] + (int)s_count[2][t] + (int)s_count[3][t];
-            tl[41] = lut->div4[clamp15(tot_rv - (int)cnt_o)];
+                    tl[15] = lut->div4[clamp15((int)un)];
+                    if (un == 0) tl[16] = 0x3C00;
+                    if (un == 1) tl[17] = 0x3C00;
+                    for (int k = 0; k < 4; ++k) {
+                        if (lut->near_valid[k][t]) {
+                            tl[18 + k] = lut->div4[clamp15((int)s_unseen[lut->near_src[k][t]])];
+                        }
+                    }
+                    tl[22] = lut->div4[clamp15((int)s_own_hand[t])];
+                    tl[23] = lut->div4[clamp15((int)s_pub_vis[t])];
+                    tl[24] = lut->div4[clamp15((int)s_dora_ind[t])];
 
-            bool s0 = false, s1 = false;
-            if (lut->suji_p0_valid[t]) {
-                int src0 = lut->suji_p0_src[t];
-                s0 = (s_count[s][src0] > 0) || (((s_par[s] >> src0) & 1ULL) != 0ULL);
-            }
-            if (lut->suji_p1_valid[t]) {
-                int src1 = lut->suji_p1_src[t];
-                s1 = (s_count[s][src1] > 0) || (((s_par[s] >> src1) & 1ULL) != 0ULL);
-            }
-            int hits = (s0 ? 1 : 0) + (s1 ? 1 : 0);
-            int ex = lut->suji_existing[t];
-            if (s0) tl[42] = 0x3C00;
-            if (s1) tl[43] = 0x3C00;
-            if (t < 27 && hits == ex) tl[44] = 0x3C00;
-            if (hits > 0 && hits < ex) tl[45] = 0x3C00;
+                    unsigned char cnt_o = s_count[s][t];
+                    tl[25] = lut->div4[clamp15((int)cnt_o)];
+                    const unsigned long long t_bit = 1ULL << t;
+                    if ((s_hand_cut[s] & t_bit) != 0ULL) tl[26] = 0x3C00;
+                    if ((s_draw_cut[s] & t_bit) != 0ULL) tl[27] = 0x3C00;
+                    unsigned char ep = s_ep[s][t];
+                    tl[28] = lut->div24[ep];
+                    if (ep > 0 && ep <= 6) tl[29] = 0x3C00;
+                    tl[30] = lut->div24[s_lp[s][t]];
+                    tl[31] = lut->div70[s_eg[s][t]];
+                    tl[32] = lut->div70[s_lg[s][t]];
+                    if ((s_aor[s] & t_bit) != 0ULL) tl[33] = 0x3C00;
+                    if ((s_par[s] & t_bit) != 0ULL) tl[34] = 0x3C00;
+                    if ((s_sl[s]  & t_bit) != 0ULL) tl[35] = 0x3C00;
+                    if ((s_phc[s] & t_bit) != 0ULL) tl[36] = 0x3C00;
+                    if (s_riichi_at[s] >= 0 && (s_ppr[s] & t_bit) != 0ULL) tl[37] = 0x3C00;
+                    if ((s_bfm[s] & t_bit) != 0ULL) tl[38] = 0x3C00;
+                    if ((s_afm[s] & t_bit) != 0ULL) tl[39] = 0x3C00;
+                    if ((s_alm[s] & t_bit) != 0ULL) tl[40] = 0x3C00;
 
-            for (int k = 0; k < 4; ++k) {
-                if (lut->near_valid[k][t] && s_count[s][lut->near_src[k][t]] > 0) {
-                    tl[46 + k] = 0x3C00;
+                    int tot_rv = (int)s_count[0][t] + (int)s_count[1][t] + (int)s_count[2][t] + (int)s_count[3][t];
+                    tl[41] = lut->div4[clamp15(tot_rv - (int)cnt_o)];
+
+                    bool s0 = false, s1 = false;
+                    if (lut->suji_p0_valid[t]) {
+                        int src0 = lut->suji_p0_src[t];
+                        s0 = (s_count[s][src0] > 0) || (((s_par[s] >> src0) & 1ULL) != 0ULL);
+                    }
+                    if (lut->suji_p1_valid[t]) {
+                        int src1 = lut->suji_p1_src[t];
+                        s1 = (s_count[s][src1] > 0) || (((s_par[s] >> src1) & 1ULL) != 0ULL);
+                    }
+                    int hits = (s0 ? 1 : 0) + (s1 ? 1 : 0);
+                    int ex = lut->suji_existing[t];
+                    if (s0) tl[42] = 0x3C00;
+                    if (s1) tl[43] = 0x3C00;
+                    if (t < 27 && hits == ex) tl[44] = 0x3C00;
+                    if (hits > 0 && hits < ex) tl[45] = 0x3C00;
+
+                    for (int k = 0; k < 4; ++k) {
+                        if (lut->near_valid[k][t] && s_count[s][lut->near_src[k][t]] > 0) {
+                            tl[46 + k] = 0x3C00;
+                        }
+                    }
+
+                    // Offset tables 50..57 (riichi_tile), 57..64 (last_hand), 64..71 (last_meld_discard)
+                    const unsigned char refs[3] = {s_riichi_tile[s], s_last_hand[s], s_last_meld_disc[s]};
+                    for (int a = 0; a < 3; ++a) {
+                        int ref = refs[a];
+                        if (ref < 34) {
+                            int cbase = 50 + a * 7;
+                            if (t == ref) tl[cbase + 3] = 0x3C00;
+                            else if (ref < 27 && t < 27 && (ref / 9) == (t / 9)) {
+                                int diff = t - ref;
+                                if (diff >= -3 && diff <= 3) tl[cbase + diff + 3] = 0x3C00;
+                            }
+                        }
+                    }
+
+                    tl[71] = lut->div4[clamp15((int)s_opp_m_tot[oi][t])];
+                    for (int k = 0; k < 5; ++k) {
+                        tl[72 + k] = lut->div4[clamp15((int)s_opp_m_kind[oi][k][t])];
+                    }
+                    int su_idx = (t < 27) ? (t / 9) : 3;
+                    tl[77] = s_ms_ratio[oi][su_idx];
+                    tl[78] = s_rs_ratio[oi][su_idx];
+                    tl[79] = lut->div4[clamp15((int)s_vis_melds[t])];
+                    tl[80] = lut->div4[clamp15((int)s_opp_called[oi][t])];
+                    tl[81] = lut->div4[clamp15((int)s_opp_consumed[oi][t])];
+                    for (int rl = 0; rl < 3; ++rl) {
+                        if (s_opp_chi_pos[oi][rl][t]) tl[82 + rl] = 0x3C00;
+                    }
+                    if (s_opp_kuikae[oi][t]) tl[85] = 0x3C00;
+
+                    // 86..92: explicit red-5 channels on 5m=4, 5p=13, 5s=22
+                    if (t == 4 || t == 13 || t == 22) {
+                        int su = t / 9;
+                        if ((flags >> (2 + su)) & 1) tl[86] = 0x3C00;
+                        if ((sf >> su) & 1)          tl[87] = 0x3C00;
+                        if (s_meld_red5[s][su])      tl[88] = 0x3C00;
+                        if (s_river_red5[s][su])     tl[89] = 0x3C00;
+                        if (s_river_red5_hand[s][su]) tl[90] = 0x3C00;
+
+                        int any_vis = 0;
+                        for (int seat = 0; seat < 4; ++seat) {
+                            if (s_meld_red5[seat][su] || s_unclaimed_r5[seat][su]) any_vis += 1;
+                        }
+                        int own_seat_vis = (s_meld_red5[s][su] || s_unclaimed_r5[s][su]) ? 1 : 0;
+                        if (s_ind_red5[su] || (any_vis - own_seat_vis > 0)) tl[91] = 0x3C00;
+                    }
                 }
-            }
 
-            // Offset tables 50..57 (riichi_tile), 57..64 (last_hand), 64..71 (last_meld_discard)
-            const unsigned char refs[3] = {s_riichi_tile[s], s_last_hand[s], s_last_meld_disc[s]};
-            for (int a = 0; a < 3; ++a) {
-                int ref = refs[a];
-                if (ref < 34) {
-                    int cbase = 50 + a * 7;
-                    if (t == ref) tl[cbase + 3] = 0x3C00;
-                    else if (ref < 27 && t < 27 && (ref / 9) == (t / 9)) {
-                        int diff = t - ref;
-                        if (diff >= -3 && diff <= 3) tl[cbase + diff + 3] = 0x3C00;
+                // count_support[r, oi, t, 0..5]
+                if (count_support_out != nullptr) {
+                    int cslots_int = (s_pend_ckan_seat == s ? 10 : 13) - 3 * (int)s_meld_cnt[s];
+                    int max_k = (int)un < cslots_int ? (int)un : cslots_int;
+                    unsigned char* cs = s_u.st.cs_buf + t * 5;
+                    for (int k = 0; k < 5; ++k) {
+                        cs[k] = (k <= max_k) ? 1 : 0;
                     }
                 }
             }
-
-            tl[71] = lut->div4[clamp15((int)s_opp_m_tot[oi][t])];
-            for (int k = 0; k < 5; ++k) {
-                tl[72 + k] = lut->div4[clamp15((int)s_opp_m_kind[oi][k][t])];
-            }
-            int su_idx = (t < 27) ? (t / 9) : 3;
-            tl[77] = s_ms_ratio[oi][su_idx];
-            tl[78] = s_rs_ratio[oi][su_idx];
-            tl[79] = lut->div4[clamp15((int)s_vis_melds[t])];
-            tl[80] = lut->div4[clamp15((int)s_opp_called[oi][t])];
-            tl[81] = lut->div4[clamp15((int)s_opp_consumed[oi][t])];
-            for (int rl = 0; rl < 3; ++rl) {
-                if (s_opp_chi_pos[oi][rl][t]) tl[82 + rl] = 0x3C00;
-            }
-            if (s_opp_kuikae[oi][t]) tl[85] = 0x3C00;
-
-            // 86..92: explicit red-5 channels on 5m=4, 5p=13, 5s=22
-            if (t == 4 || t == 13 || t == 22) {
-                int su = t / 9;
-                if ((flags >> (2 + su)) & 1) tl[86] = 0x3C00;
-                if ((sf >> su) & 1)          tl[87] = 0x3C00;
-                if (s_meld_red5[s][su])      tl[88] = 0x3C00;
-                if (s_river_red5[s][su])     tl[89] = 0x3C00;
-                if (s_river_red5_hand[s][su]) tl[90] = 0x3C00;
-
-                int any_vis = 0;
-                for (int seat = 0; seat < 4; ++seat) {
-                    if (s_meld_red5[seat][su] || s_unclaimed_r5[seat][su]) any_vis += 1;
+            __syncthreads();
+            if (tiles_out != nullptr) {
+                uint4* dst4 = reinterpret_cast<uint4*>(tiles_out + ((size_t)r * 3 + oi) * 3128);
+                for (int i = tid; i < 391; i += blockDim.x) {
+                    dst4[i] = s_u.st.tile_v4[i];
                 }
-                int own_seat_vis = (s_meld_red5[s][su] || s_unclaimed_r5[s][su]) ? 1 : 0;
-                if (s_ind_red5[su] || (any_vis - own_seat_vis > 0)) tl[91] = 0x3C00;
+            }
+            if (count_support_out != nullptr) {
+                unsigned char* cs_dst = count_support_out + ((size_t)r * 3 + oi) * 170;
+                for (int i = tid; i < 170; i += blockDim.x) {
+                    cs_dst[i] = s_u.st.cs_buf[i];
+                }
+            }
+            if (oi < 2) {
+                __syncthreads();
             }
         }
+    }
 
-        // count_support[r, oi, t, 0..5]
-        if (count_support_out != nullptr) {
-            int cslots_int = (s_pend_ckan_seat == s ? 10 : 13) - 3 * (int)s_meld_cnt[s];
-            int max_k = (int)un < cslots_int ? (int)un : cslots_int;
-            unsigned char* cs = s_cs_buf + (oi * 34 + t) * 5;
-            for (int k = 0; k < 5; ++k) {
-                cs[k] = (k <= max_k) ? 1 : 0;
-            }
-        }
-    }
-    if (tiles_out != nullptr || count_support_out != nullptr) {
-        __syncthreads();
-        if (tiles_out != nullptr) {
-            uint4* dst4 = reinterpret_cast<uint4*>(tiles_out + (size_t)r * 9384);
-            for (int i = tid; i < 1173; i += blockDim.x) {
-                dst4[i] = s_tile_v4[i];
-            }
-        }
-        if (count_support_out != nullptr) {
-            unsigned char* cs_dst = count_support_out + (size_t)r * 510;
-            for (int i = tid; i < 510; i += blockDim.x) {
-                cs_dst[i] = s_cs_buf[i];
-            }
-        }
-    }
+    #undef s_uncl_seat
+    #undef s_vism_seat
+    #undef s_discards
+    #undef s_riichi_tsumo
+    #undef s_streak
+    #undef s_recent_rate_f16
+    #undef s_recent_fill_f16
+    #undef s_first_meld_g
+    #undef s_last_meld_g
+    #undef s_dslm
+    #undef s_plms
+    #undef s_dora_ind_len
+    #undef s_open_meld_cnt
+    #undef s_meld_vis_dora
+    #undef s_rv_len
+    #undef s_rv_face
+    #undef s_rv_claimed
+    #undef s_m_len
+    #undef s_m_mk
+    #undef s_m_nt
+    #undef s_m_cidx
+    #undef s_m_tiles
+    #undef s_r_vis_melds
+    #undef s_r_taken
+    #undef s_br_ring
+    #undef s_br_total
+    #undef s_tlist
+    #undef s_pend_kan_tlist
+    #undef s_extra_faces
+    #undef s_rem_pon
+    #undef s_tf_opp
+    #undef s_pend_kan_s
+    #undef s_pend_kan_nt
+    #undef s_last_ev_kan_mk
 }
 """

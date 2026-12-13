@@ -331,51 +331,26 @@ fn isolated_peer_nodes_run_without_shared_private_keys() {
     assert!(node1.has_zero_plaintext_wall_in_ram());
 
     // Bind a quorum-certified board assigning slot 0 -> seat 0 and slot 1 -> seat 1.
-    let mut slot_owner = vec![None; 108];
-    slot_owner[0] = Some(0);
-    slot_owner[1] = Some(1);
-    let board0 = PublicKyokuBoard {
-        num_players: 3,
-        completed_kyokus_len: 0,
-        is_done: false,
-        integrity_mode: P2pIntegrityMode::CryptographicQuorumVerified,
-        roles: node0.roles().to_vec(),
-        active_kyoku_humans: vec![0, 1],
-        locked_wall: b1_deck.clone(),
-        dora_slots: [99, 97, 95, 93, 91],
-        ura_slots: [98, 96, 94, 92, 90],
-        round_wind: 0,
-        oya: 0,
-        honba: 0,
-        initial_riichi_sticks: 0,
-        riichi_sticks: 0,
-        start_scores: vec![35_000; 3],
-        scores: vec![35_000; 3],
-        dora_indicators: vec![0],
-        current_seat: 0,
-        waiting_response_on: None,
-        live_cursor: 40,
-        live_end: 94,
-        rinshan_used: 0,
-        slot_owner,
-        slot_opened: vec![false; 108],
-        slot_spent: vec![false; 108],
-        slot_public_tid: vec![None; 108],
-        last_drawn_slot: [Some(0), None, None, None],
-        last_draw_was_rinshan: [false; 4],
-        rivers: Default::default(),
-        melds: Default::default(),
-        melds_packed: Default::default(),
-        riichi_declared: [false; 4],
-        double_riichi_declared: [false; 4],
-        ippatsu_eligible: [false; 4],
-        first_turn_uninterrupted: true,
-        discards_made: [0; 4],
-        riichi_pending: None,
-        riichi_audit_slots: [None, None, None, None],
-        event_words: Vec::new(),
-        draw_event_slots: Vec::new(),
-    };
+    let mut board0 = PublicKyokuBoard::new_initial(
+        3,
+        0,
+        P2pIntegrityMode::CryptographicQuorumVerified,
+        node0.roles().to_vec(),
+        vec![0, 1],
+        b1_deck.clone(),
+        0,
+        0,
+        0,
+        0,
+        vec![35_000; 3],
+    );
+    board0.dora_indicators = vec![0];
+    board0.live_cursor = 40;
+    board0.slot_owner[0] = Some(0);
+    board0.slot_owner[1] = Some(1);
+    board0.last_drawn_slot[0] = Some(0);
+    assert_eq!(board0.dora_slots, [103, 101, 99, 97, 95]);
+    assert_eq!(board0.ura_slots, [102, 100, 98, 96, 94]);
     let h0 = board0.canonical_hash(0, 0);
     let qc0 = QuorumCertificate {
         epoch: 0,
@@ -426,6 +401,7 @@ fn isolated_peer_nodes_run_without_shared_private_keys() {
 
     // Stage A reveal verification catches tampering with `a0.out_deck` once finalized.
     let mut board_done = board0;
+    board_done.kyoku_settled = true;
     board_done.is_done = true;
     let h_done = board_done.canonical_hash(0, 1);
     let qc_done = QuorumCertificate {
@@ -667,6 +643,7 @@ fn regression_h5_h6_auth_envelope_equivocation_and_reshare_expected_params() {
     );
     let fake_bcast = EscrowCommitmentBroadcast {
         match_id: sess.match_id.clone(),
+        epoch: 0,
         kyoku_index: 9,
         owner_seat: 0,
         threshold: 2,
@@ -773,7 +750,7 @@ fn regression_h7_canonical_hash_m13_dleq_context_m14_riichi_and_l15_l16() {
     b4.slot_spent[0] = true;
     assert_ne!(sess.board.canonical_hash(0, 0), b4.canonical_hash(0, 0));
 
-    // M13: Stage B DLEQ with context rejects wrong match_id, kyoku_index, and tampered higher commit.
+    // M13 + H-18: Stage B DLEQ with context rejects wrong match_id, epoch, kyoku_index, and tampered higher commit.
     let common = Scalar384::random_nonzero(&mut rng);
     let inv_common = common.invert().unwrap();
     let slot_lock = Scalar384::random_nonzero(&mut rng);
@@ -784,18 +761,21 @@ fn regression_h7_canonical_hash_m13_dleq_context_m14_riichi_and_l15_l16() {
     let c1 = P384Point::mul_basepoint(Scalar384::random_nonzero(&mut rng)).compress();
     let commits = vec![P384Point::mul_basepoint(d_slot).compress(), c1];
     let proof = stage_b_dleq_prove_with_context(
-        "room-a", 1, 2, 0, 5, d_slot, inv_common, q_common, in_pt, out_pt, &commits, &mut rng,
+        "room-a", 1, 1, 2, 0, 5, d_slot, inv_common, q_common, in_pt, out_pt, &commits, &mut rng,
     )
     .unwrap();
     let (qb, ib, ob) = (q_common.compress(), in_pt.compress(), out_pt.compress());
     assert!(stage_b_dleq_verify_with_context(
-        "room-a", 1, 2, 0, 5, &qb, &ib, &ob, &commits, &proof
+        "room-a", 1, 1, 2, 0, 5, &qb, &ib, &ob, &commits, &proof
     ));
     assert!(!stage_b_dleq_verify_with_context(
-        "room-b", 1, 2, 0, 5, &qb, &ib, &ob, &commits, &proof
+        "room-b", 1, 1, 2, 0, 5, &qb, &ib, &ob, &commits, &proof
     ));
     assert!(!stage_b_dleq_verify_with_context(
-        "room-a", 2, 2, 0, 5, &qb, &ib, &ob, &commits, &proof
+        "room-a", 2, 1, 2, 0, 5, &qb, &ib, &ob, &commits, &proof
+    ));
+    assert!(!stage_b_dleq_verify_with_context(
+        "room-a", 1, 2, 2, 0, 5, &qb, &ib, &ob, &commits, &proof
     ));
     let alt_commits = vec![
         commits[0],
@@ -803,6 +783,7 @@ fn regression_h7_canonical_hash_m13_dleq_context_m14_riichi_and_l15_l16() {
     ];
     assert!(!stage_b_dleq_verify_with_context(
         "room-a",
+        1,
         1,
         2,
         0,
@@ -1002,4 +983,655 @@ fn regression_blockers_certified_reshare_staged_binding_and_bot_non_framing() {
         Err(P2pError::InvalidTransition(_))
     ));
     assert!(sess.slash_log.is_empty());
+}
+
+#[test]
+fn regression_h15_haitei_turn_blocks_premature_unlock_and_audit() {
+    let mut rng = StdRng::seed_from_u64(0x2026_1213_0015);
+    let mut sess = P2pMatchSession::new_table(
+        "h15-haitei-guard",
+        4,
+        "single",
+        GameRule::default_tenhou(),
+        &[0, 1, 2, 3],
+        &mut rng,
+    )
+    .unwrap();
+
+    // Advance until the final Haitei tile is drawn (`remaining_draws() == 0`) BEFORE the final action.
+    while !sess.is_done && sess.board.remaining_draws() > 0 {
+        sess.step_default_turn(&mut rng).unwrap();
+    }
+    assert!(
+        !sess.is_done && sess.board.remaining_draws() == 0,
+        "test seed should reach live Haitei turn before kyoku settles"
+    );
+    assert!(!sess.board.kyoku_settled);
+
+    // On the live Haitei turn, all post-kyoku reveal/audit operations MUST be refused!
+    assert!(sess.audit_kyoku_concealed_riichi().is_err());
+    assert!(sess.peers[&0].reveal_common_lock_msg().is_err());
+    let ura0 = sess.board.ura_slots[0] as u8;
+    assert!(sess.peers[&0].produce_public_unlock_share(ura0, 0).is_err());
+    let seat1_slot = sess
+        .board
+        .slot_owner
+        .iter()
+        .enumerate()
+        .find_map(|(sl, &ow)| (ow == Some(1) && !sess.board.slot_spent[sl]).then_some(sl as u8))
+        .unwrap();
+    assert!(
+        sess.peers[&0]
+            .produce_private_unlock_share(seat1_slot, 0, 2, &mut rng)
+            .is_err()
+    );
+
+    // Once the final Haitei discard settles the kyoku, `kyoku_settled` flips true and reveals work.
+    sess.step_default_turn(&mut rng).unwrap();
+    assert!(sess.is_done);
+    assert!(sess.board.kyoku_settled);
+    assert!(sess.peers[&0].reveal_common_lock_msg().is_ok());
+}
+
+#[test]
+fn regression_h17_stage_chain_continuity_and_guarded_staged_unlocks() {
+    let mut rng = StdRng::seed_from_u64(0x2026_1213_0017);
+    let dsa0 = MlDsa87Keypair::generate(&mut rng);
+    let kem0 = MlKem1024Keypair::generate(&mut rng);
+    let dsa1 = MlDsa87Keypair::generate(&mut rng);
+    let kem1 = MlKem1024Keypair::generate(&mut rng);
+    let identities = vec![
+        SeatIdentity {
+            seat: 0,
+            steam_id64: 200,
+            is_initial_human: true,
+            ml_dsa_pubkey: dsa0.public_key().clone(),
+            ml_kem_encaps_key: kem0.encaps_key().clone(),
+        },
+        SeatIdentity {
+            seat: 1,
+            steam_id64: 201,
+            is_initial_human: true,
+            ml_dsa_pubkey: dsa1.public_key().clone(),
+            ml_kem_encaps_key: kem1.encaps_key().clone(),
+        },
+        SeatIdentity {
+            seat: 2,
+            steam_id64: 202,
+            is_initial_human: false,
+            ml_dsa_pubkey: MlDsa87Keypair::generate(&mut rng).public_key().clone(),
+            ml_kem_encaps_key: MlKem1024Keypair::generate(&mut rng).encaps_key().clone(),
+        },
+    ];
+    let roles = vec![
+        SeatRole::OnlineHuman,
+        SeatRole::OnlineHuman,
+        SeatRole::InitialBot,
+    ];
+    let mut node0 = P2pPeerNode::try_new_for_table(
+        0,
+        "h17-room",
+        3,
+        identities.clone(),
+        roles.clone(),
+        dsa0,
+        kem0,
+    )
+    .unwrap();
+    let mut node1 =
+        P2pPeerNode::try_new_for_table(1, "h17-room", 3, identities, roles, dsa1, kem1).unwrap();
+
+    let mut st0 = node0.begin_kyoku_deck(0, vec![0, 1], &mut rng).unwrap();
+    let mut st1 = node1.begin_kyoku_deck(0, vec![0, 1], &mut rng).unwrap();
+    let basis = initial_basis_deck(3);
+
+    // 1. Stage A starting from a non-basis deck must be rejected by chain continuity!
+    let mut wrong_basis = basis.clone();
+    wrong_basis.swap(0, 1);
+    let bad_a0 = node0.stage_a_shuffle(&st0, &wrong_basis, &mut rng).unwrap();
+    assert!(
+        node1
+            .verify_and_record_stage_a_on_staged(&mut st1, &bad_a0)
+            .is_err()
+    );
+
+    // 2. Valid Stage A chain: basis -> a0 -> a1.
+    let a0 = node0.stage_a_shuffle(&st0, &basis, &mut rng).unwrap();
+    node0
+        .verify_and_record_stage_a_on_staged(&mut st0, &a0)
+        .unwrap();
+    node1
+        .verify_and_record_stage_a_on_staged(&mut st1, &a0)
+        .unwrap();
+
+    // Seat 1 trying to Stage A from `basis` instead of `a0.out_deck` must fail chaining!
+    let unchained_a1 = node1.stage_a_shuffle(&st1, &basis, &mut rng).unwrap();
+    assert!(
+        node0
+            .verify_and_record_stage_a_on_staged(&mut st0, &unchained_a1)
+            .is_err()
+    );
+
+    let a1 = node1.stage_a_shuffle(&st1, &a0.out_deck, &mut rng).unwrap();
+    node0
+        .verify_and_record_stage_a_on_staged(&mut st0, &a1)
+        .unwrap();
+    node1
+        .verify_and_record_stage_a_on_staged(&mut st1, &a1)
+        .unwrap();
+
+    // 3. Staged unlocks must be blocked BEFORE Stage B escrows & locked_wall are finalized!
+    assert!(
+        node0
+            .produce_private_unlock_share_on_staged(&st0, 4, 1, &mut rng)
+            .is_err()
+    );
+    assert!(
+        node0
+            .produce_public_unlock_share_on_staged(&st0, 103)
+            .is_err()
+    );
+
+    // 4. Valid Stage B chain: a1.out_deck -> b0_deck -> b1_deck.
+    let (b0_deck, b0_bundle, b0_bcast, b0_envs) = node0
+        .stage_b_lock_and_escrow(&mut st0, &a1.out_deck, 2, &mut rng)
+        .unwrap();
+    let ack00 = node0
+        .verify_and_record_commit_broadcast_on_staged(&mut st0, &b0_bcast)
+        .unwrap();
+    let ack10 = node1
+        .verify_and_record_commit_broadcast_on_staged(&mut st1, &b0_bcast)
+        .unwrap();
+    let (b1_deck, b1_bundle, b1_bcast, b1_envs) = node1
+        .stage_b_lock_and_escrow(&mut st1, &b0_deck, 2, &mut rng)
+        .unwrap();
+    let ack01 = node0
+        .verify_and_record_commit_broadcast_on_staged(&mut st0, &b1_bcast)
+        .unwrap();
+    let ack11 = node1
+        .verify_and_record_commit_broadcast_on_staged(&mut st1, &b1_bcast)
+        .unwrap();
+    let acks = vec![ack00, ack10, ack01, ack11];
+
+    // Swapped `locked_wall` (`b0_deck` instead of `b1_deck`) must fail Stage B installation!
+    node0
+        .set_staged_final_locked_wall(&mut st0, b0_deck.clone())
+        .unwrap();
+    node0
+        .install_stage_b_escrow(
+            &mut st0,
+            2,
+            &b0_bundle,
+            &b0_bcast,
+            &acks,
+            &a1.out_deck,
+            &b0_deck,
+            &b0_envs[0].1,
+        )
+        .unwrap();
+    assert!(
+        node0
+            .install_stage_b_escrow(
+                &mut st0,
+                2,
+                &b1_bundle,
+                &b1_bcast,
+                &acks,
+                &b0_deck,
+                &b1_deck,
+                &b1_envs[0].1,
+            )
+            .is_err(),
+        "mismatched locked_wall != StageB[last].out must be rejected"
+    );
+
+    // Fix locked_wall to `b1_deck` and finish installing seat 1's escrow.
+    node0
+        .set_staged_final_locked_wall(&mut st0, b1_deck.clone())
+        .unwrap();
+    node0
+        .install_stage_b_escrow(
+            &mut st0,
+            2,
+            &b1_bundle,
+            &b1_bcast,
+            &acks,
+            &b0_deck,
+            &b1_deck,
+            &b1_envs[0].1,
+        )
+        .unwrap();
+
+    // Also finalize `st1` so we can verify both seats' cross-seat and receiver-side guards.
+    node1
+        .set_staged_final_locked_wall(&mut st1, b1_deck.clone())
+        .unwrap();
+    node1
+        .install_stage_b_escrow(
+            &mut st1,
+            2,
+            &b0_bundle,
+            &b0_bcast,
+            &acks,
+            &a1.out_deck,
+            &b0_deck,
+            &b0_envs[1].1,
+        )
+        .unwrap();
+    node1
+        .install_stage_b_escrow(
+            &mut st1,
+            2,
+            &b1_bundle,
+            &b1_bcast,
+            &acks,
+            &b0_deck,
+            &b1_deck,
+            &b1_envs[1].1,
+        )
+        .unwrap();
+
+    // 5. Guarded staged unlocks on finalized 3P deck (`oya = 0`):
+    //    - Under 3P `oya = 0`, seat 0 owns haipai `[0..4, 12..16, 24..28, 36]` + opening draw `39`,
+    //      seat 1 owns `[4..8, 16..20, 28..32, 37]`, and seat 2 owns `[8..12, 20..24, 32..36, 38]`.
+    //    - Honest `node0` MUST reject unlocking seat 0's own haipai slot `0`, oya draw slot `39`,
+    //      or seat 2's slot `8` for `recipient_seat = 1`, while ALLOWING seat 1's own haipai slots.
+    assert!(
+        node0
+            .produce_private_unlock_share_on_staged(&st0, 0, 1, &mut rng)
+            .is_err(),
+        "node0 must refuse to unlock seat 0's own haipai slot 0 for recipient_seat=1"
+    );
+    assert!(
+        node0
+            .produce_private_unlock_share_on_staged(&st0, 39, 1, &mut rng)
+            .is_err(),
+        "node0 must refuse to unlock dealer seat 0's opening draw slot 39 for recipient_seat=1"
+    );
+    assert!(
+        node0
+            .produce_private_unlock_share_on_staged(&st0, 8, 1, &mut rng)
+            .is_err(),
+        "node0 must refuse to unlock seat 2's haipai slot 8 for recipient_seat=1"
+    );
+    let share_for_seat1_slot4 = node0
+        .produce_private_unlock_share_on_staged(&st0, 4, 1, &mut rng)
+        .expect("node0 must allow unlocking seat 1's own haipai slot 4 for recipient_seat=1");
+    assert!(
+        node0
+            .produce_private_unlock_share_on_staged(&st0, 37, 1, &mut rng)
+            .is_ok()
+    );
+    //    - Honest `node1` allows unlocking seat 0's haipai slot `0` and dealer draw slot `39` for
+    //      `recipient_seat = 0`, and rejects seat 1's slot `4` for `recipient_seat = 0`.
+    let share_for_seat0_slot0 = node1
+        .produce_private_unlock_share_on_staged(&st1, 0, 0, &mut rng)
+        .expect("node1 must allow unlocking seat 0's own haipai slot 0 for recipient_seat=0");
+    let share_for_seat0_slot39 = node1
+        .produce_private_unlock_share_on_staged(&st1, 39, 0, &mut rng)
+        .expect(
+            "node1 must allow unlocking dealer seat 0's opening draw slot 39 for recipient_seat=0",
+        );
+    assert!(
+        node1
+            .produce_private_unlock_share_on_staged(&st1, 4, 0, &mut rng)
+            .is_err()
+    );
+    //    - Receiver-side `receive_private_slot_shares_on_staged` also enforces `self.seat` ownership.
+    assert!(
+        node0
+            .receive_private_slot_shares_on_staged(&mut st0, 4, &[])
+            .is_err()
+    );
+    assert!(
+        node1
+            .receive_private_slot_shares_on_staged(&mut st1, 0, &[])
+            .is_err()
+    );
+    assert!(
+        node1
+            .receive_private_slot_shares_on_staged(&mut st1, 39, &[])
+            .is_err()
+    );
+    node0
+        .receive_private_slot_shares_on_staged(&mut st0, 0, &[share_for_seat0_slot0])
+        .unwrap();
+    node0
+        .receive_private_slot_shares_on_staged(&mut st0, 39, &[share_for_seat0_slot39])
+        .unwrap();
+    node1
+        .receive_private_slot_shares_on_staged(&mut st1, 4, &[share_for_seat1_slot4])
+        .unwrap();
+    //    - Later live/dead slots (`40`, `102`) remain rejected for all recipients.
+    assert!(
+        node0
+            .produce_private_unlock_share_on_staged(&st0, 40, 1, &mut rng)
+            .is_err()
+    );
+    assert!(
+        node0
+            .produce_private_unlock_share_on_staged(&st0, 102, 1, &mut rng)
+            .is_err()
+    );
+    //    - `begin_kyoku_deck_with_oya` rejects out-of-range `oya >= num_players`.
+    assert!(
+        node0
+            .begin_kyoku_deck_with_oya(0, 3, vec![0, 1], &mut rng)
+            .is_err()
+    );
+    //    - Public unlocks allow strictly dora_slots[0] (103 for 3P), reject ura (102) and hand slots (0).
+    assert!(
+        node0
+            .produce_public_unlock_share_on_staged(&st0, 103)
+            .is_ok()
+    );
+    assert!(
+        node0
+            .produce_public_unlock_share_on_staged(&st0, 102)
+            .is_err()
+    );
+    assert!(
+        node0
+            .produce_public_unlock_share_on_staged(&st0, 0)
+            .is_err()
+    );
+    //    - Non-zero `oya = 1` shifts ownership so slot 0 and opening draw slot 39 belong to seat 1.
+    st0.oya = 1;
+    assert!(
+        node0
+            .produce_private_unlock_share_on_staged(&st0, 0, 1, &mut rng)
+            .is_ok()
+    );
+    assert!(
+        node0
+            .produce_private_unlock_share_on_staged(&st0, 39, 1, &mut rng)
+            .is_ok()
+    );
+    assert!(
+        node0
+            .produce_private_unlock_share_on_staged(&st0, 8, 1, &mut rng)
+            .is_err()
+    );
+}
+
+#[test]
+fn regression_h18_cross_epoch_replay_and_mandatory_proactive_reshare() {
+    let mut rng = StdRng::seed_from_u64(0x2026_1213_0018);
+    let mut sess = P2pMatchSession::new_table(
+        "h18-epoch-room",
+        4,
+        "single",
+        GameRule::default_tenhou(),
+        &[0, 1, 2, 3],
+        &mut rng,
+    )
+    .unwrap();
+
+    // 1. Mandatory proactive reshare on 4 -> 3: calling `apply_epoch_change_cert` with
+    //    `staged_reshare = None` MUST be rejected because unopened slots still have threshold 3 > 2!
+    let offline_mask = 0b0001u8;
+    let cert_e1 = EpochChangeCert {
+        new_epoch: 1,
+        at_revision: sess.revision,
+        offline_seats_mask: offline_mask,
+        threshold_after: 2,
+        votes: vec![
+            sess.peers[&1].sign_epoch_change_vote(1, sess.revision, offline_mask, 2),
+            sess.peers[&2].sign_epoch_change_vote(1, sess.revision, offline_mask, 2),
+            sess.peers[&3].sign_epoch_change_vote(1, sess.revision, offline_mask, 2),
+        ],
+    };
+    assert!(
+        sess.peers
+            .get_mut(&1)
+            .unwrap()
+            .apply_epoch_change_cert(0, cert_e1, None, None)
+            .is_err(),
+        "skipping mandatory proactive reshare on 4->3 must be rejected"
+    );
+
+    // 2. Stage A / Stage B messages minted in epoch 0 MUST be rejected after advancing to epoch 1!
+    let st_e0 = sess.peers[&1]
+        .begin_kyoku_deck(1, vec![0, 1, 2, 3], &mut rng)
+        .unwrap();
+    let basis = initial_basis_deck(4);
+    let stage_a_e0 = sess.peers[&1]
+        .stage_a_shuffle(&st_e0, &basis, &mut rng)
+        .unwrap();
+    assert_eq!(stage_a_e0.epoch, 0);
+
+    // Advance legitimately from epoch 0 -> epoch 1 (with proactive reshare).
+    sess.handle_peer_disconnect(0, &[1, 2, 3], &mut rng)
+        .unwrap();
+    assert_eq!(sess.epoch, 1);
+
+    let mut st_e1 = sess.peers[&2]
+        .begin_kyoku_deck(1, vec![1, 2, 3], &mut rng)
+        .unwrap();
+    assert!(
+        matches!(
+            sess.peers[&2].verify_and_record_stage_a_on_staged(&mut st_e1, &stage_a_e0),
+            Err(P2pError::StaleEpoch { got: 0, current: 1 })
+        ),
+        "epoch-0 StageAShuffleMsg must be rejected in epoch 1"
+    );
+
+    // 3. CommonLockRevealMsg bound to epoch: epoch-1 reveal must fail verification under epoch 0.
+    while !sess.is_done {
+        sess.step_default_turn(&mut rng).unwrap();
+    }
+    let reveal_e1 = sess.peers[&1].reveal_common_lock_msg().unwrap();
+    assert_eq!(reveal_e1.epoch, 1);
+    assert!(matches!(
+        arena_p2p::verify_common_lock_reveal_msg(
+            &sess.match_id,
+            &sess.identities,
+            0,
+            0,
+            1,
+            &reveal_e1
+        ),
+        Err(P2pError::StaleEpoch { got: 1, current: 0 })
+    ));
+}
+
+#[test]
+fn regression_m17_m18_l6_bounds_byzantine_shares_slash_floor_and_shamir_guards() {
+    let mut rng = StdRng::seed_from_u64(0x2026_1213_0019);
+
+    // L-6: try_shamir_split_feldman rejects empty, undersized, zero, and duplicate x_coords.
+    let secret = Scalar384::random_nonzero(&mut rng);
+    assert!(arena_p2p::try_shamir_split_feldman(secret, 2, &[], &mut rng).is_none());
+    assert!(arena_p2p::try_shamir_split_feldman(secret, 3, &[1, 2], &mut rng).is_none());
+    assert!(arena_p2p::try_shamir_split_feldman(secret, 2, &[1, 1, 2], &mut rng).is_none());
+    assert!(arena_p2p::try_shamir_split_feldman(secret, 2, &[0, 1, 2], &mut rng).is_none());
+
+    // M-17: Byzantine share handling in reconstruct_offline_unlock_scalar.
+    let mut p0 = MentalDeckPeer::try_new(0, 3, vec![0, 1, 2], &mut rng).unwrap();
+    let mut p1 = MentalDeckPeer::try_new(1, 3, vec![0, 1, 2], &mut rng).unwrap();
+    let mut p2 = MentalDeckPeer::try_new(2, 3, vec![0, 1, 2], &mut rng).unwrap();
+    let basis = initial_basis_deck(3);
+    let d1 = p0.round1_shuffle_and_common_lock(&basis, &mut rng).unwrap();
+    let (d2, bundle, pkgs) = p0
+        .round2_apply_slot_locks_and_escrow(&d1, 2, &mut rng)
+        .unwrap();
+    p0.receive_and_verify_escrow(&bundle, &pkgs[0], 2, &d1, &d2)
+        .unwrap();
+    p1.receive_and_verify_escrow(&bundle, &pkgs[1], 2, &d1, &d2)
+        .unwrap();
+    p2.receive_and_verify_escrow(&bundle, &pkgs[2], 2, &d1, &d2)
+        .unwrap();
+
+    let s0 = p0.export_offline_slot_share(0, 0).unwrap();
+    let s1 = p1.export_offline_slot_share(0, 0).unwrap();
+    let s2 = p2.export_offline_slot_share(0, 0).unwrap();
+    let bad_s2 = (s2.0, Scalar384::random_nonzero(&mut rng).to_bytes());
+    let out_of_cohort = (4u8, s1.1);
+
+    // Out-of-cohort x_coord=4 rejected when insufficient valid shares exist.
+    assert_eq!(
+        p1.reconstruct_offline_unlock_scalar(0, 0, &[out_of_cohort]),
+        Err(MentalDeckError::InvalidShareCoordinate {
+            x_coord: 4,
+            slot: 0,
+        })
+    );
+    // Tolerates Byzantine share BEFORE or AFTER `t` valid shares, and audited API still reports it!
+    let (rec_before, off_before) = p1
+        .reconstruct_offline_unlock_scalar_audited(0, 0, &[bad_s2, s0, s1])
+        .unwrap();
+    assert_eq!(rec_before.to_bytes(), p0.reveal_own_unlock_scalar(0));
+    assert_eq!(
+        off_before,
+        vec![MentalDeckError::InvalidEscrowShare {
+            culprit_seat: 2,
+            slot: 0,
+        }]
+    );
+    let (rec_after, off_after) = p1
+        .reconstruct_offline_unlock_scalar_audited(0, 0, &[s0, s1, bad_s2])
+        .unwrap();
+    assert_eq!(rec_after.to_bytes(), p0.reveal_own_unlock_scalar(0));
+    assert_eq!(
+        off_after,
+        vec![MentalDeckError::InvalidEscrowShare {
+            culprit_seat: 2,
+            slot: 0,
+        }]
+    );
+    // Byzantine share poisoning for the SAME `x_coord`: a forged share (invalid Feldman OR
+    // non-canonical scalar bytes) preceding the valid share for the SAME `x_coord` must NOT
+    // poison `seen_x` and block reconstruction!
+    let bad_s1_feldman = (s1.0, Scalar384::random_nonzero(&mut rng).to_bytes());
+    let bad_s1_noncanon = (s1.0, P384ScalarBytes([0xFFu8; 48]));
+    let (rec_same_x, off_same_x) = p1
+        .reconstruct_offline_unlock_scalar_audited(0, 0, &[bad_s1_feldman, bad_s1_noncanon, s1, s0])
+        .unwrap();
+    assert_eq!(rec_same_x.to_bytes(), p0.reveal_own_unlock_scalar(0));
+    assert_eq!(
+        off_same_x,
+        vec![
+            MentalDeckError::InvalidEscrowShare {
+                culprit_seat: 1,
+                slot: 0,
+            },
+            MentalDeckError::InvalidEscrowShare {
+                culprit_seat: 1,
+                slot: 0,
+            },
+        ]
+    );
+
+    // M-17 + M-18: Session-level checks (bounded kyoku_index, oversized votes, slash witness floor,
+    // locked_wall check in apply_quorum_certificate, bounded wire deserialization).
+    let mut sess = P2pMatchSession::new_table(
+        "m17-m18-room",
+        4,
+        "single",
+        GameRule::default_tenhou(),
+        &[0, 1, 2, 3],
+        &mut rng,
+    )
+    .unwrap();
+
+    // `begin_kyoku_deck` rejects jumping beyond `self.kyoku_index + 1`.
+    assert!(
+        sess.peers[&0]
+            .begin_kyoku_deck(2, vec![0, 1, 2, 3], &mut rng)
+            .is_err()
+    );
+
+    // Oversized QC votes (> roles.len()) rejected immediately.
+    let mut bad_qc = sess.quorum_log[0].clone();
+    bad_qc.votes.push(bad_qc.votes[0].clone());
+    assert!(
+        verify_quorum_certificate(
+            &sess.match_id,
+            &sess.identities,
+            &sess.roles,
+            0,
+            0,
+            &sess.board.canonical_hash(0, 0),
+            &bad_qc,
+        )
+        .is_err()
+    );
+
+    // M-18: `record_verified_slash` enforces quorum witness floor (3 in 4-human match) even if
+    // caller requests `min_witnesses = 1`!
+    let single_witness_sig = sess.peers[&1]
+        .sign_slash_witness(0, 0, 0, CheatKind::InvalidTileOpening, "detail", b"pay")
+        .unwrap();
+    let under_witnessed = arena_p2p::SlashEvidence {
+        match_id: sess.match_id.clone(),
+        epoch: 0,
+        revision: 0,
+        culprit_seat: 0,
+        kind: CheatKind::InvalidTileOpening,
+        detail: "detail".to_owned(),
+        offending_payload: b"pay".to_vec(),
+        witness_signatures: vec![single_witness_sig],
+    };
+    assert!(matches!(
+        sess.peers
+            .get_mut(&1)
+            .unwrap()
+            .record_verified_slash(under_witnessed, 1),
+        Err(P2pError::QuorumNotMet { have: 1, need: 3 })
+    ));
+
+    // M-18: `apply_quorum_certificate` rejects mismatched `locked_wall` or `kyoku_index`.
+    let mut tampered_board = sess.board.clone();
+    let mut wrong_wall = sess.locked_wall.clone();
+    wrong_wall.swap(0, 1);
+    tampered_board.set_locked_wall(std::sync::Arc::from(wrong_wall));
+    let tampered_hash = tampered_board.canonical_hash(0, 1);
+    let tampered_qc = QuorumCertificate {
+        epoch: 0,
+        revision: 1,
+        state_hash: tampered_hash,
+        votes: (0..4u8)
+            .map(|s| sess.peers[&s].sign_quorum_vote(0, 1, tampered_hash))
+            .collect(),
+    };
+    assert!(
+        sess.peers
+            .get_mut(&0)
+            .unwrap()
+            .apply_quorum_certificate(tampered_qc, tampered_board, false, 0)
+            .is_err()
+    );
+
+    // M-17: Bounded serde rejects oversized `match_id` and roundtrips `SlashEvidence` across JSON and CBOR.
+    let huge_match_id = "x".repeat(512);
+    let bad_slash_json = serde_json::json!({
+        "match_id": huge_match_id,
+        "epoch": 0,
+        "revision": 0,
+        "culprit_seat": 0,
+        "kind": "InvalidTileOpening",
+        "detail": "d",
+        "offending_payload": [],
+        "witness_signatures": []
+    });
+    assert!(serde_json::from_value::<arena_p2p::SlashEvidence>(bad_slash_json).is_err());
+
+    let valid_slash = arena_p2p::SlashEvidence {
+        match_id: sess.match_id.clone(),
+        epoch: 0,
+        revision: 0,
+        culprit_seat: 0,
+        kind: CheatKind::InvalidTileOpening,
+        detail: "codec-check".to_owned(),
+        offending_payload: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        witness_signatures: Vec::new(),
+    };
+    let slash_json = serde_json::to_string(&valid_slash).unwrap();
+    let slash_from_json: arena_p2p::SlashEvidence = serde_json::from_str(&slash_json).unwrap();
+    assert_eq!(slash_from_json, valid_slash);
+    let mut slash_cbor = Vec::new();
+    ciborium::into_writer(&valid_slash, &mut slash_cbor).unwrap();
+    let slash_from_cbor: arena_p2p::SlashEvidence =
+        ciborium::from_reader(slash_cbor.as_slice()).unwrap();
+    assert_eq!(slash_from_cbor, valid_slash);
 }

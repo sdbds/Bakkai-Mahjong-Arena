@@ -1473,3 +1473,102 @@ def test_m7_py_analytics_kita_ippatsu_declaration_ron_honba_and_rate_gates() -> 
     assert flat["haipaiDoraBurstRate"] == 0.0
     assert flat["ippatsuRate"] == 0.0
     assert flat["ippatsuTsumoRate"] == 0.0
+
+
+def test_py_style_fallback_3p_sanma_tsumo_floors_and_negative_target() -> None:
+    from bakkai_arena.server.style import _extract_match_analytics_from_mjai_py
+
+    # 3P Sanma Tsumo floors: Ko (6k/9k/24k), Oya (8k/12k/32k), plus negative target guard (-1)
+    evs = [
+        {"type": "start_game"},
+        # Kyoku 1 (oya=0): ko (seat 1) tsumos 6000 (4000/2000) -> mangan!
+        {"type": "start_kyoku", "oya": 0, "honba": 0, "kyotaku": 0, "scores": [35000] * 3},
+        {"type": "hora", "actor": 1, "target": 1, "tsumo": True, "deltas": [-4000, 6000, -2000]},
+        {"type": "end_kyoku"},
+        # Kyoku 2 (oya=0): ko (seat 1) tsumos 9000 (6000/3000) -> mangan + haneman!
+        {"type": "start_kyoku", "oya": 0, "honba": 0, "kyotaku": 0, "scores": [35000] * 3},
+        {"type": "hora", "actor": 1, "target": 1, "tsumo": True, "deltas": [-6000, 9000, -3000]},
+        {"type": "end_kyoku"},
+        # Kyoku 3 (oya=0): ko (seat 1) tsumos 24000 (16000/8000) -> mangan + haneman + yakuman!
+        {"type": "start_kyoku", "oya": 0, "honba": 0, "kyotaku": 0, "scores": [35000] * 3},
+        {"type": "hora", "actor": 1, "target": 1, "tsumo": True, "deltas": [-16000, 24000, -8000]},
+        {"type": "end_kyoku"},
+        # Kyoku 4 (oya=0): oya (seat 0) tsumos 8000 (4000 all) -> mangan!
+        {"type": "start_kyoku", "oya": 0, "honba": 0, "kyotaku": 0, "scores": [35000] * 3},
+        {"type": "hora", "actor": 0, "target": 0, "tsumo": True, "deltas": [8000, -4000, -4000]},
+        {"type": "end_kyoku"},
+        # Kyoku 5 (oya=0): oya (seat 0) tsumos 12000 (6000 all) -> mangan + haneman!
+        {"type": "start_kyoku", "oya": 0, "honba": 0, "kyotaku": 0, "scores": [35000] * 3},
+        {"type": "hora", "actor": 0, "target": 0, "tsumo": True, "deltas": [12000, -6000, -6000]},
+        {"type": "end_kyoku"},
+        # Kyoku 6 (oya=0): oya (seat 0) tsumos 32000 (16000 all) -> mangan + haneman + yakuman!
+        {"type": "start_kyoku", "oya": 0, "honba": 0, "kyotaku": 0, "scores": [35000] * 3},
+        {"type": "hora", "actor": 0, "target": 0, "tsumo": True, "deltas": [32000, -16000, -16000]},
+        {"type": "end_kyoku"},
+        # Kyoku 7 (oya=0): malformed negative target=-1 must NOT wrap around to deltas[-1]
+        {"type": "start_kyoku", "oya": 0, "honba": 0, "kyotaku": 0, "scores": [35000] * 3},
+        {"type": "hora", "actor": 2, "target": -1, "deltas": [0, -1000, 1000]},
+        {"type": "end_kyoku"},
+        {"type": "end_game"},
+    ]
+    st, _pairs = _extract_match_analytics_from_mjai_py(evs, num_players=3)
+    assert st[1].mangan_wins == 3
+    assert st[1].haneman_wins == 2
+    assert st[1].yakuman_wins == 1
+    assert st[0].mangan_wins == 3
+    assert st[0].haneman_wins == 2
+    assert st[0].yakuman_wins == 1
+    assert st[2].wins == 1
+    assert st[2].mangan_wins == 0
+
+
+def test_disabled_bot_excluded_from_style_axis_scale(tmp_path: Path) -> None:
+    store = ArenaStore(tmp_path / "disabled_axis")
+    try:
+        normal_bots = [store.register_bot(f"NormAxis-{i}")[0] for i in range(3)]
+        outlier_bot, _ = store.register_bot("OutlierDisabledBot")
+        seat_ids = [b.bot_id for b in normal_bots] + [outlier_bot.bot_id]
+
+        normal_stats = [
+            _stats_from_rates(kyokus=40, furo_r=0.20, reach_r=0.20, agari_r=0.22, dealin_r=0.10),
+            _stats_from_rates(kyokus=40, furo_r=0.25, reach_r=0.20, agari_r=0.22, dealin_r=0.12),
+            _stats_from_rates(kyokus=40, furo_r=0.30, reach_r=0.20, agari_r=0.22, dealin_r=0.14),
+        ]
+        outlier_stat = _stats_from_rates(kyokus=40, furo_r=0.95, reach_r=0.05, agari_r=0.10, dealin_r=0.55)
+
+        store.record_finished_match(
+            match_id="m-axis-1",
+            mode="yonma",
+            round_mode="south",
+            rule_preset="tenhou",
+            seed_hex="0000000000000001",
+            started_at_ms=1000,
+            ended_at_ms=2000,
+            total_steps=40,
+            seat_bot_ids=seat_ids,
+            scores=[40000, 30000, 20000, 10000],
+            ranks_1based=[1, 2, 3, 4],
+            payoffs_pt=[50000, 10000, -20000, -40000],
+            seat_timeouts=[0, 0, 0, 0],
+            bkr_bytes=b"",
+            seat_style_stats=[*normal_stats, outlier_stat],
+        )
+
+        before = store.get_bot_style(normal_bots[0].bot_id, mode="yonma")
+        assert before is not None
+        ax_before = before.to_dict()["axisScale"]
+        assert ax_before["poolSize"] == 4
+        assert ax_before["x"]["max"] > 0.8
+        assert ax_before["y"]["max"] > 0.45
+
+        # Admin-disable the outlier bot -> excluded from style axis scale & cache invalidated!
+        store.update_bot_profile(outlier_bot.bot_id, is_disabled=True, is_admin=True)
+        after = store.get_bot_style(normal_bots[0].bot_id, mode="yonma")
+        assert after is not None
+        ax_after = after.to_dict()["axisScale"]
+        assert ax_after["poolSize"] == 3
+        assert ax_after["x"]["max"] < 0.45
+        assert ax_after["y"]["max"] < 0.25
+    finally:
+        store.close()
+

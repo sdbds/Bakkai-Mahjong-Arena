@@ -20,6 +20,7 @@ aes-gcm.workspace = true
 zeroize.workspace = true
 rand.workspace = true
 hex.workspace = true
+rayon.workspace = true
 
 [dev-dependencies]
 ciborium = "0.2.2"

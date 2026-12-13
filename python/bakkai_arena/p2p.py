@@ -40,18 +40,32 @@ def _require_int(value: Any, name: str) -> int:
     return value
 
 
+def _require_u8(value: Any, name: str) -> int:
+    v = _require_int(value, name)
+    if v < 0 or v > 255:
+        raise ValueError(f"{name} must be in range 0..=255, got {v}")
+    return v
+
+
+def _require_u64(value: Any, name: str) -> int:
+    v = _require_int(value, name)
+    if v < 0 or v > (1 << 64) - 1:
+        raise ValueError(f"{name} must be in range 0..=18446744073709551615, got {v}")
+    return v
+
+
 def _require_bool(value: Any, name: str) -> bool:
     if not isinstance(value, bool):
         raise TypeError(f"{name} must be bool, got {type(value).__name__}")
     return value
 
 
-def _require_int_list(values: Any, name: str) -> list[int]:
+def _require_u8_list(values: Any, name: str) -> list[int]:
     if isinstance(values, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(
         values, Iterable
     ):
         raise TypeError(f"{name} must be a sequence of ints, got {type(values).__name__}")
-    return [_require_int(v, f"{name} element") for v in values]
+    return [_require_u8(v, f"{name} element") for v in values]
 
 
 class P2pSession:
@@ -88,11 +102,11 @@ class P2pSession:
             raise TypeError(f"match_id must be str, got {type(match_id).__name__}")
         if not isinstance(round_mode, str):
             raise TypeError(f"round_mode must be str, got {type(round_mode).__name__}")
-        num_players = _require_int(num_players, "num_players")
+        num_players = _require_u8(num_players, "num_players")
         if seed is not None:
-            seed = _require_int(seed, "seed")
+            seed = _require_u64(seed, "seed")
         validated_humans = (
-            None if human_seats is None else _require_int_list(human_seats, "human_seats")
+            None if human_seats is None else _require_u8_list(human_seats, "human_seats")
         )
         resolved = preset_rule(rule) if isinstance(rule, str) else rule
         self._native = _native.NativeP2pSession(
@@ -148,13 +162,13 @@ class P2pSession:
         return bool(self._native.is_done())
 
     def peer_private_slot_count(self, seat: int) -> int | None:
-        return self._native.peer_private_slot_count(_require_int(seat, "seat"))
+        return self._native.peer_private_slot_count(_require_u8(seat, "seat"))
 
     def slash_log(self) -> list[dict[str, Any]]:
         return json.loads(self._native.slash_log_json())
 
     def current_hand_slots(self, seat: int) -> list[dict[str, Any]]:
-        return json.loads(self._native.current_hand_slots_json(_require_int(seat, "seat")))
+        return json.loads(self._native.current_hand_slots_json(_require_u8(seat, "seat")))
 
     def step_default(self) -> dict[str, Any]:
         return json.loads(self._native.step_default_json())
@@ -169,9 +183,9 @@ class P2pSession:
         tsumogiri: bool = True,
         declare_riichi: bool = False,
     ) -> dict[str, Any]:
-        seat = _require_int(seat, "seat")
-        slot = _require_int(slot, "slot")
-        claimed_tid = _require_int(claimed_tid, "claimed_tid")
+        seat = _require_u8(seat, "seat")
+        slot = _require_u8(slot, "slot")
+        claimed_tid = _require_u8(claimed_tid, "claimed_tid")
         tsumogiri = _require_bool(tsumogiri, "tsumogiri")
         declare_riichi = _require_bool(declare_riichi, "declare_riichi")
         if isinstance(unlock_scalar, (bool, int, str)):
@@ -194,7 +208,7 @@ class P2pSession:
         elif isinstance(unlock_scalar, Sequence):
             if len(unlock_scalar) > 48:
                 raise ValueError(f"unlock_scalar must be 48 bytes, got {len(unlock_scalar)}")
-            validated_scalar = [_require_int(x, "unlock_scalar element") for x in unlock_scalar]
+            validated_scalar = [_require_u8(x, "unlock_scalar element") for x in unlock_scalar]
             if len(validated_scalar) != 48:
                 raise ValueError(f"unlock_scalar must be 48 bytes, got {len(validated_scalar)}")
             sb = bytes(validated_scalar)
@@ -217,8 +231,8 @@ class P2pSession:
     def disconnect_peer(self, crashed_seat: int, voter_seats: list[int]) -> dict[str, Any]:
         return json.loads(
             self._native.disconnect_peer_json(
-                _require_int(crashed_seat, "crashed_seat"),
-                _require_int_list(voter_seats, "voter_seats"),
+                _require_u8(crashed_seat, "crashed_seat"),
+                _require_u8_list(voter_seats, "voter_seats"),
             )
         )
 

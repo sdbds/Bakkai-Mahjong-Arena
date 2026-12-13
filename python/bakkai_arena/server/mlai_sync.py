@@ -119,6 +119,8 @@ def _apply_foundation_cf_analytics_locked(
     seat_records: list[dict[str, Any]] = []
     opp_rows: list[tuple[Any, ...]] = []
     self_updates: list[tuple[Any, ...]] = []
+    style_seat_indices: list[int] = []
+    fallback_pro00_seats: set[int] = set()
     for idx, sr in enumerate(ordered_seats):
         s_num = int(sr.get("seat", idx))
         bid = "pro_00" if s_num == target_seat else _seat_bot_id(sr)
@@ -146,14 +148,20 @@ def _apply_foundation_cf_analytics_locked(
             "ptUnit": "pt",
             "ptScale": int(PT_SCALE),
         }
-        if bid == "pro_00":
+        if s_num == target_seat:
             rec["isFoundation"] = True
             for k in ("ordinalBefore", "ordinalAfter", "ordinalDelta"):
                 if k in prev:
                     rec[k] = prev[k]
             self_updates.append((score_val, rk, pt_raw, cf_id, s_num))
+            style_seat_indices.append(idx)
         else:
-            opp_rows.append((cf_id, s_num, bid, int(ended_at_ms), score_val, rk, pt_raw))
+            if bid == "pro_00":
+                rec["isFoundation"] = True
+                fallback_pro00_seats.add(s_num)
+            else:
+                opp_rows.append((cf_id, s_num, bid, int(ended_at_ms), score_val, rk, pt_raw))
+                style_seat_indices.append(idx)
         seat_bot_ids.append(bid)
         seat_records.append(rec)
 
@@ -166,10 +174,18 @@ def _apply_foundation_cf_analytics_locked(
         except ValueError:
             meta = {}
     meta["hasFoundationAnalytics"] = True
+    meta["isFoundationCounterfactual"] = True
+    meta["replacedSeat"] = int(target_seat)
     styles = [MatchSeatStyleStats.from_raw_dict(x) for x in seat_styles_raw]
     if styles and styles[0].kyokus > 0:
         meta["kyokus"] = int(styles[0].kyokus)
     pair_deal_ins = _parse_cf_pair_deal_ins(pair_deal_ins_raw)
+    if fallback_pro00_seats and pair_deal_ins:
+        pair_deal_ins = {
+            (ls, ws): val
+            for (ls, ws), val in pair_deal_ins.items()
+            if ls not in fallback_pro00_seats and ws not in fallback_pro00_seats
+        }
 
     store._conn.execute(
         "UPDATE matches SET seats_json = ?, meta_json = ? WHERE match_id = ?",
@@ -178,6 +194,10 @@ def _apply_foundation_cf_analytics_locked(
             json.dumps(meta, ensure_ascii=False, separators=(",", ":")),
             cf_id,
         ),
+    )
+    store._conn.execute(
+        "DELETE FROM bot_match_participants WHERE match_id = ? AND bot_id = 'pro_00' AND seat != ?",
+        (cf_id, target_seat),
     )
     if self_updates:
         store._conn.executemany(
@@ -198,12 +218,14 @@ def _apply_foundation_cf_analytics_locked(
             """,
             opp_rows,
         )
+    store._conn.execute("DELETE FROM bot_match_styles WHERE match_id = ?", (cf_id,))
     store._insert_match_styles_locked(
         match_id=cf_id,
         mode="yonma",
         ended_at_ms=ended_at_ms,
         seat_bot_ids=seat_bot_ids,
         seat_styles=styles,
+        seat_indices=style_seat_indices,
     )
     store._conn.execute("DELETE FROM bot_match_pair_events WHERE match_id = ?", (cf_id,))
     if pair_deal_ins:
@@ -235,36 +257,40 @@ def import_foundation_analytics_jsonl(
             ).fetchall()
         }
     with opener(jsonl_path, "rt", encoding="utf-8") as fh:
-        with store._lock, store._conn:
-            for line in fh:
-                s = line.strip()
-                if not s:
-                    continue
-                try:
-                    rec = json.loads(s)
-                except ValueError:
-                    invalid += 1
-                    continue
-                cf_id = str(rec.get("match_id") or "")
-                if not cf_id or cf_id not in existing_map:
-                    missing += 1
-                    continue
-                ts_ms, prev_seats_json, prev_meta_json = existing_map[cf_id]
-                ok = _apply_foundation_cf_analytics_locked(
-                    store,
-                    cf_id,
-                    target_seat=int(rec.get("target_seat", rec.get("seat", 0))),
-                    ended_at_ms=ts_ms,
-                    seats_raw=rec.get("seats") or [],
-                    seat_styles_raw=rec.get("seat_styles") or [],
-                    pair_deal_ins_raw=rec.get("pair_deal_ins") or [],
-                    existing_seats_json=prev_seats_json,
-                    existing_meta_json=prev_meta_json,
-                )
-                if ok:
-                    updated += 1
-                else:
-                    invalid += 1
+        with store._lock:
+            with store._conn:
+                for line in fh:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        rec = json.loads(s)
+                    except ValueError:
+                        invalid += 1
+                        continue
+                    cf_id = str(rec.get("match_id") or "")
+                    if not cf_id or cf_id not in existing_map:
+                        missing += 1
+                        continue
+                    ts_ms, prev_seats_json, prev_meta_json = existing_map[cf_id]
+                    ok = _apply_foundation_cf_analytics_locked(
+                        store,
+                        cf_id,
+                        target_seat=int(rec.get("target_seat", rec.get("seat", 0))),
+                        ended_at_ms=ts_ms,
+                        seats_raw=rec.get("seats") or [],
+                        seat_styles_raw=rec.get("seat_styles") or [],
+                        pair_deal_ins_raw=rec.get("pair_deal_ins") or [],
+                        existing_seats_json=prev_seats_json,
+                        existing_meta_json=prev_meta_json,
+                    )
+                    if ok:
+                        updated += 1
+                    else:
+                        invalid += 1
+            if updated > 0:
+                store._write_gen += 1
+                store._analytics_gen += 1
     return {"updated": updated, "missing": missing, "invalid": invalid}
 
 
@@ -393,6 +419,7 @@ def _publish_simulations(store: ArenaStore, staged_db: Path, result: dict[str, A
                     """, (not has_live, result["foundationSynced"]))
                 conn.execute("DROP TABLE affected_bots")
             store._write_gen += 1
+            store._analytics_gen += 1
         finally:
             conn.execute("DETACH DATABASE staged")
 
@@ -538,22 +565,25 @@ def sync_mleague_simulations_to_store(
                         seat_bot_ids = [_seat_bot_id(s) for s in raw_seats]
                         seat_styles, pair_deal_ins = extract_match_analytics_from_mjai(events, num_players=4)
                         ts_ms = _match_timestamp_ms(game, r_idx, gen_at)
-                        with store._lock, store._conn:
-                            store._insert_match_styles_locked(
-                                match_id=sim_id,
-                                mode="yonma",
-                                ended_at_ms=ts_ms,
-                                seat_bot_ids=seat_bot_ids,
-                                seat_styles=seat_styles,
-                            )
-                            if pair_deal_ins:
-                                store._insert_match_pair_events_locked(
+                        with store._lock:
+                            with store._conn:
+                                store._insert_match_styles_locked(
                                     match_id=sim_id,
                                     mode="yonma",
                                     ended_at_ms=ts_ms,
                                     seat_bot_ids=seat_bot_ids,
-                                    pair_deal_ins=pair_deal_ins,
+                                    seat_styles=seat_styles,
                                 )
+                                if pair_deal_ins:
+                                    store._insert_match_pair_events_locked(
+                                        match_id=sim_id,
+                                        mode="yonma",
+                                        ended_at_ms=ts_ms,
+                                        seat_bot_ids=seat_bot_ids,
+                                        pair_deal_ins=pair_deal_ins,
+                                    )
+                            store._write_gen += 1
+                            store._analytics_gen += 1
                         hanchans_imported += 1
                     else:
                         hanchans_skipped += 1
@@ -625,23 +655,28 @@ def sync_mleague_simulations_to_store(
                 if cf_id in existing_ids:
                     if refresh_styles and has_avg_analytics:
                         ts_ms = _match_timestamp_ms(game, 10 + seat_num, gen_at)
-                        with store._lock, store._conn:
-                            prev_row = store._conn.execute(
-                                "SELECT seats_json, meta_json FROM matches WHERE match_id = ?",
-                                (cf_id,),
-                            ).fetchone()
-                            if prev_row is not None:
-                                _apply_foundation_cf_analytics_locked(
-                                    store,
-                                    cf_id,
-                                    target_seat=seat_num,
-                                    ended_at_ms=ts_ms,
-                                    seats_raw=avg["seats"],
-                                    seat_styles_raw=avg["seat_styles"],
-                                    pair_deal_ins_raw=avg.get("pair_deal_ins") or [],
-                                    existing_seats_json=str(prev_row["seats_json"] or ""),
-                                    existing_meta_json=str(prev_row["meta_json"] or ""),
-                                )
+                        updated_cf = False
+                        with store._lock:
+                            with store._conn:
+                                prev_row = store._conn.execute(
+                                    "SELECT seats_json, meta_json FROM matches WHERE match_id = ?",
+                                    (cf_id,),
+                                ).fetchone()
+                                if prev_row is not None:
+                                    updated_cf = _apply_foundation_cf_analytics_locked(
+                                        store,
+                                        cf_id,
+                                        target_seat=seat_num,
+                                        ended_at_ms=ts_ms,
+                                        seats_raw=avg["seats"],
+                                        seat_styles_raw=avg["seat_styles"],
+                                        pair_deal_ins_raw=avg.get("pair_deal_ins") or [],
+                                        existing_seats_json=str(prev_row["seats_json"] or ""),
+                                        existing_meta_json=str(prev_row["meta_json"] or ""),
+                                    )
+                            if updated_cf:
+                                store._write_gen += 1
+                                store._analytics_gen += 1
                                 foundation_cf_imported += 1
                     continue
                 opp_ids = [
@@ -716,55 +751,58 @@ def sync_mleague_simulations_to_store(
                     "date": date_str,
                     "kyokus": int(avg.get("kyokus") or 0),
                 }
-                with store._lock, store._conn:
-                    store._conn.execute(
-                        """
-                        INSERT OR IGNORE INTO matches (
-                            match_id, mode, round_mode, rule_preset, seed_hex,
-                            started_at_ms, ended_at_ms, total_steps, bkr_relpath,
-                            bkr_size_bytes, bkr_sha256, seats_json, meta_json
-                        ) VALUES (?, 'yonma', 'south', ?, ?, ?, ?, 0, '', 0, '', ?, ?)
-                        """,
-                        (
-                            cf_id,
-                            rule_label,
-                            seed_hex,
-                            ts_ms - 1800_000,
-                            ts_ms,
-                            json.dumps(seat_records, ensure_ascii=False),
-                            json.dumps(cf_meta, ensure_ascii=False, separators=(",", ":")),
-                        ),
-                    )
-                    store._conn.execute(
-                        """
-                        INSERT OR IGNORE INTO bot_match_participants (
-                            match_id, seat, bot_id, mode, ended_at_ms,
-                            score, rank, payoff_pt, ordinal_after, ordinal_delta, timeouts
-                        ) VALUES (?, ?, 'pro_00', 'yonma', ?, ?, ?, ?, ?, ?, 0)
-                        """,
-                        (
-                            cf_id,
-                            seat_num,
-                            ts_ms,
-                            score_val,
-                            rk,
-                            pt_raw,
-                            round(ord_after, 4),
-                            round(ord_after - ord_before, 4),
-                        ),
-                    )
-                    if has_avg_analytics:
-                        _apply_foundation_cf_analytics_locked(
-                            store,
-                            cf_id,
-                            target_seat=seat_num,
-                            ended_at_ms=ts_ms,
-                            seats_raw=avg["seats"],
-                            seat_styles_raw=avg["seat_styles"],
-                            pair_deal_ins_raw=avg.get("pair_deal_ins") or [],
-                            existing_seats_json=json.dumps(seat_records, ensure_ascii=False),
-                            existing_meta_json=json.dumps(cf_meta, ensure_ascii=False, separators=(",", ":")),
+                with store._lock:
+                    with store._conn:
+                        store._conn.execute(
+                            """
+                            INSERT OR IGNORE INTO matches (
+                                match_id, mode, round_mode, rule_preset, seed_hex,
+                                started_at_ms, ended_at_ms, total_steps, bkr_relpath,
+                                bkr_size_bytes, bkr_sha256, seats_json, meta_json
+                            ) VALUES (?, 'yonma', 'south', ?, ?, ?, ?, 0, '', 0, '', ?, ?)
+                            """,
+                            (
+                                cf_id,
+                                rule_label,
+                                seed_hex,
+                                ts_ms - 1800_000,
+                                ts_ms,
+                                json.dumps(seat_records, ensure_ascii=False),
+                                json.dumps(cf_meta, ensure_ascii=False, separators=(",", ":")),
+                            ),
                         )
+                        store._conn.execute(
+                            """
+                            INSERT OR IGNORE INTO bot_match_participants (
+                                match_id, seat, bot_id, mode, ended_at_ms,
+                                score, rank, payoff_pt, ordinal_after, ordinal_delta, timeouts
+                            ) VALUES (?, ?, 'pro_00', 'yonma', ?, ?, ?, ?, ?, ?, 0)
+                            """,
+                            (
+                                cf_id,
+                                seat_num,
+                                ts_ms,
+                                score_val,
+                                rk,
+                                pt_raw,
+                                round(ord_after, 4),
+                                round(ord_after - ord_before, 4),
+                            ),
+                        )
+                        if has_avg_analytics:
+                            _apply_foundation_cf_analytics_locked(
+                                store,
+                                cf_id,
+                                target_seat=seat_num,
+                                ended_at_ms=ts_ms,
+                                seats_raw=avg["seats"],
+                                seat_styles_raw=avg["seat_styles"],
+                                pair_deal_ins_raw=avg.get("pair_deal_ins") or [],
+                                existing_seats_json=json.dumps(seat_records, ensure_ascii=False),
+                                existing_meta_json=json.dumps(cf_meta, ensure_ascii=False, separators=(",", ":")),
+                            )
+                    store._write_gen += 1
+                    store._analytics_gen += 1
                 existing_ids.add(cf_id)
                 foundation_cf_imported += 1
 

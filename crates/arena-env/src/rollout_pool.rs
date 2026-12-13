@@ -17,9 +17,9 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::vec_env::{
-    ArenaBatch, ArenaEnvConfig, EncodedChoice, PackedRow, SeatDecision, advance_until_decision,
-    assemble_batch, automatic_wins, build_seat_decisions, compute_ranks_and_payoffs,
-    is_variant_done, pack_single_row, step_variant,
+    ArenaBatch, ArenaEnvConfig, EncodedChoice, PackedRow, SeatDecision,
+    advance_until_decision_with_stop, assemble_batch, automatic_wins, build_seat_decisions,
+    compute_ranks_and_payoffs, is_variant_done, pack_single_row, step_variant,
 };
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -319,15 +319,23 @@ fn determinize_hidden_tiles(variant: &mut GameStateVariant, viewer_seat: u8, see
                     rest_cur += 1;
                 }
             }
+            // Reseed future-kyoku wall RNG so multi-kyoku rollouts (`stop_at_kyoku_end = false`)
+            // deal independent future walls across distinct determinization seeds (while preserving
+            // explicit `preset_walls` if the caller pinned a custom wall sequence).
+            let next_seed = seed
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(s.wall.seed.unwrap_or(0));
+            s.seed = Some(next_seed);
+            s.wall.seed = Some(next_seed);
             s.recompute_opponent_claims(viewer_seat);
         }
         GameStateVariant::ThreePlayer(s) => {
             let viewer = viewer_seat as usize;
             let visible_count = s.wall.dora_indicators.len();
-            let rinshan = s.wall.rinshan_draw_count as usize;
             let mut dora_indices = Vec::with_capacity(visible_count);
+            // Tenhou 14-tile dead wall places dora/ura indicators at fixed indices 0..10 (2*i / 2*i+1).
             for (i, &dora_tid) in s.wall.dora_indicators.iter().enumerate() {
-                let expected = (8 + 2 * i).checked_sub(rinshan);
+                let expected = Some(2 * i);
                 let found = expected
                     .filter(|&idx| idx < s.wall.tiles.len() && s.wall.tiles[idx] == dora_tid)
                     .or_else(|| s.wall.tiles.iter().position(|&t| t == dora_tid));
@@ -424,18 +432,21 @@ fn determinize_hidden_tiles(variant: &mut GameStateVariant, viewer_seat: u8, see
             // Resync hidden dead-wall dora & ura indicator caches from the updated `s.wall.tiles`
             // without duplicating tiles out of `s.wall.tiles`.
             for i in 0..5 {
-                if i >= visible_count
-                    && let Some(idx) = (8 + 2 * i).checked_sub(rinshan)
-                    && idx < s.wall.tiles.len()
-                {
-                    s.wall.dora_indicator_tiles[i] = s.wall.tiles[idx];
+                let d_idx = 2 * i;
+                if i >= visible_count && d_idx < s.wall.tiles.len() {
+                    s.wall.dora_indicator_tiles[i] = s.wall.tiles[d_idx];
                 }
-                if let Some(idx) = (9 + 2 * i).checked_sub(rinshan)
-                    && idx < s.wall.tiles.len()
-                {
-                    s.wall.ura_indicator_tiles[i] = s.wall.tiles[idx];
+                let u_idx = 2 * i + 1;
+                if u_idx < s.wall.tiles.len() {
+                    s.wall.ura_indicator_tiles[i] = s.wall.tiles[u_idx];
                 }
             }
+            // Reseed future-kyoku wall RNG so multi-kyoku Sanma rollouts deal independent walls.
+            let next_seed = seed
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(s.wall.seed.unwrap_or(0));
+            s.seed = Some(next_seed);
+            s.wall.seed = Some(next_seed);
             s.recompute_opponent_claims(viewer_seat);
         }
     }
@@ -504,6 +515,10 @@ impl ArenaRolloutPool {
             .par_iter()
             .enumerate()
             .map(|(b_idx, &spec)| {
+                let np = root.num_players();
+                if spec.viewer_seat >= np {
+                    return Err(format!("invalid viewer_seat {}", spec.viewer_seat));
+                }
                 let mut variant = root.clone();
                 match &mut variant {
                     GameStateVariant::FourPlayer(s) => s.skip_mjai_logging = true,
@@ -608,7 +623,11 @@ impl ArenaRolloutPool {
                         }),
                     })
                 } else {
-                    advance_until_decision(&mut variant, &config);
+                    advance_until_decision_with_stop(
+                        &mut variant,
+                        &config,
+                        spec.stop_at_kyoku_end.then_some(initial_round_key),
+                    );
                     let (cur_round2, scores2, needs_next2) = round_key_and_scores(&variant);
                     let match_done2 = is_variant_done(&variant);
                     if match_done2
@@ -825,7 +844,13 @@ impl ArenaRolloutPool {
                     return;
                 }
 
-                advance_until_decision(&mut slot.variant, &config);
+                advance_until_decision_with_stop(
+                    &mut slot.variant,
+                    &config,
+                    slot.spec
+                        .stop_at_kyoku_end
+                        .then_some(slot.initial_round_key),
+                );
                 let (cur_round2, scores2, needs_next2) = round_key_and_scores(&slot.variant);
                 let match_done2 = is_variant_done(&slot.variant);
                 if match_done2
@@ -1026,14 +1051,13 @@ mod tests {
                     "3P determinization duplicated or lost tid={tid} on seed={det_seed}"
                 );
             }
-            // Visible dora indicator must match dead wall slot `8 - rinshan_draw_count`
-            let rinshan = s.wall.rinshan_draw_count as usize;
+            // Visible dora indicator must match fixed Tenhou dead wall slot `0` (`2*i` / `2*i+1`)
             assert_eq!(s.wall.dora_indicator_tiles[0], s.wall.dora_indicators[0]);
-            assert_eq!(s.wall.tiles[8 - rinshan], s.wall.dora_indicators[0]);
+            assert_eq!(s.wall.tiles[0], s.wall.dora_indicators[0]);
             // Hidden kan dora & ura caches must match `s.wall.tiles`
             for i in 0..5 {
-                let d_idx = 8 + 2 * i - rinshan;
-                let u_idx = 9 + 2 * i - rinshan;
+                let d_idx = 2 * i;
+                let u_idx = 2 * i + 1;
                 if d_idx < s.wall.tiles.len() {
                     assert_eq!(s.wall.dora_indicator_tiles[i], s.wall.tiles[d_idx]);
                 }
@@ -1223,5 +1247,70 @@ mod tests {
             found,
             "expected at least one determinization seed in 0..1000 with an opponent claim"
         );
+    }
+
+    #[test]
+    fn rollout_pool_validates_viewer_seat_and_reseeds_future_kyokus() {
+        let root = GameStateVariant::new(5, true, Some(77), 0, GameRule::default_sanma_tenhou());
+        let cfg = ArenaEnvConfig {
+            game_mode: 5,
+            rule: GameRule::default_sanma_tenhou(),
+            skip_single_action: true,
+            auto_win: true,
+            ..Default::default()
+        };
+        let bad_spec = RolloutSpec {
+            viewer_seat: 3, // out of range for 3P
+            root_action_id: 0,
+            determinization_seed: 1,
+            stop_at_kyoku_end: true,
+        };
+        let err = ArenaRolloutPool::spawn(&root, cfg, &[bad_spec])
+            .err()
+            .expect("out-of-range viewer_seat must error");
+        assert!(err.contains("viewer_seat"));
+
+        // Two branches with distinct determinization seeds must reseed future kyokus differently.
+        let mut root4 = GameStateVariant::new(2, true, Some(77), 0, GameRule::default_tenhou());
+        let cfg4 = ArenaEnvConfig {
+            game_mode: 2,
+            rule: GameRule::default_tenhou(),
+            skip_single_action: true,
+            auto_win: true,
+            ..Default::default()
+        };
+        crate::vec_env::advance_until_decision(&mut root4, &cfg4);
+        let viewer = match &root4 {
+            GameStateVariant::FourPlayer(s) => s.active_players[0],
+            GameStateVariant::ThreePlayer(_) => unreachable!(),
+        };
+        let decs = build_seat_decisions(&root4, &cfg4);
+        let root_aid = decs[0]
+            .actions_by_id
+            .iter()
+            .position(Option::is_some)
+            .unwrap() as u16;
+        let specs = [
+            RolloutSpec {
+                viewer_seat: viewer,
+                root_action_id: root_aid,
+                determinization_seed: 1111,
+                stop_at_kyoku_end: true,
+            },
+            RolloutSpec {
+                viewer_seat: viewer,
+                root_action_id: root_aid,
+                determinization_seed: 2222,
+                stop_at_kyoku_end: true,
+            },
+        ];
+        let pool = ArenaRolloutPool::spawn(&root4, cfg4, &specs).unwrap();
+        let (GameStateVariant::FourPlayer(s0), GameStateVariant::FourPlayer(s1)) =
+            (&pool.branches[0].variant, &pool.branches[1].variant)
+        else {
+            panic!("expected 4P");
+        };
+        assert_ne!(s0.seed, s1.seed);
+        assert_ne!(s0.wall.seed, s1.wall.seed);
     }
 }

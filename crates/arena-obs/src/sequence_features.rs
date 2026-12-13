@@ -290,6 +290,9 @@ impl Observation {
     }
 
     fn parse_start_kyoku_info(&self) -> (u32, u32, [i32; 4]) {
+        if let Some(info) = self.kyoku_start_info {
+            return info;
+        }
         for event_str in self.events.iter().rev() {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(event_str)
                 && v["type"].as_str() == Some("start_kyoku")
@@ -313,6 +316,32 @@ impl Observation {
             return cached.clone();
         }
         let mut prog: Vec<[u16; 5]> = Vec::with_capacity(128);
+        if self.events.is_empty() {
+            // Reconstruct kyoku progression from structured state when MJAI logging is disabled.
+            prog.push([4, 0, 2, 2, 4]);
+            let max_turns = self.discards.iter().map(Vec::len).max().unwrap_or(0);
+            let start_seat = usize::from(self.oya % 4);
+            for turn in 0..max_turns {
+                for offset in 0..4 {
+                    let seat = (start_seat + offset) % 4;
+                    if let Some(&tid) = self.discards[seat].get(turn) {
+                        let k37 = tile_id_to_kan37_with_rule(tid, &self.rule);
+                        let moqie = u16::from(
+                            self.tsumogiri_flags[seat]
+                                .get(turn)
+                                .copied()
+                                .unwrap_or(false),
+                        );
+                        let liqi = u16::from(
+                            self.riichi_sutehais[seat] == Some(tid as u8)
+                                && self.discards[seat][..turn].iter().all(|&prev| prev != tid),
+                        );
+                        prog.push([seat as u16, u16::from(k37), moqie, liqi, 4]);
+                    }
+                }
+            }
+            return prog;
+        }
         let mut pending_reach_actor: Option<u8> = None;
 
         for event_str in &self.events {
@@ -535,6 +564,9 @@ impl Observation {
     }
 
     fn find_last_discard_actor(&self) -> Option<u8> {
+        if let Some(actor) = self.last_discard_actor {
+            return Some(actor);
+        }
         for event_str in self.events.iter().rev() {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(event_str) {
                 let et = v["type"].as_str().unwrap_or("");
@@ -559,4 +591,45 @@ fn parse_consumed_tids(v: &serde_json::Value) -> Vec<u8> {
         }
     }
     tids
+}
+
+#[cfg(test)]
+mod tests {
+    use arena_engine::state_4p::GameState;
+    use arena_lut::rule::GameRule;
+
+    use crate::obs_4p::build_observation_4p;
+
+    #[test]
+    fn sequence_features_populate_without_mjai_events_when_logging_skipped() {
+        let mut s = GameState::new(2, true, Some(42), 0, GameRule::default_tenhou());
+        assert!(s.skip_mjai_logging);
+        let actor = s.active_players[0];
+        let obs = build_observation_4p(&mut s, actor);
+        assert!(obs.events.is_empty());
+        let prog = obs.encode_seq_progression();
+        assert!(
+            !prog.is_empty(),
+            "progression must be populated from GameState even when skip_mjai_logging=true"
+        );
+        let cands = obs.encode_seq_candidates();
+        assert!(!cands.is_empty());
+
+        // Also verify non-skip logging preserves progression even after incremental event drain.
+        let mut s_logged = GameState::new(2, false, Some(42), 0, GameRule::default_tenhou());
+        let a0 = s_logged.active_players[0];
+        let obs1 = build_observation_4p(&mut s_logged, a0);
+        assert!(obs1.kyoku_start_info.is_some());
+        let obs2 = build_observation_4p(&mut s_logged, a0);
+        assert!(
+            obs2.events.is_empty(),
+            "incremental drain empties obs2.events"
+        );
+        assert!(obs2.kyoku_start_info.is_some());
+        assert_eq!(
+            obs2.encode_seq_progression(),
+            obs1.encode_seq_progression(),
+            "cached_progression must retain full kyoku history after incremental drain"
+        );
+    }
 }

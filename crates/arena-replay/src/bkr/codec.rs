@@ -17,7 +17,7 @@ use super::format::{
     EventWord32, FLAG_HAS_METADATA, FLAG_HAS_SIDECAR, FLAG_RECORD_PASS_META, FLAG_SAKI_TABLE,
     FLAG_SIDECAR_PRESERVE_AKA, KYOKU_KEYFRAME_BYTES, KyokuKeyframe, KyokuSettlement,
     SETTLEMENT_DRAW_BYTES, SETTLEMENT_WIN_BYTES, SIDECAR_FRAME_BYTES, SettlementDraw,
-    SettlementWin, SidecarFrame, binary_rule_hash, compute_haipai_base5_and_aka, crc32_ieee,
+    SettlementWin, SidecarFrame, binary_rule_hash, compute_haipai_base5_and_aka, crc32_ieee_pair,
     deal_haipai_from_wall,
 };
 use super::state_tracker::{BkrTableState, encode_event_action_id};
@@ -210,14 +210,13 @@ impl BkrDocument {
                         ));
                     }
                     EventOpcode::Chi | EventOpcode::Pon | EventOpcode::Daiminkan => {
-                        let pass_mask = if ev_i > 0
-                            && kyoku.events[ev_i - 1].opcode() == EventOpcode::CallPassMeta
-                        {
-                            kyoku.events[ev_i - 1].pass_ron_mask()
-                                | kyoku.events[ev_i - 1].pass_meld_mask()
-                        } else {
-                            0
-                        };
+                        // Skip any intervening TimeExt words when matching preceding CallPassMeta.
+                        let pass_mask = kyoku.events[..ev_i]
+                            .iter()
+                            .rev()
+                            .find(|w| w.opcode() != EventOpcode::TimeExt)
+                            .filter(|w| w.opcode() == EventOpcode::CallPassMeta)
+                            .map_or(0, |w| w.pass_ron_mask() | w.pass_meld_mask());
                         frames.push(tracker.snapshot_sidecar(
                             word.actor(),
                             1, // CallWindow
@@ -235,12 +234,22 @@ impl BkrDocument {
                                 kyoku.settlements.get(s_idx),
                                 Some(KyokuSettlement::Win(w)) if w.winner == w.target
                             );
+                            let pass_mask = if is_tsumo {
+                                0
+                            } else {
+                                kyoku.events[..ev_i]
+                                    .iter()
+                                    .rev()
+                                    .find(|w| w.opcode() != EventOpcode::TimeExt)
+                                    .filter(|w| w.opcode() == EventOpcode::CallPassMeta)
+                                    .map_or(0, |w| w.pass_ron_mask() | w.pass_meld_mask())
+                            };
                             tracker.snapshot_sidecar(
                                 word.actor(),
                                 u8::from(!is_tsumo),
                                 encode_action(word),
                                 word.tid(),
-                                0,
+                                pass_mask,
                             )
                         });
                         frames.push(SidecarFrame {
@@ -264,16 +273,19 @@ impl BkrDocument {
                     }
                     EventOpcode::CallPassMeta => {
                         let pass_mask = word.pass_ron_mask() | word.pass_meld_mask();
-                        // Only emit standalone pass frame if the next word is NOT a call/hora (i.e. all eligible players passed)
-                        let next_is_call = kyoku.events.get(ev_i + 1).is_some_and(|nw| {
-                            matches!(
-                                nw.opcode(),
-                                EventOpcode::Chi
-                                    | EventOpcode::Pon
-                                    | EventOpcode::Daiminkan
-                                    | EventOpcode::Hora
-                            )
-                        });
+                        // Only emit standalone pass frame if the next non-TimeExt word is NOT a call/hora.
+                        let next_is_call = kyoku.events[ev_i + 1..]
+                            .iter()
+                            .find(|nw| nw.opcode() != EventOpcode::TimeExt)
+                            .is_some_and(|nw| {
+                                matches!(
+                                    nw.opcode(),
+                                    EventOpcode::Chi
+                                        | EventOpcode::Pon
+                                        | EventOpcode::Daiminkan
+                                        | EventOpcode::Hora
+                                )
+                            });
                         if !next_is_call && pass_mask != 0 {
                             let first_passer = pass_mask.trailing_zeros() as u8;
                             frames.push(tracker.snapshot_sidecar(
@@ -387,10 +399,8 @@ impl BkrDocument {
             let st_end = buf.len();
             let ev_start = keyframes[i].event_offset as usize;
             let ev_end = ev_start + (keyframes[i].event_count as usize) * 4;
-            let mut crc_buf = Vec::with_capacity((ev_end - ev_start) + (st_end - st_start));
-            crc_buf.extend_from_slice(&buf[ev_start..ev_end]);
-            crc_buf.extend_from_slice(&buf[st_start..st_end]);
-            keyframes[i].kyoku_crc32 = crc32_ieee(&crc_buf);
+            keyframes[i].kyoku_crc32 =
+                crc32_ieee_pair(&buf[ev_start..ev_end], &buf[st_start..st_end]);
         }
 
         // Write finalized KyokuKeyframeTable into reserved region
@@ -625,10 +635,8 @@ impl BkrDocument {
                 occupied.push((st_start, st_end));
             }
 
-            let mut crc_check = Vec::with_capacity((ev_end - ev_start) + (st_end - st_start));
-            crc_check.extend_from_slice(&bytes[ev_start..ev_end]);
-            crc_check.extend_from_slice(&bytes[st_start..st_end]);
-            if crc32_ieee(&crc_check) != kf.kyoku_crc32 {
+            if crc32_ieee_pair(&bytes[ev_start..ev_end], &bytes[st_start..st_end]) != kf.kyoku_crc32
+            {
                 return Err(format!("kyoku {k} CRC-32 integrity check failed"));
             }
 

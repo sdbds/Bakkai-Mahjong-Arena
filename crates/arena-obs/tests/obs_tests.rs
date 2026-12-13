@@ -371,3 +371,85 @@ fn mjai_select_and_v5_tracker_input_validation() {
         "consumed": ["1m", "1m", "1m"]
     })));
 }
+
+#[test]
+fn find_action_preserves_drawn_red_five_over_normal_five() {
+    let rule = GameRule::default_tenhou();
+    // Holding normal 5p (53) and drawing red 0p (52): action_id=13 must discard normal 5p (53).
+    let legals_4p = vec![
+        Action::new(ActionType::Discard, Some(52), vec![], Some(0)),
+        Action::new(ActionType::Discard, Some(53), vec![], Some(0)),
+    ];
+    let obs4 = Observation::new_with_rule(
+        0,
+        [vec![52, 53], vec![], vec![], vec![]],
+        [vec![], vec![], vec![], vec![]],
+        [vec![], vec![], vec![], vec![]],
+        vec![0],
+        [25000; 4],
+        [false; 4],
+        legals_4p,
+        vec![],
+        0,
+        0,
+        0,
+        0,
+        0,
+        vec![],
+        false,
+        [None; 4],
+        [None; 4],
+        None,
+        Some(52),
+        rule,
+    );
+    let chosen4 = obs4.find_action(13).expect("5p discard");
+    assert_eq!(
+        chosen4.tile,
+        Some(53),
+        "4P must keep drawn red 0p and discard normal 5p"
+    );
+
+    // Holding normal 5p (53) and drawing normal 5p (54): must prefer drawn 5p (54, tsumogiri).
+    let mut obs4_norm = obs4.clone();
+    obs4_norm._legal_actions = vec![
+        Action::new(ActionType::Discard, Some(53), vec![], Some(0)),
+        Action::new(ActionType::Discard, Some(54), vec![], Some(0)),
+    ];
+    obs4_norm.drawn_tile = Some(54);
+    assert_eq!(obs4_norm.find_action(13).unwrap().tile, Some(54));
+
+    // Same red-preservation check for 3P Observation3P (action_id=6 for 5p).
+    let legals_3p = vec![
+        Action::new(ActionType::Discard, Some(52), vec![], Some(0)),
+        Action::new(ActionType::Discard, Some(53), vec![], Some(0)),
+    ];
+    let obs3 = Observation3P::new(
+        0,
+        [vec![52, 53], vec![], vec![]],
+        [vec![], vec![], vec![]],
+        [vec![], vec![], vec![]],
+        vec![0],
+        [35000; 3],
+        [false; 3],
+        legals_3p,
+        vec![],
+        0,
+        0,
+        0,
+        0,
+        0,
+        vec![],
+        false,
+        [None; 3],
+        [None; 3],
+        None,
+        Some(52),
+    );
+    let chosen3 = obs3.find_action(6).expect("3P 5p discard");
+    assert_eq!(
+        chosen3.0.tile,
+        Some(53),
+        "3P must keep drawn red 0p and discard normal 5p"
+    );
+}

@@ -637,12 +637,14 @@ pub fn pack_opp_hist_active25(row: &[f32; OPP_HIST_DIM]) -> [f32; OPP_HIST_SANMA
 pub struct StyleTallyTrackerSanma {
     started: bool,
     complete: bool,
+    invalidated: bool,
     completed_hands: u16,
     tallies: [StyleTallySanma; 3],
     prior_tallies: [StyleTallySanma; 3],
     hand_start: [i32; 3],
     river_len: [u32; 3],
     riichi_active: [bool; 3],
+    pending_riichi_turn: [Option<u32>; 3],
     river_sets: [[bool; 34]; 3],
     passed_after_r: [[bool; 34]; 3],
     kita_counts: [u8; 3],
@@ -659,12 +661,14 @@ impl StyleTallyTrackerSanma {
         Self {
             started: false,
             complete: false,
+            invalidated: false,
             completed_hands: 0,
             tallies: [StyleTallySanma::default(); 3],
             prior_tallies: [StyleTallySanma::default(); 3],
             hand_start: [35_000; 3],
             river_len: [0; 3],
             riichi_active: [false; 3],
+            pending_riichi_turn: [None; 3],
             river_sets: [[false; 34]; 3],
             passed_after_r: [[false; 34]; 3],
             kita_counts: [0; 3],
@@ -672,11 +676,12 @@ impl StyleTallyTrackerSanma {
     }
 
     pub fn invalidate(&mut self) {
+        self.invalidated = true;
         self.complete = false;
     }
 
     pub fn is_complete(&self) -> bool {
-        self.started && self.complete
+        self.started && self.complete && !self.invalidated
     }
 
     pub fn completed_hands(&self) -> Option<u8> {
@@ -707,7 +712,9 @@ impl StyleTallyTrackerSanma {
     pub fn on_kyoku_start(&mut self, start_scores: &[i32; 4]) {
         if !self.started {
             self.started = true;
-            self.complete = true;
+            if !self.invalidated {
+                self.complete = true;
+            }
         }
         self.prior_tallies = self.tallies;
         for (s, tally) in self.tallies.iter_mut().enumerate() {
@@ -716,6 +723,7 @@ impl StyleTallyTrackerSanma {
         }
         self.river_len = [0; 3];
         self.riichi_active = [false; 3];
+        self.pending_riichi_turn = [None; 3];
         self.river_sets = [[false; 34]; 3];
         self.passed_after_r = [[false; 34]; 3];
         self.kita_counts = [0; 3];
@@ -759,28 +767,27 @@ impl StyleTallyTrackerSanma {
                     if any_opp_riichi {
                         tb.base.facing_riichi_discards =
                             tb.base.facing_riichi_discards.saturating_add(1);
-                        if safe_vs_all_r {
-                            tb.base.folds = tb.base.folds.saturating_add(1);
-                        } else {
+                        let is_push = word.dahai_riichi() || !safe_vs_all_r;
+                        if is_push {
                             tb.base.pushes = tb.base.pushes.saturating_add(1);
+                        } else {
+                            tb.base.folds = tb.base.folds.saturating_add(1);
                         }
                     }
                     if any_opp_high_kita {
                         tb.facing_high_kita_discards =
                             tb.facing_high_kita_discards.saturating_add(1);
-                        if !safe_vs_all_r || (!any_opp_riichi && !word.dahai_tsumogiri()) {
+                        if word.dahai_riichi()
+                            || !safe_vs_all_r
+                            || (!any_opp_riichi && !word.dahai_tsumogiri())
+                        {
                             tb.facing_high_kita_pushes =
                                 tb.facing_high_kita_pushes.saturating_add(1);
                         }
                     }
                 }
                 if word.dahai_riichi() {
-                    tb.base.riichi = tb.base.riichi.saturating_add(1);
-                    tb.base.riichi_turn_sum = tb
-                        .base
-                        .riichi_turn_sum
-                        .saturating_add(self.river_len[actor] + 1);
-                    self.riichi_active[actor] = true;
+                    self.pending_riichi_turn[actor] = Some(self.river_len[actor] + 1);
                 }
                 self.river_len[actor] = self.river_len[actor].saturating_add(1);
                 self.river_sets[actor][t34] = true;
@@ -789,6 +796,15 @@ impl StyleTallyTrackerSanma {
                         self.passed_after_r[o][t34] = true;
                     }
                 }
+            }
+            EventOpcode::RiichiAccepted if actor < 3 => {
+                let turn = self.pending_riichi_turn[actor]
+                    .take()
+                    .unwrap_or(self.river_len[actor]);
+                let tb = &mut self.tallies[actor].base;
+                tb.riichi = tb.riichi.saturating_add(1);
+                tb.riichi_turn_sum = tb.riichi_turn_sum.saturating_add(turn);
+                self.riichi_active[actor] = true;
             }
             EventOpcode::Pon | EventOpcode::Daiminkan | EventOpcode::Ankan if actor < 3 => {
                 let tb = &mut self.tallies[actor].base;
@@ -850,5 +866,70 @@ impl StyleTallyTrackerSanma {
                 i64::from(end_scores[s].saturating_sub(self.hand_start[s]));
         }
         self.completed_hands = self.completed_hands.saturating_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arena_lut::rule::GameRule;
+    use arena_replay::{BkrTableState, EventWord32, KyokuKeyframe};
+
+    fn dummy_sanma_table_state() -> BkrTableState {
+        let kf = KyokuKeyframe {
+            round_wind: 0,
+            hand_number: 0,
+            dealer: 0,
+            wall_len: 108,
+            honba: 0,
+            riichi_sticks: 0,
+            cut_dice: [1, 1],
+            cut_side: 0,
+            cut_stack_from_right: 0,
+            init_dora_count: 0,
+            init_dora_tids: [0xFF; 3],
+            start_scores: [35000, 35000, 35000, 0],
+            init_hands_base5: [[0; 4]; 4],
+            init_aka_bits: 0,
+            wall_tids: [0xFF; 136],
+            event_offset: 0,
+            event_count: 0,
+            settlement_offset: 0,
+            settlement_count: 0,
+            flags: 0,
+            kyoku_crc32: 0,
+        };
+        BkrTableState::from_keyframe(3, GameRule::default_sanma_tenhou(), 0, &kf)
+    }
+
+    #[test]
+    fn sanma_style_tracker_invalidate_latches_and_unaccepted_riichi_not_counted() {
+        let mut tr = StyleTallyTrackerSanma::new();
+        let scores = [35000, 35000, 35000, 0];
+        tr.on_kyoku_start(&scores);
+        assert!(tr.is_complete());
+
+        // Seat 0 declares riichi discard, but no RiichiAccepted arrives (e.g. ronned on declaration tile).
+        let st = dummy_sanma_table_state();
+        let riichi_dahai = EventWord32::dahai(0, 0, false, true, 0, 0, 0);
+        tr.observe_word(riichi_dahai, &[], &st);
+        assert_eq!(
+            tr.tallies[0].base.riichi, 0,
+            "unaccepted riichi must not increment riichi tally"
+        );
+
+        // Now RiichiAccepted arrives -> increments riichi tally by 1.
+        tr.observe_word(EventWord32::riichi_accepted(0), &[], &st);
+        assert_eq!(tr.tallies[0].base.riichi, 1);
+
+        // Invalidate must permanently latch across subsequent kyokus.
+        tr.invalidate();
+        assert!(!tr.is_complete());
+        tr.on_kyoku_end(&scores);
+        tr.on_kyoku_start(&scores);
+        assert!(
+            !tr.is_complete(),
+            "invalidate() must stay latched across future kyokus"
+        );
     }
 }

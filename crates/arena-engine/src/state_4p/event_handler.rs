@@ -255,6 +255,7 @@ impl GameStateEventHandler for GameState {
                     }
                     self.players[actor].ippatsu_cycle = false;
                     self.players[actor].missed_agari_doujun = false;
+                    self.players[actor].nagashi_eligible = false;
                     self.players[actor].riichi_stage = false;
                     self.current_claims.clear();
                     self.active_players.clear();
@@ -267,6 +268,7 @@ impl GameStateEventHandler for GameState {
                 self.players[actor].remove_hand_tile(tile);
                 let riichi_stage = self.players[actor].riichi_stage;
                 self.players[actor].push_discard(tile, !tsumogiri, riichi_stage);
+                self.players[actor].nagashi_eligible &= arena_lut::types::is_terminal_tile(tile);
                 self.last_discard = Some((actor as u8, tile));
                 if !tsumogiri {
                     self.last_tedashis[actor] = Some(tile);

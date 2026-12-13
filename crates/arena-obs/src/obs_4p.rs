@@ -33,7 +33,7 @@ pub struct Observation {
     pub events: Vec<String>,
 
     /// Pre-computed progression tuples (set by `build_observation_4p` from `EngineEvent`s).
-    #[serde(skip)]
+    #[serde(default)]
     pub cached_progression: Option<Vec<[u16; 5]>>,
 
     pub honba: u8,
@@ -47,6 +47,10 @@ pub struct Observation {
     pub riichi_sutehais: [Option<u8>; 4],
     pub last_tedashis: [Option<u8>; 4],
     pub last_discard: Option<u32>,
+    #[serde(default)]
+    pub last_discard_actor: Option<u8>,
+    #[serde(default)]
+    pub kyoku_start_info: Option<(u32, u32, [i32; 4])>,
     #[serde(default)]
     pub drawn_tile: Option<u8>,
     #[serde(default)]
@@ -160,6 +164,8 @@ impl Observation {
             riichi_sutehais,
             last_tedashis,
             last_discard,
+            last_discard_actor: None,
+            kyoku_start_info: None,
             drawn_tile,
             forced_tedashi: false,
             rule,
@@ -194,6 +200,8 @@ impl Observation {
 
     pub fn find_action(&self, action_id: usize) -> Option<Action> {
         let encoder = ActionEncoder::FourPlayer;
+        let preferred_drawn = self.drawn_tile.filter(|_| !self.forced_tedashi);
+        let mut non_red: Option<&Action> = None;
         let mut fallback: Option<&Action> = None;
         for action in &self._legal_actions {
             let Ok(idx) = encoder.encode(action) else {
@@ -202,15 +210,22 @@ impl Observation {
             if (idx as usize) != action_id {
                 continue;
             }
-            let is_red_discard = matches!(action.action_type, ActionType::Discard)
-                && action.tile.is_some_and(|t| self.rule.is_aka_tile(t));
-            if is_red_discard {
-                fallback.get_or_insert(action);
+            if matches!(action.action_type, ActionType::Discard) {
+                let is_red_discard = action.tile.is_some_and(|t| self.rule.is_aka_tile(t));
+                let is_drawn = preferred_drawn.is_some() && action.tile == preferred_drawn;
+                let slot = if is_red_discard {
+                    &mut fallback
+                } else {
+                    &mut non_red
+                };
+                if slot.is_none() || is_drawn {
+                    *slot = Some(action);
+                }
             } else {
                 return Some(action.clone());
             }
         }
-        fallback.cloned()
+        non_red.or(fallback).cloned()
     }
 
     pub fn select_action_from_parsed(&self, parsed: &ParsedMjai) -> Option<Action> {
@@ -1171,7 +1186,17 @@ pub fn build_observation_4p(state: &mut GameState, player_id: u8) -> Observation
         state.rule,
     );
     obs.tsumogiri_flags = tsumogiri_flags;
-    obs.cached_progression = Some(prog);
+    obs.cached_progression = (!prog.is_empty()).then_some(prog);
+    obs.last_discard_actor = state.last_discard.map(|(actor, _)| actor);
+    obs.kyoku_start_info = state.events[kyoku_start..].iter().find_map(|ev| match ev {
+        arena_engine::event::EngineEvent::StartKyoku {
+            honba,
+            kyotaku,
+            scores,
+            ..
+        } => Some((u32::from(*honba), *kyotaku, *scores)),
+        _ => None,
+    });
     obs.forced_tedashi = state.rule.dealer_first_discard_is_tedashi
         && player_id == state.oya
         && state.is_first_turn

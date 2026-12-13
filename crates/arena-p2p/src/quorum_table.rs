@@ -22,6 +22,7 @@
 //!   audit across all riichi seats, and Stage A `common_lock` reveal attribution).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use arena_lut::evaluator::{HandEvaluator, HandEvaluator3P};
 use arena_lut::rule::GameRule;
@@ -41,9 +42,11 @@ use sha2::{Digest, Sha384};
 
 pub use crate::crypto::SignedPqSealedEnvelope;
 use crate::crypto::{
-    MlDsa87Keypair, MlDsa87PublicKey, MlDsa87Sig, MlKem1024EncapsKey, MlKem1024Keypair,
-    P2P_CRYPTO_SUITE, P384PointBytes, P384ScalarBytes, StateHash, is_valid_tile_for_players,
-    ml_dsa87_verify, sha384_digest,
+    MAX_WIRE_DECK_SLOTS, MAX_WIRE_DETAIL_LEN, MAX_WIRE_MATCH_ID_LEN,
+    MAX_WIRE_OFFENDING_PAYLOAD_BYTES, MAX_WIRE_VOTES, MlDsa87Keypair, MlDsa87PublicKey, MlDsa87Sig,
+    MlKem1024EncapsKey, MlKem1024Keypair, P2P_CRYPTO_SUITE, P384PointBytes, P384ScalarBytes,
+    StateHash, deserialize_bounded_bytes, deserialize_bounded_string, deserialize_bounded_vec,
+    is_valid_tile_for_players, ml_dsa87_verify, serialize_var_bytes, sha384_digest,
 };
 use crate::mental_deck::{
     MentalDeckError, TileSlotProof, canonical_tile_ids, initial_basis_deck,
@@ -129,16 +132,23 @@ pub enum CheatKind {
 /// `detail`, and `offending_payload`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlashEvidence {
+    #[serde(deserialize_with = "deserialize_bounded_string::<MAX_WIRE_MATCH_ID_LEN, _>")]
     pub match_id: String,
     pub epoch: u32,
     pub revision: u32,
     pub culprit_seat: u8,
     pub kind: CheatKind,
+    #[serde(deserialize_with = "deserialize_bounded_string::<MAX_WIRE_DETAIL_LEN, _>")]
     pub detail: String,
     /// Canonical length-bound offending message bytes signed by `culprit_seat` (or audit transcript).
-    #[serde(default)]
+    #[serde(
+        default,
+        serialize_with = "serialize_var_bytes",
+        deserialize_with = "deserialize_bounded_bytes::<MAX_WIRE_OFFENDING_PAYLOAD_BYTES, _>"
+    )]
     pub offending_payload: Vec<u8>,
     /// `(witness_seat, ml_dsa_87_signature)` over canonical slash signing transcript.
+    #[serde(deserialize_with = "deserialize_bounded_vec::<(u8, MlDsa87Sig), MAX_WIRE_VOTES, _>")]
     pub witness_signatures: Vec<(u8, MlDsa87Sig)>,
 }
 
@@ -184,6 +194,7 @@ pub struct QuorumCertificate {
     pub epoch: u32,
     pub revision: u32,
     pub state_hash: StateHash,
+    #[serde(deserialize_with = "deserialize_bounded_vec::<QuorumVote, MAX_WIRE_VOTES, _>")]
     pub votes: Vec<QuorumVote>,
 }
 
@@ -194,6 +205,7 @@ pub struct EpochChangeCert {
     pub at_revision: u32,
     pub offline_seats_mask: u8,
     pub threshold_after: u8,
+    #[serde(deserialize_with = "deserialize_bounded_vec::<(u8, MlDsa87Sig), MAX_WIRE_VOTES, _>")]
     pub votes: Vec<(u8, MlDsa87Sig)>,
 }
 
@@ -204,22 +216,32 @@ pub enum CommitmentPhase {
     ProactiveReshare = 1,
 }
 
-/// Sender-signed Stage A permutation and common-lock transition committing to `Q_common` prior to Stage B.
+/// Sender-signed Stage A permutation and common-lock transition committing to `Q_common` and
+/// `in_deck_digest` prior to Stage B, bound to `(match_id, epoch, kyoku_index)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StageAShuffleMsg {
+    #[serde(deserialize_with = "deserialize_bounded_string::<MAX_WIRE_MATCH_ID_LEN, _>")]
     pub match_id: String,
+    pub epoch: u32,
     pub kyoku_index: u32,
     pub sender_seat: u8,
+    pub in_deck_digest: StateHash,
     pub common_lock_commit: P384PointBytes,
+    #[serde(
+        deserialize_with = "deserialize_bounded_vec::<P384PointBytes, MAX_WIRE_DECK_SLOTS, _>"
+    )]
     pub out_deck: Vec<P384PointBytes>,
     pub signature: MlDsa87Sig,
 }
 
-/// Stage B sender-signed commitment digest broadcast pinning `match_id`, `kyoku_index`, `owner_seat`,
-/// `threshold`, `common_lock_commit`, Stage B input/output decks, and every `slot_commits[slot][0..t]`.
+/// Stage B sender-signed commitment digest broadcast pinning `match_id`, `epoch`, `kyoku_index`,
+/// `owner_seat`, `threshold`, `common_lock_commit`, Stage B input/output decks, and every
+/// `slot_commits[slot][0..t]`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EscrowCommitmentBroadcast {
+    #[serde(deserialize_with = "deserialize_bounded_string::<MAX_WIRE_MATCH_ID_LEN, _>")]
     pub match_id: String,
+    pub epoch: u32,
     pub kyoku_index: u32,
     pub owner_seat: u8,
     pub threshold: u8,
@@ -233,13 +255,16 @@ pub struct EscrowCommitmentBroadcast {
 /// `sub_commits[0..new_threshold]`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReshareCommitmentBroadcast {
+    #[serde(deserialize_with = "deserialize_bounded_string::<MAX_WIRE_MATCH_ID_LEN, _>")]
     pub match_id: String,
     pub epoch: u32,
     pub kyoku_index: u32,
     pub offline_seat: u8,
     pub sender_seat: u8,
     pub new_threshold: u8,
+    #[serde(deserialize_with = "deserialize_bounded_vec::<u8, MAX_WIRE_VOTES, _>")]
     pub quorum_seats: Vec<u8>,
+    #[serde(deserialize_with = "deserialize_bounded_vec::<u16, MAX_WIRE_DECK_SLOTS, _>")]
     pub unopened_slots: Vec<u16>,
     pub commitment_digest: StateHash,
     pub signature: MlDsa87Sig,
@@ -249,6 +274,7 @@ pub struct ReshareCommitmentBroadcast {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitmentBroadcastAck {
     pub phase: CommitmentPhase,
+    #[serde(deserialize_with = "deserialize_bounded_string::<MAX_WIRE_MATCH_ID_LEN, _>")]
     pub match_id: String,
     pub epoch: u32,
     pub kyoku_index: u32,
@@ -270,6 +296,7 @@ pub enum UnlockShareKind {
 /// Authenticated encrypted unlock share message addressed strictly to `recipient_seat` for private draws.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlotUnlockShareMsg {
+    #[serde(deserialize_with = "deserialize_bounded_string::<MAX_WIRE_MATCH_ID_LEN, _>")]
     pub match_id: String,
     pub epoch: u32,
     pub kyoku_index: u32,
@@ -285,6 +312,7 @@ pub struct SlotUnlockShareMsg {
 /// quorum-driven bot turns, and post-kyoku audits).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicSlotShareMsg {
+    #[serde(deserialize_with = "deserialize_bounded_string::<MAX_WIRE_MATCH_ID_LEN, _>")]
     pub match_id: String,
     pub epoch: u32,
     pub kyoku_index: u32,
@@ -300,7 +328,9 @@ pub struct PublicSlotShareMsg {
 /// mismatches can be attributed to the exact cheating seat.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommonLockRevealMsg {
+    #[serde(deserialize_with = "deserialize_bounded_string::<MAX_WIRE_MATCH_ID_LEN, _>")]
     pub match_id: String,
+    pub epoch: u32,
     pub kyoku_index: u32,
     pub seat: u8,
     pub common_lock: P384ScalarBytes,
@@ -311,11 +341,13 @@ pub struct CommonLockRevealMsg {
 /// (`InitialBot` or `DisconnectedBotTakeover`) so bot turns never bypass `ML-DSA-87` verification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotTurnApproval {
+    #[serde(deserialize_with = "deserialize_bounded_string::<MAX_WIRE_MATCH_ID_LEN, _>")]
     pub match_id: String,
     pub epoch: u32,
     pub revision: u32,
     pub bot_seat: u8,
     pub action_digest: StateHash,
+    #[serde(deserialize_with = "deserialize_bounded_vec::<(u8, MlDsa87Sig), MAX_WIRE_VOTES, _>")]
     pub votes: Vec<(u8, MlDsa87Sig)>,
 }
 
@@ -341,11 +373,17 @@ pub enum VerifiedSeatAction {
     },
     Tsumo {
         seat: u8,
+        #[serde(
+            deserialize_with = "deserialize_bounded_vec::<TileSlotProof, MAX_CONCEALED_PROOFS, _>"
+        )]
         concealed_proofs: Vec<TileSlotProof>,
         signature: MlDsa87Sig,
     },
     Ron {
         seat: u8,
+        #[serde(
+            deserialize_with = "deserialize_bounded_vec::<TileSlotProof, MAX_CONCEALED_PROOFS, _>"
+        )]
         concealed_proofs: Vec<TileSlotProof>,
         signature: MlDsa87Sig,
     },
@@ -513,7 +551,7 @@ pub(crate) fn canonical_bot_action_payload(
                     "concealed_proofs exceeds maximum length",
                 ));
             }
-            let mut sorted = concealed_proofs.clone();
+            let mut sorted: Vec<&TileSlotProof> = concealed_proofs.iter().collect();
             sorted.sort_by_key(|p| (p.slot, p.tid));
             let mut v = Vec::with_capacity(64 + match_id.len() + sorted.len() * 50);
             v.extend_from_slice(b"Bakkai-P2P-BOT-TSUMO-v1:");
@@ -522,7 +560,7 @@ pub(crate) fn canonical_bot_action_payload(
             v.extend_from_slice(&revision.to_le_bytes());
             v.push(*seat);
             v.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
-            for p in &sorted {
+            for p in sorted {
                 v.push(p.slot);
                 v.push(p.tid);
                 v.extend_from_slice(p.combined_unlock_scalar.as_bytes());
@@ -575,16 +613,20 @@ pub(crate) fn slash_signing_payload(
 
 pub(crate) fn stage_a_signing_payload(
     match_id: &str,
+    epoch: u32,
     kyoku_index: u32,
     sender_seat: u8,
+    in_deck_digest: &StateHash,
     common_lock_commit: &P384PointBytes,
     out_deck: &[P384PointBytes],
 ) -> Vec<u8> {
-    let mut v = Vec::with_capacity(96 + match_id.len() + out_deck.len() * 49);
-    v.extend_from_slice(b"Bakkai-P2P-STAGE-A-v1-mldsa87:");
+    let mut v = Vec::with_capacity(148 + match_id.len() + out_deck.len() * 49);
+    v.extend_from_slice(b"Bakkai-P2P-STAGE-A-v2-mldsa87:");
     push_len_prefixed(&mut v, match_id.as_bytes());
+    v.extend_from_slice(&epoch.to_le_bytes());
     v.extend_from_slice(&kyoku_index.to_le_bytes());
     v.push(sender_seat);
+    v.extend_from_slice(in_deck_digest.as_bytes());
     v.extend_from_slice(common_lock_commit.as_bytes());
     v.extend_from_slice(&(out_deck.len() as u32).to_le_bytes());
     for pt in out_deck {
@@ -595,15 +637,17 @@ pub(crate) fn stage_a_signing_payload(
 
 pub(crate) fn escrow_broadcast_signing_payload(
     match_id: &str,
+    epoch: u32,
     kyoku_index: u32,
     owner_seat: u8,
     threshold: u8,
     common_lock_commit: &P384PointBytes,
     commitment_digest: &StateHash,
 ) -> Vec<u8> {
-    let mut v = Vec::with_capacity(144 + match_id.len());
-    v.extend_from_slice(b"Bakkai-P2P-ESCROW-BCAST-v1-mldsa87:");
+    let mut v = Vec::with_capacity(148 + match_id.len());
+    v.extend_from_slice(b"Bakkai-P2P-ESCROW-BCAST-v2-mldsa87:");
     push_len_prefixed(&mut v, match_id.as_bytes());
+    v.extend_from_slice(&epoch.to_le_bytes());
     v.extend_from_slice(&kyoku_index.to_le_bytes());
     v.extend_from_slice(&[owner_seat, threshold]);
     v.extend_from_slice(common_lock_commit.as_bytes());
@@ -718,13 +762,15 @@ pub(crate) fn public_slot_share_signing_payload(
 
 pub(crate) fn common_lock_reveal_signing_payload(
     match_id: &str,
+    epoch: u32,
     kyoku_index: u32,
     seat: u8,
     common_lock: &P384ScalarBytes,
 ) -> Vec<u8> {
-    let mut v = Vec::with_capacity(96 + match_id.len());
-    v.extend_from_slice(b"Bakkai-P2P-COMMON-LOCK-REVEAL-v1-mldsa87:");
+    let mut v = Vec::with_capacity(100 + match_id.len());
+    v.extend_from_slice(b"Bakkai-P2P-COMMON-LOCK-REVEAL-v2-mldsa87:");
     push_len_prefixed(&mut v, match_id.as_bytes());
+    v.extend_from_slice(&epoch.to_le_bytes());
     v.extend_from_slice(&kyoku_index.to_le_bytes());
     v.push(seat);
     v.extend_from_slice(common_lock.as_bytes());
@@ -748,6 +794,16 @@ pub fn verify_quorum_certificate(
     expected_state_hash: &StateHash,
     cert: &QuorumCertificate,
 ) -> Result<(), P2pError> {
+    if roles.len() > 4 {
+        return Err(P2pError::InvalidTransition(
+            "invalid table size in quorum certificate verification",
+        ));
+    }
+    if cert.votes.len() > roles.len() {
+        return Err(P2pError::InvalidTransition(
+            "quorum certificate vote count exceeds table size",
+        ));
+    }
     if cert.epoch != expected_epoch {
         return Err(P2pError::StaleEpoch {
             got: cert.epoch,
@@ -793,6 +849,11 @@ pub fn verify_quorum_certificate(
                 reason: "quorum voter is not an online human seat",
             });
         }
+        if seen.contains(&vote.voter_seat) {
+            return Err(P2pError::InvalidTransition(
+                "duplicate voter in quorum certificate",
+            ));
+        }
         let id =
             identity_for_seat(identities, vote.voter_seat).ok_or(P2pError::InvalidSignature {
                 seat: vote.voter_seat,
@@ -804,11 +865,7 @@ pub fn verify_quorum_certificate(
                 reason: "invalid ML-DSA-87 quorum vote signature",
             });
         }
-        if !seen.insert(vote.voter_seat) {
-            return Err(P2pError::InvalidTransition(
-                "duplicate voter in quorum certificate",
-            ));
-        }
+        seen.insert(vote.voter_seat);
     }
     if seen.len() < need {
         return Err(P2pError::QuorumNotMet {
@@ -833,6 +890,11 @@ pub fn verify_epoch_change_cert(
     if !matches!(roles_before.len(), 3 | 4) || identities.len() != roles_before.len() {
         return Err(P2pError::InvalidTransition(
             "invalid table size in epoch change certificate verification",
+        ));
+    }
+    if cert.votes.len() > roles_before.len() {
+        return Err(P2pError::InvalidTransition(
+            "epoch change certificate vote count exceeds table size",
         ));
     }
     if roles_before.get(crashed_seat as usize) != Some(&SeatRole::OnlineHuman) {
@@ -896,6 +958,11 @@ pub fn verify_epoch_change_cert(
                 reason: "epoch change voter is ineligible",
             });
         }
+        if seen.contains(voter) {
+            return Err(P2pError::InvalidTransition(
+                "duplicate voter in epoch change certificate",
+            ));
+        }
         let id = identity_for_seat(identities, *voter).ok_or(P2pError::InvalidSignature {
             seat: *voter,
             reason: "unknown epoch change voter identity",
@@ -906,11 +973,7 @@ pub fn verify_epoch_change_cert(
                 reason: "invalid ML-DSA-87 epoch change vote signature",
             });
         }
-        if !seen.insert(*voter) {
-            return Err(P2pError::InvalidTransition(
-                "duplicate voter in epoch change certificate",
-            ));
-        }
+        seen.insert(*voter);
     }
     if seen.len() < need_votes {
         return Err(P2pError::QuorumNotMet {
@@ -930,6 +993,16 @@ pub fn verify_slash_evidence(
     ev: &SlashEvidence,
     min_witnesses: usize,
 ) -> Result<(), P2pError> {
+    if roles.len() > 4 {
+        return Err(P2pError::InvalidTransition(
+            "invalid table size in slash evidence verification",
+        ));
+    }
+    if ev.witness_signatures.len() > roles.len() {
+        return Err(P2pError::InvalidTransition(
+            "slash evidence witness count exceeds table size",
+        ));
+    }
     if expected_match_id.is_empty() || ev.match_id.is_empty() || ev.match_id != expected_match_id {
         return Err(P2pError::InvalidTransition(
             "slash evidence match_id mismatch",
@@ -957,6 +1030,11 @@ pub fn verify_slash_evidence(
                 reason: "slash witness is ineligible",
             });
         }
+        if seen.contains(witness) {
+            return Err(P2pError::InvalidTransition(
+                "duplicate witness in slash evidence",
+            ));
+        }
         let id = identity_for_seat(identities, *witness).ok_or(P2pError::InvalidSignature {
             seat: *witness,
             reason: "unknown slash witness identity",
@@ -967,11 +1045,7 @@ pub fn verify_slash_evidence(
                 reason: "invalid ML-DSA-87 slash witness signature",
             });
         }
-        if !seen.insert(*witness) {
-            return Err(P2pError::InvalidTransition(
-                "duplicate witness in slash evidence",
-            ));
-        }
+        seen.insert(*witness);
     }
     if seen.len() < min_witnesses {
         return Err(P2pError::QuorumNotMet {
@@ -992,6 +1066,16 @@ pub fn verify_bot_turn_approval(
     action: &VerifiedSeatAction,
     approval: &BotTurnApproval,
 ) -> Result<(), P2pError> {
+    if roles.len() > 4 {
+        return Err(P2pError::InvalidTransition(
+            "invalid table size in bot turn approval verification",
+        ));
+    }
+    if approval.votes.len() > roles.len() {
+        return Err(P2pError::InvalidTransition(
+            "bot turn approval vote count exceeds table size",
+        ));
+    }
     let (bot_seat, canonical) =
         canonical_bot_action_payload(match_id, expected_epoch, expected_revision, action)?;
     match roles.get(bot_seat as usize) {
@@ -1052,6 +1136,11 @@ pub fn verify_bot_turn_approval(
                 reason: "bot turn approval voter is not an online human seat",
             });
         }
+        if seen.contains(voter) {
+            return Err(P2pError::InvalidTransition(
+                "duplicate voter in bot turn approval",
+            ));
+        }
         let id = identity_for_seat(identities, *voter).ok_or(P2pError::InvalidSignature {
             seat: *voter,
             reason: "unknown bot turn approval voter identity",
@@ -1062,11 +1151,7 @@ pub fn verify_bot_turn_approval(
                 reason: "invalid ML-DSA-87 signature on bot turn approval",
             });
         }
-        if !seen.insert(*voter) {
-            return Err(P2pError::InvalidTransition(
-                "duplicate voter in bot turn approval",
-            ));
-        }
+        seen.insert(*voter);
     }
     if seen.len() < need {
         return Err(P2pError::QuorumNotMet {
@@ -1077,14 +1162,21 @@ pub fn verify_bot_turn_approval(
     Ok(())
 }
 
-/// Verify a sender-signed [`StageAShuffleMsg`].
+/// Verify a sender-signed [`StageAShuffleMsg`] bound to `(match_id, expected_epoch, expected_kyoku_index)`.
 pub fn verify_stage_a_shuffle_msg(
     match_id: &str,
     identities: &[SeatIdentity],
+    expected_epoch: u32,
     expected_kyoku_index: u32,
     expected_sender_seat: u8,
     msg: &StageAShuffleMsg,
 ) -> Result<(), P2pError> {
+    if msg.epoch != expected_epoch {
+        return Err(P2pError::StaleEpoch {
+            got: msg.epoch,
+            current: expected_epoch,
+        });
+    }
     if msg.match_id != match_id
         || msg.kyoku_index != expected_kyoku_index
         || msg.sender_seat != expected_sender_seat
@@ -1100,8 +1192,10 @@ pub fn verify_stage_a_shuffle_msg(
         })?;
     let payload = stage_a_signing_payload(
         match_id,
+        expected_epoch,
         expected_kyoku_index,
         expected_sender_seat,
+        &msg.in_deck_digest,
         &msg.common_lock_commit,
         &msg.out_deck,
     );
@@ -1114,14 +1208,21 @@ pub fn verify_stage_a_shuffle_msg(
     Ok(())
 }
 
-/// Verify a sender-signed Stage B [`EscrowCommitmentBroadcast`].
+/// Verify a sender-signed Stage B [`EscrowCommitmentBroadcast`] bound to `(match_id, expected_epoch, expected_kyoku_index)`.
 pub fn verify_escrow_commitment_broadcast(
     match_id: &str,
     identities: &[SeatIdentity],
+    expected_epoch: u32,
     expected_kyoku_index: u32,
     expected_owner_seat: u8,
     broadcast: &EscrowCommitmentBroadcast,
 ) -> Result<(), P2pError> {
+    if broadcast.epoch != expected_epoch {
+        return Err(P2pError::StaleEpoch {
+            got: broadcast.epoch,
+            current: expected_epoch,
+        });
+    }
     if broadcast.match_id != match_id
         || broadcast.kyoku_index != expected_kyoku_index
         || broadcast.owner_seat != expected_owner_seat
@@ -1137,6 +1238,7 @@ pub fn verify_escrow_commitment_broadcast(
         })?;
     let payload = escrow_broadcast_signing_payload(
         match_id,
+        expected_epoch,
         expected_kyoku_index,
         expected_owner_seat,
         broadcast.threshold,
@@ -1338,14 +1440,21 @@ pub fn verify_public_slot_share_msg(
     Ok(())
 }
 
-/// Verify a sender-signed [`CommonLockRevealMsg`].
+/// Verify a sender-signed [`CommonLockRevealMsg`] bound to `(match_id, expected_epoch, expected_kyoku_index)`.
 pub fn verify_common_lock_reveal_msg(
     match_id: &str,
     identities: &[SeatIdentity],
+    expected_epoch: u32,
     expected_kyoku_index: u32,
     expected_seat: u8,
     msg: &CommonLockRevealMsg,
 ) -> Result<(), P2pError> {
+    if msg.epoch != expected_epoch {
+        return Err(P2pError::StaleEpoch {
+            got: msg.epoch,
+            current: expected_epoch,
+        });
+    }
     if msg.match_id != match_id
         || msg.kyoku_index != expected_kyoku_index
         || msg.seat != expected_seat
@@ -1360,6 +1469,7 @@ pub fn verify_common_lock_reveal_msg(
     })?;
     let payload = common_lock_reveal_signing_payload(
         match_id,
+        expected_epoch,
         expected_kyoku_index,
         expected_seat,
         &msg.common_lock,
@@ -1373,18 +1483,37 @@ pub fn verify_common_lock_reveal_msg(
     Ok(())
 }
 
-/// Deterministic wall slot geometry matching `riichienv-core`.
+/// Deterministic wall slot geometry matching Tenhou 4P (136 tiles, 14-tile dead wall)
+/// and Tenhou 3P Sanma (108 tiles, 55 live draws, 14-tile dead wall).
 #[derive(Clone, Debug)]
-struct WallSlotLayout {
-    haipai_slots: Vec<Vec<usize>>,
-    live_start: usize,
+pub(crate) struct WallSlotLayout {
+    pub(crate) haipai_slots: Vec<Vec<usize>>,
+    pub(crate) live_start: usize,
     live_end: usize,
     dora_slots: [usize; 5],
     ura_slots: [usize; 5],
 }
 
 impl WallSlotLayout {
-    fn new(num_players: u8, oya: u8) -> Self {
+    #[cfg(test)]
+    fn rinshan_slots(&self) -> [usize; 4] {
+        let base = self.live_end + 10;
+        [base + 3, base + 2, base + 1, base]
+    }
+
+    pub(crate) fn initial_private_slot_owner(&self, oya: u8, slot: usize) -> Option<u8> {
+        if slot == self.live_start {
+            return Some(oya);
+        }
+        for (seat_idx, slots) in self.haipai_slots.iter().enumerate() {
+            if slots.contains(&slot) {
+                return u8::try_from(seat_idx).ok();
+            }
+        }
+        None
+    }
+
+    pub(crate) fn new(num_players: u8, oya: u8) -> Self {
         let np = num_players as usize;
         let mut haipai_slots = vec![Vec::with_capacity(13); np];
         let mut cur = 0usize;
@@ -1403,14 +1532,18 @@ impl WallSlotLayout {
             cur += 1;
         }
         if num_players == 3 {
+            // 108-tile Tenhou 3P Sanma: haipai 0..39 (39), live 39..94 (55),
+            // dead wall 94..108 (14: 10 dora/ura slots 94..104 + 4 rinshan/kita slots 104..108).
             Self {
                 haipai_slots,
                 live_start: 39,
                 live_end: 94,
-                dora_slots: [99, 97, 95, 93, 91],
-                ura_slots: [98, 96, 94, 92, 90],
+                dora_slots: [103, 101, 99, 97, 95],
+                ura_slots: [102, 100, 98, 96, 94],
             }
         } else {
+            // 136-tile Tenhou 4P: haipai 0..52 (52), live 52..122 (70),
+            // dead wall 122..136 (14: 10 dora/ura slots 122..132 + 4 rinshan slots 132..136).
             Self {
                 haipai_slots,
                 live_start: 52,
@@ -1420,6 +1553,16 @@ impl WallSlotLayout {
             }
         }
     }
+}
+
+fn compute_locked_wall_digest(wall: &[P384PointBytes]) -> StateHash {
+    let mut h = Sha384::new();
+    h.update(b"Bakkai-P2P-LOCKED-WALL-v1:");
+    h.update((wall.len() as u32).to_le_bytes());
+    for pt in wall {
+        h.update(pt.as_bytes());
+    }
+    StateHash(h.finalize().into())
 }
 
 /// Public, strictly non-secret Stage A shuffle wire record retained for post-kyoku attribution.
@@ -1451,10 +1594,14 @@ pub struct PublicKyokuBoard {
     pub num_players: u8,
     pub completed_kyokus_len: u32,
     pub is_done: bool,
+    /// Set `true` only once the kyoku's final discard or winning claim has been authenticated
+    /// and post-kyoku settlement begins (prevents premature Haitei-turn reveals).
+    pub kyoku_settled: bool,
     pub integrity_mode: P2pIntegrityMode,
     pub roles: Vec<SeatRole>,
     pub active_kyoku_humans: Vec<u8>,
-    pub locked_wall: Vec<P384PointBytes>,
+    pub locked_wall: Arc<[P384PointBytes]>,
+    locked_wall_cache: Option<(Arc<[P384PointBytes]>, StateHash)>,
     pub dora_slots: [usize; 5],
     pub ura_slots: [usize; 5],
     pub round_wind: u8,
@@ -1496,6 +1643,42 @@ pub struct PublicKyokuBoard {
 }
 
 impl PublicKyokuBoard {
+    /// Construct an initial replicated board state for standalone peer-node deployments and tests.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Opening scores, counters, locked wall, and seating are explicit before the first deal."
+    )]
+    pub fn new_initial(
+        num_players: u8,
+        completed_kyokus_len: u32,
+        integrity_mode: P2pIntegrityMode,
+        roles: Vec<SeatRole>,
+        active_kyoku_humans: Vec<u8>,
+        locked_wall: Vec<P384PointBytes>,
+        round_wind: u8,
+        oya: u8,
+        honba: u8,
+        riichi_sticks: u32,
+        start_scores: Vec<i32>,
+    ) -> Self {
+        let layout = WallSlotLayout::new(num_players, oya);
+        let mut board = Self::new_empty(
+            num_players,
+            completed_kyokus_len,
+            integrity_mode,
+            roles,
+            active_kyoku_humans,
+            &layout,
+            round_wind,
+            oya,
+            honba,
+            riichi_sticks,
+            start_scores,
+        );
+        board.set_locked_wall(Arc::from(locked_wall));
+        board
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "Opening scores, counters and seating are explicit before the first deal."
@@ -1514,14 +1697,18 @@ impl PublicKyokuBoard {
         start_scores: Vec<i32>,
     ) -> Self {
         let num_slots = if num_players == 3 { 108 } else { 136 };
+        let empty_wall: Arc<[P384PointBytes]> = Arc::from([]);
+        let empty_digest = compute_locked_wall_digest(&empty_wall);
         Self {
             num_players,
             completed_kyokus_len,
             is_done: false,
+            kyoku_settled: false,
             integrity_mode,
             roles,
             active_kyoku_humans,
-            locked_wall: Vec::new(),
+            locked_wall: Arc::clone(&empty_wall),
+            locked_wall_cache: Some((empty_wall, empty_digest)),
             dora_slots: layout.dora_slots,
             ura_slots: layout.ura_slots,
             round_wind,
@@ -1558,6 +1745,18 @@ impl PublicKyokuBoard {
         }
     }
 
+    /// Update `locked_wall` and cache its SHA-384 digest for O(1) hashing across turns.
+    pub fn set_locked_wall(&mut self, wall: Arc<[P384PointBytes]>) {
+        let digest = compute_locked_wall_digest(&wall);
+        self.locked_wall = Arc::clone(&wall);
+        self.locked_wall_cache = Some((wall, digest));
+    }
+
+    /// Clear `locked_wall` (used on `2 -> 1` single-survivor transition) and refresh cached digest.
+    pub fn clear_locked_wall(&mut self) {
+        self.set_locked_wall(Arc::from([]));
+    }
+
     pub fn remaining_draws(&self) -> usize {
         self.live_end
             .saturating_sub(self.live_cursor + self.rinshan_used)
@@ -1566,13 +1765,14 @@ impl PublicKyokuBoard {
     /// Domain-separated, length-prefixed SHA-384 digest binding all consensus-critical board fields.
     pub fn canonical_hash(&self, epoch: u32, revision: u32) -> StateHash {
         let mut h = Sha384::new();
-        h.update(b"Bakkai-P2P-BOARD-HASH-v5:");
+        h.update(b"Bakkai-P2P-BOARD-HASH-v6:");
         h.update(epoch.to_le_bytes());
         h.update(revision.to_le_bytes());
         h.update([
             self.num_players,
             self.integrity_mode.as_tag(),
             u8::from(self.is_done),
+            u8::from(self.kyoku_settled),
         ]);
         h.update(self.completed_kyokus_len.to_le_bytes());
         h.update((self.roles.len() as u32).to_le_bytes());
@@ -1581,10 +1781,11 @@ impl PublicKyokuBoard {
         }
         h.update((self.active_kyoku_humans.len() as u32).to_le_bytes());
         h.update(&self.active_kyoku_humans);
-        h.update((self.locked_wall.len() as u32).to_le_bytes());
-        for pt in &self.locked_wall {
-            h.update(pt.as_bytes());
-        }
+        let wall_digest = match &self.locked_wall_cache {
+            Some((cached_wall, digest)) if Arc::ptr_eq(cached_wall, &self.locked_wall) => *digest,
+            _ => compute_locked_wall_digest(&self.locked_wall),
+        };
+        h.update(wall_digest.as_bytes());
         h.update([self.round_wind, self.oya, self.honba, self.current_seat]);
         h.update(self.initial_riichi_sticks.to_le_bytes());
         h.update(self.riichi_sticks.to_le_bytes());
@@ -1811,6 +2012,45 @@ fn evaluate_tsumo_win_on_board(
     (res.is_win && (res.yakuman || res.han >= 1)).then_some(res)
 }
 
+/// Compute zero-sum Tenhou-style mangan chombo score deltas for one or more fake-Riichi culprits:
+/// - Dealer (`oya`) culprit pays 4,000 to every non-dealer (12,000 in 4P, 8,000 in 3P).
+/// - Non-dealer (`ko`) culprit pays 4,000 to `oya` and 2,000 to every other non-dealer
+///   (8,000 in 4P, 6,000 in 3P).
+fn compute_chombo_deltas(num_players: u8, oya: u8, culprits: &[u8]) -> [i32; 4] {
+    let np = usize::from(num_players);
+    let oya_idx = usize::from(oya);
+    let mut deltas = [0i32; 4];
+    for &culprit in culprits {
+        let c_idx = usize::from(culprit);
+        if c_idx >= np {
+            continue;
+        }
+        let c_is_oya = c_idx == oya_idx;
+        let mut total_paid = 0i32;
+        for (opp, delta) in deltas.iter_mut().enumerate().take(np) {
+            if opp == c_idx {
+                continue;
+            }
+            let pay = if c_is_oya || opp == oya_idx {
+                4_000
+            } else {
+                2_000
+            };
+            *delta += pay;
+            total_paid += pay;
+        }
+        deltas[c_idx] -= total_paid;
+    }
+    deltas
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StageARevealStatus {
+    Valid,
+    Invalid,
+    MissingReveal,
+}
+
 /// Thin, zero-private-key in-process multi-node message-routing harness for local replay
 /// simulation, testing, and the Python SDK (`Option 1: Pure Zero-Server`).
 ///
@@ -1838,6 +2078,9 @@ pub struct P2pMatchSession {
     pub epoch_history: Vec<EpochChangeCert>,
     pub slash_log: Vec<SlashEvidence>,
     completed_kyokus: Vec<BkrKyoku>,
+    /// Cache of publicly unlocked bot hand slots within the active kyoku (avoids re-unlocking 13
+    /// immutable bot haipai slots on every bot turn and at kyoku-end finalization).
+    bot_public_slot_cache: BTreeMap<usize, (u8, TileSlotProof)>,
     settling_verified_win: bool,
     pub is_done: bool,
 }
@@ -1964,6 +2207,7 @@ impl P2pMatchSession {
             epoch_history: Vec::new(),
             slash_log: Vec::new(),
             completed_kyokus: Vec::new(),
+            bot_public_slot_cache: BTreeMap::new(),
             settling_verified_win: false,
             is_done: false,
         };
@@ -2058,7 +2302,7 @@ impl P2pMatchSession {
                     .ok_or(P2pError::SeatNotActive { seat: hs })?;
                 staged_map.insert(
                     hs,
-                    peer.begin_kyoku_deck(kyoku_index, online_humans.clone(), rng)?,
+                    peer.begin_kyoku_deck_with_oya(kyoku_index, oya, online_humans.clone(), rng)?,
                 );
             }
 
@@ -2072,7 +2316,7 @@ impl P2pMatchSession {
                 let staged_hs = staged_map
                     .get(&hs)
                     .ok_or(P2pError::InvalidTransition("missing staged peer deck"))?;
-                let in_deck = deck.clone();
+                let in_deck = deck;
                 let msg = peer.stage_a_shuffle(staged_hs, &in_deck, rng)?;
                 for &rs in &online_humans {
                     let r_peer = self
@@ -2098,7 +2342,7 @@ impl P2pMatchSession {
             let mut stage_b_records = Vec::with_capacity(online_humans.len());
             let mut all_acks = Vec::with_capacity(online_humans.len() * online_humans.len());
             for &hs in &online_humans {
-                let in_deck = deck.clone();
+                let in_deck = deck;
                 let peer = self
                     .peers
                     .get(&hs)
@@ -2124,8 +2368,8 @@ impl P2pMatchSession {
                 stage_b_records.push((in_deck, out_deck, bundle, broadcast, sealed_envs));
             }
 
-            locked_wall = deck.clone();
-            board.locked_wall = deck.clone();
+            board.set_locked_wall(Arc::from(deck.as_slice()));
+            locked_wall = deck;
 
             for &rs in &online_humans {
                 let r_peer = self
@@ -2135,7 +2379,7 @@ impl P2pMatchSession {
                 let r_staged = staged_map
                     .get_mut(&rs)
                     .ok_or(P2pError::InvalidTransition("missing staged peer deck"))?;
-                r_peer.set_staged_final_locked_wall(r_staged, deck.clone())?;
+                r_peer.set_staged_final_locked_wall(r_staged, locked_wall.clone())?;
                 for (in_deck, out_deck, bundle, broadcast, sealed_envs) in &stage_b_records {
                     let (_, sealed_pkg) =
                         sealed_envs.iter().find(|(target, _)| *target == rs).ok_or(
@@ -2323,12 +2567,74 @@ impl P2pMatchSession {
         }
     }
 
+    fn validate_staged_kyoku_setup(
+        &self,
+        online_humans: &[u8],
+        staged: &StagedKyokuSetup,
+        init_qc: &QuorumCertificate,
+        expected_prev_qc: Option<(u32, u32)>,
+    ) -> Result<(), P2pError> {
+        let (expected_mode, expected_wall): (P2pIntegrityMode, Option<&[P384PointBytes]>) =
+            match &staged.peer_decks {
+                StagedPeerDecks::Cryptographic(map) => {
+                    for &hs in online_humans {
+                        let peer = self
+                            .peers
+                            .get(&hs)
+                            .ok_or(P2pError::SeatNotActive { seat: hs })?;
+                        let st = map
+                            .get(&hs)
+                            .ok_or(P2pError::InvalidTransition("missing staged peer deck"))?;
+                        if st.oya != staged.board.oya {
+                            return Err(P2pError::InvalidTransition(
+                                "staged peer deck oya mismatch",
+                            ));
+                        }
+                        peer.validate_commit_staged_kyoku(st)?;
+                    }
+                    (
+                        P2pIntegrityMode::CryptographicQuorumVerified,
+                        Some(staged.locked_wall.as_slice()),
+                    )
+                }
+                StagedPeerDecks::SingleSurvivor { seat, wall } => {
+                    let peer = self
+                        .peers
+                        .get(seat)
+                        .ok_or(P2pError::SeatNotActive { seat: *seat })?;
+                    peer.validate_commit_fresh_single_survivor_wall(wall)?;
+                    (P2pIntegrityMode::SingleSurvivorUnrated, None)
+                }
+            };
+        for &hs in online_humans {
+            let peer = self
+                .peers
+                .get(&hs)
+                .ok_or(P2pError::SeatNotActive { seat: hs })?;
+            peer.validate_apply_quorum_certificate_with_overrides(
+                init_qc,
+                &staged.board,
+                false,
+                staged.kyoku_index,
+                staged.kyoku_index,
+                expected_prev_qc,
+                expected_mode,
+                expected_wall,
+            )?;
+        }
+        Ok(())
+    }
+
     fn commit_staged_kyoku_setup(
         &mut self,
         staged: StagedKyokuSetup,
         init_qc: QuorumCertificate,
     ) -> Result<(), P2pError> {
         let online_humans = self.online_human_seats();
+        // Phase 1: Validate every peer before mutating any peer so revisions/decks never diverge.
+        self.validate_staged_kyoku_setup(&online_humans, &staged, &init_qc, None)?;
+
+        // Phase 2: Commit atomically across all peers and session state.
         match staged.peer_decks {
             StagedPeerDecks::Cryptographic(mut map) => {
                 for &hs in &online_humans {
@@ -2366,6 +2672,7 @@ impl P2pMatchSession {
         self.locked_wall = staged.locked_wall;
         self.stage_a_transitions = staged.stage_a_transitions;
         self.board = staged.board;
+        self.bot_public_slot_cache.clear();
         self.quorum_log.push(init_qc);
         Ok(())
     }
@@ -2517,20 +2824,54 @@ impl P2pMatchSession {
         agreed.ok_or(P2pError::QuorumNotMet { have: 0, need })
     }
 
-    fn public_unlock_unspent_hand_slots(
-        &self,
-        board: &PublicKyokuBoard,
+    fn public_unlock_unspent_bot_hand_slots_cached(
+        &mut self,
         seat: u8,
     ) -> Result<Vec<(usize, u8, TileSlotProof)>, P2pError> {
-        let mut out = Vec::new();
-        for (slot, &owner) in board.slot_owner.iter().enumerate() {
-            if owner == Some(seat) && !board.slot_spent[slot] {
-                let (tid, proof) = self.public_unlock_slot(slot)?;
-                out.push((slot, tid, proof));
-            }
+        let owned_slots: Vec<usize> = self
+            .board
+            .slot_owner
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, &owner)| {
+                (owner == Some(seat) && !self.board.slot_spent[slot]).then_some(slot)
+            })
+            .collect();
+        let mut out = Vec::with_capacity(owned_slots.len());
+        for slot in owned_slots {
+            let (tid, proof) = if let Some(&cached) = self.bot_public_slot_cache.get(&slot) {
+                cached
+            } else {
+                let opened = self.public_unlock_slot(slot)?;
+                self.bot_public_slot_cache.insert(slot, opened);
+                opened
+            };
+            out.push((slot, tid, proof));
         }
         out.sort_by_key(|&(_, tid, _)| tid);
         Ok(out)
+    }
+
+    fn resolve_and_cache_public_slot(
+        &self,
+        board: &mut PublicKyokuBoard,
+        slot: usize,
+    ) -> Result<u8, P2pError> {
+        if let Some(tid) = board.slot_public_tid[slot]
+            && is_valid_tile_for_players(tid, self.num_players)
+        {
+            return Ok(tid);
+        }
+        let tid = if let Some(&(cached_tid, _)) = self.bot_public_slot_cache.get(&slot)
+            && is_valid_tile_for_players(cached_tid, self.num_players)
+        {
+            cached_tid
+        } else {
+            self.public_unlock_slot(slot)?.0
+        };
+        board.slot_opened[slot] = true;
+        board.slot_public_tid[slot] = Some(tid);
+        Ok(tid)
     }
 
     fn collect_and_verify_qc(
@@ -2727,7 +3068,7 @@ impl P2pMatchSession {
         } else {
             1
         };
-        let mut seen_voters = HashSet::with_capacity(voter_seats.len());
+        let mut seen_voters = HashSet::with_capacity(voter_seats.len().min(4));
         let valid_voters: Vec<u8> = voter_seats
             .iter()
             .copied()
@@ -2812,7 +3153,7 @@ impl P2pMatchSession {
                 .enumerate()
                 .filter_map(|(sl, &is_pub)| (!is_pub).then(|| u16::try_from(sl).ok()).flatten())
                 .collect();
-            if let Some(&first_unopened) = expected_unopened_slots.first() {
+            if !expected_unopened_slots.is_empty() {
                 let deck_humans = self
                     .peers
                     .get(&survivors[0])
@@ -2822,13 +3163,18 @@ impl P2pMatchSession {
                     ))?
                     .to_vec();
                 for &owner_h in &deck_humans {
-                    let cur_t = self
+                    let max_cur_t = self
                         .peers
                         .get(&survivors[0])
-                        .and_then(|p| p.threshold_for_owner_slot(owner_h, first_unopened as usize))
+                        .and_then(|p| {
+                            expected_unopened_slots
+                                .iter()
+                                .filter_map(|&sl| p.threshold_for_owner_slot(owner_h, sl as usize))
+                                .max()
+                        })
                         .unwrap_or(0);
-                    if cur_t > new_threshold && survivors.len() >= cur_t {
-                        let quorum_slice = &survivors[..cur_t];
+                    if max_cur_t > new_threshold && survivors.len() >= max_cur_t {
+                        let quorum_slice = &survivors[..max_cur_t];
                         let mut broadcasts = Vec::with_capacity(quorum_slice.len());
                         let mut acks = Vec::with_capacity(quorum_slice.len() * survivors.len());
                         let mut per_receiver_envs: BTreeMap<u8, Vec<SignedPqSealedEnvelope>> =
@@ -2917,8 +3263,21 @@ impl P2pMatchSession {
             staged_local_wall = Some((lone, wall));
         }
 
-        // All cryptographic checks and staged updates succeeded; commit atomically across survivors
-        // before dropping the crashed peer endpoint from `self.peers`.
+        // Phase 1: Pre-validate epoch change across EVERY survivor before mutating any survivor.
+        for &r_seat in &survivors {
+            let reshare_ref = staged_reshares.get(&r_seat);
+            let local_ref = match staged_local_wall.as_ref() {
+                Some((seat, w)) if *seat == r_seat => Some(w),
+                _ => None,
+            };
+            self.peers
+                .get(&r_seat)
+                .ok_or(P2pError::SeatNotActive { seat: r_seat })?
+                .validate_apply_epoch_change_cert(crashed_seat, &cert, reshare_ref, local_ref)?;
+        }
+
+        // Phase 2: All cryptographic checks and staged updates succeeded; commit atomically across
+        // survivors before dropping the crashed peer endpoint from `self.peers`.
         for &r_seat in &survivors {
             let reshare = staged_reshares.remove(&r_seat);
             let local = match staged_local_wall.as_ref() {
@@ -2940,7 +3299,8 @@ impl P2pMatchSession {
             self.integrity_mode = P2pIntegrityMode::SingleSurvivorUnrated;
             self.board.integrity_mode = P2pIntegrityMode::SingleSurvivorUnrated;
             self.locked_wall.clear();
-            self.board.locked_wall.clear();
+            self.board.clear_locked_wall();
+            self.bot_public_slot_cache.clear();
             for s in 0..4 {
                 if s != lone {
                     self.board.riichi_audit_slots[s] = None;
@@ -3376,6 +3736,23 @@ impl P2pMatchSession {
                 };
                 let cur_kyoku_index = self.completed_kyokus.len() as u32;
 
+                // Pre-validate QC across ALL online peers before mutating any peer or delivering private draws.
+                for &hs in &online {
+                    self.peers
+                        .get(&hs)
+                        .ok_or(P2pError::SeatNotActive { seat: hs })?
+                        .validate_apply_quorum_certificate_with_overrides(
+                            &qc,
+                            &cand_board,
+                            false,
+                            cur_kyoku_index,
+                            cur_kyoku_index,
+                            None,
+                            self.integrity_mode,
+                            None,
+                        )?;
+                }
+
                 // Deliver private draw to `next_seat`'s isolated node before flipping committed state.
                 if let Some(msgs) = pending_private_msgs {
                     let r_peer = self
@@ -3607,7 +3984,7 @@ impl P2pMatchSession {
         let hand = if is_human {
             self.current_unspent_hand_slots(seat)?
         } else {
-            self.public_unlock_unspent_hand_slots(&self.board, seat)?
+            self.public_unlock_unspent_bot_hand_slots_cached(seat)?
         };
         let &(_, drawn_tid, drawn_proof) =
             hand.iter().find(|&&(sl, _, _)| sl == drawn_slot).ok_or(
@@ -3675,6 +4052,7 @@ impl P2pMatchSession {
         };
 
         let mut cand_board = self.board.clone();
+        cand_board.kyoku_settled = true;
         for pr in proofs {
             cand_board.slot_public_tid[pr.slot as usize] = Some(pr.tid);
         }
@@ -3684,8 +4062,39 @@ impl P2pMatchSession {
         // opening, and full-deck bijection verification, restoring unconditionally afterward.
         self.settling_verified_win = true;
         self.set_peers_kyoku_audit_open(true);
-        let settle_prep = (|| -> Result<BkrKyoku, P2pError> {
-            self.run_kyoku_concealed_riichi_audit(&cand_board)?;
+        let settle_prep = (|| -> Result<(BkrKyoku, bool, bool), P2pError> {
+            let riichi_violations =
+                self.run_kyoku_concealed_riichi_audit_collect(&mut cand_board)?;
+            let culprits: Vec<u8> = riichi_violations.iter().map(|ev| ev.culprit_seat).collect();
+            let chombo_deltas = compute_chombo_deltas(self.num_players, cand_board.oya, &culprits);
+
+            // If the Tsumo claimant themselves declared an illegal non-tenpai concealed Riichi,
+            // void the win, apply Tenhou-style mangan chombo penalty, and advance cleanly (no deadlock).
+            if culprits.contains(&seat) {
+                let np = self.num_players as usize;
+                for (score, &delta) in cand_board
+                    .scores
+                    .iter_mut()
+                    .zip(chombo_deltas.iter())
+                    .take(np)
+                {
+                    *score += delta;
+                }
+                cand_board
+                    .event_words
+                    .push(EventWord32::ryukyoku(0, DrawReason::Exhaustive));
+                let draw_rec = SettlementDraw {
+                    reason: DrawReason::Exhaustive,
+                    tenpai_mask: 0,
+                    nagashi_mask: 0,
+                    deltas: chombo_deltas,
+                };
+                let bkr_kyoku = self.build_completed_kyoku(
+                    &mut cand_board,
+                    vec![KyokuSettlement::Draw(draw_rec)],
+                )?;
+                return Ok((bkr_kyoku, false, true));
+            }
 
             let mut ura_tids = [0xFFu8; 5];
             let mut ura_vec = Vec::new();
@@ -3697,9 +4106,7 @@ impl P2pMatchSession {
                     .take(cand_board.dora_indicators.len())
                     .enumerate()
                 {
-                    let (utid, _) = self.public_unlock_slot(u_slot)?;
-                    cand_board.slot_opened[u_slot] = true;
-                    cand_board.slot_public_tid[u_slot] = Some(utid);
+                    let utid = self.resolve_and_cache_public_slot(&mut cand_board, u_slot)?;
                     ura_tids[i] = utid;
                     ura_vec.push(utid);
                 }
@@ -3773,6 +4180,21 @@ impl P2pMatchSession {
             cand_board.scores[seat as usize] += total_paid + stick_pts;
             cand_board.riichi_sticks = 0;
 
+            // If a non-winning seat declared fake concealed Riichi, settle the honest Tsumo AND
+            // apply that culprit's zero-sum mangan chombo penalty alongside its SlashEvidence.
+            if !culprits.is_empty() {
+                for ((score, delta), &c_delta) in cand_board
+                    .scores
+                    .iter_mut()
+                    .zip(deltas.iter_mut())
+                    .zip(chombo_deltas.iter())
+                    .take(np)
+                {
+                    *score += c_delta;
+                    *delta += c_delta;
+                }
+            }
+
             cand_board
                 .event_words
                 .push(EventWord32::hora(seat, win_tid, 0));
@@ -3816,12 +4238,14 @@ impl P2pMatchSession {
                 decomp,
                 deltas,
             };
-            self.build_completed_kyoku(&cand_board, vec![KyokuSettlement::Win(win_rec)])
+            let bkr_kyoku =
+                self.build_completed_kyoku(&mut cand_board, vec![KyokuSettlement::Win(win_rec)])?;
+            Ok((bkr_kyoku, is_oya, false))
         })();
         self.set_peers_kyoku_audit_open(false);
         self.settling_verified_win = false;
-        let bkr_kyoku = settle_prep?;
-        self.commit_kyoku_end_and_advance(cand_board, None, bkr_kyoku, is_oya, false, rng)
+        let (bkr_kyoku, renchan, is_draw) = settle_prep?;
+        self.commit_kyoku_end_and_advance(cand_board, None, bkr_kyoku, renchan, is_draw, rng)
     }
 
     fn finish_exhaustive_draw_atomic(
@@ -3830,17 +4254,58 @@ impl P2pMatchSession {
         spent_discard: Option<(u8, u8)>,
         rng: &mut impl CryptoRng,
     ) -> Result<QuorumCertificate, P2pError> {
+        cand_board.kyoku_settled = true;
         self.set_peers_kyoku_audit_open(true);
         let draw_prep = (|| -> Result<(BkrKyoku, bool), P2pError> {
-            self.run_kyoku_concealed_riichi_audit(&cand_board)?;
-
+            let riichi_violations =
+                self.run_kyoku_concealed_riichi_audit_collect(&mut cand_board)?;
             let np = self.num_players as usize;
+
+            if !riichi_violations.is_empty() {
+                // Fake concealed Riichi caught at kyoku end: SlashEvidence is already recorded;
+                // apply zero-sum Tenhou mangan chombo penalty and advance kyoku cleanly (no deadlock).
+                let culprits: Vec<u8> =
+                    riichi_violations.iter().map(|ev| ev.culprit_seat).collect();
+                let chombo_deltas =
+                    compute_chombo_deltas(self.num_players, cand_board.oya, &culprits);
+                for (score, &delta) in cand_board
+                    .scores
+                    .iter_mut()
+                    .zip(chombo_deltas.iter())
+                    .take(np)
+                {
+                    *score += delta;
+                }
+                cand_board
+                    .event_words
+                    .push(EventWord32::ryukyoku(0, DrawReason::Exhaustive));
+                let draw_rec = SettlementDraw {
+                    reason: DrawReason::Exhaustive,
+                    tenpai_mask: 0,
+                    nagashi_mask: 0,
+                    deltas: chombo_deltas,
+                };
+                let bkr_kyoku = self.build_completed_kyoku(
+                    &mut cand_board,
+                    vec![KyokuSettlement::Draw(draw_rec)],
+                )?;
+                return Ok((bkr_kyoku, false));
+            }
+
             let mut tenpai_mask = 0u8;
             let mut tenpai = [false; 4];
             for (s, is_tenpai) in tenpai.iter_mut().enumerate().take(np) {
-                let hand = self.public_unlock_unspent_hand_slots(&cand_board, s as u8)?;
+                let unspent_slots: Vec<usize> = cand_board
+                    .slot_owner
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(slot, &owner)| {
+                        (owner == Some(s as u8) && !cand_board.slot_spent[slot]).then_some(slot)
+                    })
+                    .collect();
                 let mut counts = [0u8; 34];
-                for &(_, tid, _) in &hand {
+                for slot in unspent_slots {
+                    let tid = self.resolve_and_cache_public_slot(&mut cand_board, slot)?;
                     let idx = usize::from(tid >> 2);
                     if idx < 34 {
                         counts[idx] = counts[idx].saturating_add(1);
@@ -3875,7 +4340,7 @@ impl P2pMatchSession {
                 deltas,
             };
             let bkr_kyoku =
-                self.build_completed_kyoku(&cand_board, vec![KyokuSettlement::Draw(draw_rec)])?;
+                self.build_completed_kyoku(&mut cand_board, vec![KyokuSettlement::Draw(draw_rec)])?;
             let oya_tenpai = tenpai[cand_board.oya as usize];
             Ok((bkr_kyoku, oya_tenpai))
         })();
@@ -3920,6 +4385,7 @@ impl P2pMatchSession {
             settled_board.riichi_sticks = 0;
         }
 
+        settled_board.kyoku_settled = true;
         settled_board.is_done = match_ends;
         let cur_kyoku_index = self.completed_kyokus.len() as u32;
         let end_rev = self
@@ -3955,8 +4421,34 @@ impl P2pMatchSession {
             None
         };
 
-        // Commit ending kyoku QC across every online peer and session state.
+        // Phase 1: Pre-validate both `end_qc` and any `next_transition` across EVERY online peer
+        // before mutating any peer so peer revisions never diverge on partial failure.
         let online = self.online_human_seats();
+        for &hs in &online {
+            self.peers
+                .get(&hs)
+                .ok_or(P2pError::SeatNotActive { seat: hs })?
+                .validate_apply_quorum_certificate_with_overrides(
+                    &end_qc,
+                    &settled_board,
+                    match_ends,
+                    cur_kyoku_index,
+                    cur_kyoku_index,
+                    None,
+                    self.integrity_mode,
+                    None,
+                )?;
+        }
+        if let Some((ref staged_next, ref next_qc)) = next_transition {
+            self.validate_staged_kyoku_setup(
+                &online,
+                staged_next,
+                next_qc,
+                Some((end_qc.epoch, end_qc.revision)),
+            )?;
+        }
+
+        // Phase 2: Commit ending kyoku QC across every online peer and session state.
         for &hs in &online {
             self.peers
                 .get_mut(&hs)
@@ -3988,37 +4480,46 @@ impl P2pMatchSession {
     }
 
     /// **Post-Kyoku Cryptographic Audit**:
-    /// Guarded to execute only once the live wall is exhausted (`remaining_draws() == 0`) or while
-    /// settling a verified win, preventing mid-kyoku leakage of concealed riichi hands.
+    /// Guarded to execute only once the kyoku has actually settled (`board.kyoku_settled`,
+    /// `board.is_done`, `self.is_done`, or `self.settling_verified_win`), preventing mid-kyoku
+    /// and Haitei-turn leakage of concealed riichi hands.
     /// Evaluates ALL riichi seats and records verifiable `SlashEvidence` for every violator.
     pub fn audit_kyoku_concealed_riichi(&mut self) -> Result<(), P2pError> {
-        if self.board.remaining_draws() > 0 && !self.settling_verified_win {
+        if !self.board.kyoku_settled
+            && !self.board.is_done
+            && !self.is_done
+            && !self.settling_verified_win
+        {
             return Err(P2pError::InvalidTransition(
                 "cannot audit concealed riichi hands before kyoku end",
             ));
         }
-        let snapshot = self.board.clone();
+        let mut snapshot = self.board.clone();
         let prev_open = self.settling_verified_win;
         self.set_peers_kyoku_audit_open(true);
-        let res = self.run_kyoku_concealed_riichi_audit(&snapshot);
+        let res = self.run_kyoku_concealed_riichi_audit_collect(&mut snapshot);
         self.set_peers_kyoku_audit_open(prev_open);
-        res
+        let violations = res?;
+        if let Some(first) = violations.into_iter().next() {
+            return Err(P2pError::CheatDetected(first));
+        }
+        Ok(())
     }
 
-    fn run_kyoku_concealed_riichi_audit(
+    fn run_kyoku_concealed_riichi_audit_collect(
         &mut self,
-        board: &PublicKyokuBoard,
-    ) -> Result<(), P2pError> {
+        board: &mut PublicKyokuBoard,
+    ) -> Result<Vec<SlashEvidence>, P2pError> {
         let np = self.num_players as usize;
         let mut violations: Vec<SlashEvidence> = Vec::new();
         for s in 0..np {
-            let Some((ref slots, ref melds_at_riichi)) = board.riichi_audit_slots[s] else {
+            let Some((slots, melds_at_riichi)) = board.riichi_audit_slots[s].clone() else {
                 continue;
             };
             let mut counts = [0u8; 34];
             let mut revealed_tids = Vec::with_capacity(slots.len());
-            for &sl in slots {
-                let (tid, _) = self.public_unlock_slot(sl)?;
+            for &sl in &slots {
+                let tid = self.resolve_and_cache_public_slot(board, sl)?;
                 let idx = usize::from(tid >> 2);
                 if idx < 34 {
                     counts[idx] = counts[idx].saturating_add(1);
@@ -4050,23 +4551,29 @@ impl P2pMatchSession {
                 violations.push(ev);
             }
         }
-        if let Some(first) = violations.into_iter().next() {
-            return Err(P2pError::CheatDetected(first));
-        }
-        Ok(())
+        Ok(violations)
     }
 
     /// Inspect signed [`CommonLockRevealMsg`] reveals against the recorded Stage A deck transitions
-    /// and return the first authenticated seat whose `common_lock` fails commitment or permutation
-    /// verification. Unauthenticated messages (invalid signature) are ignored so honest seats
-    /// cannot be framed.
+    /// and classify each seat as `Valid`, `Invalid`, or `MissingReveal`.
+    /// - Returns the first authenticated `Invalid` seat if any seat's reveal fails verification.
+    /// - Otherwise, if and only if exactly one seat withheld its reveal (`missing.len() == 1`),
+    ///   attributes sabotage to that seat rather than `0xFF`. When two or more seats withheld
+    ///   reveals (even if one is offline), returns `None` so an honest online seat is never framed
+    ///   for an offline seat's Stage A tampering.
+    ///
+    /// Unauthenticated messages (invalid signature) are ignored so honest seats cannot be framed.
     pub fn attribute_stage_a_sabotage(&self, reveals: &[CommonLockRevealMsg]) -> Option<u8> {
-        let kyoku_index = self.completed_kyokus.len() as u32;
+        let kyoku_index = self.board.completed_kyokus_len;
+        let mut statuses: Vec<(u8, StageARevealStatus)> =
+            Vec::with_capacity(self.stage_a_transitions.len());
         for rec in &self.stage_a_transitions {
+            let mut status = StageARevealStatus::MissingReveal;
             for msg in reveals.iter().filter(|m| m.seat == rec.seat) {
                 if verify_common_lock_reveal_msg(
                     &self.match_id,
                     &self.identities,
+                    self.epoch,
                     kyoku_index,
                     rec.seat,
                     msg,
@@ -4084,28 +4591,38 @@ impl P2pMatchSession {
                 )
                 .is_err()
                 {
-                    return Some(rec.seat);
+                    status = StageARevealStatus::Invalid;
+                    break;
                 }
+                status = StageARevealStatus::Valid;
             }
+            statuses.push((rec.seat, status));
+        }
+        if let Some(&(seat, _)) = statuses
+            .iter()
+            .find(|&&(_, st)| st == StageARevealStatus::Invalid)
+        {
+            return Some(seat);
+        }
+        let missing: Vec<u8> = statuses
+            .iter()
+            .filter_map(|&(seat, st)| (st == StageARevealStatus::MissingReveal).then_some(seat))
+            .collect();
+        if missing.len() == 1 {
+            return Some(missing[0]);
         }
         None
     }
 
     fn build_completed_kyoku(
         &mut self,
-        board: &PublicKyokuBoard,
+        board: &mut PublicKyokuBoard,
         settlements: Vec<KyokuSettlement>,
     ) -> Result<BkrKyoku, P2pError> {
         let num_slots = if self.num_players == 3 { 108 } else { 136 };
         let mut wall_tids = Vec::with_capacity(num_slots);
         for slot in 0..num_slots {
-            if let Some(tid) = board.slot_public_tid[slot]
-                && is_valid_tile_for_players(tid, self.num_players)
-            {
-                wall_tids.push(tid);
-            } else {
-                wall_tids.push(self.public_unlock_slot(slot)?.0);
-            }
+            wall_tids.push(self.resolve_and_cache_public_slot(board, slot)?);
         }
         // Post-Kyoku Full-Deck Bijection Audit: on mismatch, collect signed Stage A `common_lock`
         // reveals to attribute tampering to the exact malicious seat rather than always `0xFF`.
@@ -4445,24 +4962,218 @@ mod tests {
         // M12: mid-kyoku audit must be rejected.
         assert!(session.audit_kyoku_concealed_riichi().is_err());
 
-        let mut caught_fake_riichi = false;
+        // H-16 (Decision #2): fake concealed Riichi must NEVER deadlock the match; at kyoku end
+        // it records verifiable SlashEvidence, applies zero-sum Tenhou mangan chombo, and completes.
         while !session.is_done {
-            match session.step_default_turn(&mut rng) {
-                Ok(_) => {}
-                Err(P2pError::CheatDetected(slash)) => {
-                    assert_eq!(slash.culprit_seat, 0);
-                    assert_eq!(slash.kind, CheatKind::IllegalConcealedRiichi);
-                    assert_eq!(slash.witness_signatures.len(), 3);
-                    caught_fake_riichi = true;
-                    break;
+            session.step_default_turn(&mut rng).unwrap();
+        }
+        assert!(session.is_done);
+        let riichi_slash = session
+            .slash_log
+            .iter()
+            .find(|ev| ev.kind == CheatKind::IllegalConcealedRiichi)
+            .expect("Post-kyoku audit must record IllegalConcealedRiichi SlashEvidence");
+        assert_eq!(riichi_slash.culprit_seat, 0);
+        assert_eq!(riichi_slash.witness_signatures.len(), 3);
+        assert!(
+            verify_slash_evidence(
+                &session.match_id,
+                &session.identities,
+                &session.roles,
+                riichi_slash,
+                3,
+            )
+            .is_ok()
+        );
+        for s in 0..4u8 {
+            assert!(
+                session.peers[&s]
+                    .slash_log()
+                    .iter()
+                    .any(|ev| ev.kind == CheatKind::IllegalConcealedRiichi),
+                "peer {s} must replicate verified IllegalConcealedRiichi slash evidence"
+            );
+        }
+        // Score conservation + seat 0 paid mangan chombo (-12,000 as oya) plus 1,000 riichi stick.
+        assert_eq!(session.board.scores.iter().sum::<i32>(), 100_000);
+        assert!(
+            session.board.scores[0] <= 12_000,
+            "seat 0 must suffer oya mangan chombo penalty, got scores={:?}",
+            session.board.scores
+        );
+    }
+
+    #[test]
+    fn wall_slot_layout_strictly_disjoint_for_4p_and_3p() {
+        for num_players in [3u8, 4u8] {
+            let num_slots = if num_players == 3 { 108usize } else { 136usize };
+            for oya in 0..num_players {
+                let layout = WallSlotLayout::new(num_players, oya);
+                let mut seen = HashSet::with_capacity(num_slots);
+                let mut haipai_count = 0usize;
+                for seat_slots in &layout.haipai_slots {
+                    assert_eq!(seat_slots.len(), 13);
+                    for &sl in seat_slots {
+                        assert!(sl < num_slots);
+                        assert!(seen.insert(sl), "duplicate haipai slot {sl}");
+                        haipai_count += 1;
+                    }
                 }
-                Err(other) => panic!("unexpected error: {other:?}"),
+                let expected_live = if num_players == 3 { 55usize } else { 70usize };
+                assert_eq!(haipai_count, usize::from(num_players) * 13);
+                assert_eq!(layout.live_start, haipai_count);
+                assert_eq!(layout.live_end - layout.live_start, expected_live);
+                for sl in layout.live_start..layout.live_end {
+                    assert!(seen.insert(sl), "live slot {sl} overlaps another region");
+                }
+                for &sl in &layout.dora_slots {
+                    assert!(sl >= layout.live_end && sl < num_slots);
+                    assert!(seen.insert(sl), "dora slot {sl} overlaps another region");
+                }
+                for &sl in &layout.ura_slots {
+                    assert!(sl >= layout.live_end && sl < num_slots);
+                    assert!(seen.insert(sl), "ura slot {sl} overlaps another region");
+                }
+                let rinshan_slots = layout.rinshan_slots();
+                for &sl in &rinshan_slots {
+                    assert!(sl >= layout.live_end && sl < num_slots);
+                    assert!(seen.insert(sl), "rinshan slot {sl} overlaps another region");
+                }
+                assert_eq!(
+                    seen.len(),
+                    num_slots,
+                    "all {num_slots} slots must be partitioned with zero overlap"
+                );
+                if num_players == 3 {
+                    assert_eq!(layout.dora_slots, [103, 101, 99, 97, 95]);
+                    assert_eq!(layout.ura_slots, [102, 100, 98, 96, 94]);
+                    assert_eq!(rinshan_slots, [107, 106, 105, 104]);
+                } else {
+                    assert_eq!(layout.dora_slots, [131, 129, 127, 125, 123]);
+                    assert_eq!(layout.ura_slots, [130, 128, 126, 124, 122]);
+                    assert_eq!(rinshan_slots, [135, 134, 133, 132]);
+                }
             }
         }
-        assert!(
-            caught_fake_riichi,
-            "Post-kyoku audit must catch fake concealed Riichi!"
+    }
+
+    #[test]
+    fn fake_concealed_riichi_after_culprit_disconnect_applies_chombo_and_advances_kyoku() {
+        let mut rng = test_rng(2026_1213);
+        let mut session = P2pMatchSession::new_table(
+            "h16-disconnect-east",
+            4,
+            "east",
+            GameRule::default_tenhou(),
+            &[0, 1, 2, 3],
+            &mut rng,
+        )
+        .unwrap();
+
+        let hand0 = session.current_unspent_hand_slots(0).unwrap();
+        let drawn_slot = session.board.last_drawn_slot[0].unwrap();
+        let (_, _, valid_proof) = hand0
+            .iter()
+            .copied()
+            .find(|&(sl, _, _)| sl == drawn_slot)
+            .unwrap();
+        let fake_riichi = session.sign_discard_action(0, valid_proof, true, true);
+        session.submit_turn_action(fake_riichi, &mut rng).unwrap();
+
+        // Culprit seat 0 disconnects immediately after declaring fake concealed Riichi.
+        session
+            .handle_peer_disconnect(0, &[1, 2, 3], &mut rng)
+            .unwrap();
+
+        // Remaining honest peers must finish kyoku 0 without deadlocking and enter kyoku 1.
+        let mut steps = 0usize;
+        while session.completed_kyokus.is_empty() && !session.is_done && steps < 300 {
+            session.step_default_turn(&mut rng).unwrap();
+            steps += 1;
+        }
+        assert_eq!(
+            session.completed_kyokus.len(),
+            1,
+            "kyoku 0 must settle and advance even after fake-riichi culprit disconnects"
         );
+        assert!(!session.is_done, "east match must proceed into kyoku 1");
+        let slash = session
+            .slash_log
+            .iter()
+            .find(|ev| ev.kind == CheatKind::IllegalConcealedRiichi)
+            .expect("disconnected culprit must still be slashed for fake concealed Riichi");
+        assert_eq!(slash.culprit_seat, 0);
+        assert_eq!(slash.witness_signatures.len(), 3);
+        let total_pts: i32 =
+            session.board.scores.iter().sum::<i32>() + (session.board.riichi_sticks as i32) * 1000;
+        assert_eq!(total_pts, 100_000);
+        assert!(
+            session.board.scores[0] <= 12_000,
+            "disconnected culprit must still pay mangan chombo penalty, scores={:?}",
+            session.board.scores
+        );
+    }
+
+    #[test]
+    fn attribute_stage_a_sabotage_attributes_invalid_and_missing_reveals() {
+        let mut rng = test_rng(2026_1214);
+        let mut session = P2pMatchSession::new_table(
+            "m16-stage-a-attr",
+            4,
+            "single",
+            GameRule::default_tenhou(),
+            &[0, 1, 2, 3],
+            &mut rng,
+        )
+        .unwrap();
+
+        while !session.is_done {
+            session.step_default_turn(&mut rng).unwrap();
+        }
+        // Post-match attribution must work directly when `session.is_done == true` and
+        // `completed_kyokus.len() == 1`, because `board.completed_kyokus_len == 0` matches
+        // `peer.kyoku_index() == 0` without clearing `completed_kyokus`.
+        assert!(session.is_done);
+        assert_eq!(session.completed_kyokus.len(), 1);
+        assert_eq!(session.board.completed_kyokus_len, 0);
+        let all_reveals: Vec<CommonLockRevealMsg> = (0..4u8)
+            .map(|s| session.peers[&s].reveal_common_lock_msg().unwrap())
+            .collect();
+        assert_eq!(session.attribute_stage_a_sabotage(&all_reveals), None);
+
+        // 1. Single seat (seat 2) withholds reveal -> attributed to seat 2 instead of None/0xFF!
+        let missing_seat2: Vec<CommonLockRevealMsg> = all_reveals
+            .iter()
+            .filter(|m| m.seat != 2)
+            .cloned()
+            .collect();
+        assert_eq!(session.attribute_stage_a_sabotage(&missing_seat2), Some(2));
+
+        // 2. Seat 3 is offline and missing, while online seat 1 also withholds reveal ->
+        //    MUST return None (offline seat 3 could be the saboteur; never frame online seat 1!).
+        session.roles[3] = SeatRole::DisconnectedBotTakeover;
+        let missing_1_and_3: Vec<CommonLockRevealMsg> = all_reveals
+            .iter()
+            .filter(|m| m.seat != 1 && m.seat != 3)
+            .cloned()
+            .collect();
+        assert_eq!(session.attribute_stage_a_sabotage(&missing_1_and_3), None);
+
+        // 3. Two online seats withhold reveals simultaneously -> ambiguous (None).
+        session.roles[3] = SeatRole::OnlineHuman;
+        let missing_two_online: Vec<CommonLockRevealMsg> = all_reveals
+            .iter()
+            .filter(|m| m.seat == 0 || m.seat == 3)
+            .cloned()
+            .collect();
+        assert_eq!(
+            session.attribute_stage_a_sabotage(&missing_two_online),
+            None
+        );
+
+        // 4. Tampered Stage A record for seat 1 with all valid reveals -> attributed to seat 1 (Invalid beats Missing).
+        session.stage_a_transitions[1].out_deck[0] = P384PointBytes::ZERO;
+        assert_eq!(session.attribute_stage_a_sabotage(&all_reveals), Some(1));
     }
 
     #[test]

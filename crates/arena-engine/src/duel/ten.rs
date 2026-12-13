@@ -811,6 +811,19 @@ impl TenMatch {
     fn finish_match(&mut self, reason: MatchEndReason, public_events: &mut Vec<PublicEvent>) {
         self.in_settlement = true;
         self.pending_next_honba = None;
+        let rem_pot = (self.kyotaku as i32) * self.rules.riichi_deposit;
+        if rem_pot > 0 {
+            if self.scores[0] > self.scores[1] {
+                self.scores[0] += rem_pot;
+            } else if self.scores[1] > self.scores[0] {
+                self.scores[1] += rem_pot;
+            } else {
+                let half = rem_pot / 2;
+                self.scores[0] += half;
+                self.scores[1] += half;
+            }
+            self.kyotaku = 0;
+        }
         let winner = if self.scores[0] > self.scores[1] {
             Some(DuelSeat::Seat0)
         } else if self.scores[1] > self.scores[0] {

@@ -156,20 +156,27 @@ fn checked_seat(who: u8, np: u8, field: &str) -> Result<u8, String> {
     Ok(who)
 }
 
-fn parse_sc_deltas(sc: &str, np: usize) -> [i32; 4] {
+fn parse_sc_deltas(sc: &str, np: usize) -> Result<[i32; 4], String> {
+    let tokens: Vec<&str> = sc.split(',').collect();
+    if !tokens.len().is_multiple_of(2) || tokens.len() < np * 2 || tokens.len() > 8 {
+        return Err(format!(
+            "malformed Tenhou sc attribute token count {} for {np} players",
+            tokens.len()
+        ));
+    }
     let mut deltas = [0i32; 4];
-    let mut idx = 0usize;
-    for (pair_pos, token) in sc.split(',').enumerate() {
+    for (pair_pos, token) in tokens.iter().enumerate() {
+        let v = token
+            .parse::<i32>()
+            .map_err(|_| format!("invalid integer {token:?} in Tenhou sc attribute"))?;
         if pair_pos % 2 == 1 {
-            if idx < np
-                && let Ok(v) = token.parse::<i32>()
-            {
+            let idx = pair_pos / 2;
+            if idx < np {
                 deltas[idx] = v.saturating_mul(100);
             }
-            idx += 1;
         }
     }
-    deltas
+    Ok(deltas)
 }
 
 fn parse_owari_scores(owari: &str, np: usize) -> Option<[i32; 4]> {
@@ -961,6 +968,7 @@ fn tenhou_xml_to_bkr_inner(
 
             let deltas = parse_attr(inner, "sc")
                 .map(|sc| parse_sc_deltas(sc, k.np as usize))
+                .transpose()?
                 .unwrap_or([0; 4]);
             for i in 0..(k.np as usize) {
                 last_scores[i] = last_scores[i].saturating_add(deltas[i]);
@@ -1030,6 +1038,7 @@ fn tenhou_xml_to_bkr_inner(
             }
             let deltas = parse_attr(inner, "sc")
                 .map(|sc| parse_sc_deltas(sc, k.np as usize))
+                .transpose()?
                 .unwrap_or([0; 4]);
             for i in 0..(k.np as usize) {
                 last_scores[i] = last_scores[i].saturating_add(deltas[i]);

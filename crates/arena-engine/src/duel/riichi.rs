@@ -702,6 +702,56 @@ impl RiichiHand {
                 Vec::new()
             };
 
+            let riichi_kind_mask: u64 = if can_ever_riichi {
+                let n_meld = melds_lut.len();
+                let mut concealed_counts = [0u8; 34];
+                let mut full_counts = [0u8; 34];
+                let mut codes = [0u32; 4];
+                let mut valid = true;
+                for &t in &st.hand {
+                    let k = t.kind().as_usize();
+                    if concealed_counts[k] >= 4 {
+                        valid = false;
+                        break;
+                    }
+                    concealed_counts[k] += 1;
+                    full_counts[k] += 1;
+                    codes[(k / 9).min(3)] += arena_lut::lut::POW34[k];
+                }
+                if valid {
+                    for m in &melds_lut {
+                        for &tid in &m.tiles {
+                            let k = usize::from(tid / 4);
+                            if k < 34 {
+                                full_counts[k] = full_counts[k].saturating_add(1).min(4);
+                            }
+                        }
+                    }
+                    let lut = arena_lut::lut::luts();
+                    let mut mask = 0u64;
+                    for k in 0..34 {
+                        if concealed_counts[k] == 0 {
+                            continue;
+                        }
+                        concealed_counts[k] -= 1;
+                        full_counts[k] = full_counts[k].saturating_sub(1);
+                        let s = (k / 9).min(3);
+                        codes[s] -= arena_lut::lut::POW34[k];
+                        if lut.wait_mask_34(&concealed_counts, &codes, n_meld, &full_counts) != 0 {
+                            mask |= 1u64 << k;
+                        }
+                        concealed_counts[k] += 1;
+                        full_counts[k] = full_counts[k].saturating_add(1).min(4);
+                        codes[s] += arena_lut::lut::POW34[k];
+                    }
+                    mask
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+
             let mut sorted_hand = st.hand.clone();
             sorted_hand.sort();
             for &tile in &sorted_hand {
@@ -714,19 +764,8 @@ impl RiichiHand {
                     tile,
                     riichi: false,
                 });
-                if can_ever_riichi {
-                    let mut rem = Vec::with_capacity(st.hand.len() - 1);
-                    let mut removed = false;
-                    for &h in &st.hand {
-                        if !removed && h == tile {
-                            removed = true;
-                        } else {
-                            rem.push(h);
-                        }
-                    }
-                    if !duel_value::structural_waits(&rem, &melds_lut).is_empty() {
-                        actions.push(DuelAction::Discard { tile, riichi: true });
-                    }
+                if (riichi_kind_mask & (1u64 << tile.kind().get())) != 0 {
+                    actions.push(DuelAction::Discard { tile, riichi: true });
                 }
             }
         }

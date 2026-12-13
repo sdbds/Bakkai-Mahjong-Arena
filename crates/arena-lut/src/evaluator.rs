@@ -206,7 +206,7 @@ impl HandEvaluator {
             &self.hand.counts,
             &self.codes,
             self.melds.len(),
-            &self.hand.counts,
+            &self.full_hand.counts,
         ) != 0
     }
 
@@ -228,7 +228,7 @@ impl HandEvaluator {
             &self.hand.counts,
             &self.codes,
             self.melds.len(),
-            &self.hand.counts,
+            &self.full_hand.counts,
         );
         let mut waits = Vec::with_capacity(mask.count_ones() as usize);
         while mask != 0 {
@@ -335,7 +335,7 @@ impl HandEvaluator3P {
             &self.hand.counts,
             &self.codes,
             self.melds.len(),
-            &self.hand.counts,
+            &self.full_hand.counts,
         ) != 0
     }
 
@@ -357,7 +357,7 @@ impl HandEvaluator3P {
             &self.hand.counts,
             &self.codes,
             self.melds.len(),
-            &self.hand.counts,
+            &self.full_hand.counts,
         );
         let mut waits = Vec::with_capacity(mask.count_ones() as usize);
         while mask != 0 {
@@ -504,7 +504,7 @@ fn evaluate_hand_core(
     let mut aka_dora = base_aka_dora;
 
     if current_total == 13 {
-        if c14[w] >= 4 {
+        if c14[w] >= 4 || full14[w] >= 4 {
             return WinResult::default();
         }
         c14[w] = c14[w].saturating_add(1);
@@ -513,7 +513,7 @@ fn evaluate_hand_core(
         if rule.is_aka_tile(win_tile_136) {
             aka_dora = aka_dora.saturating_add(1);
         }
-    } else if current_total != 14 || c14[w] == 0 {
+    } else if current_total != 14 || c14[w] == 0 || full14[w] > 4 {
         return WinResult::default();
     }
 
@@ -998,7 +998,11 @@ pub(crate) fn calculate_yaku_lut_extended(
         lut.patterns_of(codes14[2])
     };
 
-    let mut best_res = YakuResult::default();
+    let mut best_han = 0u8;
+    let mut best_fu = 0u8;
+    let mut best_ym = 0u8;
+    let mut best_ids = [0u32; 24];
+    let mut best_len = 0usize;
 
     for &s0 in p0 {
         for &s1 in p1 {
@@ -1141,27 +1145,34 @@ pub(crate) fn calculate_yaku_lut_extended(
 
                     if ym > 0 {
                         let ym_han = ym.saturating_mul(13);
-                        if ym > best_res.yakuman_count {
-                            best_res = YakuResult {
-                                han: ym_han,
-                                fu: 0,
-                                yaku_ids: ym_ids[..ym_len].to_vec(),
-                                yakuman_count: ym,
-                            };
+                        if ym > best_ym {
+                            best_han = ym_han;
+                            best_fu = 0;
+                            best_ym = ym;
+                            best_ids[..ym_len].copy_from_slice(&ym_ids[..ym_len]);
+                            best_len = ym_len;
                         }
                         continue;
                     }
-                    if best_res.yakuman_count > 0 {
+                    if best_ym > 0 {
                         continue;
                     }
 
-                    // Normal yaku evaluation
-                    let mut res = YakuResult::default();
-                    apply_static_yaku(&mut res, ctx);
+                    // Normal yaku evaluation (zero-allocation stack buffer)
+                    let mut cur_han = 0u8;
+                    let mut cur_ids = [0u32; 24];
+                    let mut cur_len = 0usize;
+                    apply_static_yaku_buf(&mut cur_han, &mut cur_ids, &mut cur_len, ctx);
+                    let mut push_id = |id: u32| {
+                        if cur_len < cur_ids.len() {
+                            cur_ids[cur_len] = id;
+                            cur_len += 1;
+                        }
+                    };
 
                     if (ctx.is_menzen || ctx.allow_kuitan) && !has_yaochu {
-                        res.han = res.han.saturating_add(1);
-                        res.yaku_ids.push(ID_TANYAO);
+                        cur_han = cur_han.saturating_add(1);
+                        push_id(ID_TANYAO);
                     }
 
                     let is_pinfu = role_id == 2
@@ -1170,10 +1181,10 @@ pub(crate) fn calculate_yaku_lut_extended(
                         && (s0.n_pung + s1.n_pung + s2.n_pung == 0)
                         && honor_pung_mask == 0
                         && pair_fu == 0;
-                    if is_pinfu {
-                        res.han = res.han.saturating_add(1);
-                        res.yaku_ids.push(ID_PINFU);
-                        res.fu = if ctx.is_tsumo { 20 } else { 30 };
+                    let cur_fu = if is_pinfu {
+                        cur_han = cur_han.saturating_add(1);
+                        push_id(ID_PINFU);
+                        if ctx.is_tsumo { 20 } else { 30 }
                     } else {
                         let wait_fu = if role_id == 0 || role_id == 3 { 2 } else { 0 };
                         let ron_pung_deduct = if suited_ron_pung {
@@ -1197,72 +1208,72 @@ pub(crate) fn calculate_yaku_lut_extended(
                         if raw_fu == 20 && !ctx.is_tsumo {
                             raw_fu = 30;
                         }
-                        res.fu = raw_fu.div_ceil(10) * 10;
-                    }
+                        raw_fu.div_ceil(10) * 10
+                    };
 
                     // Yakuhai: Haku, Hatsu, Chun, Round Wind, Seat Wind
                     if haku_k {
-                        res.han = res.han.saturating_add(1);
-                        res.yaku_ids.push(ID_HAKU);
+                        cur_han = cur_han.saturating_add(1);
+                        push_id(ID_HAKU);
                     }
                     if hatsu_k {
-                        res.han = res.han.saturating_add(1);
-                        res.yaku_ids.push(ID_HATSU);
+                        cur_han = cur_han.saturating_add(1);
+                        push_id(ID_HATSU);
                     }
                     if chun_k {
-                        res.han = res.han.saturating_add(1);
-                        res.yaku_ids.push(ID_CHUN);
+                        cur_han = cur_han.saturating_add(1);
+                        push_id(ID_CHUN);
                     }
                     if let Some(rw) = opts.round_wind
                         && (27..=30).contains(&rw)
                         && (all_honor_pungs & (1u64 << rw)) != 0
                     {
-                        res.han = res.han.saturating_add(1);
-                        res.yaku_ids.push(ID_BAKAZE);
+                        cur_han = cur_han.saturating_add(1);
+                        push_id(ID_BAKAZE);
                     }
                     if let Some(sw) = opts.seat_wind
                         && (27..=30).contains(&sw)
                         && (all_honor_pungs & (1u64 << sw)) != 0
                     {
-                        res.han = res.han.saturating_add(1);
-                        res.yaku_ids.push(ID_JIKAZE);
+                        cur_han = cur_han.saturating_add(1);
+                        push_id(ID_JIKAZE);
                     }
 
                     // Shousangen
                     if !ym_daisangen {
                         let d_k = u8::from(haku_k) + u8::from(hatsu_k) + u8::from(chun_k);
                         if d_k == 2 && (31..=33).contains(&head_kind) {
-                            res.han = res.han.saturating_add(2);
-                            res.yaku_ids.push(ID_SHOSANGEN);
+                            cur_han = cur_han.saturating_add(2);
+                            push_id(ID_SHOSANGEN);
                         }
                     }
 
                     // Toitoi
                     if no_chows {
-                        res.han = res.han.saturating_add(2);
-                        res.yaku_ids.push(ID_TOITOI);
+                        cur_han = cur_han.saturating_add(2);
+                        push_id(ID_TOITOI);
                     }
 
                     // San Ankou
                     if ankou == 3 {
-                        res.han = res.han.saturating_add(2);
-                        res.yaku_ids.push(ID_SANANKOU);
+                        cur_han = cur_han.saturating_add(2);
+                        push_id(ID_SANANKOU);
                     }
 
                     // San Kantsu
                     if n_kan == 3 {
-                        res.han = res.han.saturating_add(2);
-                        res.yaku_ids.push(ID_SANKANTSU);
+                        cur_han = cur_han.saturating_add(2);
+                        push_id(ID_SANKANTSU);
                     }
 
                     // Iipeiko / Ryanpeikou
                     if ctx.is_menzen {
                         if total_peikou == 2 {
-                            res.han = res.han.saturating_add(3);
-                            res.yaku_ids.push(ID_RYANPEIKO);
+                            cur_han = cur_han.saturating_add(3);
+                            push_id(ID_RYANPEIKO);
                         } else if total_peikou == 1 {
-                            res.han = res.han.saturating_add(1);
-                            res.yaku_ids.push(ID_IPEIKO);
+                            cur_han = cur_han.saturating_add(1);
+                            push_id(ID_IPEIKO);
                         }
                     }
 
@@ -1271,8 +1282,8 @@ pub(crate) fn calculate_yaku_lut_extended(
                         || (((all_chow >> 9) & 0b1001001) == 0b1001001)
                         || (((all_chow >> 18) & 0b1001001) == 0b1001001);
                     if ittsu {
-                        res.han = res.han.saturating_add(if ctx.is_menzen { 2 } else { 1 });
-                        res.yaku_ids.push(ID_ITTSU);
+                        cur_han = cur_han.saturating_add(if ctx.is_menzen { 2 } else { 1 });
+                        push_id(ID_ITTSU);
                     }
 
                     // Sanshoku Doujun
@@ -1285,8 +1296,8 @@ pub(crate) fn calculate_yaku_lut_extended(
                         }
                     }
                     if sanshoku_chow {
-                        res.han = res.han.saturating_add(if ctx.is_menzen { 2 } else { 1 });
-                        res.yaku_ids.push(ID_SANSHOKU);
+                        cur_han = cur_han.saturating_add(if ctx.is_menzen { 2 } else { 1 });
+                        push_id(ID_SANSHOKU);
                     }
 
                     // Local yaku: Sanshoku Tsuukan (三色通贯: 123, 456, 789 across 3 distinct suits)
@@ -1320,9 +1331,8 @@ pub(crate) fn calculate_yaku_lut_extended(
                                 opts.sanshoku_tsuukan_han.saturating_sub(1)
                             };
                             if han_add > 0 {
-                                res.han = res.han.saturating_add(han_add);
-                                res.yaku_ids
-                                    .push(crate::duel_value::ID_LOCAL_SANSHOKU_TSUUKAN);
+                                cur_han = cur_han.saturating_add(han_add);
+                                push_id(crate::duel_value::ID_LOCAL_SANSHOKU_TSUUKAN);
                             }
                         }
                     }
@@ -1337,42 +1347,107 @@ pub(crate) fn calculate_yaku_lut_extended(
                         }
                     }
                     if sanshoku_pung {
-                        res.han = res.han.saturating_add(2);
-                        res.yaku_ids.push(ID_SANSHOKU_DOKO);
+                        cur_han = cur_han.saturating_add(2);
+                        push_id(ID_SANSHOKU_DOKO);
                     }
 
                     // Honitsu / Chinitsu
                     if suits_present == 1 {
                         if !has_honor {
-                            res.han = res.han.saturating_add(if ctx.is_menzen { 6 } else { 5 });
-                            res.yaku_ids.push(ID_CHINITSU);
+                            cur_han = cur_han.saturating_add(if ctx.is_menzen { 6 } else { 5 });
+                            push_id(ID_CHINITSU);
                         } else {
-                            res.han = res.han.saturating_add(if ctx.is_menzen { 3 } else { 2 });
-                            res.yaku_ids.push(ID_HONITSU);
+                            cur_han = cur_han.saturating_add(if ctx.is_menzen { 3 } else { 2 });
+                            push_id(ID_HONITSU);
                         }
                     }
 
                     // Honroutou / Junchan / Chanta
                     if !has_tanyao_tile {
-                        res.han = res.han.saturating_add(2);
-                        res.yaku_ids.push(ID_HONROUTO);
+                        cur_han = cur_han.saturating_add(2);
+                        push_id(ID_HONROUTO);
                     } else if all_num_terminal {
-                        res.han = res.han.saturating_add(if ctx.is_menzen { 3 } else { 2 });
-                        res.yaku_ids.push(ID_JUNCHAN);
+                        cur_han = cur_han.saturating_add(if ctx.is_menzen { 3 } else { 2 });
+                        push_id(ID_JUNCHAN);
                     } else if all_outside && has_honor {
-                        res.han = res.han.saturating_add(if ctx.is_menzen { 2 } else { 1 });
-                        res.yaku_ids.push(ID_CHANTA);
+                        cur_han = cur_han.saturating_add(if ctx.is_menzen { 2 } else { 1 });
+                        push_id(ID_CHANTA);
                     }
 
-                    if res.han > best_res.han || (res.han == best_res.han && res.fu > best_res.fu) {
-                        best_res = res;
+                    if cur_han > best_han || (cur_han == best_han && cur_fu > best_fu) {
+                        best_han = cur_han;
+                        best_fu = cur_fu;
+                        best_ids[..cur_len].copy_from_slice(&cur_ids[..cur_len]);
+                        best_len = cur_len;
                     }
                 }
             }
         }
     }
 
-    best_res
+    YakuResult {
+        han: best_han,
+        fu: best_fu,
+        yaku_ids: best_ids[..best_len].to_vec(),
+        yakuman_count: best_ym,
+    }
+}
+
+fn apply_static_yaku_buf(han: &mut u8, ids: &mut [u32; 24], len: &mut usize, ctx: &YakuContext) {
+    let mut push = |id: u32| {
+        if *len < ids.len() {
+            ids[*len] = id;
+            *len += 1;
+        }
+    };
+    if ctx.is_reach && !ctx.is_daburu_reach {
+        *han = han.saturating_add(1);
+        push(ID_RIICHI);
+    }
+    if ctx.is_daburu_reach {
+        *han = han.saturating_add(2);
+        push(ID_DOUBLE_RIICHI);
+    }
+    if ctx.is_ippatsu {
+        *han = han.saturating_add(1);
+        push(ID_IPPATSU);
+    }
+    if ctx.is_menzen && ctx.is_tsumo {
+        *han = han.saturating_add(1);
+        push(ID_TSUMO);
+    }
+    if ctx.is_haitei && ctx.is_tsumo {
+        *han = han.saturating_add(1);
+        push(ID_HAITEI);
+    }
+    if ctx.is_houtei && !ctx.is_tsumo {
+        *han = han.saturating_add(1);
+        push(ID_HOUTEI);
+    }
+    if ctx.is_rinshan && ctx.is_tsumo {
+        *han = han.saturating_add(1);
+        push(ID_RINSHAN);
+    }
+    if ctx.is_chankan && !ctx.is_tsumo {
+        *han = han.saturating_add(1);
+        push(ID_CHANKAN);
+    }
+    if ctx.dora_count > 0 {
+        *han = han.saturating_add(ctx.dora_count);
+        push(ID_DORA);
+    }
+    if ctx.aka_dora > 0 {
+        *han = han.saturating_add(ctx.aka_dora);
+        push(ID_AKADORA);
+    }
+    if ctx.ura_dora_count > 0 {
+        *han = han.saturating_add(ctx.ura_dora_count);
+        push(ID_URADORA);
+    }
+    if ctx.nukidora_count > 0 {
+        *han = han.saturating_add(ctx.nukidora_count);
+        push(ID_NUKIDORA);
+    }
 }
 
 fn apply_static_yaku(res: &mut YakuResult, ctx: &YakuContext) {
@@ -1481,5 +1556,100 @@ mod tests {
         assert!(!res_bad.is_win);
         let res_ok = he_c.calc(108, vec![], vec![], None);
         assert!(res_ok.is_win);
+    }
+
+    #[test]
+    fn fifth_copy_wait_and_win_rejected_across_evaluators_and_lut() {
+        // Open pon of 1m (tids 0,1,2) + 10 closed tiles including 4th 1m (tid 3):
+        // tanki wait would require a 5th copy of 1m -> must NOT be tenpai or winning.
+        let closed = vec![3, 40, 44, 48, 52, 56, 60, 76, 80, 84]; // 1m + 234p + 567p + 234s
+        let melds = vec![Meld::new(MeldType::Pon, vec![0, 1, 2], true, 1, Some(0))];
+        let he = HandEvaluator::new(closed.clone(), melds.clone());
+        assert!(!he.is_tenpai());
+        assert!(he.get_waits_u8().is_empty());
+        assert!(!he.calc(0, vec![], vec![], None).is_win);
+
+        // Same check in 3P Sanma using 9m (tids 32,33,34 in open pon + tid 35 in hand).
+        let closed_3p = vec![35, 36, 40, 44, 48, 52, 56, 96, 100, 104]; // 9m + 123p + 456p + 789s
+        let melds_3p = vec![Meld::new(
+            MeldType::Pon,
+            vec![32, 33, 34],
+            true,
+            1,
+            Some(32),
+        )];
+        let he3 = HandEvaluator3P::new(closed_3p, melds_3p);
+        assert!(!he3.is_tenpai());
+        assert!(he3.get_waits_u8().is_empty());
+        assert!(!he3.calc(32, vec![], vec![], None).is_win);
+
+        // LUT fast_score_14 must also reject a 5th copy when melds already hold 3 copies.
+        let mut c13 = [0u8; 34];
+        c13[0] = 1; // 1 copy in closed hand + 3 in open pon = 4 owned; win_kind=0 would be 5th copy
+        c13[10] = 1;
+        c13[11] = 1;
+        c13[12] = 1;
+        c13[13] = 1;
+        c13[14] = 1;
+        c13[15] = 1;
+        c13[19] = 1;
+        c13[20] = 1;
+        c13[21] = 1;
+        let codes13 = crate::lut::encode34(&c13);
+        let cm = [crate::lut::CompactMeld {
+            kind: 1,
+            tile_kind: 0,
+            has_red: false,
+            non_green_or_red5s: true,
+        }];
+        let no_dora = [0u8; 34];
+        let out_one = crate::lut::fast_score_14_with_bonus(
+            luts(),
+            &c13,
+            &codes13,
+            0,
+            false,
+            &cm,
+            0,
+            false,
+            &no_dora,
+            false,
+            false,
+            false,
+            1,
+            0,
+            true,
+            1,
+            0,
+        );
+        assert_eq!(out_one.han, 0);
+        let (ts, ron, _, _) = crate::lut::fast_score_14_tsumo_ron_pair(
+            luts(),
+            &c13,
+            &codes13,
+            0,
+            false,
+            &cm,
+            0,
+            false,
+            &no_dora,
+            false,
+            false,
+            1,
+            0,
+            true,
+            1,
+            0,
+            true,
+            false,
+        );
+        assert_eq!(ts.han, 0);
+        assert_eq!(ron.han, 0);
+
+        // Dealer tsumo with honba must not set pay_tsumo_oya > 0.
+        let sc = crate::score::calculate_score(1, 30, true, true, 1, 4);
+        assert_eq!(sc.pay_tsumo_oya, 0);
+        assert_eq!(sc.pay_tsumo_ko, 600);
+        assert_eq!(sc.total, 1800);
     }
 }

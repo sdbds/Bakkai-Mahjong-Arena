@@ -330,7 +330,6 @@ pub(crate) fn calc_score_native(
     ura_indicators: Vec<u8>,
     cond_input: &ConditionsInput,
 ) -> ScoreResult {
-    let conditions = cond_input.to_conditions();
     let mut rule = if cond_input.is_sanma {
         arena_lut::rule::GameRule::default_sanma_tenhou()
     } else {
@@ -340,7 +339,27 @@ pub(crate) fn calc_score_native(
     rule.is_suuankou_tanki_double = cond_input.is_suuankou_tanki_double;
     rule.is_kokushi_musou_13machi_double = cond_input.is_kokushi_musou_13machi_double;
     rule.is_daisuushii_double = cond_input.is_daisuushii_double;
+    calc_score_native_with_rule(
+        tiles,
+        melds,
+        win_tile,
+        dora_indicators,
+        ura_indicators,
+        cond_input,
+        rule,
+    )
+}
 
+pub(crate) fn calc_score_native_with_rule(
+    tiles: Vec<u8>,
+    melds: Vec<Meld>,
+    win_tile: u8,
+    dora_indicators: Vec<u8>,
+    ura_indicators: Vec<u8>,
+    cond_input: &ConditionsInput,
+    rule: arena_lut::rule::GameRule,
+) -> ScoreResult {
+    let conditions = cond_input.to_conditions();
     let result = if cond_input.is_sanma {
         let evaluator = HandEvaluator3P::with_rule(tiles, melds, rule);
         evaluator.calc(win_tile, dora_indicators, ura_indicators, Some(conditions))

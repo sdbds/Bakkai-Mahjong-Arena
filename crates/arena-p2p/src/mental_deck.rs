@@ -12,20 +12,25 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use rand::CryptoRng;
+use rand::rngs::StdRng;
+use rand::{CryptoRng, SeedableRng};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
 use zeroize::Zeroize;
 
 use crate::crypto::{
-    CombineReshareFailure, MlDsa87Keypair, MlDsa87PublicKey, MlKem1024EncapsKey, MlKem1024Keypair,
-    P384_POINT_BYTES, P384_SCALAR_BYTES, P384Point, P384PointBytes, P384ScalarBytes,
-    PqSealedEnvelope, Scalar384, SignedPqSealedEnvelope, StageBDleqProof, StateHash,
-    combine_reshared_packages_detailed, eval_feldman_point, is_valid_tile_for_players,
-    lookup_tile_from_point, pq_open, pq_seal, pq_seal_authenticated,
-    pq_verify_authenticated_envelope, random_index, reshare_generate_subshares, shamir_reconstruct,
-    stage_b_dleq_prove_with_context, stage_b_dleq_verify_with_context, try_shamir_split_feldman,
-    try_tile_point, try_tile_point_bytes, verify_feldman_share, verify_reshared_subshare,
+    CombineReshareFailure, MAX_WIRE_DECK_SLOTS, MAX_WIRE_THRESHOLD, MlDsa87Keypair,
+    MlDsa87PublicKey, MlKem1024EncapsKey, MlKem1024Keypair, P384_POINT_BYTES, P384_SCALAR_BYTES,
+    P384Point, P384PointBytes, P384ScalarBytes, PqSealedEnvelope, Scalar384,
+    SignedPqSealedEnvelope, StageBDleqProof, StateHash, combine_reshared_predecompressed,
+    decompress_feldman_commits, deserialize_bounded_reshare_entries,
+    deserialize_bounded_slot_commits, deserialize_bounded_vec, eval_feldman_points,
+    is_valid_tile_for_players, lagrange_coeff_at_zero, lookup_tile_from_point, pq_open, pq_seal,
+    pq_seal_authenticated, pq_verify_authenticated_envelope, random_index,
+    reshare_generate_subshares_with_lambda, shamir_reconstruct, stage_b_dleq_prove_precompressed,
+    stage_b_dleq_verify_predecompressed, try_shamir_split_feldman, try_tile_point,
+    try_tile_point_bytes, verify_feldman_share, verify_reshared_subshare_predecompressed,
     verify_revealed_scalar,
 };
 
@@ -160,9 +165,12 @@ pub fn verify_stage_a_transition(
         .map_err(|_| fault.clone())?;
     let _out_pts = validate_encrypted_deck(stage_a_out_deck, stage_a_out_deck.len())
         .map_err(|_| fault.clone())?;
-    let expected_set: HashSet<P384PointBytes> = in_pts
+    let expected_pts: Vec<P384Point> = in_pts
+        .into_par_iter()
+        .map(|p| p.mul_scalar_vartime(k))
+        .collect();
+    let expected_set: HashSet<P384PointBytes> = P384Point::batch_compress(&expected_pts)
         .into_iter()
-        .map(|p| p.mul_scalar_vartime(k).compress())
         .collect();
     if expected_set.len() != stage_a_out_deck.len()
         || !stage_a_out_deck.iter().all(|b| expected_set.contains(b))
@@ -180,26 +188,32 @@ pub struct EscrowCommitmentBundle {
     /// Public commitment `Q_common = common_lock * G` binding the peer's single Stage A lock across all slots.
     pub common_lock_commit: P384PointBytes,
     /// `[num_slots][threshold]` compressed P-384 points (`commits[slot][0] = d_{owner, slot} * G`).
+    #[serde(deserialize_with = "deserialize_bounded_slot_commits")]
     pub slot_commits: Vec<Vec<P384PointBytes>>,
     /// `[num_slots]` Chaum-Pedersen DLEQ proofs binding `in_deck[slot] -> out_deck[slot]` to `slot_commits[slot]` and `common_lock_commit`.
+    #[serde(
+        deserialize_with = "deserialize_bounded_vec::<StageBDleqProof, MAX_WIRE_DECK_SLOTS, _>"
+    )]
     pub slot_dleq_proofs: Vec<StageBDleqProof>,
 }
 
 impl EscrowCommitmentBundle {
-    /// Compute the canonical SHA-384 broadcast digest pinning `match_id`, `kyoku_index`,
+    /// Compute the canonical SHA-384 broadcast digest pinning `match_id`, `epoch`, `kyoku_index`,
     /// `owner_seat`, `threshold`, `common_lock_commit`, Stage B decks, and every Feldman
     /// commitment `slot_commits[slot][0..threshold]`.
     pub fn commitment_digest(
         &self,
         match_id: &str,
+        epoch: u32,
         kyoku_index: u32,
         stage_b_in_deck: &[P384PointBytes],
         stage_b_out_deck: &[P384PointBytes],
     ) -> StateHash {
         let mut h = Sha384::new();
-        h.update(b"Bakkai-P2P-EscrowCommitBroadcast-v1:");
+        h.update(b"Bakkai-P2P-EscrowCommitBroadcast-v2:");
         h.update((match_id.len() as u32).to_le_bytes());
         h.update(match_id.as_bytes());
+        h.update(epoch.to_le_bytes());
         h.update(kyoku_index.to_le_bytes());
         h.update([self.owner_seat, self.threshold]);
         h.update(self.common_lock_commit.as_bytes());
@@ -229,6 +243,9 @@ pub struct EscrowSharePackage {
     pub owner_seat: u8,
     pub target_seat: u8,
     /// `[num_slots]` P-384 scalar bytes $f_{\text{owner}, \text{slot}}(\text{target\_seat} + 1)$.
+    #[serde(
+        deserialize_with = "deserialize_bounded_vec::<P384ScalarBytes, MAX_WIRE_DECK_SLOTS, _>"
+    )]
     pub slot_shares: Vec<P384ScalarBytes>,
 }
 
@@ -252,14 +269,16 @@ impl Drop for EscrowSharePackage {
 
 fn escrow_envelope_aad(
     match_id: &str,
+    epoch: u32,
     kyoku_index: u32,
     owner_seat: u8,
     target_seat: u8,
 ) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(40 + match_id.len());
-    aad.extend_from_slice(b"Bakkai-P2P-EscrowShare-v3:");
+    let mut aad = Vec::with_capacity(44 + match_id.len());
+    aad.extend_from_slice(b"Bakkai-P2P-EscrowShare-v4:");
     aad.extend_from_slice(&(match_id.len() as u32).to_le_bytes());
     aad.extend_from_slice(match_id.as_bytes());
+    aad.extend_from_slice(&epoch.to_le_bytes());
     aad.extend_from_slice(&kyoku_index.to_le_bytes());
     aad.push(owner_seat);
     aad.push(target_seat);
@@ -291,6 +310,9 @@ impl EscrowSharePackage {
         let owner_seat = bytes[0];
         let target_seat = bytes[1];
         let count = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
+        if count > MAX_WIRE_DECK_SLOTS {
+            return None;
+        }
         let expected_len = count.checked_mul(P384_SCALAR_BYTES)?.checked_add(4)?;
         if bytes.len() != expected_len {
             return None;
@@ -310,11 +332,18 @@ impl EscrowSharePackage {
     pub fn seal_for_peer(
         &self,
         match_id: &str,
+        epoch: u32,
         kyoku_index: u32,
         recipient_ek: &MlKem1024EncapsKey,
         rng: &mut impl CryptoRng,
     ) -> Result<PqSealedEnvelope, MentalDeckError> {
-        let aad = escrow_envelope_aad(match_id, kyoku_index, self.owner_seat, self.target_seat);
+        let aad = escrow_envelope_aad(
+            match_id,
+            epoch,
+            kyoku_index,
+            self.owner_seat,
+            self.target_seat,
+        );
         let mut pt = self
             .encode_compact()
             .ok_or(MentalDeckError::EnvelopeDecryptionFailed {
@@ -333,12 +362,19 @@ impl EscrowSharePackage {
     pub fn seal_authenticated_for_peer(
         &self,
         match_id: &str,
+        epoch: u32,
         kyoku_index: u32,
         sender_signing_kp: &MlDsa87Keypair,
         recipient_ek: &MlKem1024EncapsKey,
         rng: &mut impl CryptoRng,
     ) -> Result<SignedPqSealedEnvelope, MentalDeckError> {
-        let aad = escrow_envelope_aad(match_id, kyoku_index, self.owner_seat, self.target_seat);
+        let aad = escrow_envelope_aad(
+            match_id,
+            epoch,
+            kyoku_index,
+            self.owner_seat,
+            self.target_seat,
+        );
         let mut pt = self
             .encode_compact()
             .ok_or(MentalDeckError::EnvelopeDecryptionFailed {
@@ -362,8 +398,13 @@ impl EscrowSharePackage {
 
     /// Authenticate the sender `ML-DSA-87` signature first, then decapsulate and decode
     /// an `EscrowSharePackage` from a [`SignedPqSealedEnvelope`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Authenticated envelope opening binds expected match, epoch, kyoku, and endpoint identities."
+    )]
     pub fn open_authenticated_from_envelope(
         match_id: &str,
+        epoch: u32,
         kyoku_index: u32,
         expected_owner_seat: u8,
         sender_pk: &MlDsa87PublicKey,
@@ -373,6 +414,7 @@ impl EscrowSharePackage {
     ) -> Result<Self, MentalDeckError> {
         let aad = escrow_envelope_aad(
             match_id,
+            epoch,
             kyoku_index,
             expected_owner_seat,
             expected_target_seat,
@@ -391,6 +433,7 @@ impl EscrowSharePackage {
         }
         Self::open_from_envelope(
             match_id,
+            epoch,
             kyoku_index,
             expected_owner_seat,
             expected_target_seat,
@@ -402,6 +445,7 @@ impl EscrowSharePackage {
     /// Decapsulate, authenticate, and decode an `EscrowSharePackage` from a `PqSealedEnvelope`.
     pub fn open_from_envelope(
         match_id: &str,
+        epoch: u32,
         kyoku_index: u32,
         expected_owner_seat: u8,
         expected_target_seat: u8,
@@ -410,6 +454,7 @@ impl EscrowSharePackage {
     ) -> Result<Self, MentalDeckError> {
         let aad = escrow_envelope_aad(
             match_id,
+            epoch,
             kyoku_index,
             expected_owner_seat,
             expected_target_seat,
@@ -446,6 +491,7 @@ pub struct ProactiveResharePackage {
     pub receiver_seat: u8,
     pub new_threshold: u8,
     /// `(slot_idx, sub_share_bytes, sub_commits)` for each unopened slot.
+    #[serde(deserialize_with = "deserialize_bounded_reshare_entries")]
     pub unopened_entries: Vec<(u16, P384ScalarBytes, Vec<P384PointBytes>)>,
 }
 
@@ -563,6 +609,9 @@ impl ProactiveResharePackage {
         let receiver_seat = bytes[2];
         let new_threshold = bytes[3];
         let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+        if count > MAX_WIRE_DECK_SLOTS {
+            return None;
+        }
         let min_entry_bytes = 2 + P384_SCALAR_BYTES + 1;
         let min_total = count.checked_mul(min_entry_bytes)?.checked_add(6)?;
         if bytes.len() < min_total {
@@ -589,6 +638,11 @@ impl ProactiveResharePackage {
             pos += P384_SCALAR_BYTES;
             let c_len = bytes[pos] as usize;
             pos += 1;
+            if c_len > MAX_WIRE_THRESHOLD {
+                share.zeroize();
+                zeroize_reshare_entries(&mut unopened_entries);
+                return None;
+            }
             let Some(c_bytes) = c_len.checked_mul(P384_POINT_BYTES) else {
                 share.zeroize();
                 zeroize_reshare_entries(&mut unopened_entries);
@@ -884,10 +938,11 @@ pub fn validate_encrypted_deck(
             expected: expected_len,
         });
     }
-    let mut seen = HashSet::with_capacity(expected_len);
+    let decoded: Vec<Option<P384Point>> = deck.par_iter().map(P384Point::decompress).collect();
+    let mut seen = HashSet::with_capacity(expected_len.min(MAX_WIRE_DECK_SLOTS));
     let mut pts = Vec::with_capacity(expected_len);
-    for (slot, bytes) in deck.iter().enumerate() {
-        let Some(pt) = P384Point::decompress(bytes) else {
+    for (slot, (bytes, pt_opt)) in deck.iter().zip(decoded).enumerate() {
+        let Some(pt) = pt_opt else {
             return Err(MentalDeckError::MalformedCurvePoint { slot });
         };
         if !seen.insert(*bytes) {
@@ -985,17 +1040,18 @@ impl MentalDeckPeer {
         let num_slots = if num_players == 3 { 108 } else { 136 };
         let common_lock = Scalar384::random_nonzero(rng);
         let mut slot_locks = Vec::with_capacity(num_slots);
-        let mut slot_unlocks = Vec::with_capacity(num_slots);
         for _ in 0..num_slots {
-            let (k, d) = loop {
-                let k = Scalar384::random_nonzero(rng);
-                if let Some(d) = k.invert() {
-                    break (k, d);
-                }
-            };
-            slot_locks.push(k);
-            slot_unlocks.push(d);
+            slot_locks.push(Scalar384::random_nonzero(rng));
         }
+        let slot_unlocks = match Scalar384::batch_invert(&slot_locks) {
+            Some(inv) => inv,
+            None => {
+                zeroize_scalars(&mut slot_locks);
+                return Err(MentalDeckError::InvalidParameters(
+                    "failed to invert non-zero slot locks",
+                ));
+            }
+        };
         Ok(Self {
             seat,
             num_slots,
@@ -1042,17 +1098,20 @@ impl MentalDeckPeer {
             let j = random_index(rng, i + 1);
             pts.swap(i, j);
         }
-        Ok(pts
-            .into_iter()
-            .map(|p| p.mul_scalar(self.common_lock).compress())
-            .collect())
+        let common_lock = self.common_lock;
+        let locked_pts: Vec<P384Point> = pts
+            .into_par_iter()
+            .map(|p| p.mul_scalar(common_lock))
+            .collect();
+        Ok(P384Point::batch_compress(&locked_pts))
     }
 
-    /// Stage B with full Fiat-Shamir context binding (`match_id`, `kyoku_index`, `threshold`,
+    /// Stage B with full Fiat-Shamir context binding (`match_id`, `epoch`, `kyoku_index`, `threshold`,
     /// and all Feldman commitments `slot_commits[slot][0..threshold]`).
     pub fn round2_apply_slot_locks_and_escrow_with_context(
         &mut self,
         match_id: &str,
+        epoch: u32,
         kyoku_index: u32,
         shuffled_deck: &[P384PointBytes],
         threshold: usize,
@@ -1076,7 +1135,7 @@ impl MentalDeckPeer {
                 slot: 0,
             });
         }
-        let pts = validate_encrypted_deck(shuffled_deck, self.num_slots)?;
+        let in_pts = validate_encrypted_deck(shuffled_deck, self.num_slots)?;
         let mut inv_common =
             self.common_lock
                 .invert()
@@ -1098,68 +1157,127 @@ impl MentalDeckPeer {
                 "seat coordinate overflow",
             ));
         };
-        let mut out_deck = Vec::with_capacity(self.num_slots);
+
+        // Pre-draw deterministic per-slot CSPRNG seeds from `rng` so parallel proving is both
+        // cryptographically independent per slot and 100% reproducible under deterministic seeds.
+        let mut slot_seeds: Vec<[u8; 32]> = Vec::with_capacity(self.num_slots);
+        for _ in 0..self.num_slots {
+            let mut seed = [0u8; 32];
+            rng.fill_bytes(&mut seed);
+            slot_seeds.push(seed);
+        }
+
+        let inv_common_ref = &inv_common;
+        let out_pts: Vec<P384Point> = in_pts
+            .par_iter()
+            .enumerate()
+            .map(|(slot, &in_pt)| {
+                let mut ratio = self.slot_locks[slot].mul(*inv_common_ref);
+                let out_pt = in_pt.mul_scalar(ratio);
+                ratio.zeroize();
+                out_pt
+            })
+            .collect();
+        let out_deck = P384Point::batch_compress(&out_pts);
+
+        let seat = self.seat;
+        let slot_unlocks = &self.slot_unlocks;
+        type StageBSlotResult =
+            Result<(Vec<P384PointBytes>, StageBDleqProof, Vec<P384ScalarBytes>), MentalDeckError>;
+        let slot_results: Vec<StageBSlotResult> = (0..self.num_slots)
+            .into_par_iter()
+            .map(|slot| {
+                let slot_u16 =
+                    u16::try_from(slot).map_err(|_| MentalDeckError::InvalidEscrowCommitment {
+                        culprit_seat: seat,
+                        slot,
+                    })?;
+                let mut local_seed = slot_seeds[slot];
+                let mut slot_rng = StdRng::from_seed(local_seed);
+                local_seed.zeroize();
+                let (mut shares, commits) = try_shamir_split_feldman(
+                    slot_unlocks[slot],
+                    threshold,
+                    &peer_xs,
+                    &mut slot_rng,
+                )
+                .ok_or(MentalDeckError::InvalidEscrowCommitment {
+                    culprit_seat: seat,
+                    slot,
+                })?;
+                let (f0, higher) =
+                    commits
+                        .split_first()
+                        .ok_or(MentalDeckError::InvalidEscrowCommitment {
+                            culprit_seat: seat,
+                            slot,
+                        })?;
+                let dleq = stage_b_dleq_prove_precompressed(
+                    match_id,
+                    epoch,
+                    kyoku_index,
+                    threshold_u8,
+                    seat,
+                    slot_u16,
+                    slot_unlocks[slot],
+                    *inv_common_ref,
+                    q_common,
+                    &common_lock_commit,
+                    in_pts[slot],
+                    &shuffled_deck[slot],
+                    out_pts[slot],
+                    &out_deck[slot],
+                    f0,
+                    higher,
+                    &mut slot_rng,
+                );
+                let mut encoded_shares = Vec::with_capacity(shares.len());
+                for (_, sh) in &mut shares {
+                    encoded_shares.push(sh.to_bytes());
+                    sh.zeroize();
+                }
+                Ok((commits, dleq, encoded_shares))
+            })
+            .collect();
+
+        for seed in &mut slot_seeds {
+            seed.zeroize();
+        }
+        inv_common.zeroize();
+
         let mut slot_commits = Vec::with_capacity(self.num_slots);
         let mut slot_dleq_proofs = Vec::with_capacity(self.num_slots);
         let mut per_peer_shares: Vec<Vec<P384ScalarBytes>> =
             vec![Vec::with_capacity(self.num_slots); self.human_seats.len()];
 
-        for (slot, in_pt) in pts.into_iter().enumerate() {
-            let Ok(slot_u16) = u16::try_from(slot) else {
-                zeroize_per_peer_shares(&mut per_peer_shares);
-                inv_common.zeroize();
-                return Err(MentalDeckError::InvalidEscrowCommitment {
-                    culprit_seat: self.seat,
-                    slot,
-                });
-            };
-            let mut ratio = self.slot_locks[slot].mul(inv_common);
-            let out_pt = in_pt.mul_scalar(ratio);
-            ratio.zeroize();
-            out_deck.push(out_pt.compress());
-
-            let Some((mut shares, commits)) =
-                try_shamir_split_feldman(self.slot_unlocks[slot], threshold, &peer_xs, rng)
-            else {
-                zeroize_per_peer_shares(&mut per_peer_shares);
-                inv_common.zeroize();
-                return Err(MentalDeckError::InvalidEscrowCommitment {
-                    culprit_seat: self.seat,
-                    slot,
-                });
-            };
-            let Some(dleq) = stage_b_dleq_prove_with_context(
-                match_id,
-                kyoku_index,
-                threshold_u8,
-                self.seat,
-                slot_u16,
-                self.slot_unlocks[slot],
-                inv_common,
-                q_common,
-                in_pt,
-                out_pt,
-                &commits,
-                rng,
-            ) else {
-                for (_, sh) in &mut shares {
-                    sh.zeroize();
+        let mut first_err: Option<MentalDeckError> = None;
+        for res in slot_results {
+            match res {
+                Ok((commits, dleq, mut encoded_shares)) => {
+                    if first_err.is_none() {
+                        slot_commits.push(commits);
+                        slot_dleq_proofs.push(dleq);
+                        for (p_idx, sh_bytes) in encoded_shares.iter_mut().enumerate() {
+                            per_peer_shares[p_idx].push(*sh_bytes);
+                            sh_bytes.zeroize();
+                        }
+                    } else {
+                        for sh_bytes in &mut encoded_shares {
+                            sh_bytes.zeroize();
+                        }
+                    }
                 }
-                zeroize_per_peer_shares(&mut per_peer_shares);
-                inv_common.zeroize();
-                return Err(MentalDeckError::InvalidEscrowCommitment {
-                    culprit_seat: self.seat,
-                    slot,
-                });
-            };
-            slot_commits.push(commits);
-            slot_dleq_proofs.push(dleq);
-            for (p_idx, (_, sh)) in shares.iter_mut().enumerate() {
-                per_peer_shares[p_idx].push(sh.to_bytes());
-                sh.zeroize();
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
             }
         }
-        inv_common.zeroize();
+        if let Some(err) = first_err {
+            zeroize_per_peer_shares(&mut per_peer_shares);
+            return Err(err);
+        }
 
         let commit_bundle = EscrowCommitmentBundle {
             owner_seat: self.seat,
@@ -1183,7 +1301,7 @@ impl MentalDeckPeer {
         Ok((out_deck, commit_bundle, packages))
     }
 
-    /// Stage B wrapper using empty match context `("", 0)`.
+    /// Stage B wrapper using empty match context `("", 0, 0)`.
     /// Multi-party protocol callers should use [`Self::round2_apply_slot_locks_and_escrow_with_context`].
     pub fn round2_apply_slot_locks_and_escrow(
         &mut self,
@@ -1198,7 +1316,14 @@ impl MentalDeckPeer {
         ),
         MentalDeckError,
     > {
-        self.round2_apply_slot_locks_and_escrow_with_context("", 0, shuffled_deck, threshold, rng)
+        self.round2_apply_slot_locks_and_escrow_with_context(
+            "",
+            0,
+            0,
+            shuffled_deck,
+            threshold,
+            rng,
+        )
     }
 
     /// Finalize the agreed encrypted wall `C[0..num_slots]` at the end of Stage B.
@@ -1222,6 +1347,7 @@ impl MentalDeckPeer {
     pub fn receive_and_verify_escrow_with_context(
         &mut self,
         match_id: &str,
+        epoch: u32,
         kyoku_index: u32,
         commits: &EscrowCommitmentBundle,
         my_pkg: &EscrowSharePackage,
@@ -1261,8 +1387,14 @@ impl MentalDeckPeer {
                 slot: 0,
             });
         }
-        validate_encrypted_deck(stage_b_in_deck, self.num_slots)?;
-        validate_encrypted_deck(stage_b_out_deck, self.num_slots)?;
+        let in_pts = validate_encrypted_deck(stage_b_in_deck, self.num_slots)?;
+        let out_pts = validate_encrypted_deck(stage_b_out_deck, self.num_slots)?;
+        let q_pt = P384Point::decompress(&commits.common_lock_commit).ok_or(
+            MentalDeckError::InvalidEscrowCommitment {
+                culprit_seat: commits.owner_seat,
+                slot: 0,
+            },
+        )?;
 
         let my_x = self
             .seat
@@ -1270,67 +1402,110 @@ impl MentalDeckPeer {
             .ok_or(MentalDeckError::InvalidParameters(
                 "seat coordinate overflow",
             ))?;
-        let mut parsed_shares = Vec::with_capacity(self.num_slots);
-        for slot in 0..self.num_slots {
-            let Ok(slot_u16) = u16::try_from(slot) else {
-                zeroize_scalars(&mut parsed_shares);
-                return Err(MentalDeckError::InvalidEscrowCommitment {
-                    culprit_seat: commits.owner_seat,
-                    slot,
-                });
-            };
-            let c_vec = &commits.slot_commits[slot];
-            if c_vec.len() != expected_threshold
-                || !stage_b_dleq_verify_with_context(
+        let owner_seat = commits.owner_seat;
+        let threshold_u8 = commits.threshold;
+        let q_bytes = &commits.common_lock_commit;
+
+        let slot_results: Vec<Result<Scalar384, MentalDeckError>> = (0..self.num_slots)
+            .into_par_iter()
+            .map(|slot| {
+                let slot_u16 =
+                    u16::try_from(slot).map_err(|_| MentalDeckError::InvalidEscrowCommitment {
+                        culprit_seat: owner_seat,
+                        slot,
+                    })?;
+                let c_vec = &commits.slot_commits[slot];
+                if c_vec.len() != expected_threshold {
+                    return Err(MentalDeckError::InvalidEscrowCommitment {
+                        culprit_seat: owner_seat,
+                        slot,
+                    });
+                }
+                // Decompress every Feldman commitment ONCE (all terms including F_0 = d_slot * G
+                // must be valid non-identity P-384 points for Stage B slot unlock secrets).
+                let mut c_pts = Vec::with_capacity(expected_threshold);
+                for comp in c_vec {
+                    let Some(pt) = P384Point::decompress(comp) else {
+                        return Err(MentalDeckError::InvalidEscrowCommitment {
+                            culprit_seat: owner_seat,
+                            slot,
+                        });
+                    };
+                    c_pts.push(pt);
+                }
+                if !stage_b_dleq_verify_predecompressed(
                     match_id,
+                    epoch,
                     kyoku_index,
-                    commits.threshold,
-                    commits.owner_seat,
+                    threshold_u8,
+                    owner_seat,
                     slot_u16,
-                    &commits.common_lock_commit,
+                    q_pt,
+                    q_bytes,
+                    in_pts[slot],
                     &stage_b_in_deck[slot],
+                    out_pts[slot],
                     &stage_b_out_deck[slot],
-                    c_vec,
+                    c_pts[0],
+                    &c_vec[0],
+                    &c_vec[1..],
                     &commits.slot_dleq_proofs[slot],
-                )
-            {
-                zeroize_scalars(&mut parsed_shares);
-                return Err(MentalDeckError::InvalidEscrowCommitment {
-                    culprit_seat: commits.owner_seat,
-                    slot,
-                });
+                ) {
+                    return Err(MentalDeckError::InvalidEscrowCommitment {
+                        culprit_seat: owner_seat,
+                        slot,
+                    });
+                }
+                let Some(expected_share_pt) = eval_feldman_points(&c_pts, my_x) else {
+                    return Err(MentalDeckError::InvalidEscrowCommitment {
+                        culprit_seat: owner_seat,
+                        slot,
+                    });
+                };
+                let Some(sh) = Scalar384::from_bytes_canonical(&my_pkg.slot_shares[slot]) else {
+                    return Err(MentalDeckError::InvalidEscrowShare {
+                        culprit_seat: owner_seat,
+                        slot,
+                    });
+                };
+                if P384Point::mul_basepoint(sh) != expected_share_pt {
+                    return Err(MentalDeckError::InvalidEscrowShare {
+                        culprit_seat: owner_seat,
+                        slot,
+                    });
+                }
+                Ok(sh)
+            })
+            .collect();
+
+        let mut parsed_shares = Vec::with_capacity(self.num_slots);
+        let mut first_err: Option<MentalDeckError> = None;
+        for res in slot_results {
+            match res {
+                Ok(mut sh) => {
+                    if first_err.is_none() {
+                        parsed_shares.push(sh);
+                    } else {
+                        sh.zeroize();
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
             }
-            // Validate all non-constant Feldman commitments `c_vec[1..]` are non-identity P-384
-            // points (effective threshold == `expected_threshold`) while evaluating our expected share.
-            let Some(expected_share_pt) = eval_feldman_point(c_vec, my_x) else {
-                zeroize_scalars(&mut parsed_shares);
-                return Err(MentalDeckError::InvalidEscrowCommitment {
-                    culprit_seat: commits.owner_seat,
-                    slot,
-                });
-            };
-            let Some(sh) = Scalar384::from_bytes_canonical(&my_pkg.slot_shares[slot]) else {
-                zeroize_scalars(&mut parsed_shares);
-                return Err(MentalDeckError::InvalidEscrowShare {
-                    culprit_seat: commits.owner_seat,
-                    slot,
-                });
-            };
-            if P384Point::mul_basepoint(sh) != expected_share_pt {
-                zeroize_scalars(&mut parsed_shares);
-                return Err(MentalDeckError::InvalidEscrowShare {
-                    culprit_seat: commits.owner_seat,
-                    slot,
-                });
-            }
-            parsed_shares.push(sh);
+        }
+        if let Some(err) = first_err {
+            zeroize_scalars(&mut parsed_shares);
+            return Err(err);
         }
         self.feldman_commits[owner] = Some(commits.slot_commits.clone());
         self.escrow_shares[owner] = Some(parsed_shares);
         Ok(())
     }
 
-    /// Escrow verification wrapper using empty match context `("", 0)`.
+    /// Escrow verification wrapper using empty match context `("", 0, 0)`.
     /// Multi-party protocol callers should use [`Self::receive_and_verify_escrow_with_context`].
     pub fn receive_and_verify_escrow(
         &mut self,
@@ -1342,6 +1517,7 @@ impl MentalDeckPeer {
     ) -> Result<(), MentalDeckError> {
         self.receive_and_verify_escrow_with_context(
             "",
+            0,
             0,
             commits,
             my_pkg,
@@ -1441,13 +1617,15 @@ impl MentalDeckPeer {
         Some((self.seat + 1, sh.to_bytes()))
     }
 
-    /// Verify and reconstruct $d_{\text{offline}, \text{slot}}$ from $\ge t$ peers' Shamir shares for that single `slot`.
-    pub fn reconstruct_offline_unlock_scalar(
+    /// Verify every supplied share against `offline_seat`'s Feldman commitments, tolerate Byzantine
+    /// or out-of-cohort shares whenever at least `t` valid cohort shares exist, and return both
+    /// the reconstructed unlock scalar and any offending share errors observed.
+    pub fn reconstruct_offline_unlock_scalar_audited(
         &self,
         offline_seat: u8,
         slot: usize,
         raw_shares: &[(u8, P384ScalarBytes)],
-    ) -> Result<Scalar384, MentalDeckError> {
+    ) -> Result<(Scalar384, Vec<MentalDeckError>), MentalDeckError> {
         if slot >= self.num_slots {
             return Err(MentalDeckError::InvalidEscrowCommitment {
                 culprit_seat: offline_seat,
@@ -1469,55 +1647,54 @@ impl MentalDeckPeer {
             });
         };
         let need_t = slot_c.len();
-        let mut seen_x = HashSet::with_capacity(need_t);
-        let mut verified = Vec::with_capacity(need_t);
+        let mut seen_x = HashSet::with_capacity(self.human_seats.len().min(4));
+        let mut verified = Vec::with_capacity(self.human_seats.len().min(4));
+        let mut offending = Vec::new();
         let clear_verified = |v: &mut Vec<(u8, Scalar384)>| {
             for (_, s) in v.iter_mut() {
                 s.zeroize();
             }
         };
         for &(x_coord, ref sb) in raw_shares {
-            if x_coord == 0 || x_coord > 4 {
-                clear_verified(&mut verified);
-                return Err(MentalDeckError::InvalidShareCoordinate { x_coord, slot });
+            if x_coord == 0 || x_coord > 4 || !self.human_seats.contains(&(x_coord - 1)) {
+                offending.push(MentalDeckError::InvalidShareCoordinate { x_coord, slot });
+                continue;
             }
             let culprit = x_coord - 1;
-            if !seen_x.insert(x_coord) {
-                clear_verified(&mut verified);
-                return Err(MentalDeckError::InvalidEscrowShare {
-                    culprit_seat: culprit,
-                    slot,
-                });
+            if seen_x.contains(&x_coord) {
+                continue;
             }
-            let Some(sh) = Scalar384::from_bytes_canonical(sb) else {
-                clear_verified(&mut verified);
-                return Err(MentalDeckError::InvalidEscrowShare {
+            let Some(mut sh) = Scalar384::from_bytes_canonical(sb) else {
+                offending.push(MentalDeckError::InvalidEscrowShare {
                     culprit_seat: culprit,
                     slot,
                 });
+                continue;
             };
             if !verify_feldman_share(x_coord, sh, slot_c) {
-                clear_verified(&mut verified);
-                return Err(MentalDeckError::InvalidEscrowShare {
+                sh.zeroize();
+                offending.push(MentalDeckError::InvalidEscrowShare {
                     culprit_seat: culprit,
                     slot,
                 });
+                continue;
             }
+            seen_x.insert(x_coord);
             verified.push((x_coord, sh));
-            if verified.len() == need_t {
-                break;
-            }
         }
         if verified.len() < need_t {
             let have = verified.len();
             clear_verified(&mut verified);
+            if let Some(first_bad) = offending.into_iter().next() {
+                return Err(first_bad);
+            }
             return Err(MentalDeckError::InsufficientThresholdShares {
                 slot,
                 have,
                 need: need_t,
             });
         }
-        let reconstructed = shamir_reconstruct(&verified);
+        let reconstructed = shamir_reconstruct(&verified[..need_t]);
         clear_verified(&mut verified);
         let d = reconstructed.ok_or(MentalDeckError::InvalidEscrowShare {
             culprit_seat: offline_seat,
@@ -1529,6 +1706,20 @@ impl MentalDeckPeer {
                 slot,
             });
         }
+        Ok((d, offending))
+    }
+
+    /// Verify and reconstruct $d_{\text{offline}, \text{slot}}$ from $\ge t$ peers' Shamir shares
+    /// for that single `slot`, validating all supplied shares and tolerating Byzantine shares when
+    /// at least `t` valid cohort shares are present.
+    pub fn reconstruct_offline_unlock_scalar(
+        &self,
+        offline_seat: u8,
+        slot: usize,
+        raw_shares: &[(u8, P384ScalarBytes)],
+    ) -> Result<Scalar384, MentalDeckError> {
+        let (d, _offending) =
+            self.reconstruct_offline_unlock_scalar_audited(offline_seat, slot, raw_shares)?;
         Ok(d)
     }
 
@@ -1647,38 +1838,97 @@ impl MentalDeckPeer {
         let my_x = self.seat + 1;
         let quorum_xs: Vec<u8> = quorum_seats.iter().map(|&s| s + 1).collect();
         let target_xs: Vec<u8> = survivor_seats.iter().map(|&s| s + 1).collect();
+        let lam = lagrange_coeff_at_zero(my_x, &quorum_xs).ok_or(
+            MentalDeckError::InvalidReshareBundle {
+                culprit_seat: self.seat,
+                slot: 0,
+            },
+        )?;
 
-        let mut per_receiver: Vec<Vec<(u16, P384ScalarBytes, Vec<P384PointBytes>)>> =
-            vec![Vec::new(); survivor_seats.len()];
-
+        let mut work_items: Vec<(u16, Scalar384, [u8; 32])> = Vec::new();
         for (slot, &share) in my_shares.iter().enumerate().take(self.num_slots) {
             if opened_slots.get(slot).copied().unwrap_or(false) {
                 continue;
             }
             let Ok(slot_u16) = u16::try_from(slot) else {
-                for entries in &mut per_receiver {
-                    zeroize_reshare_entries(entries);
+                for (_, s, seed) in &mut work_items {
+                    s.zeroize();
+                    seed.zeroize();
                 }
                 return Err(MentalDeckError::InvalidReshareBundle {
                     culprit_seat: self.seat,
                     slot,
                 });
             };
-            let Some((mut subs, sub_commits)) =
-                reshare_generate_subshares(my_x, share, &quorum_xs, new_threshold, &target_xs, rng)
-            else {
-                for entries in &mut per_receiver {
-                    zeroize_reshare_entries(entries);
+            let mut seed = [0u8; 32];
+            rng.fill_bytes(&mut seed);
+            work_items.push((slot_u16, share, seed));
+        }
+
+        let seat = self.seat;
+        type ReshareSubResult =
+            Result<(u16, Vec<P384ScalarBytes>, Vec<P384PointBytes>), MentalDeckError>;
+        let parallel_res: Vec<ReshareSubResult> = work_items
+            .par_iter()
+            .map(|&(slot_u16, share, seed)| {
+                let mut local_seed = seed;
+                let mut slot_rng = StdRng::from_seed(local_seed);
+                local_seed.zeroize();
+                let (mut subs, sub_commits) = reshare_generate_subshares_with_lambda(
+                    lam,
+                    share,
+                    new_threshold,
+                    &target_xs,
+                    &mut slot_rng,
+                )
+                .ok_or(MentalDeckError::InvalidReshareBundle {
+                    culprit_seat: seat,
+                    slot: usize::from(slot_u16),
+                })?;
+                let mut encoded_subs = Vec::with_capacity(subs.len());
+                for (_, sub_s) in &mut subs {
+                    encoded_subs.push(sub_s.to_bytes());
+                    sub_s.zeroize();
                 }
-                return Err(MentalDeckError::InvalidReshareBundle {
-                    culprit_seat: self.seat,
-                    slot,
-                });
-            };
-            for (r_idx, (_, sub_s)) in subs.iter_mut().enumerate() {
-                per_receiver[r_idx].push((slot_u16, sub_s.to_bytes(), sub_commits.clone()));
-                sub_s.zeroize();
+                Ok((slot_u16, encoded_subs, sub_commits))
+            })
+            .collect();
+
+        for (_, s, seed) in &mut work_items {
+            s.zeroize();
+            seed.zeroize();
+        }
+
+        let mut per_receiver: Vec<Vec<(u16, P384ScalarBytes, Vec<P384PointBytes>)>> =
+            vec![Vec::with_capacity(parallel_res.len()); survivor_seats.len()];
+
+        let mut first_err: Option<MentalDeckError> = None;
+        for res in parallel_res {
+            match res {
+                Ok((slot_u16, mut encoded_subs, sub_commits)) => {
+                    if first_err.is_none() {
+                        for (r_idx, sub_bytes) in encoded_subs.iter_mut().enumerate() {
+                            per_receiver[r_idx].push((slot_u16, *sub_bytes, sub_commits.clone()));
+                            sub_bytes.zeroize();
+                        }
+                    } else {
+                        for sub_bytes in &mut encoded_subs {
+                            sub_bytes.zeroize();
+                        }
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
             }
+        }
+        if let Some(err) = first_err {
+            for entries in &mut per_receiver {
+                zeroize_reshare_entries(entries);
+            }
+            return Err(err);
         }
 
         Ok(survivor_seats
@@ -1714,13 +1964,20 @@ impl MentalDeckPeer {
         if offline_seat >= 4
             || !self.human_seats.contains(&offline_seat)
             || quorum_seats.is_empty()
+            || quorum_seats.len() > 4
             || expected_new_threshold == 0
+            || expected_new_threshold > MAX_WIRE_THRESHOLD
             || packages_for_me.len() != quorum_seats.len()
         {
             return Err(MentalDeckError::InvalidReshareBundle {
                 culprit_seat: offline_seat,
                 slot: 0,
             });
+        }
+        if expected_unopened_slots.len() > self.num_slots {
+            return Err(MentalDeckError::InvalidParameters(
+                "expected_unopened_slots exceeds deck slot count",
+            ));
         }
         let mut uniq_quorum = HashSet::with_capacity(quorum_seats.len());
         for &qs in quorum_seats {
@@ -1760,6 +2017,28 @@ impl MentalDeckPeer {
         }
 
         let quorum_xs: Vec<u8> = quorum_seats.iter().map(|&s| s + 1).collect();
+        // Hoist Lagrange coefficients once outside the 136-slot loop.
+        let mut quorum_lambdas = Vec::with_capacity(quorum_xs.len());
+        for (q_idx, &qx) in quorum_xs.iter().enumerate() {
+            let lam = lagrange_coeff_at_zero(qx, &quorum_xs).ok_or(
+                MentalDeckError::InvalidReshareBundle {
+                    culprit_seat: quorum_seats[q_idx],
+                    slot: 0,
+                },
+            )?;
+            quorum_lambdas.push(lam);
+        }
+        let mut ordered_pkgs = Vec::with_capacity(quorum_seats.len());
+        for &sender_seat in quorum_seats {
+            let pkg = packages_for_me
+                .iter()
+                .find(|p| p.sender_seat == sender_seat)
+                .ok_or(MentalDeckError::InvalidReshareBundle {
+                    culprit_seat: sender_seat,
+                    slot: 0,
+                })?;
+            ordered_pkgs.push(pkg);
+        }
         let my_x = self.seat + 1;
 
         let orig_commits = self
@@ -1782,89 +2061,117 @@ impl MentalDeckPeer {
                 slot: 0,
             })?;
 
-        for (e_idx, &expected_slot_u16) in expected_unopened_slots.iter().enumerate() {
-            let slot = expected_slot_u16 as usize;
-            if slot >= orig_commits.len()
-                || orig_commits[slot].is_empty()
-                || quorum_seats.len() < orig_commits[slot].len()
-            {
-                zeroize_scalars(&mut updated_shares);
-                return Err(MentalDeckError::InvalidReshareBundle {
-                    culprit_seat: offline_seat,
-                    slot,
-                });
-            }
-            let mut sub_scalars = Vec::with_capacity(quorum_seats.len());
-            let mut sub_coms = Vec::with_capacity(quorum_seats.len());
-            for (q_idx, &sender_seat) in quorum_seats.iter().enumerate() {
-                let Some(pkg) = packages_for_me
-                    .iter()
-                    .find(|p| p.sender_seat == sender_seat)
-                else {
-                    zeroize_scalars(&mut sub_scalars);
-                    zeroize_scalars(&mut updated_shares);
-                    return Err(MentalDeckError::InvalidReshareBundle {
-                        culprit_seat: sender_seat,
-                        slot,
-                    });
-                };
-                let (e_slot, ref sb, ref sc) = pkg.unopened_entries[e_idx];
-                if e_slot != expected_slot_u16 || sc.len() != expected_new_threshold {
-                    zeroize_scalars(&mut sub_scalars);
-                    zeroize_scalars(&mut updated_shares);
-                    return Err(MentalDeckError::InvalidReshareBundle {
-                        culprit_seat: sender_seat,
-                        slot,
-                    });
-                }
-                let Some(sub_val) = Scalar384::from_bytes_canonical(sb) else {
-                    zeroize_scalars(&mut sub_scalars);
-                    zeroize_scalars(&mut updated_shares);
-                    return Err(MentalDeckError::InvalidReshareBundle {
-                        culprit_seat: sender_seat,
-                        slot,
-                    });
-                };
-                if !verify_reshared_subshare(
-                    quorum_xs[q_idx],
-                    &quorum_xs,
-                    &orig_commits[slot],
-                    sc,
-                    my_x,
-                    sub_val,
-                ) {
-                    zeroize_scalars(&mut sub_scalars);
-                    zeroize_scalars(&mut updated_shares);
-                    return Err(MentalDeckError::InvalidReshareBundle {
-                        culprit_seat: sender_seat,
-                        slot,
-                    });
-                }
-                sub_scalars.push(sub_val);
-                sub_coms.push(sc.clone());
-            }
-            let combined =
-                combine_reshared_packages_detailed(&sub_scalars, &sub_coms, orig_commits[slot][0]);
-            zeroize_scalars(&mut sub_scalars);
-            let (new_share, new_commit_vec) = match combined {
-                Ok(pair) => pair,
-                Err(CombineReshareFailure::HigherTermCancellation) => {
-                    zeroize_scalars(&mut updated_shares);
-                    return Err(MentalDeckError::ReshareCommitmentCancellation { slot });
-                }
-                Err(
-                    CombineReshareFailure::InvalidInput
-                    | CombineReshareFailure::ConstantTermMismatch,
-                ) => {
-                    zeroize_scalars(&mut updated_shares);
+        type ReshareSlotUpdate = Result<(usize, Scalar384, Vec<P384PointBytes>), MentalDeckError>;
+        let slot_updates: Vec<ReshareSlotUpdate> = expected_unopened_slots
+            .par_iter()
+            .enumerate()
+            .map(|(e_idx, &expected_slot_u16)| {
+                let slot = expected_slot_u16 as usize;
+                if slot >= orig_commits.len()
+                    || orig_commits[slot].is_empty()
+                    || quorum_seats.len() < orig_commits[slot].len()
+                {
                     return Err(MentalDeckError::InvalidReshareBundle {
                         culprit_seat: offline_seat,
                         slot,
                     });
                 }
-            };
-            updated_shares[slot] = new_share;
-            updated_commits[slot] = new_commit_vec;
+                let orig_pts = decompress_feldman_commits(&orig_commits[slot]).ok_or(
+                    MentalDeckError::InvalidReshareBundle {
+                        culprit_seat: offline_seat,
+                        slot,
+                    },
+                )?;
+                let mut sub_scalars = Vec::with_capacity(quorum_seats.len());
+                let mut sub_commit_pts = Vec::with_capacity(quorum_seats.len());
+                for (q_idx, &sender_seat) in quorum_seats.iter().enumerate() {
+                    let pkg = ordered_pkgs[q_idx];
+                    let (e_slot, ref sb, ref sc) = pkg.unopened_entries[e_idx];
+                    if e_slot != expected_slot_u16 || sc.len() != expected_new_threshold {
+                        zeroize_scalars(&mut sub_scalars);
+                        return Err(MentalDeckError::InvalidReshareBundle {
+                            culprit_seat: sender_seat,
+                            slot,
+                        });
+                    }
+                    let Some(sub_val) = Scalar384::from_bytes_canonical(sb) else {
+                        zeroize_scalars(&mut sub_scalars);
+                        return Err(MentalDeckError::InvalidReshareBundle {
+                            culprit_seat: sender_seat,
+                            slot,
+                        });
+                    };
+                    let Some(sub_pts) = decompress_feldman_commits(sc) else {
+                        zeroize_scalars(&mut sub_scalars);
+                        return Err(MentalDeckError::InvalidReshareBundle {
+                            culprit_seat: sender_seat,
+                            slot,
+                        });
+                    };
+                    if !verify_reshared_subshare_predecompressed(
+                        quorum_xs[q_idx],
+                        quorum_lambdas[q_idx],
+                        &orig_pts,
+                        &sub_pts,
+                        my_x,
+                        sub_val,
+                    ) {
+                        zeroize_scalars(&mut sub_scalars);
+                        return Err(MentalDeckError::InvalidReshareBundle {
+                            culprit_seat: sender_seat,
+                            slot,
+                        });
+                    }
+                    sub_scalars.push(sub_val);
+                    sub_commit_pts.push(sub_pts);
+                }
+                let combined = combine_reshared_predecompressed(
+                    &sub_scalars,
+                    &sub_commit_pts,
+                    orig_pts[0],
+                    orig_commits[slot][0],
+                );
+                zeroize_scalars(&mut sub_scalars);
+                let (new_share, new_commit_vec) = match combined {
+                    Ok(pair) => pair,
+                    Err(CombineReshareFailure::HigherTermCancellation) => {
+                        return Err(MentalDeckError::ReshareCommitmentCancellation { slot });
+                    }
+                    Err(
+                        CombineReshareFailure::InvalidInput
+                        | CombineReshareFailure::ConstantTermMismatch,
+                    ) => {
+                        return Err(MentalDeckError::InvalidReshareBundle {
+                            culprit_seat: offline_seat,
+                            slot,
+                        });
+                    }
+                };
+                Ok((slot, new_share, new_commit_vec))
+            })
+            .collect();
+
+        let mut first_err: Option<MentalDeckError> = None;
+        for res in slot_updates {
+            match res {
+                Ok((slot, mut new_share, new_commit_vec)) => {
+                    if first_err.is_none() {
+                        updated_shares[slot] = new_share;
+                        updated_commits[slot] = new_commit_vec;
+                    } else {
+                        new_share.zeroize();
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            zeroize_scalars(&mut updated_shares);
+            return Err(err);
         }
 
         if let Some(ref mut old_shares) = self.escrow_shares[offline_seat as usize] {

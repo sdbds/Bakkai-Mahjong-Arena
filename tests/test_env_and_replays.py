@@ -202,3 +202,69 @@ def test_tenhou_xml_mjai_masking_and_chained_journal() -> None:
     tampered[idx] = ord("3")
     with pytest.raises(ValueError, match="invalid journal chain"):
         ba.replay.ReplayJournal.verify(tampered)
+
+
+def test_lut_rejects_invalid_dtypes_and_modulo_256_overflow() -> None:
+    """M-5 regression: CPU LUT wrappers reject floats, bools, negatives, >4, and 256 (mod-256 wrap)."""
+    valid_1d = np.zeros(34, dtype=np.int32)
+    valid_1d[:13] = 1
+    valid_2d = valid_1d[None, :]
+
+    for bad_1d in (
+        valid_1d.astype(np.float32),
+        valid_1d.astype(np.bool_),
+        np.where(np.arange(34) == 0, -1, valid_1d),
+        np.where(np.arange(34) == 0, 5, valid_1d),
+        np.where(np.arange(34) == 0, 256, valid_1d),
+    ):
+        with pytest.raises(ValueError):
+            ba.shanten_34(bad_1d)
+        with pytest.raises(ValueError):
+            ba.shanten_34_3p(bad_1d)
+        with pytest.raises(ValueError):
+            ba.wait_mask_34(bad_1d)
+        bad_2d = bad_1d[None, :]
+        with pytest.raises(ValueError):
+            ba.batch_shanten_cpu(bad_2d)
+        with pytest.raises(ValueError):
+            ba.batch_shanten_3p_cpu(bad_2d)
+        with pytest.raises(ValueError):
+            ba.batch_ukeire_4p_cpu(bad_2d)
+
+    for bad_meld in (-1, 5, 256, True):
+        with pytest.raises(ValueError):
+            ba.shanten_34(valid_1d, n_meld=bad_meld)
+        with pytest.raises(ValueError):
+            ba.batch_shanten_cpu(valid_2d, n_melds=np.array([bad_meld]))
+
+
+def test_load_mjai_gzip_enforces_decompressed_byte_limit(tmp_path) -> None:
+    """M-12 regression: load_mjai bounds gzip decompression size and raises ValueError when exceeded."""
+    import gzip
+    import json
+
+    gz_path = tmp_path / "bounded.mjai.jsonl.gz"
+    line = json.dumps({"type": "start_game", "names": ["a", "b", "c", "d"]}) + "\n"
+    payload = line * 400  # ~20 KiB decompressed
+    with gzip.open(gz_path, "wb") as f:
+        f.write(payload.encode("utf-8"))
+
+    events = ba.replay.load_mjai(gz_path, max_decompressed_bytes=64 * 1024)
+    assert len(events) == 400
+
+    with pytest.raises(ValueError, match="decompressed"):
+        ba.replay.load_mjai(gz_path, max_decompressed_bytes=1024)
+
+
+def test_vec_env_rejects_non_1d_numpy_actions() -> None:
+    """L-5 regression: _checked_uint_list and VecEnv.step reject multi-dimensional NumPy arrays."""
+    from bakkai_arena.vec_env import _checked_uint_list
+
+    with pytest.raises(ValueError, match="1-D"):
+        _checked_uint_list(np.zeros((1, 2), dtype=np.int64), name="actions", bits=32)
+
+    vec = ba.VecEnv(2, base_seed=7, game_mode="4p-red-single", threads=1)
+    b = vec.observe()
+    bad_acts = np.zeros((1, len(b)), dtype=np.int64)
+    with pytest.raises(ValueError, match="1-D"):
+        vec.step(bad_acts)

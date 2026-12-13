@@ -50,7 +50,7 @@ pub struct Observation3P {
     pub drawn_tile: Option<u8>,
     #[serde(default)]
     pub forced_tedashi: bool,
-    #[serde(default = "GameRule::default_tenhou")]
+    #[serde(default = "GameRule::default_sanma_tenhou")]
     pub rule: GameRule,
 }
 
@@ -102,7 +102,7 @@ impl Observation3P {
             last_tedashis,
             last_discard,
             drawn_tile,
-            GameRule::default_tenhou(),
+            GameRule::default_sanma_tenhou(),
         )
     }
 
@@ -195,6 +195,8 @@ impl Observation3P {
     }
 
     pub fn find_action(&self, action_id: usize) -> Option<Action3P> {
+        let preferred_drawn = self.drawn_tile.filter(|_| !self.forced_tedashi);
+        let mut non_red: Option<&Action3P> = None;
         let mut fallback: Option<&Action3P> = None;
         for action in &self._legal_actions {
             let Ok(idx) = action.encode() else {
@@ -203,15 +205,22 @@ impl Observation3P {
             if (idx as usize) != action_id {
                 continue;
             }
-            let is_red_discard = matches!(action.0.action_type, ActionType::Discard)
-                && action.0.tile.is_some_and(|t| self.rule.is_aka_tile(t));
-            if is_red_discard {
-                fallback.get_or_insert(action);
+            if matches!(action.0.action_type, ActionType::Discard) {
+                let is_red_discard = action.0.tile.is_some_and(|t| self.rule.is_aka_tile(t));
+                let is_drawn = preferred_drawn.is_some() && action.0.tile == preferred_drawn;
+                let slot = if is_red_discard {
+                    &mut fallback
+                } else {
+                    &mut non_red
+                };
+                if slot.is_none() || is_drawn {
+                    *slot = Some(action);
+                }
             } else {
                 return Some(action.clone());
             }
         }
-        fallback.cloned()
+        non_red.or(fallback).cloned()
     }
 
     pub fn select_action_from_parsed(&self, parsed: &ParsedMjai) -> Option<Action3P> {

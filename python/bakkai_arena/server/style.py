@@ -1459,16 +1459,21 @@ def _extract_match_analytics_from_mjai_py(
                         stats[actor].max_win_pts = gain
                     honba_bonus = honba * (np_cnt - 1) * 100
                     # Subtract kyotaku & honba sticks to classify base hand value accurately (consumed on first win).
-                    if isinstance(target, int) and target != actor and target < len(deltas):
+                    if isinstance(target, int) and target != actor and 0 <= target < len(deltas):
                         loser_loss = max(0, -int(deltas[target]))
                         base_hand_pts = max(0, loser_loss - honba_bonus)
                     else:
                         base_hand_pts = max(0, gain - kyotaku_pts - honba_bonus)
                     kyotaku_pts = 0
                     honba = 0
-                    mangan_floor = 12_000 if actor == oya else 8_000
-                    haneman_floor = 18_000 if actor == oya else 12_000
-                    yakuman_floor = 48_000 if actor == oya else 32_000
+                    if np_cnt == 3 and is_tsumo:
+                        mangan_floor = 8_000 if actor == oya else 6_000
+                        haneman_floor = 12_000 if actor == oya else 9_000
+                        yakuman_floor = 32_000 if actor == oya else 24_000
+                    else:
+                        mangan_floor = 12_000 if actor == oya else 8_000
+                        haneman_floor = 18_000 if actor == oya else 12_000
+                        yakuman_floor = 48_000 if actor == oya else 32_000
                     if base_hand_pts >= mangan_floor:
                         stats[actor].mangan_wins += 1
                     if base_hand_pts >= haneman_floor:

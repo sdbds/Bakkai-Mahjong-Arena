@@ -138,6 +138,14 @@ impl GameState3PEventHandler for GameState3P {
                 self.last_tedashis = [None; 3];
                 self.wall.tiles = vec![0; TILES_3P - INITIAL_HAND_SIZE * 3];
                 self.wall.dora_indicators = parse_mjai_tile(&dora_marker).into_iter().collect();
+                self.wall.dora_indicator_tiles = [0; 5];
+                self.wall.ura_indicator_tiles = [0; 5];
+                if let Some(&first_dora) = self.wall.dora_indicators.first() {
+                    self.wall.dora_indicator_tiles[0] = first_dora;
+                    if !self.wall.tiles.is_empty() {
+                        self.wall.tiles[0] = first_dora;
+                    }
+                }
                 self.wall.rinshan_draw_count = 0;
                 self.wall.pending_kan_dora_count = 0;
                 // Match _initialize_round: 14 = dead wall (rinshan + dora stacks).
@@ -210,6 +218,7 @@ impl GameState3PEventHandler for GameState3P {
                     }
                     self.players[actor].ippatsu_cycle = false;
                     self.players[actor].missed_agari_doujun = false;
+                    self.players[actor].nagashi_eligible = false;
                     self.players[actor].riichi_stage = false;
                     self.current_claims.clear();
                     self.active_players.clear();
@@ -222,6 +231,7 @@ impl GameState3PEventHandler for GameState3P {
                 let is_riichi_discard = self.players[actor].riichi_stage;
                 self.players[actor].remove_hand_tile(tile);
                 self.players[actor].push_discard(tile, !tsumogiri, is_riichi_discard);
+                self.players[actor].nagashi_eligible &= arena_lut::types::is_terminal_tile(tile);
                 self.last_discard = Some((actor as u8, tile));
                 if !tsumogiri {
                     self.last_tedashis[actor] = Some(tile);

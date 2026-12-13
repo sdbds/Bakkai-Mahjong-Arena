@@ -480,6 +480,7 @@ fn win_result(
             seat_wind: (winner + seats - s.oya) % seats,
             yaku: &score.yaku,
             fu: score.fu,
+            double_wind_4fu: s.rule.double_wind_4fu,
         });
         Ok(json!({
             "type": "win",

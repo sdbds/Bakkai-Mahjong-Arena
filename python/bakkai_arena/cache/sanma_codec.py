@@ -366,6 +366,12 @@ class CompactV5SanmaCodec:
         if win < 1:
             raise ValueError(f"window must be >= 1, got {window}")
         n = len(headers)
+        if len(var_blobs) != n or len(ev_blobs) != n:
+            raise ValueError(
+                f"Sanma batch length mismatch: headers={n}, var_blobs={len(var_blobs)}, ev_blobs={len(ev_blobs)}"
+            )
+        if style_prior is not None and len(style_prior) != n:
+            raise ValueError(f"Sanma style_prior length mismatch: expected {n}, got {len(style_prior)}")
         parsed_evs = [_decode_event_stream(b) for b in ev_blobs]
         max_l = max((min(len(e), win) for e in parsed_evs), default=1)
         max_l = max(1, max_l)
@@ -427,12 +433,22 @@ class CompactV5SanmaCodec:
             under_40k = bool((rinfo >> 12) & 1)
             self_rank = (rinfo >> 13) & 3
             rule_honba_200 = bool((rinfo >> 15) & 1)
+            if rw >= 3:
+                raise ValueError(f"Sanma round_wind out of range: {rw}")
+            if kyoku_0 >= 3:
+                raise ValueError(f"Sanma kyoku out of range: {kyoku_0}")
+            if dealer >= 3:
+                raise ValueError(f"Sanma dealer out of range: {dealer}")
+            if self_rank >= 3:
+                raise ValueError(f"Sanma self_rank out of range: {self_rank}")
 
             honba = int(hdr["honba"])
             sticks = int(hdr["riichi_sticks"])
             pot_bonus_norm = float(hdr["pot_bonus_norm"])
             own_r5 = [bool(sflags & 1), bool((sflags >> 1) & 1)]
             self_riichi = (sflags >> 2) & 3
+            if self_riichi >= 3:
+                raise ValueError(f"Sanma self_riichi out of range: {self_riichi}")
             self_is_open = bool((sflags >> 4) & 1)
             rule_kita_ron = bool((sflags >> 5) & 1)
             is_kita_win = bool((sflags >> 6) & 1)
@@ -449,6 +465,8 @@ class CompactV5SanmaCodec:
                     if (int(oh_bytes[bp >> 3]) >> (bp & 7)) & 1:
                         v |= 1 << b
                     bp += 1
+                if v > 4:
+                    raise ValueError(f"Sanma own_hand count out of range at tile {t}: {v}")
                 own_cnt[t] = v
 
             # Style history
@@ -888,6 +906,10 @@ class CompactV5SanmaCodec:
                 om = int(hdr["opp_meta"][oi])
                 opp_r = om & 3
                 opp_rank = (om >> 2) & 3
+                if opp_r >= 3:
+                    raise ValueError(f"Sanma opp_riichi out of range: {opp_r}")
+                if opp_rank >= 3:
+                    raise ValueError(f"Sanma opp_rank out of range: {opp_rank}")
                 sv = bool((om >> 4) & 1)
                 shanten_valid[row_i, oi] = sv
                 base_win_valid[row_i, oi, :, :] = sv
@@ -1051,15 +1073,22 @@ class CompactV5SanmaCodec:
                     tr[94] = float(before_fk[s, t])
                     tr[95] = float(post_k_hc[s, t])
 
-            # Decode var_blob
+            # Decode var_blob with strict bounds and trailing-byte validation
             vb = var_blobs[row_i]
+            vlen = len(vb)
             vp = 0
+            if vp >= vlen:
+                raise ValueError("truncated compact v5 Sanma var payload: missing candidate width")
             w = vb[vp]
             vp += 1
+            if vp + w > vlen:
+                raise ValueError("truncated compact v5 Sanma var payload: candidates")
             for ci in range(w):
                 code = vb[vp]
                 vp += 1
                 f29 = code & 0x3F
+                if f29 >= SANMA29_COUNT:
+                    raise ValueError(f"Sanma candidate face29 out of range: {f29}")
                 rdecl = bool((code >> 6) & 1)
                 t27 = int(_FACE29_TO_TYPE27[f29])
                 candidates[row_i, ci, t27] = 1.0
@@ -1070,22 +1099,33 @@ class CompactV5SanmaCodec:
                 cand_valid[row_i, ci] = True
                 ron_valid[row_i, ci, :] = ron_present
 
+            if vp >= vlen:
+                raise ValueError("truncated compact v5 Sanma var payload: missing ron count")
             nr = vb[vp]
             vp += 1
+            if vp + nr > vlen:
+                raise ValueError("truncated compact v5 Sanma var payload: ron targets")
             for _ in range(nr):
                 flat = vb[vp]
                 vp += 1
                 ci, oi = divmod(flat, OPP_COUNT_3P)
-                if ci < max_k:
-                    ron_target[row_i, ci, oi] = 1.0
+                if ci >= w:
+                    raise ValueError(f"Sanma ron target candidate index out of range: {ci} >= {w}")
+                ron_target[row_i, ci, oi] = 1.0
 
+            if vp + 7 > vlen:
+                raise ValueError("truncated compact v5 Sanma var payload: count mask")
             cmask = vb[vp : vp + 7]
             vp += 7
+            if cmask[6] >> 6:
+                raise ValueError("invalid upper bits in compact v5 Sanma count mask")
             nz_slots: list[int] = []
             for flat in range(OPP_COUNT_3P * SANMA27_COUNT):
                 if (cmask[flat >> 3] >> (flat & 7)) & 1:
                     nz_slots.append(flat)
             n_cb = (len(nz_slots) * 2 + 7) // 8
+            if vp + n_cb > vlen:
+                raise ValueError("truncated compact v5 Sanma var payload: count values")
             cbytes = vb[vp : vp + n_cb]
             vp += n_cb
             for idx_nz, flat in enumerate(nz_slots):
@@ -1094,33 +1134,51 @@ class CompactV5SanmaCodec:
                 oi, t = divmod(flat, SANMA27_COUNT)
                 count_target[row_i, oi, t] = val
 
+            if vp >= vlen:
+                raise ValueError("truncated compact v5 Sanma var payload: missing wait count")
             nw = vb[vp]
             vp += 1
+            if vp + nw > vlen:
+                raise ValueError("truncated compact v5 Sanma var payload: wait targets")
             for _ in range(nw):
                 flat = vb[vp]
                 vp += 1
+                if flat >= OPP_COUNT_3P * SANMA27_COUNT:
+                    raise ValueError(f"Sanma wait slot out of range: {flat}")
                 oi, t = divmod(flat, SANMA27_COUNT)
                 wait_target[row_i, oi, t] = 1.0
 
+            if vp >= vlen:
+                raise ValueError("truncated compact v5 Sanma var payload: missing shape count")
             ns = vb[vp]
             vp += 1
+            if vp + 2 * ns > vlen:
+                raise ValueError("truncated compact v5 Sanma var payload: shape targets")
             for _ in range(ns):
                 slot = vb[vp]
                 smask = vb[vp + 1]
                 vp += 2
+                if slot >= OPP_COUNT_3P * SANMA29_COUNT:
+                    raise ValueError(f"Sanma shape slot out of range: {slot}")
                 oi, f29 = divmod(slot, SANMA29_COUNT)
                 shape_valid[row_i, oi, f29, :] = True
                 for sh in range(7):
                     if (smask >> sh) & 1:
                         shape_target[row_i, oi, f29, sh] = 1.0
 
+            if vp >= vlen:
+                raise ValueError("truncated compact v5 Sanma var payload: missing win count")
             nwin = vb[vp]
             vp += 1
+            if vp + 7 * nwin > vlen:
+                raise ValueError("truncated compact v5 Sanma var payload: win records")
             for _ in range(nwin):
                 rec = vb[vp : vp + 7]
                 vp += 7
                 ws = rec[0]
                 han = rec[1]
+                if ws >= OPP_COUNT_3P * SANMA29_COUNT * 2:
+                    raise ValueError(f"Sanma win slot out of range: {ws}")
                 oi, rem = divmod(ws, SANMA29_COUNT * 2)
                 f29, method = divmod(rem, 2)
                 base_win_target[row_i, oi, f29, method] = 1.0
@@ -1136,7 +1194,12 @@ class CompactV5SanmaCodec:
                     fu_target[row_i, oi, f29, method] = fu_code
                     fu_valid[row_i, oi, f29, method] = True
 
-        count_valid = np.broadcast_to(shanten_valid[:, :, None], (n, OPP_COUNT_3P, SANMA27_COUNT)).copy()
+            if vp != vlen:
+                raise ValueError(f"compact v5 Sanma var payload length mismatch: consumed {vp}, got {vlen}")
+
+        # `dtb5_sanma.rs` always encodes concealed `count_target` unconditionally (`cheap_eligible=True`),
+        # while wait/tenpai/shanten/base_win labels are gated on per-opponent `shanten_valid`.
+        count_valid = np.ones((n, OPP_COUNT_3P, SANMA27_COUNT), dtype=np.bool_)
         wait_valid = np.broadcast_to(shanten_valid[:, :, None], (n, OPP_COUNT_3P, SANMA27_COUNT)).copy()
         tenpai_valid = shanten_valid.copy()
 

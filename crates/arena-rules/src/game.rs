@@ -514,11 +514,22 @@ impl Game {
         };
         let log_start = with_state!(self, s, s.events.len());
         let hand_index = with_state!(self, s, s.wall.hand_index);
-        let saved_state = self.state.clone();
+        // Fast-path skips whole-state cloning only for pre-validated single-action WaitAct moves;
+        // composite moves (RiichiDiscard) and multi-seat WaitResponse keep a rollback snapshot.
+        let single_wait_act = self.pending.is_empty()
+            && candidate.actions.len() == 1
+            && with_state!(
+                self,
+                s,
+                !s.is_done && s.phase == Phase::WaitAct && s.current_player == seat
+            );
+        let saved_state = (!single_wait_act).then(|| self.state.clone());
         let mut sequences = std::mem::take(&mut self.pending);
         sequences.insert(seat, candidate);
         if self.run_sequences(&sequences).is_err() {
-            self.state = saved_state;
+            if let Some(prev) = saved_state {
+                self.state = prev;
+            }
             sequences.remove(&seat);
             self.pending = sequences;
             return Err(6);
@@ -549,13 +560,14 @@ impl Game {
                 step(&mut self.state, &HashMap::from([(seat, action.clone())]))?;
             }
         } else {
-            let actions = sequences
-                .iter()
-                .map(|(&seat, c)| {
-                    let first = c.actions.first().ok_or("engine candidate has no actions")?;
-                    Ok((seat, first.clone()))
-                })
-                .collect::<Result<HashMap<_, _>, &'static str>>()?;
+            let mut actions = HashMap::with_capacity(sequences.len());
+            for (&seat, c) in sequences {
+                let first = c.actions.first().ok_or("engine candidate has no actions")?;
+                if !Self::legal(&self.state, seat).contains(first) {
+                    return Err("engine response candidate is invalid");
+                }
+                actions.insert(seat, first.clone());
+            }
             step(&mut self.state, &actions)?;
         }
         Ok(())

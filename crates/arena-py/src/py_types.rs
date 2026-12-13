@@ -85,8 +85,15 @@ impl<'a, 'py> FromPyObject<'a, 'py> for WindOrInt {
     fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
         if let Ok(w) = obj.extract::<PyWind>() {
             Ok(Self(w.into()))
-        } else if let Ok(v) = obj.extract::<u8>() {
-            Ok(Self(Wind::from(v)))
+        } else if obj.is_instance_of::<pyo3::types::PyBool>() {
+            Err(PyTypeError::new_err("expected Wind or int (0..=3)"))
+        } else if let Ok(v) = obj.extract::<i64>() {
+            if !(0..=3).contains(&v) {
+                return Err(PyValueError::new_err(format!(
+                    "wind must be in 0..=3, got {v}"
+                )));
+            }
+            Ok(Self(Wind::from(v as u8)))
         } else {
             Err(PyTypeError::new_err("expected Wind or int (0..=3)"))
         }
@@ -322,14 +329,32 @@ impl PyMeld {
     #[pyo3(signature = (meld_type, tiles, opened=true, from_who=-1, called_tile=None))]
     pub fn py_new(
         meld_type: PyMeldType,
-        tiles: Vec<u8>,
+        tiles: Vec<u32>,
         opened: bool,
         from_who: i8,
-        called_tile: Option<u8>,
-    ) -> Self {
-        Self {
-            inner: Meld::new(meld_type.into(), tiles, opened, from_who, called_tile),
+        called_tile: Option<u32>,
+    ) -> PyResult<Self> {
+        let mut tiles_u8 = Vec::with_capacity(tiles.len());
+        for t in tiles {
+            if t >= 136 {
+                return Err(val_err(format!(
+                    "tile id {t} out of range (expected 0..136)"
+                )));
+            }
+            tiles_u8.push(t as u8);
         }
+        let called_u8 = match called_tile {
+            Some(c) if c >= 136 => {
+                return Err(val_err(format!(
+                    "called_tile {c} out of range (expected 0..136)"
+                )));
+            }
+            Some(c) => Some(c as u8),
+            None => None,
+        };
+        Ok(Self {
+            inner: Meld::new(meld_type.into(), tiles_u8, opened, from_who, called_u8),
+        })
     }
 
     #[getter]
@@ -346,8 +371,18 @@ impl PyMeld {
         self.inner.tiles.iter().map(|&t| u32::from(t)).collect()
     }
     #[setter]
-    pub fn set_tiles(&mut self, v: Vec<u32>) {
-        self.inner.tiles = v.into_iter().map(|t| t as u8).collect();
+    pub fn set_tiles(&mut self, v: Vec<u32>) -> PyResult<()> {
+        let mut tiles_u8 = Vec::with_capacity(v.len());
+        for t in v {
+            if t >= 136 {
+                return Err(val_err(format!(
+                    "tile id {t} out of range (expected 0..136)"
+                )));
+            }
+            tiles_u8.push(t as u8);
+        }
+        self.inner.tiles = tiles_u8;
+        Ok(())
     }
 
     #[getter]
@@ -373,8 +408,17 @@ impl PyMeld {
         self.inner.called_tile
     }
     #[setter]
-    pub fn set_called_tile(&mut self, v: Option<u8>) {
-        self.inner.called_tile = v;
+    pub fn set_called_tile(&mut self, v: Option<u32>) -> PyResult<()> {
+        self.inner.called_tile = match v {
+            Some(c) if c >= 136 => {
+                return Err(val_err(format!(
+                    "called_tile {c} out of range (expected 0..136)"
+                )));
+            }
+            Some(c) => Some(c as u8),
+            None => None,
+        };
+        Ok(())
     }
 
     fn __repr__(&self) -> String {

@@ -14,11 +14,37 @@ MjaiReplay = _native.MjaiReplay
 MjSoulReplay = _native.MjSoulReplay
 
 
-def load_mjai(path: str | Path) -> list[dict[str, Any]]:
+MAX_MJAI_GZIP_DECOMPRESSED_BYTES = 256 * 1024 * 1024
+
+
+def _read_gzip_limited(path: Path, *, max_bytes: int = MAX_MJAI_GZIP_DECOMPRESSED_BYTES) -> bytes:
+    """Stream-decompress a gzip file while enforcing a strict upper bound on output size."""
+    if max_bytes < 0:
+        raise ValueError("max_bytes must be non-negative")
+    chunks: list[bytes] = []
+    total = 0
+    with gzip.open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(min(1024 * 1024, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"decompressed gzip payload exceeds limit of {max_bytes} bytes")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def load_mjai(
+    path: str | Path,
+    *,
+    max_decompressed_bytes: int = MAX_MJAI_GZIP_DECOMPRESSED_BYTES,
+) -> list[dict[str, Any]]:
     p = Path(path)
     if p.suffix.lower() == ".gz":
-        with gzip.open(p, "rt", encoding="utf-8") as f:
-            return [json.loads(line) for line in f if line.strip()]
+        raw = _read_gzip_limited(p, max_bytes=max_decompressed_bytes)
+        text = raw.decode("utf-8")
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
     with p.open("r", encoding="utf-8") as f:
         return [json.loads(line) for line in f if line.strip()]
 

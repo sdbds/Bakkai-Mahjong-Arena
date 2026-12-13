@@ -23,6 +23,7 @@ from ..protocol import (
 
 
 DEFAULT_HTTP_USER_AGENT = "bakkai-arena-client/1.0"
+_NEED_EVENT_LOOP = object()
 
 
 def register_bot_http(
@@ -193,20 +194,44 @@ async def _feed_mjai_bot(bot: Any, events: list[dict[str, Any]]) -> str:
     if not events:
         return '{"type":"none"}'
     if hasattr(bot, "react") and callable(bot.react):
-        reply_str = '{"type":"none"}'
-        is_async_react = inspect.iscoroutinefunction(bot.react) or inspect.iscoroutinefunction(
-            getattr(bot.react, "__call__", None)
+        lines = [json.dumps(ev, separators=(",", ":")) for ev in events]
+        try:
+            unwrapped_react = inspect.unwrap(bot.react)
+        except ValueError:
+            unwrapped_react = bot.react
+        is_async_react = (
+            inspect.iscoroutinefunction(bot.react)
+            or inspect.iscoroutinefunction(unwrapped_react)
+            or inspect.iscoroutinefunction(getattr(bot.react, "__call__", None))
         )
-        for ev in events:
-            line = json.dumps(ev, separators=(",", ":"))
-            if is_async_react:
-                out = await bot.react(line)
-            else:
-                res = await asyncio.to_thread(bot.react, line)
-                out = await res if inspect.isawaitable(res) else res
-            if out:
-                reply_str = str(out)
-        return reply_str
+        if is_async_react:
+            last_out: Any = None
+            for line in lines:
+                last_out = await bot.react(line)
+            return str(last_out) if last_out else '{"type":"none"}'
+
+        def _run_sync_batch() -> tuple[bool, Any, int]:
+            last: Any = None
+            for idx, line in enumerate(lines):
+                try:
+                    out = bot.react(line)
+                except RuntimeError as exc:
+                    if idx == 0 and "no running event loop" in str(exc).lower():
+                        return True, _NEED_EVENT_LOOP, 0
+                    raise
+                if inspect.isawaitable(out):
+                    return True, out, idx + 1
+                last = out
+            return False, last, len(lines)
+
+        is_aw, res, next_idx = await asyncio.to_thread(_run_sync_batch)
+        if is_aw:
+            last_out = None if res is _NEED_EVENT_LOOP else await res
+            for line in lines[next_idx:]:
+                step = bot.react(line)
+                last_out = await step if inspect.isawaitable(step) else step
+            return str(last_out) if last_out else '{"type":"none"}'
+        return str(res) if res else '{"type":"none"}'
     res = bot(events)
     act = await res if inspect.isawaitable(res) else res
     return json.dumps(act or {"type": "none"}, separators=(",", ":"))

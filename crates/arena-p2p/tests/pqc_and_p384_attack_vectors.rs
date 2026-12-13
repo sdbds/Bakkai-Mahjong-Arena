@@ -90,7 +90,7 @@ fn fips204_mldsa87_deterministic_vectors_bitflips_and_context_separation() {
         let kp_a = MlDsa87Keypair::from_seed(seed);
         let kp_b = MlDsa87Keypair::from_seed(seed);
         assert_eq!(kp_a.public_key(), kp_b.public_key());
-        assert_eq!(kp_a.seed(), seed);
+        assert_eq!(*kp_a.seed(), seed);
         assert_eq!(kp_a.public_key().as_bytes().len(), ML_DSA_87_PK_BYTES);
 
         for msg in messages {
@@ -257,27 +257,31 @@ fn fips203_mlkem1024_sealed_envelope_and_attack_vectors() {
         slot_shares: vec![Scalar384::random_nonzero(&mut rng).to_bytes(); 4],
     };
     let sealed_pkg = pkg
-        .seal_for_peer("match-pq", 0, kp_a.encaps_key(), &mut rng)
+        .seal_for_peer("match-pq", 0, 0, kp_a.encaps_key(), &mut rng)
         .unwrap();
     let opened_pkg =
-        EscrowSharePackage::open_from_envelope("match-pq", 0, 0, 1, &kp_a, &sealed_pkg).unwrap();
+        EscrowSharePackage::open_from_envelope("match-pq", 0, 0, 0, 1, &kp_a, &sealed_pkg).unwrap();
     assert_eq!(opened_pkg, pkg);
 
-    // Swapping match_id, kyoku_index, owner, target, or recipient key MUST fail
+    // Swapping match_id, epoch, kyoku_index, owner, target, or recipient key MUST fail
     assert!(
-        EscrowSharePackage::open_from_envelope("match-other", 0, 0, 1, &kp_a, &sealed_pkg).is_err()
+        EscrowSharePackage::open_from_envelope("match-other", 0, 0, 0, 1, &kp_a, &sealed_pkg)
+            .is_err()
     );
     assert!(
-        EscrowSharePackage::open_from_envelope("match-pq", 1, 0, 1, &kp_a, &sealed_pkg).is_err()
+        EscrowSharePackage::open_from_envelope("match-pq", 1, 0, 0, 1, &kp_a, &sealed_pkg).is_err()
     );
     assert!(
-        EscrowSharePackage::open_from_envelope("match-pq", 0, 2, 1, &kp_a, &sealed_pkg).is_err()
+        EscrowSharePackage::open_from_envelope("match-pq", 0, 1, 0, 1, &kp_a, &sealed_pkg).is_err()
     );
     assert!(
-        EscrowSharePackage::open_from_envelope("match-pq", 0, 0, 2, &kp_a, &sealed_pkg).is_err()
+        EscrowSharePackage::open_from_envelope("match-pq", 0, 0, 2, 1, &kp_a, &sealed_pkg).is_err()
     );
     assert!(
-        EscrowSharePackage::open_from_envelope("match-pq", 0, 0, 1, &kp_b, &sealed_pkg).is_err()
+        EscrowSharePackage::open_from_envelope("match-pq", 0, 0, 0, 2, &kp_a, &sealed_pkg).is_err()
+    );
+    assert!(
+        EscrowSharePackage::open_from_envelope("match-pq", 0, 0, 0, 1, &kp_b, &sealed_pkg).is_err()
     );
 
     let reshare = ProactiveResharePackage {

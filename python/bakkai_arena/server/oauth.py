@@ -204,6 +204,8 @@ async def _exchange_github(
     if tok_res.status_code != 200:
         raise OAuthError("exchange_failed")
     tok_json = tok_res.json()
+    if not isinstance(tok_json, dict):
+        raise OAuthError("exchange_failed")
     access_token = str(tok_json.get("access_token") or "").strip()
     if not access_token:
         raise OAuthError("exchange_failed")
@@ -219,6 +221,8 @@ async def _exchange_github(
     if user_res.status_code != 200:
         raise OAuthError("profile_failed")
     u = user_res.json()
+    if not isinstance(u, dict):
+        raise OAuthError("profile_failed")
     uid = str(u.get("id") or "").strip()
     if not uid:
         raise OAuthError("profile_failed")
@@ -258,6 +262,8 @@ async def _exchange_google(
     if tok_res.status_code != 200:
         raise OAuthError("exchange_failed")
     tok_json = tok_res.json()
+    if not isinstance(tok_json, dict):
+        raise OAuthError("exchange_failed")
     access_token = str(tok_json.get("access_token") or "").strip()
     if not access_token:
         raise OAuthError("exchange_failed")
@@ -273,6 +279,8 @@ async def _exchange_google(
     if user_res.status_code != 200:
         raise OAuthError("profile_failed")
     u = user_res.json()
+    if not isinstance(u, dict):
+        raise OAuthError("profile_failed")
     sub = str(u.get("sub") or "").strip()
     if not sub:
         raise OAuthError("profile_failed")
@@ -318,6 +326,8 @@ async def _exchange_x(
     if tok_res.status_code != 200:
         raise OAuthError("exchange_failed")
     tok_json = tok_res.json()
+    if not isinstance(tok_json, dict):
+        raise OAuthError("exchange_failed")
     access_token = str(tok_json.get("access_token") or "").strip()
     if not access_token:
         raise OAuthError("exchange_failed")

@@ -1626,6 +1626,9 @@ pub fn fast_score_14_with_bonus(
             _ => {}
         }
     }
+    if flat[w] > 4 {
+        return FastScoreOutcome::default();
+    }
 
     let mut present_mask = 0u64;
     for (k, &cnt) in flat.iter().enumerate() {
@@ -2316,6 +2319,9 @@ pub fn fast_score_14_tsumo_ron_pair(
             }
             _ => {}
         }
+    }
+    if flat[w] > 4 {
+        return (zero, zero, zero, zero);
     }
 
     let mut present_mask = 0u64;
@@ -3182,6 +3188,15 @@ pub fn calculate_shanten_3p(hand_tiles: &[u32]) -> i32 {
 
 /// O(1)-LUT riichi candidate discards from a 14-tile (`3k+2`) hand in 136-tile IDs.
 pub fn check_riichi_candidates(tiles_136: &[u8]) -> Vec<u32> {
+    check_riichi_candidates_with_owned(tiles_136, None)
+}
+
+/// Variant of [`check_riichi_candidates`] accepting optional full owned tile counts (concealed +
+/// melds, e.g. prior Ankans) so impossible 5th-copy pseudo-waits are excluded.
+pub fn check_riichi_candidates_with_owned(
+    tiles_136: &[u8],
+    meld_counts: Option<&[u8; 34]>,
+) -> Vec<u32> {
     let mut counts = [0u8; 34];
     for &t in tiles_136 {
         let k = usize::from(t / 4);
@@ -3197,6 +3212,12 @@ pub fn check_riichi_candidates(tiles_136: &[u8]) -> Vec<u32> {
     let n_meld = 4usize.saturating_sub(total / 3);
     let codes = encode34(&counts);
     let lut = luts();
+    let mut base_owned = counts;
+    if let Some(mc) = meld_counts {
+        for (o, &m) in base_owned.iter_mut().zip(mc.iter()) {
+            *o = o.saturating_add(m).min(4);
+        }
+    }
 
     let mut kind_tenpai = [false; 34];
     for k in 0..34 {
@@ -3205,9 +3226,11 @@ pub fn check_riichi_candidates(tiles_136: &[u8]) -> Vec<u32> {
         }
         let mut c_sub = counts;
         c_sub[k] -= 1;
+        let mut owned_sub = base_owned;
+        owned_sub[k] = owned_sub[k].saturating_sub(1);
         let mut codes_sub = codes;
         codes_sub[(k / 9).min(3)] -= POW34[k];
-        kind_tenpai[k] = lut.wait_mask_34(&c_sub, &codes_sub, n_meld, &c_sub) != 0;
+        kind_tenpai[k] = lut.wait_mask_34(&c_sub, &codes_sub, n_meld, &owned_sub) != 0;
     }
 
     tiles_136

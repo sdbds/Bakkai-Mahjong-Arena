@@ -17,7 +17,8 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::OnceLock;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, OnceLock};
 
 use aes_gcm::aead::{Aead, KeyInit as AeadKeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key as AesKey, Nonce as AesNonce};
@@ -34,14 +35,14 @@ use p384::elliptic_curve::array::Array as EcArray;
 use p384::elliptic_curve::consts::U72;
 use p384::elliptic_curve::ff::PrimeField;
 use p384::elliptic_curve::ops::Reduce;
-use p384::elliptic_curve::point::{AffineCoordinates, DecompressPoint};
+use p384::elliptic_curve::point::{AffineCoordinates, BatchNormalize, DecompressPoint};
 use p384::elliptic_curve::subtle::Choice;
 use p384::hash2curve::GroupDigest;
 use p384::{AffinePoint, FieldBytes, NistP384, ProjectivePoint, Scalar};
 use rand::CryptoRng;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::{Digest, Sha384, Sha512};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Human-readable identifier of the active P2P cryptographic suite.
 pub const P2P_CRYPTO_SUITE: &str =
@@ -73,6 +74,197 @@ pub const ML_DSA_87_ENVELOPE_CONTEXT: &[u8] = b"Bakkai-P2P-Envelope-MLDSA87-v1";
 
 /// Maximum variable-length byte buffer accepted during serde deserialization (`4 MiB`).
 pub const MAX_VAR_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) const MAX_WIRE_MATCH_ID_LEN: usize = 256;
+pub(crate) const MAX_WIRE_DETAIL_LEN: usize = 1024;
+pub(crate) const MAX_WIRE_OFFENDING_PAYLOAD_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_WIRE_VOTES: usize = 16;
+pub(crate) const MAX_WIRE_DECK_SLOTS: usize = 136;
+pub(crate) const MAX_WIRE_THRESHOLD: usize = 4;
+
+pub(crate) fn deserialize_bounded_string<'de, const MAX: usize, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    struct BoundedStringVisitor<const MAX: usize>;
+
+    impl<'de, const MAX: usize> de::Visitor<'de> for BoundedStringVisitor<MAX> {
+        type Value = String;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(formatter, "a UTF-8 string of at most {MAX} bytes")
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            if v.len() > MAX {
+                return Err(E::invalid_length(v.len(), &self));
+            }
+            Ok(v.to_owned())
+        }
+
+        fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+            if v.len() > MAX {
+                return Err(E::invalid_length(v.len(), &self));
+            }
+            Ok(v)
+        }
+    }
+
+    deserializer.deserialize_string(BoundedStringVisitor::<MAX>)
+}
+
+pub(crate) fn deserialize_bounded_vec<'de, T, const MAX: usize, D>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    struct BoundedVecVisitor<T, const MAX: usize>(std::marker::PhantomData<T>);
+
+    impl<'de, T, const MAX: usize> de::Visitor<'de> for BoundedVecVisitor<T, MAX>
+    where
+        T: Deserialize<'de>,
+    {
+        type Value = Vec<T>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(formatter, "a sequence of at most {MAX} elements")
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let cap = seq.size_hint().unwrap_or(0).min(MAX);
+            let mut out = Vec::with_capacity(cap);
+            while let Some(elem) = seq.next_element::<T>()? {
+                if out.len() >= MAX {
+                    return Err(de::Error::custom(format!(
+                        "sequence length exceeds maximum of {MAX} elements"
+                    )));
+                }
+                out.push(elem);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_seq(BoundedVecVisitor::<T, MAX>(std::marker::PhantomData))
+}
+
+pub(crate) fn deserialize_bounded_bytes<'de, const MAX: usize, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<u8>, D::Error> {
+    struct BoundedBytesVisitor<const MAX: usize>;
+
+    impl<'de, const MAX: usize> de::Visitor<'de> for BoundedBytesVisitor<MAX> {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(formatter, "at most {MAX} bytes")
+        }
+
+        fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+            if v.len() > MAX {
+                return Err(E::invalid_length(v.len(), &self));
+            }
+            Ok(v.to_vec())
+        }
+
+        fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+            if v.len() > MAX {
+                return Err(E::invalid_length(v.len(), &self));
+            }
+            Ok(v)
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let cap = seq.size_hint().unwrap_or(0).min(MAX.min(65_536));
+            let mut out = Vec::with_capacity(cap);
+            while let Some(b) = seq.next_element::<u8>()? {
+                if out.len() >= MAX {
+                    return Err(de::Error::custom(format!(
+                        "byte payload exceeds maximum length of {MAX} bytes"
+                    )));
+                }
+                out.push(b);
+            }
+            Ok(out)
+        }
+    }
+
+    if deserializer.is_human_readable() {
+        deserializer.deserialize_seq(BoundedBytesVisitor::<MAX>)
+    } else {
+        deserializer.deserialize_byte_buf(BoundedBytesVisitor::<MAX>)
+    }
+}
+
+pub(crate) fn deserialize_bounded_slot_commits<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Vec<P384PointBytes>>, D::Error> {
+    struct Inner(Vec<P384PointBytes>);
+    impl<'de> Deserialize<'de> for Inner {
+        fn deserialize<D2: Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+            Ok(Self(deserialize_bounded_vec::<
+                P384PointBytes,
+                MAX_WIRE_THRESHOLD,
+                D2,
+            >(d)?))
+        }
+    }
+    let outer = deserialize_bounded_vec::<Inner, MAX_WIRE_DECK_SLOTS, D>(deserializer)?;
+    Ok(outer.into_iter().map(|i| i.0).collect())
+}
+
+pub(crate) type ReshareWireEntry = (u16, P384ScalarBytes, Vec<P384PointBytes>);
+
+pub(crate) fn deserialize_bounded_reshare_entries<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<ReshareWireEntry>, D::Error> {
+    struct Entry(ReshareWireEntry);
+    impl<'de> Deserialize<'de> for Entry {
+        fn deserialize<D2: Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+            struct EntryVisitor;
+            impl<'de> de::Visitor<'de> for EntryVisitor {
+                type Value = Entry;
+
+                fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    formatter.write_str("a (slot, scalar, bounded_commits) tuple")
+                }
+
+                fn visit_seq<A: de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let slot: u16 = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                    let scalar: P384ScalarBytes = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                    struct Commits(Vec<P384PointBytes>);
+                    impl<'de> Deserialize<'de> for Commits {
+                        fn deserialize<D3: Deserializer<'de>>(d3: D3) -> Result<Self, D3::Error> {
+                            Ok(Self(deserialize_bounded_vec::<
+                                P384PointBytes,
+                                MAX_WIRE_THRESHOLD,
+                                D3,
+                            >(d3)?))
+                        }
+                    }
+                    let commits: Commits = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(2, &self))?;
+                    if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                        return Err(de::Error::invalid_length(4, &self));
+                    }
+                    Ok(Entry((slot, scalar, commits.0)))
+                }
+            }
+            d.deserialize_tuple(3, EntryVisitor)
+        }
+    }
+    let outer = deserialize_bounded_vec::<Entry, MAX_WIRE_DECK_SLOTS, D>(deserializer)?;
+    Ok(outer.into_iter().map(|e| e.0).collect())
+}
 
 /// Unbiased uniform index in `0..bound` via rejection sampling (eliminates Fisher-Yates modulo bias).
 #[inline]
@@ -459,6 +651,65 @@ impl Scalar384 {
     pub fn invert(self) -> Option<Self> {
         Option::<Scalar>::from(self.0.invert()).map(Self)
     }
+
+    /// Montgomery's trick batch multiplicative inversion: computes `[s_0^{-1}, ..., s_{m-1}^{-1}]`
+    /// using a single field inversion + `3m` scalar multiplications. Returns `None` if any element is 0.
+    pub(crate) fn batch_invert(scalars: &[Self]) -> Option<Vec<Self>> {
+        if scalars.is_empty() {
+            return Some(Vec::new());
+        }
+        let n = scalars.len();
+        let mut prefix: Vec<Self> = Vec::with_capacity(n);
+        let mut acc = Self::ONE;
+        for &s in scalars {
+            if s.is_zero() {
+                for p in &mut prefix {
+                    p.zeroize();
+                }
+                acc.zeroize();
+                return None;
+            }
+            acc = acc.mul(s);
+            prefix.push(acc);
+        }
+        let mut inv_acc = match acc.invert() {
+            Some(inv) => inv,
+            None => {
+                for p in &mut prefix {
+                    p.zeroize();
+                }
+                acc.zeroize();
+                return None;
+            }
+        };
+        acc.zeroize();
+        let mut out = vec![Self::ZERO; n];
+        for i in (1..n).rev() {
+            out[i] = inv_acc.mul(prefix[i - 1]);
+            inv_acc = inv_acc.mul(scalars[i]);
+        }
+        out[0] = inv_acc;
+        inv_acc.zeroize();
+        for p in &mut prefix {
+            p.zeroize();
+        }
+        Some(out)
+    }
+}
+
+#[inline]
+fn compress_affine(affine: AffinePoint) -> P384PointBytes {
+    if bool::from(affine.is_identity()) {
+        return P384PointBytes::ZERO;
+    }
+    let mut out = [0u8; P384_POINT_BYTES];
+    out[0] = if bool::from(affine.y_is_odd()) {
+        0x03
+    } else {
+        0x02
+    };
+    out[1..].copy_from_slice(affine.x().as_slice());
+    P384PointBytes(out)
 }
 
 /// Prime-order NIST P-384 (`secp384r1`, cofactor `h = 1`) group element.
@@ -481,18 +732,27 @@ impl P384Point {
     /// Canonical 49-byte SEC1 compressed encoding (`0x02`/`0x03` || BE `x`).
     /// Returns `P384PointBytes::ZERO` for `IDENTITY` (which `decompress` strictly rejects).
     pub fn compress(self) -> P384PointBytes {
-        let affine = self.0.to_affine();
-        if bool::from(affine.is_identity()) {
-            return P384PointBytes::ZERO;
+        compress_affine(self.0.to_affine())
+    }
+
+    /// Batch-normalize and compress a slice of projective points using Montgomery's trick
+    /// (1 field inversion for the whole batch instead of `points.len()` inversions).
+    pub(crate) fn batch_compress(points: &[Self]) -> Vec<P384PointBytes> {
+        if points.is_empty() {
+            return Vec::new();
         }
-        let mut out = [0u8; P384_POINT_BYTES];
-        out[0] = if bool::from(affine.y_is_odd()) {
-            0x03
-        } else {
-            0x02
-        };
-        out[1..].copy_from_slice(affine.x().as_slice());
-        P384PointBytes(out)
+        let proj: Vec<ProjectivePoint> = points.iter().map(|p| p.0).collect();
+        let affines =
+            <ProjectivePoint as BatchNormalize<[ProjectivePoint]>>::batch_normalize(&proj);
+        affines.into_iter().map(compress_affine).collect()
+    }
+
+    /// Stack-allocated batch normalization + compression for small fixed-size batches (e.g., DLEQ `[A1, A2, A3]`).
+    pub(crate) fn batch_compress_array<const N: usize>(points: [Self; N]) -> [P384PointBytes; N] {
+        let proj = points.map(|p| p.0);
+        let affines =
+            <ProjectivePoint as BatchNormalize<[ProjectivePoint; N]>>::batch_normalize(&proj);
+        affines.map(compress_affine)
     }
 
     /// Strict canonical 49-byte SEC1 compressed decompression.
@@ -582,41 +842,86 @@ impl P384Point {
 
 // --- Post-Quantum Digital Signatures: FIPS 204 ML-DSA-87 (NIST Category 5 / CNSA 2.0) ---
 
-/// Validated `2,592`-byte FIPS 204 `ML-DSA-87` verifying (public) key.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct MlDsa87PublicKey(Vec<u8>);
+/// Validated `2,592`-byte FIPS 204 `ML-DSA-87` verifying (public) key with lazily cached decoded key.
+#[derive(Clone)]
+pub struct MlDsa87PublicKey {
+    bytes: Vec<u8>,
+    cached_vk: Arc<OnceLock<Box<VerifyingKey<MlDsa87>>>>,
+}
+
+impl fmt::Debug for MlDsa87PublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("MlDsa87PublicKey")
+            .field(&self.bytes)
+            .finish()
+    }
+}
+
+impl PartialEq for MlDsa87PublicKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for MlDsa87PublicKey {}
+
+impl Hash for MlDsa87PublicKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.bytes.hash(state);
+    }
+}
 
 impl MlDsa87PublicKey {
+    fn from_validated_bytes(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            cached_vk: Arc::new(OnceLock::new()),
+        }
+    }
+
     pub fn from_bytes(bytes: Vec<u8>) -> Option<Self> {
         if bytes.len() != ML_DSA_87_PK_BYTES {
             return None;
         }
-        Some(Self(bytes))
+        Some(Self::from_validated_bytes(bytes))
     }
 
     pub fn from_slice(slice: &[u8]) -> Option<Self> {
         if slice.len() != ML_DSA_87_PK_BYTES {
             return None;
         }
-        Some(Self(slice.to_vec()))
+        Some(Self::from_validated_bytes(slice.to_vec()))
     }
 
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        &self.bytes
+    }
+
+    fn verifying_key(&self) -> Option<&VerifyingKey<MlDsa87>> {
+        if let Some(vk) = self.cached_vk.get() {
+            return Some(vk.as_ref());
+        }
+        let vk_arr = EncodedVerifyingKey::<MlDsa87>::try_from(self.bytes.as_slice()).ok()?;
+        let _ = self
+            .cached_vk
+            .set(Box::new(VerifyingKey::<MlDsa87>::decode(&vk_arr)));
+        self.cached_vk.get().map(Box::as_ref)
     }
 }
 
 impl Serialize for MlDsa87PublicKey {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serialize_hex_bytes(&self.0, serializer)
+        serialize_hex_bytes(&self.bytes, serializer)
     }
 }
 
 impl<'de> Deserialize<'de> for MlDsa87PublicKey {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = deserialize_hex_bytes(deserializer, ML_DSA_87_PK_BYTES)?;
-        Ok(Self(raw))
+        Ok(Self::from_validated_bytes(raw))
     }
 }
 
@@ -687,7 +992,7 @@ impl MlDsa87Keypair {
         let signing_key = SigningKey::<MlDsa87>::from_seed(&seed_arr);
         seed_arr.zeroize();
         let vk_enc = signing_key.as_ref().encode();
-        let public_key = MlDsa87PublicKey(vk_enc.as_slice().to_vec());
+        let public_key = MlDsa87PublicKey::from_validated_bytes(vk_enc.as_slice().to_vec());
         Self {
             signing_key,
             public_key,
@@ -720,7 +1025,7 @@ impl MlDsa87Keypair {
     pub fn generate(rng: &mut impl CryptoRng) -> Self {
         let signing_key = SigningKey::<MlDsa87>::generate_from_rng(rng);
         let vk_enc = signing_key.as_ref().encode();
-        let public_key = MlDsa87PublicKey(vk_enc.as_slice().to_vec());
+        let public_key = MlDsa87PublicKey::from_validated_bytes(vk_enc.as_slice().to_vec());
         Self {
             signing_key,
             public_key,
@@ -732,10 +1037,12 @@ impl MlDsa87Keypair {
         &self.public_key
     }
 
+    /// Return this keypair's 32-byte FIPS 204 seed inside a [`Zeroizing`] guard so secret seed
+    /// material is scrubbed automatically on drop.
     #[inline]
-    pub fn seed(&self) -> [u8; ML_DSA_87_SEED_BYTES] {
+    pub fn seed(&self) -> Zeroizing<[u8; ML_DSA_87_SEED_BYTES]> {
         let mut s = self.signing_key.to_seed();
-        let mut out = [0u8; ML_DSA_87_SEED_BYTES];
+        let mut out = Zeroizing::new([0u8; ML_DSA_87_SEED_BYTES]);
         out.copy_from_slice(s.as_slice());
         s.zeroize();
         out
@@ -781,29 +1088,66 @@ pub fn ml_dsa87_verify_with_context(
     {
         return false;
     }
-    let Ok(vk_arr) = EncodedVerifyingKey::<MlDsa87>::try_from(public_key.as_bytes()) else {
-        return false;
-    };
     let Ok(sig_arr) = EncodedSignature::<MlDsa87>::try_from(signature.as_bytes()) else {
         return false;
     };
     let Some(sig) = RawMlDsaSig::<MlDsa87>::decode(&sig_arr) else {
         return false;
     };
-    let vk = VerifyingKey::<MlDsa87>::decode(&vk_arr);
+    let Some(vk) = public_key.verifying_key() else {
+        return false;
+    };
     vk.verify_with_context(message, ctx, &sig)
 }
 
 // --- Post-Quantum Key Encapsulation + AEAD: FIPS 203 ML-KEM-1024 + AES-256-GCM ---
 
-/// Validated `1,568`-byte FIPS 203 `ML-KEM-1024` encapsulation (public) key.
+/// Validated `1,568`-byte FIPS 203 `ML-KEM-1024` encapsulation (public) key with cached decoded key.
 /// Rejects malformed keys failing FIPS 203 Section 7.2 modulus checks (`coeff < 3329`).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct MlKem1024EncapsKey(Vec<u8>);
+#[derive(Clone)]
+pub struct MlKem1024EncapsKey {
+    bytes: Vec<u8>,
+    cached_ek: Arc<OnceLock<Box<EncapsulationKey1024>>>,
+}
+
+impl fmt::Debug for MlKem1024EncapsKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("MlKem1024EncapsKey")
+            .field(&self.bytes)
+            .finish()
+    }
+}
+
+impl PartialEq for MlKem1024EncapsKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for MlKem1024EncapsKey {}
+
+impl Hash for MlKem1024EncapsKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.bytes.hash(state);
+    }
+}
 
 impl MlKem1024EncapsKey {
+    fn from_validated(bytes: Vec<u8>, ek: EncapsulationKey1024) -> Self {
+        let cached_ek = Arc::new(OnceLock::new());
+        let _ = cached_ek.set(Box::new(ek));
+        Self { bytes, cached_ek }
+    }
+
     pub fn from_bytes(bytes: Vec<u8>) -> Option<Self> {
-        Self::from_slice(&bytes)
+        if bytes.len() != ML_KEM_1024_EK_BYTES {
+            return None;
+        }
+        let arr = ml_kem::array::Array::try_from(bytes.as_slice()).ok()?;
+        let validated = EncapsulationKey1024::new(&arr).ok()?;
+        Some(Self::from_validated(bytes, validated))
     }
 
     pub fn from_slice(slice: &[u8]) -> Option<Self> {
@@ -811,24 +1155,29 @@ impl MlKem1024EncapsKey {
             return None;
         }
         let arr = ml_kem::array::Array::try_from(slice).ok()?;
-        let _validated = EncapsulationKey1024::new(&arr).ok()?;
-        Some(Self(slice.to_vec()))
+        let validated = EncapsulationKey1024::new(&arr).ok()?;
+        Some(Self::from_validated(slice.to_vec(), validated))
     }
 
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        &self.bytes
     }
 
-    fn decode_inner(&self) -> Option<EncapsulationKey1024> {
-        let arr = ml_kem::array::Array::try_from(self.0.as_slice()).ok()?;
-        EncapsulationKey1024::new(&arr).ok()
+    fn encaps_key_ref(&self) -> Option<&EncapsulationKey1024> {
+        if let Some(cached) = self.cached_ek.get() {
+            return Some(cached.as_ref());
+        }
+        let arr = ml_kem::array::Array::try_from(self.bytes.as_slice()).ok()?;
+        let ek = EncapsulationKey1024::new(&arr).ok()?;
+        let _ = self.cached_ek.set(Box::new(ek));
+        self.cached_ek.get().map(Box::as_ref)
     }
 }
 
 impl Serialize for MlKem1024EncapsKey {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serialize_hex_bytes(&self.0, serializer)
+        serialize_hex_bytes(&self.bytes, serializer)
     }
 }
 
@@ -893,8 +1242,9 @@ impl MlKem1024Keypair {
         seed.zeroize();
         let decaps_key = DecapsulationKey1024::from_seed(seed_arr);
         seed_arr.zeroize();
-        let ek_bytes = decaps_key.encapsulation_key().to_bytes();
-        let encaps_key = MlKem1024EncapsKey(ek_bytes.as_slice().to_vec());
+        let ek = decaps_key.encapsulation_key().clone();
+        let ek_bytes = ek.to_bytes();
+        let encaps_key = MlKem1024EncapsKey::from_validated(ek_bytes.as_slice().to_vec(), ek);
         Self {
             decaps_key,
             encaps_key,
@@ -926,8 +1276,9 @@ impl MlKem1024Keypair {
     /// ```
     pub fn generate(rng: &mut impl CryptoRng) -> Self {
         let decaps_key = DecapsulationKey1024::generate_from_rng(rng);
-        let ek_bytes = decaps_key.encapsulation_key().to_bytes();
-        let encaps_key = MlKem1024EncapsKey(ek_bytes.as_slice().to_vec());
+        let ek = decaps_key.encapsulation_key().clone();
+        let ek_bytes = ek.to_bytes();
+        let encaps_key = MlKem1024EncapsKey::from_validated(ek_bytes.as_slice().to_vec(), ek);
         Self {
             decaps_key,
             encaps_key,
@@ -951,7 +1302,10 @@ pub struct PqSealedEnvelope {
     pub aead_ciphertext: Vec<u8>,
 }
 
-fn serialize_var_bytes<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn serialize_var_bytes<S: Serializer>(
+    bytes: &[u8],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     if serializer.is_human_readable() {
         serializer.collect_seq(bytes.iter())
     } else {
@@ -1072,7 +1426,7 @@ pub fn pq_seal(
     plaintext: &[u8],
     rng: &mut impl CryptoRng,
 ) -> Option<PqSealedEnvelope> {
-    let ek = recipient_ek.decode_inner()?;
+    let ek = recipient_ek.encaps_key_ref()?;
     let (ct, mut shared_key) = ek.encapsulate_with_rng(rng);
 
     let mut ss = [0u8; 32];
@@ -1261,8 +1615,6 @@ fn tile_basis() -> &'static TileBasisTable {
     static TABLE: OnceLock<TileBasisTable> = OnceLock::new();
     TABLE.get_or_init(|| {
         let mut points = [P384Point::IDENTITY; 136];
-        let mut compressed = [P384PointBytes::ZERO; 136];
-        let mut reverse = HashMap::with_capacity(136);
         const DST: &[u8] = b"Bakkai-Mahjong-Tile-P384-v2:";
         for tid in 0..136u8 {
             let msg = [tid];
@@ -1273,10 +1625,14 @@ fn tile_basis() -> &'static TileBasisTable {
                 !pt.is_identity(),
                 "RFC 9380 tile basis point must not be identity"
             );
-            let comp = pt.compress();
             points[tid as usize] = pt;
-            compressed[tid as usize] = comp;
-            let prev = reverse.insert(comp, tid);
+        }
+        let compressed_vec = P384Point::batch_compress(&points);
+        let mut compressed = [P384PointBytes::ZERO; 136];
+        let mut reverse = HashMap::with_capacity(136);
+        for (tid, comp) in compressed_vec.into_iter().enumerate() {
+            compressed[tid] = comp;
+            let prev = reverse.insert(comp, tid as u8);
             assert!(
                 prev.is_none(),
                 "tile basis points must be pairwise distinct"
@@ -1354,6 +1710,7 @@ pub struct StageBDleqProof {
 )]
 fn dleq_challenge_with_context(
     match_id: &str,
+    epoch: u32,
     kyoku_index: u32,
     threshold: u8,
     owner_seat: u8,
@@ -1371,10 +1728,11 @@ fn dleq_challenge_with_context(
     let commit_count = (1usize + higher_commits.len()) as u32;
     let hash_block = |block_id: u8| -> [u8; 64] {
         let mut h = Sha512::new();
-        h.update(b"Bakkai-P2P-StageB-DLEQ-P384-v3:");
+        h.update(b"Bakkai-P2P-StageB-DLEQ-P384-v4:");
         h.update([block_id, owner_seat, threshold]);
         h.update((match_id.len() as u32).to_le_bytes());
         h.update(match_id.as_bytes());
+        h.update(epoch.to_le_bytes());
         h.update(kyoku_index.to_le_bytes());
         h.update(slot.to_le_bytes());
         h.update(q_common.as_bytes());
@@ -1403,10 +1761,11 @@ fn dleq_challenge_with_context(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Keep secret witnesses separate from the public statement and random source."
+    reason = "Keep secret witnesses separate from the public statement, pre-compressed points, and random source."
 )]
-fn dleq_prove_inner(
+pub(crate) fn stage_b_dleq_prove_precompressed(
     match_id: &str,
+    epoch: u32,
     kyoku_index: u32,
     threshold: u8,
     owner_seat: u8,
@@ -1414,8 +1773,11 @@ fn dleq_prove_inner(
     d_slot: Scalar384,
     inv_common: Scalar384,
     q_common: P384Point,
+    q_bytes: &P384PointBytes,
     in_pt: P384Point,
+    in_bytes: &P384PointBytes,
     out_pt: P384Point,
+    out_bytes: &P384PointBytes,
     f0_bytes: &P384PointBytes,
     higher_commits: &[P384PointBytes],
     rng: &mut impl CryptoRng,
@@ -1423,25 +1785,21 @@ fn dleq_prove_inner(
     let mut r_d = Scalar384::random_nonzero(rng);
     let mut r_u = Scalar384::random_nonzero(rng);
 
-    let a1 = P384Point::mul_basepoint(r_d).compress();
-    let a2 = q_common.mul_scalar(r_u).compress();
-    let a3 = out_pt
-        .mul_scalar(r_d)
-        .add(in_pt.mul_scalar(r_u.neg()))
-        .compress();
+    let a1_pt = P384Point::mul_basepoint(r_d);
+    let a2_pt = q_common.mul_scalar(r_u);
+    let a3_pt = out_pt.mul_scalar(r_d).add(in_pt.mul_scalar(r_u.neg()));
+    let [a1, a2, a3] = P384Point::batch_compress_array([a1_pt, a2_pt, a3_pt]);
 
-    let q_bytes = q_common.compress();
-    let in_bytes = in_pt.compress();
-    let out_bytes = out_pt.compress();
     let c = dleq_challenge_with_context(
         match_id,
+        epoch,
         kyoku_index,
         threshold,
         owner_seat,
         slot,
-        &q_bytes,
-        &in_bytes,
-        &out_bytes,
+        q_bytes,
+        in_bytes,
+        out_bytes,
         f0_bytes,
         higher_commits,
         &a1,
@@ -1461,17 +1819,67 @@ fn dleq_prove_inner(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "The verifier reconstructs the statement from public points and the hand context."
+    reason = "Keep secret witnesses separate from the public statement and random source."
 )]
-fn dleq_verify_inner(
+fn dleq_prove_inner(
     match_id: &str,
+    epoch: u32,
     kyoku_index: u32,
     threshold: u8,
     owner_seat: u8,
     slot: u16,
+    d_slot: Scalar384,
+    inv_common: Scalar384,
+    q_common: P384Point,
+    in_pt: P384Point,
+    out_pt: P384Point,
+    f0_bytes: &P384PointBytes,
+    higher_commits: &[P384PointBytes],
+    rng: &mut impl CryptoRng,
+) -> StageBDleqProof {
+    let [q_bytes, in_bytes, out_bytes] = P384Point::batch_compress_array([q_common, in_pt, out_pt]);
+    stage_b_dleq_prove_precompressed(
+        match_id,
+        epoch,
+        kyoku_index,
+        threshold,
+        owner_seat,
+        slot,
+        d_slot,
+        inv_common,
+        q_common,
+        &q_bytes,
+        in_pt,
+        &in_bytes,
+        out_pt,
+        &out_bytes,
+        f0_bytes,
+        higher_commits,
+        rng,
+    )
+}
+
+/// Fast Stage B DLEQ verifier operating directly on already-validated, pre-decompressed P-384 points.
+/// Caller MUST have already verified that `q_pt`, `in_pt`, `out_pt`, `f0_pt`, and every point in
+/// `higher_commits` decompress to valid non-identity P-384 points matching their byte encodings.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Pre-decompressed fast verifier passes both group points and canonical bytes to avoid redundant curve decompressions."
+)]
+pub(crate) fn stage_b_dleq_verify_predecompressed(
+    match_id: &str,
+    epoch: u32,
+    kyoku_index: u32,
+    threshold: u8,
+    owner_seat: u8,
+    slot: u16,
+    q_pt: P384Point,
     q_common_bytes: &P384PointBytes,
+    in_pt: P384Point,
     in_pt_bytes: &P384PointBytes,
+    out_pt: P384Point,
     out_pt_bytes: &P384PointBytes,
+    f0_pt: P384Point,
     f0_bytes: &P384PointBytes,
     higher_commits: &[P384PointBytes],
     proof: &StageBDleqProof,
@@ -1483,36 +1891,20 @@ fn dleq_verify_inner(
     ) else {
         return false;
     };
-    let (Some(q_pt), Some(in_pt), Some(out_pt), Some(f0_pt)) = (
-        P384Point::decompress(q_common_bytes),
-        P384Point::decompress(in_pt_bytes),
-        P384Point::decompress(out_pt_bytes),
-        P384Point::decompress(f0_bytes),
-    ) else {
-        return false;
-    };
-    if !higher_commits
-        .iter()
-        .all(|hc| P384Point::decompress(hc).is_some())
-    {
-        return false;
-    }
 
     let neg_c = c.neg();
-    let a1 = P384Point::mul_basepoint(s_d)
-        .add(f0_pt.mul_scalar_vartime(neg_c))
-        .compress();
-    let a2 = q_pt
+    let a1_pt = P384Point::mul_basepoint(s_d).add(f0_pt.mul_scalar_vartime(neg_c));
+    let a2_pt = q_pt
         .mul_scalar_vartime(s_u)
-        .add(P384Point::mul_basepoint(neg_c))
-        .compress();
-    let a3 = out_pt
+        .add(P384Point::mul_basepoint(neg_c));
+    let a3_pt = out_pt
         .mul_scalar_vartime(s_d)
-        .add(in_pt.mul_scalar_vartime(s_u.neg()))
-        .compress();
+        .add(in_pt.mul_scalar_vartime(s_u.neg()));
+    let [a1, a2, a3] = P384Point::batch_compress_array([a1_pt, a2_pt, a3_pt]);
 
     let expected_c = dleq_challenge_with_context(
         match_id,
+        epoch,
         kyoku_index,
         threshold,
         owner_seat,
@@ -1529,14 +1921,67 @@ fn dleq_verify_inner(
     expected_c == c
 }
 
-/// Generate a Stage B DLEQ proof binding `in_pt -> out_pt`, `match_id`, `kyoku_index`,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The verifier reconstructs the statement from public points and the hand context."
+)]
+fn dleq_verify_inner(
+    match_id: &str,
+    epoch: u32,
+    kyoku_index: u32,
+    threshold: u8,
+    owner_seat: u8,
+    slot: u16,
+    q_common_bytes: &P384PointBytes,
+    in_pt_bytes: &P384PointBytes,
+    out_pt_bytes: &P384PointBytes,
+    f0_bytes: &P384PointBytes,
+    higher_commits: &[P384PointBytes],
+    proof: &StageBDleqProof,
+) -> bool {
+    let (Some(q_pt), Some(in_pt), Some(out_pt), Some(f0_pt)) = (
+        P384Point::decompress(q_common_bytes),
+        P384Point::decompress(in_pt_bytes),
+        P384Point::decompress(out_pt_bytes),
+        P384Point::decompress(f0_bytes),
+    ) else {
+        return false;
+    };
+    if !higher_commits
+        .iter()
+        .all(|hc| P384Point::decompress(hc).is_some())
+    {
+        return false;
+    }
+    stage_b_dleq_verify_predecompressed(
+        match_id,
+        epoch,
+        kyoku_index,
+        threshold,
+        owner_seat,
+        slot,
+        q_pt,
+        q_common_bytes,
+        in_pt,
+        in_pt_bytes,
+        out_pt,
+        out_pt_bytes,
+        f0_pt,
+        f0_bytes,
+        higher_commits,
+        proof,
+    )
+}
+
+/// Generate a Stage B DLEQ proof binding `in_pt -> out_pt`, `match_id`, `epoch`, `kyoku_index`,
 /// `threshold`, and the full Feldman commitment vector `slot_commits[0..threshold]`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "The public prover binds a single slot to the match, hand and commitment set."
+    reason = "The public prover binds a single slot to the match, epoch, hand and commitment set."
 )]
 pub fn stage_b_dleq_prove_with_context(
     match_id: &str,
+    epoch: u32,
     kyoku_index: u32,
     threshold: u8,
     owner_seat: u8,
@@ -1555,6 +2000,7 @@ pub fn stage_b_dleq_prove_with_context(
     }
     Some(dleq_prove_inner(
         match_id,
+        epoch,
         kyoku_index,
         threshold,
         owner_seat,
@@ -1570,7 +2016,7 @@ pub fn stage_b_dleq_prove_with_context(
     ))
 }
 
-/// Verify a Stage B DLEQ proof binding `in_pt -> out_pt`, `match_id`, `kyoku_index`,
+/// Verify a Stage B DLEQ proof binding `in_pt -> out_pt`, `match_id`, `epoch`, `kyoku_index`,
 /// `threshold`, and the full Feldman commitment vector `slot_commits[0..threshold]`.
 #[expect(
     clippy::too_many_arguments,
@@ -1578,6 +2024,7 @@ pub fn stage_b_dleq_prove_with_context(
 )]
 pub fn stage_b_dleq_verify_with_context(
     match_id: &str,
+    epoch: u32,
     kyoku_index: u32,
     threshold: u8,
     owner_seat: u8,
@@ -1596,6 +2043,7 @@ pub fn stage_b_dleq_verify_with_context(
     }
     dleq_verify_inner(
         match_id,
+        epoch,
         kyoku_index,
         threshold,
         owner_seat,
@@ -1629,6 +2077,7 @@ pub fn stage_b_dleq_prove(
     dleq_prove_inner(
         "",
         0,
+        0,
         1,
         owner_seat,
         slot,
@@ -1657,6 +2106,7 @@ pub fn stage_b_dleq_verify(
     dleq_verify_inner(
         "",
         0,
+        0,
         1,
         owner_seat,
         slot,
@@ -1671,16 +2121,23 @@ pub fn stage_b_dleq_verify(
 
 // --- Per-Slot (t, K) Shamir Secret Sharing + Feldman Commitments + Proactive Resharing ---
 
-/// Fallible version of [`shamir_split_feldman`] returning `None` when `threshold == 0`
-/// or any evaluation coordinate in `peer_x_coords` is `0`.
+/// Fallible version of [`shamir_split_feldman`] returning `None` when `threshold == 0`,
+/// `peer_x_coords.len() < threshold`, or any evaluation coordinate in `peer_x_coords` is `0` or duplicated.
 pub fn try_shamir_split_feldman(
     secret: Scalar384,
     threshold: usize,
     peer_x_coords: &[u8],
     rng: &mut impl CryptoRng,
 ) -> Option<FeldmanSubshares> {
-    if threshold == 0 || peer_x_coords.contains(&0) {
+    if threshold == 0 || peer_x_coords.len() < threshold {
         return None;
+    }
+    let mut seen = [false; 256];
+    for &x in peer_x_coords {
+        if x == 0 || seen[x as usize] {
+            return None;
+        }
+        seen[x as usize] = true;
     }
     let mut coeffs = Vec::with_capacity(threshold);
     coeffs.push(secret);
@@ -1688,10 +2145,11 @@ pub fn try_shamir_split_feldman(
         coeffs.push(Scalar384::random_nonzero(rng));
     }
 
-    let commits: Vec<P384PointBytes> = coeffs
+    let commit_pts: Vec<P384Point> = coeffs
         .iter()
-        .map(|&c| P384Point::mul_basepoint(c).compress())
+        .map(|&c| P384Point::mul_basepoint(c))
         .collect();
+    let commits = P384Point::batch_compress(&commit_pts);
 
     let mut shares = Vec::with_capacity(peer_x_coords.len());
     for &x_u8 in peer_x_coords {
@@ -1712,15 +2170,44 @@ pub fn try_shamir_split_feldman(
 /// returning `(peer_shares, feldman_commitment_points)` where `commits[m] = coeff[m] * G`.
 ///
 /// # Panics
-/// Panics if `threshold == 0` or `peer_x_coords` contains `0`. Prefer [`try_shamir_split_feldman`].
+/// Panics if `threshold == 0`, `peer_x_coords.len() < threshold`, or `peer_x_coords` contains `0` or duplicates.
+/// Prefer [`try_shamir_split_feldman`].
 pub fn shamir_split_feldman(
     secret: Scalar384,
     threshold: usize,
     peer_x_coords: &[u8],
     rng: &mut impl CryptoRng,
 ) -> (Vec<(u8, Scalar384)>, Vec<P384PointBytes>) {
-    try_shamir_split_feldman(secret, threshold, peer_x_coords, rng)
-        .expect("threshold must be >= 1 and all Shamir evaluation x must be >= 1")
+    try_shamir_split_feldman(secret, threshold, peer_x_coords, rng).expect(
+        "threshold must be >= 1, peer_x_coords.len() >= threshold, and all Shamir x >= 1 unique",
+    )
+}
+
+/// Evaluate pre-decompressed Feldman commitment points $\sum_{m=0}^{t-1} x^m F_m$ at small peer index $x \ge 1$.
+#[inline]
+pub(crate) fn eval_feldman_points(commit_pts: &[P384Point], x_u8: u8) -> Option<P384Point> {
+    if commit_pts.is_empty() || x_u8 == 0 {
+        return None;
+    }
+    let mut acc = P384Point::IDENTITY;
+    for &pt in commit_pts.iter().rev() {
+        acc = acc.mul_u8(x_u8).add(pt);
+    }
+    Some(acc)
+}
+
+/// Decompress a Feldman commitment vector enforcing canonical identity only on `commits[0]` and
+/// valid non-identity P-384 points on `commits[1..]`.
+pub(crate) fn decompress_feldman_commits(commits: &[P384PointBytes]) -> Option<Vec<P384Point>> {
+    if commits.is_empty() {
+        return None;
+    }
+    let mut pts = Vec::with_capacity(commits.len());
+    pts.push(P384Point::decompress_feldman_commitment(&commits[0])?);
+    for comp in &commits[1..] {
+        pts.push(P384Point::decompress(comp)?);
+    }
+    Some(pts)
 }
 
 /// Evaluate the public Feldman commitment point $\sum_{m=0}^{t-1} x^m F_m$ at small peer index $x \ge 1$.
@@ -1733,16 +2220,8 @@ pub fn eval_feldman_point(commits: &[P384PointBytes], x_u8: u8) -> Option<P384Po
     if commits.is_empty() || x_u8 == 0 {
         return None;
     }
-    let mut acc = P384Point::IDENTITY;
-    for (m, comp) in commits.iter().enumerate().rev() {
-        let pt = if m == 0 {
-            P384Point::decompress_feldman_commitment(comp)?
-        } else {
-            P384Point::decompress(comp)?
-        };
-        acc = acc.mul_u8(x_u8).add(pt);
-    }
-    Some(acc)
+    let pts = decompress_feldman_commits(commits)?;
+    eval_feldman_points(&pts, x_u8)
 }
 
 /// Verify that `share` for `x_u8` matches the dealer's public `feldman_commits`.
@@ -1816,6 +2295,20 @@ pub fn shamir_reconstruct(shares: &[(u8, Scalar384)]) -> Option<Scalar384> {
 /// `(x, share)` sub-shares and corresponding Feldman polynomial commitments.
 pub type FeldmanSubshares = (Vec<(u8, Scalar384)>, Vec<P384PointBytes>);
 
+/// Pre-hoisted Lagrange variant of [`reshare_generate_subshares`] for batching across slots.
+pub(crate) fn reshare_generate_subshares_with_lambda(
+    lam: Scalar384,
+    my_share: Scalar384,
+    new_threshold: usize,
+    target_xs: &[u8],
+    rng: &mut impl CryptoRng,
+) -> Option<FeldmanSubshares> {
+    let mut additive_part = lam.mul(my_share);
+    let out = try_shamir_split_feldman(additive_part, new_threshold, target_xs, rng);
+    additive_part.zeroize();
+    out
+}
+
 /// Desmedt-Jajodia Zero-Decryption Proactive Threshold Reduction:
 /// Participant `my_x` (among `quorum_xs` of size $t_{\text{old}}$) converts its share `my_share`
 /// of an offline player's secret into sub-shares of threshold $t_{\text{new}}$ for `target_xs`,
@@ -1828,21 +2321,32 @@ pub fn reshare_generate_subshares(
     target_xs: &[u8],
     rng: &mut impl CryptoRng,
 ) -> Option<FeldmanSubshares> {
-    if new_threshold == 0 || target_xs.is_empty() {
-        return None;
-    }
-    let mut seen_target = [false; 256];
-    for &tx in target_xs {
-        if tx == 0 || seen_target[tx as usize] {
-            return None;
-        }
-        seen_target[tx as usize] = true;
-    }
     let lam = lagrange_coeff_at_zero(my_x, quorum_xs)?;
-    let mut additive_part = lam.mul(my_share);
-    let out = try_shamir_split_feldman(additive_part, new_threshold, target_xs, rng);
-    additive_part.zeroize();
-    out
+    reshare_generate_subshares_with_lambda(lam, my_share, new_threshold, target_xs, rng)
+}
+
+/// Verify a reshared sub-share using pre-hoisted `lam` and pre-decompressed commitment points.
+pub(crate) fn verify_reshared_subshare_predecompressed(
+    sender_x: u8,
+    lam: Scalar384,
+    orig_commit_pts: &[P384Point],
+    sub_commit_pts: &[P384Point],
+    receiver_x: u8,
+    sub_share: Scalar384,
+) -> bool {
+    if sub_commit_pts.is_empty() || orig_commit_pts.is_empty() {
+        return false;
+    }
+    let Some(orig_eval) = eval_feldman_points(orig_commit_pts, sender_x) else {
+        return false;
+    };
+    if orig_eval.mul_scalar_vartime(lam) != sub_commit_pts[0] {
+        return false;
+    }
+    let Some(expected_sub) = eval_feldman_points(sub_commit_pts, receiver_x) else {
+        return false;
+    };
+    P384Point::mul_basepoint(sub_share) == expected_sub
 }
 
 /// Verify that a survivor `sender_x`'s reshared sub-share for `receiver_x` is consistent with
@@ -1861,16 +2365,15 @@ pub fn verify_reshared_subshare(
     let Some(lam) = lagrange_coeff_at_zero(sender_x, quorum_xs) else {
         return false;
     };
-    let Some(orig_eval) = eval_feldman_point(orig_commits, sender_x) else {
+    let (Some(orig_pts), Some(sub_pts)) = (
+        decompress_feldman_commits(orig_commits),
+        decompress_feldman_commits(sub_commits),
+    ) else {
         return false;
     };
-    let Some(sub_f0) = P384Point::decompress_feldman_commitment(&sub_commits[0]) else {
-        return false;
-    };
-    if orig_eval.mul_scalar_vartime(lam) != sub_f0 {
-        return false;
-    }
-    verify_feldman_share(receiver_x, sub_share, sub_commits)
+    verify_reshared_subshare_predecompressed(
+        sender_x, lam, &orig_pts, &sub_pts, receiver_x, sub_share,
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1878,6 +2381,48 @@ pub(crate) enum CombineReshareFailure {
     InvalidInput,
     ConstantTermMismatch,
     HigherTermCancellation,
+}
+
+pub(crate) fn combine_reshared_predecompressed(
+    sub_shares: &[Scalar384],
+    sub_commit_pts: &[Vec<P384Point>],
+    orig_f0: P384Point,
+    orig_commit_zero: P384PointBytes,
+) -> Result<(Scalar384, Vec<P384PointBytes>), CombineReshareFailure> {
+    if sub_shares.is_empty() || sub_shares.len() != sub_commit_pts.len() {
+        return Err(CombineReshareFailure::InvalidInput);
+    }
+    let new_t = sub_commit_pts[0].len();
+    if new_t == 0 || sub_commit_pts.iter().any(|v| v.len() != new_t) {
+        return Err(CombineReshareFailure::InvalidInput);
+    }
+    let mut sum_f0 = P384Point::IDENTITY;
+    for vec_c in sub_commit_pts {
+        sum_f0 = sum_f0.add(vec_c[0]);
+    }
+    if sum_f0 != orig_f0 {
+        return Err(CombineReshareFailure::ConstantTermMismatch);
+    }
+    let combined_share = sub_shares
+        .iter()
+        .fold(Scalar384::ZERO, |acc, &s| acc.add(s));
+    let mut higher_sums = Vec::with_capacity(new_t.saturating_sub(1));
+    for m in 1..new_t {
+        let mut sum_pt = P384Point::IDENTITY;
+        for vec_c in sub_commit_pts {
+            sum_pt = sum_pt.add(vec_c[m]);
+        }
+        // Reject cancellation of any non-constant commitment to identity O, which would
+        // publicly leak a zero coefficient and drop the effective threshold below `new_t`.
+        if sum_pt.is_identity() {
+            return Err(CombineReshareFailure::HigherTermCancellation);
+        }
+        higher_sums.push(sum_pt);
+    }
+    let mut combined_commits = Vec::with_capacity(new_t);
+    combined_commits.push(orig_commit_zero);
+    combined_commits.extend(P384Point::batch_compress(&higher_sums));
+    Ok((combined_share, combined_commits))
 }
 
 pub(crate) fn combine_reshared_packages_detailed(
@@ -1888,42 +2433,14 @@ pub(crate) fn combine_reshared_packages_detailed(
     if sub_shares.is_empty() || sub_shares.len() != sub_commit_vecs.len() {
         return Err(CombineReshareFailure::InvalidInput);
     }
-    let new_t = sub_commit_vecs[0].len();
-    if new_t == 0 || sub_commit_vecs.iter().any(|v| v.len() != new_t) {
-        return Err(CombineReshareFailure::InvalidInput);
-    }
-    // Verify that the sum of constant-term sub-commitments reproduces `orig_commit_zero`
-    // in the prime-order P-384 group (prevents partial/forged quorum bundles from forging `F_0`).
     let orig_f0 = P384Point::decompress_feldman_commitment(&orig_commit_zero)
         .ok_or(CombineReshareFailure::InvalidInput)?;
-    let mut sum_f0 = P384Point::IDENTITY;
+    let mut sub_commit_pts = Vec::with_capacity(sub_commit_vecs.len());
     for vec_c in sub_commit_vecs {
-        let pt0 = P384Point::decompress_feldman_commitment(&vec_c[0])
-            .ok_or(CombineReshareFailure::InvalidInput)?;
-        sum_f0 = sum_f0.add(pt0);
+        let pts = decompress_feldman_commits(vec_c).ok_or(CombineReshareFailure::InvalidInput)?;
+        sub_commit_pts.push(pts);
     }
-    if sum_f0 != orig_f0 {
-        return Err(CombineReshareFailure::ConstantTermMismatch);
-    }
-    let combined_share = sub_shares
-        .iter()
-        .fold(Scalar384::ZERO, |acc, &s| acc.add(s));
-    let mut combined_commits = Vec::with_capacity(new_t);
-    combined_commits.push(orig_commit_zero);
-    for m in 1..new_t {
-        let mut sum_pt = P384Point::IDENTITY;
-        for vec_c in sub_commit_vecs {
-            let pt = P384Point::decompress(&vec_c[m]).ok_or(CombineReshareFailure::InvalidInput)?;
-            sum_pt = sum_pt.add(pt);
-        }
-        // Reject cancellation of any non-constant commitment to identity O, which would
-        // publicly leak a zero coefficient and drop the effective threshold below `new_t`.
-        if sum_pt.is_identity() {
-            return Err(CombineReshareFailure::HigherTermCancellation);
-        }
-        combined_commits.push(sum_pt.compress());
-    }
-    Ok((combined_share, combined_commits))
+    combine_reshared_predecompressed(sub_shares, &sub_commit_pts, orig_f0, orig_commit_zero)
 }
 
 /// Sum verified sub-shares and sub-commitments across all `quorum_xs` to obtain the new
@@ -2028,5 +2545,77 @@ mod tests {
         // Now even if peer x=2 ALSO drops, [3, 4] (only 2 survivors!) reconstruct d0!
         let rec_from_2 = shamir_reconstruct(&new_shares_2of3[1..3]).unwrap();
         assert_eq!(rec_from_2, d0);
+    }
+
+    #[test]
+    fn deserialize_bounded_bytes_supports_json_cbor_and_non_self_describing_binary() {
+        #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+        struct BoundedPacket {
+            #[serde(
+                default,
+                serialize_with = "serialize_var_bytes",
+                deserialize_with = "deserialize_bounded_bytes::<8, _>"
+            )]
+            payload: Vec<u8>,
+        }
+
+        let pkt = BoundedPacket {
+            payload: vec![1, 2, 3, 4, 5],
+        };
+
+        // Human-readable JSON roundtrip.
+        let json = serde_json::to_string(&pkt).unwrap();
+        assert_eq!(json, r#"{"payload":[1,2,3,4,5]}"#);
+        let from_json: BoundedPacket = serde_json::from_str(&json).unwrap();
+        assert_eq!(from_json, pkt);
+
+        // Oversized JSON payload rejected.
+        assert!(
+            serde_json::from_str::<BoundedPacket>(r#"{"payload":[0,1,2,3,4,5,6,7,8]}"#).is_err()
+        );
+
+        // Binary CBOR roundtrip.
+        let mut cbor_buf = Vec::new();
+        ciborium::into_writer(&pkt, &mut cbor_buf).unwrap();
+        let from_cbor: BoundedPacket = ciborium::from_reader(cbor_buf.as_slice()).unwrap();
+        assert_eq!(from_cbor, pkt);
+
+        // Non-self-describing binary deserializer where `deserialize_any` fails unconditionally.
+        struct NonSelfDescribingBytesDe<'a>(&'a [u8]);
+
+        impl<'de> de::Deserializer<'de> for NonSelfDescribingBytesDe<'de> {
+            type Error = de::value::Error;
+
+            fn is_human_readable(&self) -> bool {
+                false
+            }
+
+            fn deserialize_any<V: de::Visitor<'de>>(
+                self,
+                _visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                Err(de::Error::custom(
+                    "non-self-describing binary codec does not support deserialize_any",
+                ))
+            }
+
+            fn deserialize_byte_buf<V: de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                visitor.visit_byte_buf(self.0.to_vec())
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes option unit unit_struct newtype_struct seq tuple tuple_struct
+                map struct enum identifier ignored_any
+            }
+        }
+
+        let decoded =
+            deserialize_bounded_bytes::<8, _>(NonSelfDescribingBytesDe(&[9, 8, 7, 6])).unwrap();
+        assert_eq!(decoded, vec![9, 8, 7, 6]);
+        assert!(deserialize_bounded_bytes::<8, _>(NonSelfDescribingBytesDe(&[0u8; 9])).is_err());
     }
 }

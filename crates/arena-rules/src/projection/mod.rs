@@ -536,6 +536,7 @@ impl Projector {
             double_riichi,
             ippatsu_eligible,
             discard_candidates,
+            rule: None,
         };
         if let Some((cached_in, cached_out)) = &self.hint_cache[raw]
             && *cached_in == input

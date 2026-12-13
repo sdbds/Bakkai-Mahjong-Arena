@@ -507,8 +507,17 @@ pub fn compute_tenpai_hint(
         } => (own_hand.as_slice(), *doujun_furiten, *riichi_furiten),
         _ => return None,
     };
-    // Discarding one's own tile clears temporary (doujun) furiten, whereas riichi furiten persists.
-    let post_discard_extra_furiten = extra_furiten || riichi_furiten;
+    let me = &view.public.seats[view.seat.index()];
+    // In 2P Riichi (`duel/riichi.rs`), normal live-wall draws always clear `doujun_furiten`,
+    // so seeing `doujun_furiten == true` with an open meld (Chi/Pon with `just_drawn == None`
+    // or Daiminkan/Kakan rinshan with `just_drawn == Some(...)`) means this is a post-call
+    // discard where `doujun_furiten` persists until the next normal draw.
+    let post_call_doujun = doujun_furiten
+        && me
+            .melds
+            .iter()
+            .any(|m| !matches!(m.meld_type, MeldType::Ankan));
+    let post_discard_extra_furiten = extra_furiten || riichi_furiten || post_call_doujun;
     let current_extra_furiten = extra_furiten || doujun_furiten || riichi_furiten;
     let (round_wind, dora_indicators) = match &view.public.mode {
         ModePublicView::Riichi {
@@ -518,7 +527,6 @@ pub fn compute_tenpai_hint(
         } => (*round_wind, dora_indicators.as_slice()),
         _ => return None,
     };
-    let me = &view.public.seats[view.seat.index()];
     let seat_wind = me.seat_wind.unwrap_or(Wind::East);
     let is_dealer = view.seat == view.public.dealer;
     let lut_melds = to_lut_melds(&me.melds);
@@ -940,6 +948,46 @@ mod tests {
         )
         .expect("discard tenpai hint");
         assert_eq!(disc_riichi["previews"]["t_extra"]["furiten"], json!(true));
+
+        // Post-Daiminkan: open meld present AND `just_drawn == Some(rinshan_tile)` ->
+        // `doujun_furiten` must persist across the discard preview.
+        let mut daiminkan_hand = vec![
+            tile(1, 0),
+            tile(2, 0),
+            tile(3, 0),
+            tile(10, 0),
+            tile(11, 0),
+            tile(12, 0),
+            tile(19, 0),
+            tile(20, 0),
+            tile(21, 0),
+            tile(27, 0),
+            tile(31, 0),
+        ];
+        let extra_rinshan = daiminkan_hand[10];
+        let mut dm_view = with_flags(daiminkan_hand.clone(), true, false);
+        dm_view.public.seats[0].melds.push(PublicMeld {
+            meld_type: MeldType::Daiminkan,
+            tiles: vec![tile(0, 0), tile(0, 1), tile(0, 2), tile(0, 3)],
+            from_seat: Some(DuelSeat::Seat1),
+            called_tile: Some(tile(0, 3)),
+        });
+        if let ModeSeatPrivateView::Riichi { just_drawn, .. } = &mut dm_view.private {
+            *just_drawn = Some(extra_rinshan);
+        }
+        daiminkan_hand.truncate(10);
+        let dm_refs = HashMap::from([(extra_rinshan, "t_rinshan".to_string())]);
+        let dm_actions = vec![DuelAction::Discard {
+            tile: extra_rinshan,
+            riichi: false,
+        }];
+        let dm_hint = compute_tenpai_hint(&dm_view, &rules, &dm_refs, Some(&dm_actions), false)
+            .expect("daiminkan discard hint");
+        assert_eq!(
+            dm_hint["previews"]["t_rinshan"]["furiten"],
+            json!(true),
+            "post-daiminkan discard preview must preserve doujun_furiten even with just_drawn=Some"
+        );
     }
 
     #[test]

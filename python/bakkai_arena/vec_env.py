@@ -361,6 +361,8 @@ def _checked_uint_list(values: np.ndarray | Sequence[int], *, bits: int, name: s
     """Convert an integer array/sequence into Python ints after verifying bounds ``[0, 2**bits - 1]``."""
     max_val = (1 << bits) - 1
     if isinstance(values, np.ndarray):
+        if values.ndim != 1:
+            raise ValueError(f"{name} must be 1-D, got shape {values.shape}")
         if values.dtype == np.bool_ or not np.issubdtype(values.dtype, np.integer):
             raise ValueError(f"{name} must contain integer values, got dtype {values.dtype}")
         if values.size == 0:

@@ -38,6 +38,7 @@ fn action_matches_legal(submitted: &Action, legal: &Action, seat: u8) -> bool {
     s == l
 }
 
+pub const MAX_PLAYERS: usize = 4;
 pub const MAX_MELDS: usize = 4;
 pub const MELD_STRIDE: usize = 5;
 pub const MAX_DISCARDS: usize = 28;
@@ -45,6 +46,9 @@ pub const MAX_DORA: usize = 5;
 pub const MAX_KITA: usize = 4;
 pub const MAX_CONCEALED: usize = 14;
 pub const FUSED_RIICHI_SLOTS: usize = 37;
+pub const MAX_ACTION_SPACE: usize = ACTION_SPACE_4P + FUSED_RIICHI_SLOTS;
+
+const _: () = assert!(ACTION_SPACE_3P_AKA + FUSED_RIICHI_SLOTS <= MAX_ACTION_SPACE);
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct ArenaEnvConfig {
@@ -695,14 +699,33 @@ pub(crate) fn automatic_wins(
 }
 
 pub(crate) fn advance_until_decision(variant: &mut GameStateVariant, config: &ArenaEnvConfig) {
+    advance_until_decision_with_stop(variant, config, None);
+}
+
+pub(crate) fn advance_until_decision_with_stop(
+    variant: &mut GameStateVariant,
+    config: &ArenaEnvConfig,
+    stop_at_round_key: Option<(u8, u8, u8)>,
+) {
     for _ in 0..512 {
         if is_variant_done(variant) {
             return;
         }
-        let needs_next = match variant {
-            GameStateVariant::FourPlayer(s) => s.needs_initialize_next_round,
-            GameStateVariant::ThreePlayer(s) => s.needs_initialize_next_round,
+        let (needs_next, cur_round_key) = match variant {
+            GameStateVariant::FourPlayer(s) => (
+                s.needs_initialize_next_round,
+                (s.round_wind, s.oya, s.honba),
+            ),
+            GameStateVariant::ThreePlayer(s) => (
+                s.needs_initialize_next_round,
+                (s.round_wind, s.oya, s.honba),
+            ),
         };
+        if let Some(init_key) = stop_at_round_key
+            && (needs_next || cur_round_key != init_key)
+        {
+            return;
+        }
         if needs_next {
             step_variant(variant, &HashMap::new());
             continue;
@@ -755,26 +778,26 @@ pub(crate) struct PackedRow {
     pub concealed_tids: [i16; MAX_CONCEALED],
     pub shanten: i8,
     pub wait_mask: [bool; 34],
-    pub scores: Vec<i32>,
-    pub riichi_declared: Vec<bool>,
-    pub double_riichi: Vec<bool>,
-    pub ippatsu: Vec<bool>,
+    pub scores: [i32; MAX_PLAYERS],
+    pub riichi_declared: [bool; MAX_PLAYERS],
+    pub double_riichi: [bool; MAX_PLAYERS],
+    pub ippatsu: [bool; MAX_PLAYERS],
     pub riichi_stage: bool,
     pub furiten_doujun: bool,
     pub furiten_riichi: bool,
     pub forbidden_discards: [bool; 34],
     pub kan_mask: [bool; 34],
-    pub meld_counts: Vec<u8>,
-    pub melds: Vec<i16>,
-    pub meld_from_who: Vec<i8>,
-    pub meld_opened: Vec<bool>,
-    pub meld_called_tile: Vec<i16>,
-    pub kita_tiles: Vec<i16>,
-    pub discards: Vec<i16>,
-    pub discard_tsumogiri: Vec<bool>,
-    pub discard_riichi: Vec<bool>,
+    pub meld_counts: [u8; MAX_PLAYERS],
+    pub melds: [i16; MAX_PLAYERS * MAX_MELDS * MELD_STRIDE],
+    pub meld_from_who: [i8; MAX_PLAYERS * MAX_MELDS],
+    pub meld_opened: [bool; MAX_PLAYERS * MAX_MELDS],
+    pub meld_called_tile: [i16; MAX_PLAYERS * MAX_MELDS],
+    pub kita_tiles: [i16; MAX_PLAYERS * MAX_KITA],
+    pub discards: [i16; MAX_PLAYERS * MAX_DISCARDS],
+    pub discard_tsumogiri: [bool; MAX_PLAYERS * MAX_DISCARDS],
+    pub discard_riichi: [bool; MAX_PLAYERS * MAX_DISCARDS],
     pub dora_indicators: [i16; MAX_DORA],
-    pub legal_mask: Vec<bool>,
+    pub legal_mask: [bool; MAX_ACTION_SPACE],
     pub last_error: Option<String>,
 }
 
@@ -786,6 +809,8 @@ pub(crate) fn pack_single_row(
     np: usize,
     action_space: usize,
 ) -> PackedRow {
+    debug_assert!(np <= MAX_PLAYERS);
+    debug_assert!(action_space <= MAX_ACTION_SPACE);
     let mahjax = luts();
     let viewer = decision.seat as usize;
 
@@ -793,25 +818,25 @@ pub(crate) fn pack_single_row(
     let mut hand_aka = [0u8; 3];
     let mut concealed_tids = [-1i16; MAX_CONCEALED];
     let mut wait_mask = [false; 34];
-    let mut scores = vec![0i32; np];
-    let mut riichi_declared = vec![false; np];
-    let mut double_riichi = vec![false; np];
-    let mut ippatsu = vec![false; np];
+    let mut scores = [0i32; MAX_PLAYERS];
+    let mut riichi_declared = [false; MAX_PLAYERS];
+    let mut double_riichi = [false; MAX_PLAYERS];
+    let mut ippatsu = [false; MAX_PLAYERS];
     let mut forbidden_discards = [false; 34];
     let mut kan_mask = [false; 34];
-    let mut meld_counts = vec![0u8; np];
-    let mut melds = vec![-1i16; np * MAX_MELDS * MELD_STRIDE];
-    let mut meld_from_who = vec![-1i8; np * MAX_MELDS];
-    let mut meld_opened = vec![false; np * MAX_MELDS];
-    let mut meld_called_tile = vec![-1i16; np * MAX_MELDS];
-    let mut kita_tiles = vec![-1i16; np * MAX_KITA];
-    let mut discards = vec![-1i16; np * MAX_DISCARDS];
-    let mut discard_tsumogiri = vec![false; np * MAX_DISCARDS];
-    let mut discard_riichi = vec![false; np * MAX_DISCARDS];
+    let mut meld_counts = [0u8; MAX_PLAYERS];
+    let mut melds = [-1i16; MAX_PLAYERS * MAX_MELDS * MELD_STRIDE];
+    let mut meld_from_who = [-1i8; MAX_PLAYERS * MAX_MELDS];
+    let mut meld_opened = [false; MAX_PLAYERS * MAX_MELDS];
+    let mut meld_called_tile = [-1i16; MAX_PLAYERS * MAX_MELDS];
+    let mut kita_tiles = [-1i16; MAX_PLAYERS * MAX_KITA];
+    let mut discards = [-1i16; MAX_PLAYERS * MAX_DISCARDS];
+    let mut discard_tsumogiri = [false; MAX_PLAYERS * MAX_DISCARDS];
+    let mut discard_riichi = [false; MAX_PLAYERS * MAX_DISCARDS];
     let mut dora_indicators = [-1i16; MAX_DORA];
-    let mut legal_mask = vec![false; action_space];
+    let mut legal_mask = [false; MAX_ACTION_SPACE];
 
-    for (aid, opt) in decision.actions_by_id.iter().enumerate() {
+    for (aid, opt) in decision.actions_by_id.iter().take(action_space).enumerate() {
         if opt.is_some() {
             legal_mask[aid] = true;
         }
@@ -1080,12 +1105,14 @@ pub(crate) fn assemble_batch(packed: Vec<PackedRow>, np: usize, action_space: us
         batch.concealed_tids.extend_from_slice(&row.concealed_tids);
         batch.shanten.push(row.shanten);
         batch.wait_mask.extend_from_slice(&row.wait_mask);
-        batch.scores.extend_from_slice(&row.scores);
+        batch.scores.extend_from_slice(&row.scores[..np]);
         batch
             .riichi_declared
-            .extend_from_slice(&row.riichi_declared);
-        batch.double_riichi.extend_from_slice(&row.double_riichi);
-        batch.ippatsu.extend_from_slice(&row.ippatsu);
+            .extend_from_slice(&row.riichi_declared[..np]);
+        batch
+            .double_riichi
+            .extend_from_slice(&row.double_riichi[..np]);
+        batch.ippatsu.extend_from_slice(&row.ippatsu[..np]);
         batch.riichi_stage.push(row.riichi_stage);
         batch.furiten_doujun.push(row.furiten_doujun);
         batch.furiten_riichi.push(row.furiten_riichi);
@@ -1093,23 +1120,37 @@ pub(crate) fn assemble_batch(packed: Vec<PackedRow>, np: usize, action_space: us
             .forbidden_discards
             .extend_from_slice(&row.forbidden_discards);
         batch.kan_mask.extend_from_slice(&row.kan_mask);
-        batch.meld_counts.extend_from_slice(&row.meld_counts);
-        batch.melds.extend_from_slice(&row.melds);
-        batch.meld_from_who.extend_from_slice(&row.meld_from_who);
-        batch.meld_opened.extend_from_slice(&row.meld_opened);
+        batch.meld_counts.extend_from_slice(&row.meld_counts[..np]);
+        batch
+            .melds
+            .extend_from_slice(&row.melds[..np * MAX_MELDS * MELD_STRIDE]);
+        batch
+            .meld_from_who
+            .extend_from_slice(&row.meld_from_who[..np * MAX_MELDS]);
+        batch
+            .meld_opened
+            .extend_from_slice(&row.meld_opened[..np * MAX_MELDS]);
         batch
             .meld_called_tile
-            .extend_from_slice(&row.meld_called_tile);
-        batch.kita_tiles.extend_from_slice(&row.kita_tiles);
-        batch.discards.extend_from_slice(&row.discards);
+            .extend_from_slice(&row.meld_called_tile[..np * MAX_MELDS]);
+        batch
+            .kita_tiles
+            .extend_from_slice(&row.kita_tiles[..np * MAX_KITA]);
+        batch
+            .discards
+            .extend_from_slice(&row.discards[..np * MAX_DISCARDS]);
         batch
             .discard_tsumogiri
-            .extend_from_slice(&row.discard_tsumogiri);
-        batch.discard_riichi.extend_from_slice(&row.discard_riichi);
+            .extend_from_slice(&row.discard_tsumogiri[..np * MAX_DISCARDS]);
+        batch
+            .discard_riichi
+            .extend_from_slice(&row.discard_riichi[..np * MAX_DISCARDS]);
         batch
             .dora_indicators
             .extend_from_slice(&row.dora_indicators);
-        batch.legal_mask.extend_from_slice(&row.legal_mask);
+        batch
+            .legal_mask
+            .extend_from_slice(&row.legal_mask[..action_space]);
         batch.last_errors.push(row.last_error);
     }
 
@@ -1483,13 +1524,14 @@ impl ArenaVecEnv {
     /// Lazily render masked MJAI JSON lines for `(env, seat)` since the previous drain.
     /// Ideal for mixed-seat evaluation where only external MJAI bots (e.g. Mortal) need JSON strings.
     pub fn drain_mjai_for_seat(&mut self, env: usize, seat: u8) -> Result<Vec<String>, String> {
+        let np = self.config.num_players();
         let slot = self
             .slots
             .get_mut(env)
             .ok_or_else(|| format!("env index {env} out of range"))?;
         let s = usize::from(seat);
-        if s >= 4 {
-            return Err(format!("invalid seat {seat}"));
+        if s >= np {
+            return Err(format!("invalid seat {seat} for {np}-player env"));
         }
         let events = slot.variant.events();
         let rule = slot.variant.rule();
@@ -1504,8 +1546,9 @@ impl ArenaVecEnv {
 
     /// Batch-drain masked MJAI lines in parallel for a list of `(env, seat)` pairs.
     pub fn drain_mjai_batch(&mut self, targets: &[(u32, u8)]) -> Result<Vec<Vec<String>>, String> {
+        let np = self.config.num_players() as u8;
         for &(env, seat) in targets {
-            if (env as usize) >= self.slots.len() || seat >= 4 {
+            if (env as usize) >= self.slots.len() || seat >= np {
                 return Err(format!("invalid target ({env}, {seat})"));
             }
         }

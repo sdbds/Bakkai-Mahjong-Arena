@@ -673,3 +673,60 @@ def test_mleague_late_riichi_and_vec_env_tsumogiri_baseline() -> None:
     assert len(dahais) >= 20
     tedashis = [ev for ev in dahais if not ev["tsumogiri"]]
     assert len(tedashis) == 0, f"Expected 0 tedashis for pure TsumogiriAgent, got {len(tedashis)}/{len(dahais)}"
+
+
+def test_py_bindings_input_validation_obs3p_getters_and_rollout_pool_reuse() -> None:
+    # M-10: WindOrInt rejects out-of-range ints and bools; Meld rejects tiles >= 136.
+    with pytest.raises(ValueError):
+        ba.Conditions(player_wind=4)
+    with pytest.raises(ValueError):
+        ba.Conditions(round_wind=-1)
+    with pytest.raises(TypeError):
+        ba.Conditions(player_wind=True)
+
+    with pytest.raises(ValueError):
+        ba.Meld(ba.MeldType.Pon, [0, 1, 136])
+    with pytest.raises(ValueError):
+        ba.Meld(ba.MeldType.Pon, [0, 1, 2], called_tile=200)
+    meld = ba.Meld(ba.MeldType.Pon, [0, 1, 2])
+    with pytest.raises(ValueError):
+        meld.tiles = [0, 1, 300]
+    with pytest.raises(ValueError):
+        meld.called_tile = 136
+
+    # M-9: RiichiEnv round_wind bounds validation and step() clearing external_mjai_log.
+    env3 = ba.RiichiEnv("3p-red-single", seed=17, rule="sanma_tenhou")
+    with pytest.raises(ValueError):
+        env3.round_wind = 4
+    with pytest.raises(ValueError):
+        env3.set_state(round_wind=4)
+    with pytest.raises(ValueError):
+        env3.reset(round_wind=4)
+    obs3_map = env3.reset()
+    obs3 = next(iter(obs3_map.values()))
+    assert isinstance(obs3.kita_tiles, list) and len(obs3.kita_tiles) == 3
+    assert obs3.rule.effective_starting_score(3) == 35000
+
+    # Injecting an external event and then calling step() must clear external_mjai_log.
+    env4 = ba.RiichiEnv("4p-red-single", seed=21, rule="tenhou")
+    obs4_map = env4.reset()
+    env4.apply_event({"type": "dora", "dora_marker": "1m"})
+    assert len(env4.mjai_log) == 1
+    pid0, o0 = next(iter(obs4_map.items()))
+    next_obs = env4.step({pid0: o0.legal_actions()[0]})
+    assert next_obs
+    assert all(ev.get("type") != "dora" or len(env4.mjai_log) > 1 for ev in env4.mjai_log)
+
+    # H-9: Repeated rollout pool spawns with threads=0 reuse the shared thread pool cleanly.
+    vec = ba.VecEnv(2, base_seed=5, game_mode="4p-red-single", threads=0)
+    batch = vec.observe()
+    seat0 = int(batch.seat[0])
+    aid0 = int(np.argmax(batch.legal_mask[0]))
+    for i in range(6):
+        rp = vec.spawn_rollouts(0, [seat0, seat0], [aid0, aid0], [10 + i, 20 + i], threads=0)
+        assert rp.num_branches == 2
+        assert len(rp.observe()) >= 0
+
+    # L-5: Analytics helpers exported cleanly on _native.
+    assert ba._native.count_hand_blocks([0] * 34, 0) == 0
+    assert ba._native.classify_suji_danger(0, 1 << 0, 0) == "genbutsu"

@@ -277,7 +277,7 @@ fn build_decision_row(
             None
         };
         let mut seen_face = [false; 29];
-        if st.riichi_state[viewer] >= 2 {
+        if st.riichi_state[viewer] >= 1 {
             if let Some(draw_f) = current_draw {
                 candidates.push(CandidateKeySanma {
                     face: draw_f,
@@ -285,6 +285,65 @@ fn build_decision_row(
                 });
             }
         } else {
+            let mc = st.meld_counts[viewer] as usize;
+            let is_closed = (0..mc).all(|mi| st.melds[viewer][mi].kind() == MeldKindCompact::Ankan);
+            let min_riichi_draws = if st.rule.allow_riichi_without_next_draw {
+                1
+            } else {
+                3
+            };
+            let can_riichi_now = phase == DecisionPhase::AfterDraw
+                && is_closed
+                && st.scores[viewer] >= 1000
+                && st.live_wall_remaining >= min_riichi_draws
+                && own_hand.len() + mc * 3 == 14;
+            let riichi_tenpai_mask34: u64 = if can_riichi_now {
+                let mut counts = [0u8; 34];
+                let mut owned = [0u8; 34];
+                let mut ok = true;
+                for &f in &own_hand {
+                    let k = arena_lut::tactical::face37_to_t34(f.to_face37());
+                    if k >= 34 || counts[k] >= 4 {
+                        ok = false;
+                        break;
+                    }
+                    counts[k] += 1;
+                    owned[k] += 1;
+                }
+                for mi in 0..mc {
+                    let (tids, mlen, _) = st.melds[viewer][mi].unpack_tids();
+                    for &tid in &tids[..mlen] {
+                        let k = usize::from(tid >> 2);
+                        if k < 34 {
+                            owned[k] = owned[k].saturating_add(1).min(4);
+                        }
+                    }
+                }
+                if ok {
+                    let codes = arena_lut::lut::encode34(&counts);
+                    let lut = arena_lut::lut::luts();
+                    let mut mask = 0u64;
+                    for k in 0..34 {
+                        if counts[k] == 0 {
+                            continue;
+                        }
+                        counts[k] -= 1;
+                        owned[k] = owned[k].saturating_sub(1);
+                        let mut codes_sub = codes;
+                        codes_sub[(k / 9).min(3)] -= arena_lut::lut::POW34[k];
+                        if lut.wait_mask_34_3p(&counts, &codes_sub, mc, &owned) != 0 {
+                            mask |= 1u64 << k;
+                        }
+                        counts[k] += 1;
+                        owned[k] = owned[k].saturating_add(1).min(4);
+                    }
+                    mask
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
             for &f in &own_hand {
                 if kuikae_t27 == Some(f.tile_type()) {
                     continue;
@@ -295,6 +354,13 @@ fn build_decision_row(
                         face: f,
                         declares_riichi: false,
                     });
+                    let k = arena_lut::tactical::face37_to_t34(f.to_face37());
+                    if k < 34 && (riichi_tenpai_mask34 & (1u64 << k)) != 0 {
+                        candidates.push(CandidateKeySanma {
+                            face: f,
+                            declares_riichi: true,
+                        });
+                    }
                 }
             }
         }
@@ -1023,26 +1089,59 @@ fn export_one_sanma_kyoku(
         }
         indices.truncate(limit);
         indices.sort_unstable();
-        indices
-            .into_iter()
-            .map(|idx| {
-                let mut r = discard_rows[idx].clone();
-                r.inverse_probability = ipw;
-                r
-            })
-            .collect()
+        let mut keep_pos = 0usize;
+        let mut kept = Vec::with_capacity(limit);
+        for (idx, mut row) in discard_rows.into_iter().enumerate() {
+            if keep_pos < indices.len() && indices[keep_pos] == idx {
+                row.inverse_probability = ipw;
+                kept.push(row);
+                keep_pos += 1;
+            }
+        }
+        kept
     } else {
         discard_rows
     };
 
     if opts.call_response_per_kyoku > 0 && !call_rows.is_empty() {
-        let keep = opts.call_response_per_kyoku.min(call_rows.len());
+        let total_calls = call_rows.len();
+        let keep = opts.call_response_per_kyoku.min(total_calls);
+        let call_ipw = (total_calls as f32) / (keep as f32);
         stats.call_response_rows += keep as u64;
-        for (crow, is_kita) in call_rows.into_iter().take(keep) {
-            if is_kita {
-                stats.kita_declared_rows += 1;
+        if total_calls > keep {
+            let mut indices: Vec<usize> = (0..total_calls).collect();
+            let mut rng = splitmix64(
+                opts.seed
+                    ^ hash_game_id(game_id)
+                    ^ (k_idx as u64).wrapping_mul(0xD1B5_4A32_D192_ED03)
+                    ^ 0xC411_2E59,
+            );
+            for i in 0..keep {
+                rng = splitmix64(rng);
+                let j = i + (rng as usize) % (total_calls - i);
+                indices.swap(i, j);
             }
-            out.push(crow);
+            indices.truncate(keep);
+            indices.sort_unstable();
+            let mut keep_pos = 0usize;
+            for (idx, (mut crow, is_kita)) in call_rows.into_iter().enumerate() {
+                if keep_pos < indices.len() && indices[keep_pos] == idx {
+                    crow.inverse_probability = call_ipw;
+                    if is_kita {
+                        stats.kita_declared_rows += 1;
+                    }
+                    out.push(crow);
+                    keep_pos += 1;
+                }
+            }
+        } else {
+            for (mut crow, is_kita) in call_rows {
+                crow.inverse_probability = 1.0;
+                if is_kita {
+                    stats.kita_declared_rows += 1;
+                }
+                out.push(crow);
+            }
         }
     }
     Ok(out)

@@ -318,11 +318,15 @@ def test_p0_01_02_03_headless_server_security_slowloris_revocation_and_openskill
                     self.closed = True
 
             slow_ws = _SlowWs()
-            coord.spectators_global[slow_ws] = None
+            session = coord.register_global_spectator(slow_ws, None)
             t0 = time.monotonic()
             await coord._broadcast_global_event({"type": "ping_test"})
             elapsed = time.monotonic() - t0
-            assert elapsed < 0.8, f"slow spectator stalled broadcast for {elapsed:.2f}s"
+            assert elapsed < 0.05, f"slow spectator stalled non-blocking broadcast for {elapsed:.2f}s"
+            assert session.task is not None
+            await asyncio.wait_for(session.task, timeout=0.8)
+            if coord._bg_tasks:
+                await asyncio.gather(*list(coord._bg_tasks), return_exceptions=True)
             assert slow_ws not in coord.spectators_global and slow_ws.closed
         finally:
             store.close()

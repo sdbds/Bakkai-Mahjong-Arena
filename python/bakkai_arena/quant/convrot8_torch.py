@@ -14,6 +14,7 @@ import shutil
 import tempfile
 import threading
 import uuid
+import weakref
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -354,16 +355,17 @@ def quantize_int8_rows_fused(
         scales = torch.empty(padded_rows, dtype=torch.float32, device=tensor.device)
         activation_kernel, _ = _get_int8_kernels()
         block_k = min(2048, 1 << max(0, width_i - 1).bit_length())
+        num_warps = 2 if block_k <= 64 else (4 if block_k <= 512 else 8)
         with _cuda_dev_ctx(tensor.device):
             activation_kernel[(padded_rows,)](
-                tensor.contiguous(),
+                tensor.resolve_neg().contiguous(),
                 quantized,
                 scales,
                 rows,
                 width_i,
                 QMAX=qmax,
                 BLOCK_K=block_k,
-                num_warps=8,
+                num_warps=num_warps,
             )
         return quantized, scales
 
@@ -381,14 +383,19 @@ def _int8_epilogue(
     bias: torch.Tensor | None,
     output_dtype: torch.dtype,
 ) -> torch.Tensor:
-    if accum.is_cuda and _triton_available() and not _is_exporting():
+    needs_grad = torch.is_grad_enabled() and (
+        activation_scales.requires_grad
+        or weight_scales.requires_grad
+        or (bias is not None and bias.requires_grad)
+    )
+    if accum.is_cuda and _triton_available() and not _is_exporting() and not needs_grad:
         rows, width = accum.shape[0], int(accum.shape[1])
         output = torch.empty((rows, width), dtype=output_dtype, device=accum.device)
         _, epilogue_kernel = _get_int8_kernels()
-        accum_c = accum.contiguous()
-        act_s_c = activation_scales.contiguous()
-        w_s_c = weight_scales.contiguous()
-        bias_c = bias.contiguous() if bias is not None else act_s_c
+        accum_c = accum.resolve_neg().contiguous()
+        act_s_c = activation_scales.resolve_neg().contiguous()
+        w_s_c = weight_scales.resolve_neg().contiguous()
+        bias_c = bias.resolve_neg().contiguous() if bias is not None else act_s_c
         with _cuda_dev_ctx(accum_c.device):
             epilogue_kernel[(rows, (width + 1023) // 1024)](
                 accum_c,
@@ -468,7 +475,7 @@ def _warm_device_support(dev: torch.device | None) -> None:
 def _cpu_int8_mm(codes: torch.Tensor, weight: torch.Tensor) -> tuple[torch.Tensor, str]:
     if (not _is_exporting()) and int8_mm_supported("cpu", codes.device.index):
         try:
-            return torch._int_mm(codes.contiguous(), weight.t()), "cpu_int8"
+            return torch._int_mm(codes.resolve_neg().contiguous(), weight.resolve_neg().contiguous().t()), "cpu_int8"
         except torch.OutOfMemoryError:
             raise
         except (NotImplementedError, RuntimeError):
@@ -517,7 +524,7 @@ def _convrot_projection(
         accum, backend = _cpu_int8_mm(codes, qdata)
     else:
         codes, act_scales = quantize_int8_rows_fused(flat)
-        accum = torch._int_mm(codes, qdata.t())[:rows]
+        accum = torch._int_mm(codes, qdata.resolve_neg().contiguous().t())[:rows]
         act_scales = act_scales[:rows]
         backend = "cuda_int8"
     output = _int8_epilogue(accum, act_scales, scales, bias, out_dtype)
@@ -574,6 +581,7 @@ class ConvRotLinear(nn.Linear):
             _warm_device_support(self.cr8_qdata.device)
 
     def _apply(self, fn, recurse: bool = True):
+        self.__dict__.pop("_cr8_cat_cache", None)
         orig_scales = self._buffers.get("cr8_scales")
         preserve_scales = isinstance(orig_scales, torch.Tensor) and not orig_scales.is_meta
         if self.bias is not None:
@@ -616,6 +624,7 @@ class ConvRotLinear(nn.Linear):
         unexpected_keys,
         error_msgs,
     ):
+        self.__dict__.pop("_cr8_cat_cache", None)
         # Decode legacy uint8 [out_f * 4] `cr8_scales` buffers transparently to FP32 [out_f].
         scales_key = prefix + "cr8_scales"
         if scales_key in state_dict:
@@ -714,6 +723,18 @@ class ConvRotLinear(nn.Linear):
         return self._forward_impl(x, include_bias=True)
 
 
+def _tensor_cache_key(t: torch.Tensor) -> tuple[Any, ...]:
+    return (
+        t.data_ptr(),
+        t._version,
+        tuple(t.shape),
+        tuple(t.stride()),
+        bool(t.is_neg()),
+        t.dtype,
+        t.device,
+    )
+
+
 def convrot_linear_cat(
     x: torch.Tensor,
     linears: Sequence[nn.Linear],
@@ -726,22 +747,128 @@ def convrot_linear_cat(
     first = linears[0]
     all_cr = all(isinstance(m, ConvRotLinear) for m in linears)
     if all_cr and len({m.cr8_rot_size for m in linears}) == 1:
-        has_any_bias = include_bias and any(m.bias is not None for m in linears)
-        bias_cat: torch.Tensor | None = None
-        if has_any_bias:
-            bias_cat = torch.cat(
-                [
-                    (
-                        m.bias.to(device=x.device, dtype=torch.float32)
-                        if m.bias is not None
-                        else torch.zeros(m.out_features, device=x.device, dtype=torch.float32)
-                    )
-                    for m in linears
-                ],
-                dim=0,
+        needs_grad = torch.is_grad_enabled() and (
+            (include_bias and any(m.bias is not None and m.bias.requires_grad for m in linears))
+            or any(m.cr8_scales.requires_grad for m in linears)
+        )
+        can_cache = (
+            not any(m.training for m in linears)
+            and not needs_grad
+            and _can_cache_hadamard(x.device)
+            and not any(
+                _is_fake_tensor(m.cr8_qdata)
+                or _is_fake_tensor(m.cr8_scales)
+                or (include_bias and m.bias is not None and _is_fake_tensor(m.bias))
+                for m in linears
             )
-        qdata_cat = torch.cat([m.cr8_qdata for m in linears], dim=0)
-        scales_cat = torch.cat([m.scales for m in linears], dim=0)
+        )
+        qdata_cat: torch.Tensor | None = None
+        scales_cat: torch.Tensor | None = None
+        bias_cat: torch.Tensor | None = None
+        cache_key = None
+        src_entries: list[tuple[ConvRotLinear, torch.Tensor, torch.Tensor, torch.Tensor | None]] | None = None
+        if can_cache:
+            src_entries = [
+                (m, m.cr8_qdata, m.cr8_scales, (m.bias if include_bias else None))
+                for m in linears
+            ]
+            cache_key = (
+                bool(include_bias),
+                x.device,
+                tuple(
+                    (
+                        id(m),
+                        _tensor_cache_key(q),
+                        _tensor_cache_key(s),
+                        None if b is None else _tensor_cache_key(b),
+                    )
+                    for m, q, s, b in src_entries
+                ),
+            )
+            cat_cache: (
+                dict[
+                    Any,
+                    tuple[
+                        tuple[
+                            tuple[
+                                weakref.ref[nn.Module],
+                                weakref.ref[torch.Tensor],
+                                weakref.ref[torch.Tensor],
+                                weakref.ref[torch.Tensor] | None,
+                            ],
+                            ...,
+                        ],
+                        torch.Tensor,
+                        torch.Tensor,
+                        torch.Tensor | None,
+                    ],
+                ]
+                | None
+            ) = first.__dict__.get("_cr8_cat_cache")
+            if cat_cache is not None:
+                hit = cat_cache.get(cache_key)
+                if hit is not None:
+                    refs, c_q, c_s, c_b = hit
+                    if len(refs) == len(src_entries) and all(
+                        m_ref() is m
+                        and q_ref() is q
+                        and s_ref() is s
+                        and ((b_ref is None and b is None) or (b_ref is not None and b_ref() is b))
+                        for (m_ref, q_ref, s_ref, b_ref), (m, q, s, b) in zip(refs, src_entries)
+                    ):
+                        qdata_cat, scales_cat, bias_cat = c_q, c_s, c_b
+                    else:
+                        cat_cache.pop(cache_key, None)
+
+        if qdata_cat is None:
+            has_any_bias = include_bias and any(m.bias is not None for m in linears)
+            if can_cache:
+                assert src_entries is not None
+                with torch.inference_mode(False), torch.no_grad():
+                    if has_any_bias:
+                        bias_cat = torch.cat(
+                            [
+                                (
+                                    b.detach().to(device=x.device, dtype=torch.float32)
+                                    if b is not None
+                                    else torch.zeros(m.out_features, device=x.device, dtype=torch.float32)
+                                )
+                                for m, _, _, b in src_entries
+                            ],
+                            dim=0,
+                        )
+                    qdata_cat = torch.cat([q.detach() for _, q, _, _ in src_entries], dim=0)
+                    scales_cat = torch.cat([s.detach() for _, _, s, _ in src_entries], dim=0)
+                cat_cache = first.__dict__.get("_cr8_cat_cache")
+                if cat_cache is None or len(cat_cache) >= 4:
+                    cat_cache = {}
+                    first.__dict__["_cr8_cat_cache"] = cat_cache
+                entry_refs = tuple(
+                    (
+                        weakref.ref(m),
+                        weakref.ref(q),
+                        weakref.ref(s),
+                        weakref.ref(b) if b is not None else None,
+                    )
+                    for m, q, s, b in src_entries
+                )
+                cat_cache[cache_key] = (entry_refs, qdata_cat, scales_cat, bias_cat)
+            else:
+                if has_any_bias:
+                    bias_cat = torch.cat(
+                        [
+                            (
+                                m.bias.to(device=x.device, dtype=torch.float32)
+                                if m.bias is not None
+                                else torch.zeros(m.out_features, device=x.device, dtype=torch.float32)
+                            )
+                            for m in linears
+                        ],
+                        dim=0,
+                    )
+                qdata_cat = torch.cat([m.cr8_qdata for m in linears], dim=0)
+                scales_cat = torch.cat([m.scales for m in linears], dim=0)
+        assert scales_cat is not None
         out, backend = _convrot_projection(x, first.cr8_rot_size, qdata_cat, scales_cat, bias_cat)
         for m in linears:
             m.last_backend = backend
@@ -865,6 +992,53 @@ def _unique_param_and_logical_stats(root: nn.Module) -> tuple[int, int]:
     return total_params, orig_bytes
 
 
+def _validate_persistable_state(
+    root: nn.Module,
+    *,
+    shared_mod_aliases: Mapping[str, str] | None = None,
+) -> tuple[dict[str, torch.Tensor], dict[str, str], dict[str, torch.Tensor], list[str]]:
+    """Validate dtypes and non-overlapping tensor storage on canonical state_dict entries."""
+    raw_sd = root.state_dict()
+    if shared_mod_aliases is None:
+        mod_aliases: dict[str, str] = {}
+        seen_mod_id: dict[int, str] = {}
+        for m_path, m_obj, _, _ in _walk_module_aliases(root):
+            mid = id(m_obj)
+            if mid in seen_mod_id:
+                mod_aliases[m_path] = seen_mod_id[mid]
+            else:
+                seen_mod_id[mid] = m_path
+        shared_mod_aliases = mod_aliases
+
+    shared_obj_aliases, canonical_pool = _collect_object_aliases(root, set(raw_sd.keys()), shared_mod_aliases)
+    alias_mod_prefixes = tuple(f"{a}." for a in shared_mod_aliases)
+    canonical_keys: list[str] = []
+    seen_storage: dict[tuple[str, int | None, int], str] = {}
+    for k in raw_sd:
+        if any(k.startswith(p) for p in alias_mod_prefixes) or k in shared_obj_aliases:
+            continue
+        canonical_keys.append(k)
+        t = canonical_pool.get(k, raw_sd[k])
+        if t.dtype not in _SUPPORTED_PERSIST_DTYPES:
+            raise TypeError(
+                f"Unsupported dtype {t.dtype} for tensor {k!r}: v1 ConvRot8 weight bundles support "
+                f"real floating-point, integer, and boolean tensors only (complex tensors are unsupported)."
+            )
+        # Skip zero-byte storage so independent empty tensors (data_ptr == 0) never collide.
+        st_obj = t.untyped_storage()
+        if t.is_meta or t.numel() == 0 or st_obj.nbytes() == 0:
+            continue
+        storage_group = (t.device.type, t.device.index, int(st_obj.data_ptr()))
+        prev = seen_storage.get(storage_group)
+        if prev is not None:
+            raise ValueError(
+                f"Unsupported shared or overlapping storage between tensors {prev!r} and {k!r}; "
+                "only identical tied module/Parameter/Buffer objects are supported in v1."
+            )
+        seen_storage[storage_group] = k
+    return raw_sd, shared_obj_aliases, canonical_pool, canonical_keys
+
+
 def quantize_module_convrot8(
     model: nn.Module,
     *,
@@ -885,39 +1059,7 @@ def quantize_module_convrot8(
     raw = _unwrap_framework_wrapper(model)
 
     # Pre-save raw tensor validation on the ORIGINAL model BEFORE any deepcopy / .cpu() / .contiguous().
-    raw_orig_sd = raw.state_dict()
-    orig_mod_entries = _walk_module_aliases(raw)
-    orig_mod_aliases: dict[str, str] = {}
-    orig_seen_mod_id: dict[int, str] = {}
-    for m_path, m_obj, _, _ in orig_mod_entries:
-        mid = id(m_obj)
-        if mid in orig_seen_mod_id:
-            orig_mod_aliases[m_path] = orig_seen_mod_id[mid]
-        else:
-            orig_seen_mod_id[mid] = m_path
-    orig_obj_aliases, orig_pool = _collect_object_aliases(raw, set(raw_orig_sd.keys()), orig_mod_aliases)
-    orig_alias_mod_prefixes = tuple(f"{a}." for a in orig_mod_aliases)
-    orig_seen_storage: dict[tuple[str, int | None, int], str] = {}
-    for k in raw_orig_sd:
-        if any(k.startswith(p) for p in orig_alias_mod_prefixes) or k in orig_obj_aliases:
-            continue
-        t = orig_pool.get(k, raw_orig_sd[k])
-        if t.dtype not in _SUPPORTED_PERSIST_DTYPES:
-            raise TypeError(
-                f"Unsupported dtype {t.dtype} for tensor {k!r}: v1 ConvRot8 weight bundles support "
-                f"real floating-point, integer, and boolean tensors only (complex tensors are unsupported)."
-            )
-        st_obj = t.untyped_storage()
-        if t.is_meta or t.numel() == 0 or st_obj.nbytes() == 0:
-            continue
-        storage_group = (t.device.type, t.device.index, int(st_obj.data_ptr()))
-        prev = orig_seen_storage.get(storage_group)
-        if prev is not None:
-            raise ValueError(
-                f"Unsupported shared or overlapping storage between tensors {prev!r} and {k!r}; "
-                "only identical tied module/Parameter/Buffer objects are supported in v1."
-            )
-        orig_seen_storage[storage_group] = k
+    _validate_persistable_state(raw)
 
     with torch.inference_mode(False), torch.no_grad():
         target = raw if inplace else copy.deepcopy(raw)
@@ -936,12 +1078,13 @@ def quantize_module_convrot8(
         mod_by_id[mid] = mod
         mod_paths_by_id.setdefault(mid, []).append((path, parent, attr))
 
-    # Group standard nn.Linear modules by underlying weight identity so tied weights across
-    # distinct Linear modules are evaluated and quantized once.
+    # Group all modules sharing any Parameter object (including nn.Embedding tied to nn.Linear)
+    # so protection propagates across tied weights and shared Linear weights are quantized once.
     weight_sharers: dict[int, list[int]] = {}
     for mid, mod in mod_by_id.items():
-        if type(mod) is nn.Linear:
-            weight_sharers.setdefault(id(mod.weight), []).append(mid)
+        for param in mod._parameters.values():
+            if param is not None:
+                weight_sharers.setdefault(id(param), []).append(mid)
 
     protected_weight_ids: set[int] = set()
     for wid, mids in weight_sharers.items():
@@ -1176,41 +1319,6 @@ def save_convrot8_weights(
 
     raw = _unwrap_framework_wrapper(model)
 
-    # Pre-save raw tensor validation on the ORIGINAL model BEFORE any deepcopy / .cpu() / .contiguous().
-    raw_orig_sd = raw.state_dict()
-    orig_mod_entries = _walk_module_aliases(raw)
-    orig_mod_aliases: dict[str, str] = {}
-    orig_seen_mod_id: dict[int, str] = {}
-    for m_path, m_obj, _, _ in orig_mod_entries:
-        mid = id(m_obj)
-        if mid in orig_seen_mod_id:
-            orig_mod_aliases[m_path] = orig_seen_mod_id[mid]
-        else:
-            orig_seen_mod_id[mid] = m_path
-    orig_obj_aliases, orig_pool = _collect_object_aliases(raw, set(raw_orig_sd.keys()), orig_mod_aliases)
-    orig_alias_mod_prefixes = tuple(f"{a}." for a in orig_mod_aliases)
-    orig_seen_storage: dict[tuple[str, int | None, int], str] = {}
-    for k in raw_orig_sd:
-        if any(k.startswith(p) for p in orig_alias_mod_prefixes) or k in orig_obj_aliases:
-            continue
-        t = orig_pool.get(k, raw_orig_sd[k])
-        if t.dtype not in _SUPPORTED_PERSIST_DTYPES:
-            raise TypeError(
-                f"Unsupported dtype {t.dtype} for tensor {k!r}: v1 ConvRot8 weight bundles support "
-                f"real floating-point, integer, and boolean tensors only (complex tensors are unsupported)."
-            )
-        st_obj = t.untyped_storage()
-        if t.is_meta or t.numel() == 0 or st_obj.nbytes() == 0:
-            continue
-        storage_group = (t.device.type, t.device.index, int(st_obj.data_ptr()))
-        prev = orig_seen_storage.get(storage_group)
-        if prev is not None:
-            raise ValueError(
-                f"Unsupported shared or overlapping storage between tensors {prev!r} and {k!r}; "
-                "only identical tied module/Parameter/Buffer objects are supported in v1."
-            )
-        orig_seen_storage[storage_group] = k
-
     with torch.inference_mode(False), torch.no_grad():
         q_model, manifest = quantize_module_convrot8(
             raw,
@@ -1228,45 +1336,12 @@ def save_convrot8_weights(
             raise ValueError(f"extra_manifest cannot override reserved manifest keys: {conflicts}")
         manifest.update(extra)
 
-    raw_sd = q_model.state_dict()
     shared_mod_aliases: dict[str, str] = dict(manifest.get("shared_module_aliases", {}))
-    shared_obj_aliases, canonical_pool = _collect_object_aliases(
-        q_model, set(raw_sd.keys()), shared_mod_aliases
+    raw_sd, shared_obj_aliases, canonical_pool, canonical_keys = _validate_persistable_state(
+        q_model, shared_mod_aliases=shared_mod_aliases
     )
     if shared_obj_aliases:
         manifest["shared_object_aliases"] = shared_obj_aliases
-
-    # Determine canonical persisted keys (exclude module aliases and object aliases).
-    alias_mod_prefixes = tuple(f"{a}." for a in shared_mod_aliases)
-    canonical_keys: list[str] = []
-    for k in raw_sd:
-        if any(k.startswith(p) for p in alias_mod_prefixes):
-            continue
-        if k in shared_obj_aliases:
-            continue
-        canonical_keys.append(k)
-
-    # Pre-save raw tensor validation BEFORE any .cpu() / .contiguous() / resolve_neg() copies.
-    seen_storage: dict[tuple[str, int | None, int], str] = {}
-    for k in canonical_keys:
-        t = canonical_pool.get(k, raw_sd[k])
-        if t.dtype not in _SUPPORTED_PERSIST_DTYPES:
-            raise TypeError(
-                f"Unsupported dtype {t.dtype} for tensor {k!r}: v1 ConvRot8 weight bundles support "
-                f"real floating-point, integer, and boolean tensors only (complex tensors are unsupported)."
-            )
-        # Skip zero-byte storage so independent empty tensors (data_ptr == 0) never collide.
-        st_obj = t.untyped_storage()
-        if t.is_meta or t.numel() == 0 or st_obj.nbytes() == 0:
-            continue
-        storage_group = (t.device.type, t.device.index, int(st_obj.data_ptr()))
-        prev = seen_storage.get(storage_group)
-        if prev is not None:
-            raise ValueError(
-                f"Unsupported shared or overlapping storage between tensors {prev!r} and {k!r}; "
-                "only identical tied module/Parameter/Buffer objects are supported in v1."
-            )
-        seen_storage[storage_group] = k
 
     # Materialize lazy neg views before writing safetensors.
     sd_cpu: dict[str, torch.Tensor] = {}

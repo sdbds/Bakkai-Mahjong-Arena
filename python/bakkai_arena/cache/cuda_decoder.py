@@ -327,8 +327,13 @@ def decode_compact_v4_cuda(
             max_fu_val = int(max_fu)
         elif "max_fu" in raw_batch:
             mf_t = raw_batch["max_fu"]
-            mf_min = int(mf_t.min().item())
-            mf_max = int(mf_t.max().item())
+            if mf_t.device.type == "cpu":
+                mf_np = mf_t.numpy()
+                mf_min = int(mf_np.min())
+                mf_max = int(mf_np.max())
+            else:
+                mf_min = int(mf_t.min().item())
+                mf_max = int(mf_t.max().item())
             if mf_min != mf_max:
                 raise ValueError("cannot decode mixed legacy 5-class and 7-class CompactV4 rows in one batch")
             max_fu_val = mf_min
@@ -373,7 +378,7 @@ def decode_compact_v4_cuda(
         kernel = _get_decode_kernel()
 
         max_ev = (
-            max(1, int(raw_ev_counts.max().item()))
+            max(1, int(raw_ev_counts.numpy().max()))
             if raw_ev_counts.device.type == "cpu"
             else max(1, int(raw_batch["ev_bytes"].shape[1]))
         )
@@ -381,14 +386,14 @@ def decode_compact_v4_cuda(
             max_ev = -(-max_ev // event_window_pad) * event_window_pad
 
         max_comp = (
-            max(1, int(compact_ev_counts.max().item()))
+            max(1, int(compact_ev_counts.numpy().max()))
             if compact_ev_counts.device.type == "cpu"
             else max_ev
         )
         if compact_width_pad is not None and compact_width_pad > max_comp:
             max_comp = int(compact_width_pad)
 
-        max_cand = max(1, int(cand_widths.max().item())) if cand_widths.device.type == "cpu" else 74
+        max_cand = max(1, int(cand_widths.numpy().max())) if cand_widths.device.type == "cpu" else 74
         if candidate_buckets:
             for b in candidate_buckets:
                 if max_cand <= b:
@@ -406,37 +411,47 @@ def decode_compact_v4_cuda(
         need_prefix = "prefix" in selected
         need_bwin_t = bool(selected & {"base_win_target", "yaku_valid", "han_valid"})
 
-        specs_arena: list[tuple[str, tuple[int, ...], int]] = []
+        # Partition arena into dense (100% kernel-overwritten, no memset) followed by
+        # sparse (zero-initialized via a single `.zero_()` slice).
+        dense_specs: list[tuple[str, tuple[int, ...], int]] = []
+        sparse_specs: list[tuple[str, tuple[int, ...], int]] = []
         if "tiles" in selected:
-            specs_arena.append(("tiles", (n_rows, 3, 34, 92), 2))
+            dense_specs.append(("tiles", (n_rows, 3, 34, 92), 2))
         if "global_ctx" in selected:
-            specs_arena.append(("gctx", (n_rows, 36), 2))
+            sparse_specs.append(("gctx", (n_rows, 36), 2))
         if "opp_ctx" in selected:
-            specs_arena.append(("octx", (n_rows, 3, 36), 2))
+            sparse_specs.append(("octx", (n_rows, 3, 36), 2))
         if "opp_hist" in selected:
-            specs_arena.append(("ohist", (n_rows, 3, 32), 2))
+            sparse_specs.append(("ohist", (n_rows, 3, 32), 2))
         if "candidates" in selected:
-            specs_arena.append(("cand", (n_rows, max_cand, 36), 2))
+            sparse_specs.append(("cand", (n_rows, max_cand, 36), 2))
         if need_prefix:
-            specs_arena.append(("prefix", (n_rows, 519), 2))
+            sparse_specs.append(("prefix", (n_rows, 519), 2))
         if need_events:
-            specs_arena.append(("events", (n_rows, max_ev, 104), 2))
+            sparse_specs.append(("events", (n_rows, max_ev, 104), 2))
         if return_predecoded_events:
-            specs_arena.append(("ev_c", (n_rows, max_comp, 104), 2))
-            specs_arena.append(("ev_st", (n_rows, max_comp, 22), 2))
+            sparse_specs.append(("ev_c", (n_rows, max_comp, 104), 2))
+            sparse_specs.append(("ev_st", (n_rows, max_comp, 22), 2))
 
-        u8_candidates = [
+        dense_u8 = [
+            ("count_sup", (n_rows, 3, 34, 5), "count_support" in selected),
             ("unk_red", (n_rows, 3), "unknown_red" in selected),
             ("comp_h", (n_rows,), "completed_hands" in selected),
+            ("tenpai_t", (n_rows, 3), "tenpai_target" in selected),
+            ("shanten_t", (n_rows, 3), "shanten_target" in selected),
+            ("shanten_v", (n_rows, 3), "shanten_valid" in selected),
+            ("tf", (n_rows, 3, 34), return_predecoded_events),
+        ]
+        for k_name, shp, needed in dense_u8:
+            if needed:
+                dense_specs.append((k_name, shp, 1))
+
+        sparse_u8 = [
             ("cand_val", (n_rows, max_cand), "candidate_valid" in selected),
             ("ron_t", (n_rows, max_cand, 3), "ron_target" in selected),
             ("ron_v", (n_rows, max_cand, 3), "ron_valid" in selected),
             ("count_t", (n_rows, 3, 34), "count_target" in selected),
-            ("count_sup", (n_rows, 3, 34, 5), "count_support" in selected),
             ("wait_t", (n_rows, 3, 34), "wait_target" in selected),
-            ("tenpai_t", (n_rows, 3), "tenpai_target" in selected),
-            ("shanten_t", (n_rows, 3), "shanten_target" in selected),
-            ("shanten_v", (n_rows, 3), "shanten_valid" in selected),
             ("bwin_t", (n_rows, 3, 37, 2), need_bwin_t),
             ("yaku_t", (n_rows, 3, 37, 2, 35), "yaku_target" in selected),
             ("shape_t", (n_rows, 3, 37, 7), "shape_target" in selected),
@@ -445,41 +460,49 @@ def decode_compact_v4_cuda(
             ("fu_t", (n_rows, 3, 37, 2), "fu_target" in selected),
             ("fu_v", (n_rows, 3, 37, 2), "fu_valid" in selected),
         ]
-        u8_specs = [(k_name, shp) for k_name, shp, needed in u8_candidates if needed]
+        for k_name, shp, needed in sparse_u8:
+            if needed:
+                sparse_specs.append((k_name, shp, 1))
         if need_events:
-            u8_specs.append(("ev_val", (n_rows, max_ev)))
+            sparse_specs.append(("ev_val", (n_rows, max_ev), 1))
         if return_predecoded_events:
-            u8_specs.extend(
-                [
-                    ("ev_vc", (n_rows, max_comp)),
-                    ("ad", (n_rows, max_comp)),
-                    ("ac", (n_rows, max_comp)),
-                    ("atd", (n_rows,)),
-                    ("tf", (n_rows, 3, 34)),
-                    ("ck", (n_rows,)),
-                    ("ank_ck", (n_rows,)),
-                    ("ck_face", (n_rows,)),
-                    ("kan_actor", (n_rows, 3)),
-                    ("disc_resp", (n_rows,)),
-                    ("disc_face", (n_rows,)),
-                    ("disc_actor", (n_rows, 3)),
-                    ("intr", (n_rows, 3)),
-                    ("unintr", (n_rows, 3)),
-                ]
-            )
-        for k_name, shp in u8_specs:
-            specs_arena.append((k_name, shp, 1))
+            for k_name, shp in (
+                ("ev_vc", (n_rows, max_comp)),
+                ("ad", (n_rows, max_comp)),
+                ("ac", (n_rows, max_comp)),
+                ("atd", (n_rows,)),
+                ("ck", (n_rows,)),
+                ("ank_ck", (n_rows,)),
+                ("ck_face", (n_rows,)),
+                ("kan_actor", (n_rows, 3)),
+                ("disc_resp", (n_rows,)),
+                ("disc_face", (n_rows,)),
+                ("disc_actor", (n_rows, 3)),
+                ("intr", (n_rows, 3)),
+                ("unintr", (n_rows, 3)),
+            ):
+                sparse_specs.append((k_name, shp, 1))
 
         offsets_arena: list[tuple[str, tuple[int, ...], int, int, int]] = []
         cur_off = 0
-        for k_name, shp, elem_sz in specs_arena:
+        for k_name, shp, elem_sz in dense_specs:
+            if elem_sz == 2:
+                cur_off = (cur_off + 15) & ~15
+            n_bytes = int(np.prod(shp)) * elem_sz
+            offsets_arena.append((k_name, shp, elem_sz, cur_off, n_bytes))
+            cur_off += n_bytes
+        zero_start = (cur_off + 15) & ~15
+        cur_off = zero_start
+        for k_name, shp, elem_sz in sparse_specs:
             if elem_sz == 2:
                 cur_off = (cur_off + 15) & ~15
             n_bytes = int(np.prod(shp)) * elem_sz
             offsets_arena.append((k_name, shp, elem_sz, cur_off, n_bytes))
             cur_off += n_bytes
 
-        arena = torch.zeros((max(1, cur_off),), dtype=torch.uint8, device=dev)
+        arena = torch.empty((max(1, cur_off),), dtype=torch.uint8, device=dev)
+        if cur_off > zero_start:
+            arena[zero_start:cur_off].zero_()
         bufs: dict[str, Any] = {}
         for k_name, shp, elem_sz, off, n_bytes in offsets_arena:
             sl = arena[off : off + n_bytes]
@@ -487,17 +510,16 @@ def decode_compact_v4_cuda(
 
         buf_offs = {k_name: off for k_name, _, _, off, _ in offsets_arena}
 
-        fu_prechecked = (
-            max_fu is None
-            and "_raw_v4" in raw_batch
-            and raw_batch["_raw_v4"].device.type == "cpu"
-            and bool((raw_batch["_raw_v4"] == 2).all().item())
-        )
-        fu_err_gpu = (
-            torch.zeros((1,), dtype=torch.int32, device=dev)
-            if (max_fu_val < max_fu_limit and not fu_prechecked)
-            else None
-        )
+        fu_err_gpu = None
+        if max_fu_val < max_fu_limit:
+            fu_prechecked = (
+                max_fu is None
+                and "_raw_v4" in raw_batch
+                and raw_batch["_raw_v4"].device.type == "cpu"
+                and bool((raw_batch["_raw_v4"].numpy() == 2).all())
+            )
+            if not fu_prechecked:
+                fu_err_gpu = torch.zeros((1,), dtype=torch.int32, device=dev)
 
         if cur_off > 0 or fu_err_gpu is not None:
             cp_dev_id = int(dev.index)
@@ -505,78 +527,72 @@ def decode_compact_v4_cuda(
             with cp.cuda.Device(cp_dev_id):
                 ext_stream = _get_ext_stream(cp_dev_id, pt_stream)
                 with ext_stream:
-                    _lut_gpu, lut_cp = _get_lut_dlpack(dev)
-                    arena_cp, _ = _dlpack_ptr(arena)
-                    arena_memptr = arena_cp.data
+                    lut_gpu, _ = _get_lut_dlpack(dev)
+                    arena_base_ptr = int(arena.data_ptr())
 
-                    def arena_arg(name: str):
+                    def arena_ptr(name: str) -> int:
                         off = buf_offs.get(name)
-                        if off is None:
-                            return 0
-                        return cp.ndarray((1,), dtype=cp.uint8, memptr=arena_memptr + off)
+                        return 0 if off is None else (arena_base_ptr + off)
 
-                    def ptr_or_null(t):
-                        if t is None:
-                            return 0
-                        v, _ = _dlpack_ptr(t)
-                        return v
+                    def raw_ptr(t) -> int:
+                        return 0 if t is None else int(t.data_ptr())
 
                     args = (
-                        lut_cp,
-                        ptr_or_null(hdr_gpu),
-                        ptr_or_null(ev_gpu),
-                        ptr_or_null(ev_lens_gpu),
+                        int(lut_gpu.data_ptr()),
+                        raw_ptr(hdr_gpu),
+                        raw_ptr(ev_gpu),
+                        raw_ptr(ev_lens_gpu),
                         int(ev_gpu.shape[1]),
-                        ptr_or_null(var_gpu),
-                        ptr_or_null(var_lens_gpu),
+                        raw_ptr(var_gpu),
+                        raw_ptr(var_lens_gpu),
                         int(var_gpu.shape[1]),
                         int(max_ev if need_events else 0),
                         int(max_comp if return_predecoded_events else 0),
                         int(max_cand),
-                        arena_arg("tiles"),
-                        arena_arg("gctx"),
-                        arena_arg("octx"),
-                        arena_arg("ohist"),
-                        arena_arg("comp_h"),
-                        arena_arg("prefix"),
-                        arena_arg("unk_red"),
-                        arena_arg("events"),
-                        arena_arg("ev_val"),
-                        arena_arg("ev_c"),
-                        arena_arg("ev_st"),
-                        arena_arg("ev_vc"),
-                        arena_arg("ad"),
-                        arena_arg("ac"),
-                        arena_arg("atd"),
-                        arena_arg("tf"),
-                        arena_arg("ck"),
-                        arena_arg("ank_ck"),
-                        arena_arg("ck_face"),
-                        arena_arg("kan_actor"),
-                        arena_arg("disc_resp"),
-                        arena_arg("disc_face"),
-                        arena_arg("disc_actor"),
-                        arena_arg("intr"),
-                        arena_arg("unintr"),
-                        arena_arg("cand"),
-                        arena_arg("cand_val"),
-                        arena_arg("ron_t"),
-                        arena_arg("ron_v"),
-                        arena_arg("count_t"),
-                        arena_arg("count_sup"),
-                        arena_arg("wait_t"),
-                        arena_arg("tenpai_t"),
-                        arena_arg("shanten_t"),
-                        arena_arg("shanten_v"),
-                        arena_arg("bwin_t"),
-                        arena_arg("yaku_t"),
-                        arena_arg("shape_t"),
-                        arena_arg("shape_v"),
-                        arena_arg("han_t"),
-                        arena_arg("fu_t"),
-                        arena_arg("fu_v"),
+                        arena_ptr("tiles"),
+                        arena_ptr("gctx"),
+                        arena_ptr("octx"),
+                        arena_ptr("ohist"),
+                        arena_ptr("comp_h"),
+                        arena_ptr("prefix"),
+                        arena_ptr("unk_red"),
+                        arena_ptr("events"),
+                        arena_ptr("ev_val"),
+                        arena_ptr("ev_c"),
+                        arena_ptr("ev_st"),
+                        arena_ptr("ev_vc"),
+                        arena_ptr("ad"),
+                        arena_ptr("ac"),
+                        arena_ptr("atd"),
+                        arena_ptr("tf"),
+                        arena_ptr("ck"),
+                        arena_ptr("ank_ck"),
+                        arena_ptr("ck_face"),
+                        arena_ptr("kan_actor"),
+                        arena_ptr("disc_resp"),
+                        arena_ptr("disc_face"),
+                        arena_ptr("disc_actor"),
+                        arena_ptr("intr"),
+                        arena_ptr("unintr"),
+                        arena_ptr("cand"),
+                        arena_ptr("cand_val"),
+                        arena_ptr("ron_t"),
+                        arena_ptr("ron_v"),
+                        arena_ptr("count_t"),
+                        arena_ptr("count_sup"),
+                        arena_ptr("wait_t"),
+                        arena_ptr("tenpai_t"),
+                        arena_ptr("shanten_t"),
+                        arena_ptr("shanten_v"),
+                        arena_ptr("bwin_t"),
+                        arena_ptr("yaku_t"),
+                        arena_ptr("shape_t"),
+                        arena_ptr("shape_v"),
+                        arena_ptr("han_t"),
+                        arena_ptr("fu_t"),
+                        arena_ptr("fu_v"),
                         int(max_fu_val),
-                        ptr_or_null(fu_err_gpu),
+                        raw_ptr(fu_err_gpu),
                     )
                     kernel((n_rows,), (128,), args)
         if fu_err_gpu is not None:

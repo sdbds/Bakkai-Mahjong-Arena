@@ -382,6 +382,10 @@ impl PyObservation {
     fn forced_tedashi(&self) -> bool {
         self.inner.forced_tedashi
     }
+    #[getter]
+    fn rule(&self) -> PyGameRule {
+        self.inner.rule.into()
+    }
 
     #[getter]
     pub fn events<'py>(&self, py: Python<'py>) -> PyResult<Vec<Py<PyAny>>> {
@@ -662,6 +666,14 @@ impl PyObservation3P {
     #[getter]
     fn forced_tedashi(&self) -> bool {
         self.inner.forced_tedashi
+    }
+    #[getter]
+    fn kita_tiles(&self) -> Vec<Vec<u32>> {
+        self.inner.kita_tiles.to_vec()
+    }
+    #[getter]
+    fn rule(&self) -> PyGameRule {
+        self.inner.rule.into()
     }
 
     #[getter]

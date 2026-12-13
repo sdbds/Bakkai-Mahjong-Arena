@@ -39,7 +39,7 @@ def test_spectator_per_connection_send_lock_and_empty_room_cleanup(tmp_path: Pat
                     self.in_flight += 1
                     self.max_in_flight = max(self.max_in_flight, self.in_flight)
                     try:
-                        await asyncio.sleep(0.02)
+                        await asyncio.sleep(0.01)
                         self.sent.append(payload)
                     finally:
                         self.in_flight -= 1
@@ -49,24 +49,34 @@ def test_spectator_per_connection_send_lock_and_empty_room_cleanup(tmp_path: Pat
 
             ws_ok = _ConcurrencyCheckingWs()
             coord.register_global_spectator(ws_ok, None)
+            # Fire 6 broadcasts concurrently into the bounded maxsize=4 queue: non-blocking,
+            # strictly serialized by the per-spectator writer task, preserving newest frames.
             await asyncio.gather(
                 *(coord._broadcast_global_event({"type": "tick", "i": i}) for i in range(6))
             )
-            assert ws_ok.max_in_flight == 1, "concurrent send_text calls overlapped without per-connection lock"
-            assert len(ws_ok.sent) == 6
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and (
+                not ws_ok.sent or json.loads(ws_ok.sent[-1])["i"] != 5
+            ):
+                await asyncio.sleep(0.01)
+            assert ws_ok.max_in_flight == 1, "concurrent send_text calls overlapped without per-connection writer"
+            assert 1 <= len(ws_ok.sent) <= 4
+            assert json.loads(ws_ok.sent[-1])["i"] == 5
             coord.unregister_global_spectator(ws_ok)
-            assert ws_ok not in coord._spectator_locks
+            assert ws_ok not in coord._spectator_sessions
 
-            # Slow room spectator eviction removes empty spectators_room[match_id] entry & lock
+            # Slow room spectator MUST NOT block _broadcast_spectators, and is evicted after send_timeout_sec
             class _SlowRoomWs:
                 def __init__(self) -> None:
                     self.closed = False
+                    self.close_code: int | None = None
 
                 async def send_text(self, _payload: str) -> None:
                     await asyncio.sleep(5.0)
 
                 async def close(self, code: int = 1000, reason: str = "") -> None:
                     self.closed = True
+                    self.close_code = code
 
             slow_ws = _SlowRoomWs()
             game = ba.ArenaGame(mode="yonma", round_mode="single", seed_hex="0000000000000001", match_id="m-spec-1")
@@ -92,11 +102,17 @@ def test_spectator_per_connection_send_lock_and_empty_room_cleanup(tmp_path: Pat
             coord.register_room_spectator("m-spec-1", slow_ws)
             t0 = time.monotonic()
             await coord._broadcast_spectators(room)
-            assert time.monotonic() - t0 < 1.0
+            # Non-blocking put_nowait returns immediately without waiting for slow_ws!
+            assert time.monotonic() - t0 < 0.08
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and not slow_ws.closed:
+                await asyncio.sleep(0.02)
             assert slow_ws.closed is True
+            assert slow_ws.close_code == 1008
             assert "m-spec-1" not in coord.spectators_room
-            assert slow_ws not in coord._spectator_locks
+            assert slow_ws not in coord._spectator_sessions
         finally:
+            await coord.stop()
             store.close()
 
     asyncio.run(_run())
@@ -367,10 +383,14 @@ def test_event_and_mjai_cursors_advance_only_after_send_and_dead_field_removed(t
                 active_match_id="m-cur-j",
                 active_seat=0,
             )
+            from bakkai_arena.server.matchmaker import _BotDisconnectedError
+
             coord.connections[p_json.bot_id] = conn_j
-            with pytest.raises(RuntimeError, match="broken pipe"):
+            with pytest.raises(_BotDisconnectedError, match="broken pipe"):
                 await coord._exchange_json(room_j, conn_j, 0, g_json.revision, deadline_ms=5000, budget_ms=1000)
             assert room_j.event_cursors[0] == 0
+            assert conn_j.closed is True
+            assert p_json.bot_id not in coord.connections
 
             # MJAI send failure must NOT advance room.mjai_cursors[0]
             g_mjai = ba.ArenaGame(mode="yonma", round_mode="single", seed_hex="000000000000002a", match_id="m-cur-m")
@@ -394,9 +414,11 @@ def test_event_and_mjai_cursors_advance_only_after_send_and_dead_field_removed(t
                 active_seat=0,
             )
             coord.connections[p_mjai.bot_id] = conn_m
-            with pytest.raises(RuntimeError, match="broken pipe"):
+            with pytest.raises(_BotDisconnectedError, match="broken pipe"):
                 await coord._exchange_mjai(room_m, conn_m, 0, g_mjai.revision, deadline_ms=5000, budget_ms=1000)
             assert room_m.mjai_cursors[0] == 0
+            assert conn_m.closed is True
+            assert p_mjai.bot_id not in coord.connections
 
             # Reconnect via attach_connection resets BOTH event_cursors and mjai_cursors to 0
             room_j.event_cursors[0] = 17
@@ -1203,3 +1225,1485 @@ def test_read_gzip_limited_rejects_negative_max_bytes(tmp_path: Path) -> None:
         fh.write(b"hello")
     with pytest.raises(ValueError, match="non-negative"):
         _read_gzip_limited(gz_path, max_bytes=-1)
+
+
+def test_split_admin_ban_vs_owner_self_pause_and_schema_migration(tmp_path: Path) -> None:
+    # 1. Verify idempotent ALTER TABLE migration adds is_paused on legacy DBs lacking the column
+    legacy_dir = tmp_path / "legacy_db"
+    s0 = ArenaStore(legacy_dir)
+    s0.close()
+    raw_conn = sqlite3.connect(str(legacy_dir / "arena.db"))
+    try:
+        cols_before = {str(r[1]) for r in raw_conn.execute("PRAGMA table_info(bots)").fetchall()}
+        assert "is_paused" in cols_before
+        raw_conn.execute("ALTER TABLE bots DROP COLUMN is_paused")
+        raw_conn.commit()
+    finally:
+        raw_conn.close()
+    s1 = ArenaStore(legacy_dir)
+    try:
+        with s1._lock:
+            cols_after = {str(r["name"]) for r in s1._conn.execute("PRAGMA table_info(bots)").fetchall()}
+        assert "is_paused" in cols_after
+    finally:
+        s1.close()
+
+    # 2. End-to-end API + WS semantics for admin ban (isDisabled) vs owner self-pause (isPaused)
+    app = create_arena_app(
+        data_dir=tmp_path / "split_ban_pause",
+        config=ArenaServerConfig(
+            admin_token="adm-root-secret",
+            require_account=True,
+            anchor_fill_after_sec=60.0,
+        ),
+    )
+    coord: ArenaCoordinator = app.state.coordinator
+
+    with TestClient(app) as client:
+        reg_u = client.post(
+            "/api/auth/register",
+            json={"username": "PauseOwner", "password": "strong-password-1"},
+        )
+        assert reg_u.status_code == 200
+        owner_hdr = {"Authorization": f"Bearer {reg_u.json()['sessionToken']}"}
+
+        reg_b = client.post(
+            "/api/bots/register",
+            headers=owner_hdr,
+            json={"name": "SplitStateBot", "protocolHint": "json", "modeHint": "yonma"},
+        )
+        assert reg_b.status_code == 200
+        bot_id = reg_b.json()["bot"]["botId"]
+        api_key = reg_b.json()["apiKey"]
+        assert reg_b.json()["bot"]["isDisabled"] is False
+        assert reg_b.json()["bot"]["isPaused"] is False
+
+        # Non-admin owner CANNOT set or unset isDisabled (HTTP 403)
+        for flag in (True, False):
+            r_forbid = client.patch(
+                f"/api/bots/{bot_id}",
+                headers=owner_hdr,
+                json={"isDisabled": flag},
+            )
+            assert r_forbid.status_code == 403
+
+        # Connect bot and verify it enters queue
+        with client.websocket_connect(
+            "/ws/play?wire=json&mode=yonma&auto_queue=true",
+            headers={"Authorization": f"Bearer {api_key}"},
+        ) as ws:
+            welcome = ws.receive_json()
+            assert welcome["type"] == "welcome"
+            assert welcome["queued"] is True
+            assert coord.is_queued(bot_id, "yonma") is True
+
+            # Owner pauses bot -> 200, dequeued immediately, WS stays OPEN, remains on leaderboard!
+            r_pause = client.patch(
+                f"/api/bots/{bot_id}",
+                headers=owner_hdr,
+                json={"isPaused": True},
+            )
+            assert r_pause.status_code == 200
+            assert r_pause.json()["bot"]["isPaused"] is True
+            assert r_pause.json()["bot"]["isDisabled"] is False
+            assert coord.is_queued(bot_id, "yonma") is False
+            assert bot_id in coord.connections
+
+            lb_ids = {b["botId"] for b in client.get("/api/leaderboard?mode=yonma").json()["bots"]}
+            assert bot_id in lb_ids
+
+            # Enqueue command while paused is rejected with clear error
+            ws.send_json({"type": "enqueue"})
+            enq_reply = ws.receive_json()
+            assert enq_reply["type"] == "enqueued"
+            assert enq_reply["queued"] is False
+            assert "paused" in enq_reply.get("error", "")
+
+            # Owner unpauses bot -> auto-requeues since auto_queue=True
+            r_unpause = client.patch(
+                f"/api/bots/{bot_id}",
+                headers=owner_hdr,
+                json={"isPaused": False},
+            )
+            assert r_unpause.status_code == 200
+            assert r_unpause.json()["bot"]["isPaused"] is False
+            assert coord.is_queued(bot_id, "yonma") is True
+
+            # Admin bans bot (isDisabled=True) -> disconnects idle WS with 4403 & hides from leaderboard
+            r_ban = client.patch(
+                f"/api/bots/{bot_id}",
+                headers={"X-Admin-Token": "adm-root-secret"},
+                json={"isDisabled": True},
+            )
+            assert r_ban.status_code == 200
+            assert r_ban.json()["bot"]["isDisabled"] is True
+            with pytest.raises(WebSocketDisconnect) as exc_ban:
+                ws.receive_json()
+            assert exc_ban.value.code == 4403
+
+        lb_after_ban = {b["botId"] for b in client.get("/api/leaderboard?mode=yonma").json()["bots"]}
+        assert bot_id not in lb_after_ban
+
+        # Owner can NEVER unban an admin-disabled bot via isDisabled or isPaused!
+        assert (
+            client.patch(f"/api/bots/{bot_id}", headers=owner_hdr, json={"isDisabled": False}).status_code
+            == 403
+        )
+        r_pause_banned = client.patch(
+            f"/api/bots/{bot_id}", headers=owner_hdr, json={"isPaused": False}
+        )
+        assert r_pause_banned.status_code == 200
+        assert r_pause_banned.json()["bot"]["isDisabled"] is True
+        assert r_pause_banned.json()["bot"]["isPaused"] is False
+
+        # Banned bot cannot reconnect over WS (4403)
+        with pytest.raises(WebSocketDisconnect) as exc_reconn:
+            with client.websocket_connect(
+                "/ws/play?wire=json&mode=yonma",
+                headers={"Authorization": f"Bearer {api_key}"},
+            ):
+                pass
+        assert exc_reconn.value.code == 4403
+
+
+def test_mid_match_disabled_bot_disconnected_and_paused_bot_not_requeued(tmp_path: Path) -> None:
+    async def _run() -> None:
+        store = ArenaStore(tmp_path / "mid_match_disable_pause")
+        coord = ArenaCoordinator(
+            store,
+            ArenaServerConfig(mode="yonma", round_mode="single", base_turn_ms=25, bank_ms=10),
+        )
+        try:
+            b_dis, _ = store.register_bot("MidDisableBot", protocol_hint="json")
+            b_pau, _ = store.register_bot("MidPauseBot", protocol_hint="json")
+            a1 = store.get_bot("anchor-fast-shanten")
+            a2 = store.get_bot("anchor-tsumogiri")
+            assert a1 is not None and a2 is not None
+
+            class _TrackingWs:
+                def __init__(self) -> None:
+                    self.sent: list[dict[str, Any]] = []
+                    self.close_calls: list[tuple[int, str]] = []
+
+                async def send_text(self, payload: str) -> None:
+                    self.sent.append(json.loads(payload))
+
+                async def close(self, code: int = 1000, reason: str = "") -> None:
+                    self.close_calls.append((code, reason))
+
+            ws_dis = _TrackingWs()
+            ws_pau = _TrackingWs()
+            conn_dis = RemoteBotConnection(profile=b_dis, wire_mode="json", ws=ws_dis, auto_queue=True)
+            conn_pau = RemoteBotConnection(profile=b_pau, wire_mode="json", ws=ws_pau, auto_queue=True)
+            await coord.attach_connection(conn_dis)
+            await coord.attach_connection(conn_pau)
+
+            mid = await coord.spawn_room([b_dis, b_pau, a1, a2], seed_hex="0000000000000003")
+            # Disable one bot and pause the other while match is active
+            await coord.disable_bot_connection(b_dis.bot_id, reason="bot is disabled")
+            coord.pause_bot_connection(b_pau.bot_id)
+            assert conn_dis.closed is False  # Allowed to finish active match
+            assert conn_pau.closed is False
+
+            await asyncio.wait_for(coord.room_tasks[mid], timeout=15.0)
+            await asyncio.sleep(0.05)
+
+            # Disabled bot received match_end, then immediately revoked with 4403 and NOT queued
+            assert any(m.get("type") == "match_end" for m in ws_dis.sent)
+            assert conn_dis.closed is True
+            assert b_dis.bot_id not in coord.connections
+            assert not coord.is_queued(b_dis.bot_id)
+            assert any(code == 4403 for code, _ in ws_dis.close_calls)
+
+            # Paused bot received match_end, stayed connected (NOT closed), and was NOT auto-requeued
+            assert any(m.get("type") == "match_end" for m in ws_pau.sent)
+            assert conn_pau.closed is False
+            assert b_pau.bot_id in coord.connections
+            assert not coord.is_queued(b_pau.bot_id)
+            assert ws_pau.close_calls == []
+        finally:
+            await coord.stop()
+            store.close()
+
+    asyncio.run(_run())
+
+
+def test_ws_api_key_rotation_toctou_rejected_atomically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = create_arena_app(
+        data_dir=tmp_path / "ws_toctou",
+        config=ArenaServerConfig(require_account=True, anchor_fill_after_sec=60.0),
+    )
+    store: ArenaStore = app.state.store
+    coord: ArenaCoordinator = app.state.coordinator
+
+    with TestClient(app) as client:
+        r_u = client.post(
+            "/api/auth/register",
+            json={"username": "ToctouOwner", "password": "strong-password-1"},
+        )
+        hdr = {"Authorization": f"Bearer {r_u.json()['sessionToken']}"}
+        r_b = client.post(
+            "/api/bots/register",
+            headers=hdr,
+            json={"name": "ToctouBot", "protocolHint": "json"},
+        )
+        bot_id = r_b.json()["bot"]["botId"]
+        old_key = r_b.json()["apiKey"]
+        owner_uid = r_u.json()["user"]["userId"]
+
+        # Case A: Rotate key in store right between authenticate_bot and touch_bot_mode -> atomic 4401!
+        orig_auth = store.authenticate_bot
+        rotated_once = False
+
+        def _auth_then_rotate(api_key: str, *, mode: str | None = None, create_rating_row: bool = True):
+            nonlocal rotated_once
+            res = orig_auth(api_key, mode=mode, create_rating_row=create_rating_row)
+            if not rotated_once and res is not None and res.bot_id == bot_id:
+                rotated_once = True
+                store.rotate_bot_api_key(bot_id, owner_user_id=owner_uid)
+            return res
+
+        monkeypatch.setattr(store, "authenticate_bot", _auth_then_rotate)
+        with pytest.raises(WebSocketDisconnect) as exc1:
+            with client.websocket_connect(
+                "/ws/play?wire=json&auto_queue=false",
+                headers={"Authorization": f"Bearer {old_key}"},
+            ):
+                pass
+        assert exc1.value.code == 4401
+        assert bot_id not in coord.connections
+
+        # Case B: Rotate key + bump _conn_gen right AFTER touch_bot_mode (simulating race during ws.accept)
+        monkeypatch.setattr(store, "authenticate_bot", orig_auth)
+        r_rot = client.post(f"/api/bots/{bot_id}/rotate-key", headers=hdr)
+        key_v2 = r_rot.json()["apiKey"]
+
+        orig_touch = store.touch_bot_mode
+        raced_accept = False
+
+        def _touch_then_revoke(bid: str, mode: str, **kw: Any):
+            nonlocal raced_accept
+            prof = orig_touch(bid, mode, **kw)
+            if not raced_accept and prof is not None and bid == bot_id:
+                raced_accept = True
+                store.rotate_bot_api_key(bot_id, owner_user_id=owner_uid)
+                coord._conn_gen_seq += 1
+                coord._conn_gen[bot_id] = coord._conn_gen_seq
+            return prof
+
+        monkeypatch.setattr(store, "touch_bot_mode", _touch_then_revoke)
+        with client.websocket_connect(
+            "/ws/play?wire=json&auto_queue=false",
+            headers={"Authorization": f"Bearer {key_v2}"},
+        ) as ws_raced:
+            with pytest.raises(WebSocketDisconnect) as exc2:
+                ws_raced.receive_json()
+            assert exc2.value.code == 4401
+        assert bot_id not in coord.connections
+
+
+def test_non_ascii_admin_token_and_oauth_state_do_not_500(tmp_path: Path) -> None:
+    from bakkai_arena.server.oauth import OAuthConfig, OAuthProviderConfig
+
+    app = create_arena_app(
+        data_dir=tmp_path / "non_ascii_cmp",
+        config=ArenaServerConfig(
+            admin_token="ascii-admin-secret",
+            oauth=OAuthConfig(github=OAuthProviderConfig("github", "cid", "csec")),
+        ),
+    )
+    with TestClient(app) as client:
+        # Latin-1 non-ASCII header bytes (0xe9 = 'é') must return 403, NOT HTTP 500 TypeError
+        import httpx
+
+        r_admin = client.post(
+            "/api/admin/mlai/sync",
+            headers=httpx.Headers([(b"x-admin-token", b"s\xe9cr\xe8t-non-ascii")]),
+            json={"mode": "yonma", "bots": []},
+        )
+        assert r_admin.status_code == 403
+
+        # Non-ASCII OAuth state query parameter must redirect cleanly with invalid_state (302), NOT 500
+        client.cookies.set("bakkai_oauth_state", "valid-ascii-cookie")
+        r_oauth = client.get(
+            "/api/auth/oauth/github/callback",
+            params={"code": "abc", "state": "非ASCII状態"},
+            follow_redirects=False,
+        )
+        assert r_oauth.status_code == 302
+        assert "auth_error=invalid_state" in r_oauth.headers["location"]
+
+        r_oauth_err = client.get(
+            "/api/auth/oauth/github/callback",
+            params={"error": "access_denied", "state": "非ASCII状態"},
+            follow_redirects=False,
+        )
+        assert r_oauth_err.status_code == 302
+        assert "auth_error=cancelled" in r_oauth_err.headers["location"]
+
+
+@pytest.mark.parametrize("wire", ["bap1", "json", "mjai"])
+def test_outbound_send_timeout_preserves_bank_and_detaches_broken_socket(
+    tmp_path: Path, wire: str
+) -> None:
+    async def _run() -> None:
+        store = ArenaStore(tmp_path / f"out_to_{wire}")
+        coord = ArenaCoordinator(
+            store,
+            ArenaServerConfig(
+                mode="yonma",
+                round_mode="single",
+                base_turn_ms=500,
+                bank_ms=10_000,
+                send_timeout_sec=0.05,
+            ),
+        )
+        try:
+            prof, _ = store.register_bot(f"SlowOut-{wire}", protocol_hint=wire)
+            anchors = [
+                store.get_bot("anchor-fast-shanten"),
+                store.get_bot("anchor-shanten-dama"),
+                store.get_bot("anchor-tsumogiri"),
+            ]
+            assert all(a is not None for a in anchors)
+
+            class _HangingSendWs:
+                def __init__(self) -> None:
+                    self.closed = False
+                    self.close_code: int | None = None
+
+                async def send_text(self, _t: str) -> None:
+                    await asyncio.sleep(5.0)
+
+                async def send_bytes(self, _b: bytes) -> None:
+                    await asyncio.sleep(5.0)
+
+                async def close(self, code: int = 1000, reason: str = "") -> None:
+                    self.closed = True
+                    self.close_code = code
+
+            ws = _HangingSendWs()
+            game = ba.ArenaGame(mode="yonma", round_mode="single", seed_hex="000000000000002a", match_id=f"m-to-{wire}")
+            room = ActiveRoomState(
+                match_id=f"m-to-{wire}",
+                mode="yonma",
+                round_mode="single",
+                rule_preset="tenhou",
+                seed_hex="000000000000002a",
+                started_at_ms=0,
+                game=game,
+                seat_profiles=[prof, *anchors],
+                bank_remaining_ms=[10_000] * 4,
+                timeouts=[0] * 4,
+            )
+            conn = RemoteBotConnection(
+                profile=prof,
+                wire_mode=wire,
+                ws=ws,
+                active_match_id=room.match_id,
+                active_seat=0,
+            )
+            coord.connections[prof.bot_id] = conn
+
+            await coord._prompt_and_commit_seat(room, game.revision, 0)
+            await asyncio.sleep(0.02)
+
+            # Bank MUST be preserved (not wiped to 0), broken socket detached & closed!
+            assert room.bank_remaining_ms[0] == 10_000
+            assert room.timeouts[0] == 1
+            assert conn.closed is True
+            assert prof.bot_id not in coord.connections
+            assert ws.closed is True
+            assert ws.close_code == 1008
+        finally:
+            await coord.stop()
+            store.close()
+
+    asyncio.run(_run())
+
+
+def test_spectator_per_ip_cap_and_kyoku_key_refreshes_across_kyokus(tmp_path: Path) -> None:
+    app = create_arena_app(
+        data_dir=tmp_path / "spec_ip_cap",
+        config=ArenaServerConfig(max_spectators_per_ip=2),
+    )
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/spectate") as ws1:
+            assert ws1.receive_json()["type"] == "initial_rooms"
+            with client.websocket_connect("/ws/spectate") as ws2:
+                assert ws2.receive_json()["type"] == "initial_rooms"
+                # 3rd concurrent spectator from same IP is rejected with 1013
+                with pytest.raises(WebSocketDisconnect) as exc3:
+                    with client.websocket_connect("/ws/spectate"):
+                        pass
+                assert exc3.value.code == 1013
+        # Once previous spectators disconnect, slot is freed cleanly
+        with client.websocket_connect("/ws/spectate") as ws4:
+            assert ws4.receive_json()["type"] == "initial_rooms"
+
+    # Verify kyoku_key reads snap["round"] and refreshes bank/timeouts on next kyoku
+    store = ArenaStore(tmp_path / "kyoku_key_data")
+    try:
+        anchors = [
+            store.get_bot("anchor-fast-shanten"),
+            store.get_bot("anchor-shanten-dama"),
+            store.get_bot("anchor-tsumogiri"),
+            store.get_bot("anchor-tsumogiri"),
+        ]
+        game = ba.ArenaGame(mode="yonma", round_mode="south", seed_hex="0000000000000042", match_id="m-kk")
+        room = ActiveRoomState(
+            match_id="m-kk",
+            mode="yonma",
+            round_mode="south",
+            rule_preset="tenhou",
+            seed_hex="0000000000000042",
+            started_at_ms=1000,
+            game=game,
+            seat_profiles=anchors,
+            bank_remaining_ms=[15_000] * 4,
+            timeouts=[0] * 4,
+        )
+        s0 = room.spectator_summary()
+        r0 = s0["snapshot"]["round"]
+        assert room._spec_kyoku_key == (r0["roundWind"], r0["handNumber"], r0["honba"], r0["dealerSeat"])
+        # Cached JSON string returns identical object on repeated calls without state change
+        j1 = room.spectator_snapshot_json()
+        j2 = room.spectator_snapshot_json()
+        assert j1 is j2
+
+        # Mutate bank mid-kyoku -> stays frozen in kyoku 1
+        room.bank_remaining_ms[0] = 9_500
+        room.timeouts[0] = 1
+        s_mid = room.spectator_summary()
+        assert s_mid["seats"][0]["bankMs"] == 15_000
+        assert s_mid["seats"][0]["timeouts"] == 0
+
+        # Step until kyoku advances (round tuple changes)
+        start_key = room._spec_kyoku_key
+        while not game.done():
+            rev = game.revision
+            for s in list(game.active_seats):
+                game.apply_timeout(s, expected_revision=rev)
+            rnd = game.snapshot()["round"]
+            cur_key = (rnd["roundWind"], rnd["handNumber"], rnd["honba"], rnd["dealerSeat"])
+            if cur_key != start_key:
+                break
+        assert not game.done()
+        s_next = room.spectator_summary()
+        assert room._spec_kyoku_key != start_key
+        assert s_next["seats"][0]["bankMs"] == 9_500
+        assert s_next["seats"][0]["timeouts"] == 1
+    finally:
+        store.close()
+
+
+def test_attach_connection_rebinds_before_slow_old_close(tmp_path: Path) -> None:
+    async def _run() -> None:
+        store = ArenaStore(tmp_path / "attach_rebind")
+        coord = ArenaCoordinator(store, ArenaServerConfig(send_timeout_sec=1.5))
+        try:
+            bot, _ = store.register_bot("RebindBot", protocol_hint="json")
+            anchors = [
+                store.get_bot("anchor-fast-shanten"),
+                store.get_bot("anchor-shanten-dama"),
+                store.get_bot("anchor-tsumogiri"),
+            ]
+
+            class _SlowCloseWs:
+                def __init__(self) -> None:
+                    self.close_started = asyncio.Event()
+
+                async def close(self, code: int = 1000, reason: str = "") -> None:
+                    self.close_started.set()
+                    await asyncio.sleep(1.0)
+
+            class _FastWs:
+                async def close(self, code: int = 1000, reason: str = "") -> None:
+                    pass
+
+            game = ba.ArenaGame(mode="yonma", round_mode="single", seed_hex="0000000000000001", match_id="m-rebind")
+            room = ActiveRoomState(
+                match_id="m-rebind",
+                mode="yonma",
+                round_mode="single",
+                rule_preset="tenhou",
+                seed_hex="0000000000000001",
+                started_at_ms=0,
+                game=game,
+                seat_profiles=[bot, *anchors],
+                bank_remaining_ms=[5000] * 4,
+                timeouts=[0] * 4,
+            )
+            coord.active_rooms["m-rebind"] = room
+
+            old_ws = _SlowCloseWs()
+            old_conn = RemoteBotConnection(profile=bot, wire_mode="json", ws=old_ws, auto_queue=False)
+            await coord.attach_connection(old_conn)
+            assert old_conn.active_match_id == "m-rebind"
+
+            new_conn = RemoteBotConnection(profile=bot, wire_mode="json", ws=_FastWs(), auto_queue=False)
+            t0 = time.monotonic()
+            await coord.attach_connection(new_conn)
+            elapsed = time.monotonic() - t0
+            assert elapsed < 0.1
+            assert coord.connections[bot.bot_id] is new_conn
+            assert new_conn.active_match_id == "m-rebind"
+            assert new_conn.active_seat == 0
+            assert old_conn.closed is True
+            await asyncio.wait_for(old_ws.close_started.wait(), timeout=0.5)
+        finally:
+            await coord.stop()
+            store.close()
+
+    asyncio.run(_run())
+
+
+def test_rate_limiter_isolation_ipv6_prefix_xff_walk_and_scrypt_semaphore(tmp_path: Path) -> None:
+    from starlette.requests import Request
+    from bakkai_arena.server.app import _client_ip, _normalize_rate_limit_ip
+    from bakkai_arena.server.store import _SCRYPT_SEMAPHORE
+
+    assert _SCRYPT_SEMAPHORE._value == 4  # BoundedSemaphore(4)
+
+    # IPv6 /64 normalization and IPv4-mapped unwrapping
+    assert _normalize_rate_limit_ip("2001:db8:abcd:0012::1") == "2001:db8:abcd:12::/64"
+    assert _normalize_rate_limit_ip("2001:db8:abcd:0012:ffff::99") == "2001:db8:abcd:12::/64"
+    assert _normalize_rate_limit_ip("::ffff:198.51.100.9") == "198.51.100.9"
+
+    # Right-to-left XFF walk skips multiple trusted proxies
+    cfg = ArenaServerConfig(trusted_proxies=("127.0.0.1", "172.18.0.0/16", "10.0.0.0/8"))
+
+    def _req(peer: str, xff: str) -> Request:
+        return Request(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/api/status",
+                "query_string": b"",
+                "scheme": "http",
+                "client": (peer, 12345),
+                "server": ("internal", 8765),
+                "headers": [(b"x-forwarded-for", xff.encode("latin-1"))],
+            }
+        )
+
+    assert _client_ip(_req("127.0.0.1", "9.9.9.9, 198.51.100.77, 172.18.0.5, 10.0.0.2"), cfg) == "198.51.100.77"
+
+    # Public limiter flood cannot evict auth_limiter admin_token_fail lockout
+    app = create_arena_app(
+        data_dir=tmp_path / "rl_iso",
+        config=ArenaServerConfig(admin_token="secret-xyz"),
+    )
+    app.state.public_limiter._max_buckets = 16
+    with TestClient(app) as client:
+        for _ in range(15):
+            assert (
+                client.post(
+                    "/api/admin/mlai/sync",
+                    headers={"X-Admin-Token": "bad"},
+                    json={"mode": "yonma", "bots": []},
+                ).status_code
+                == 403
+            )
+        # Flood public_limiter with >16 distinct buckets
+        for i in range(40):
+            app.state.public_limiter.check("public_analytics", f"198.51.100.{i}", limit=120, window_sec=60.0)
+        # Admin lockout in auth_limiter must still be enforced!
+        assert (
+            client.post(
+                "/api/admin/mlai/sync",
+                headers={"X-Admin-Token": "secret-xyz"},
+                json={"mode": "yonma", "bots": []},
+            ).status_code
+            == 429
+        )
+
+
+def test_openskill_large_spread_stability_and_mlai_mu_bounds(tmp_path: Path) -> None:
+    import math
+    from bakkai_arena.server.openskill import OpenSkillRating, rate_ffa
+
+    extreme = [
+        OpenSkillRating(mu=5000.0, sigma=1.0),
+        OpenSkillRating(mu=25.0, sigma=1.0),
+        OpenSkillRating(mu=25.0, sigma=1.0),
+        OpenSkillRating(mu=25.0, sigma=1.0),
+    ]
+    updated = rate_ffa(extreme, [1, 2, 3, 4])
+    assert len(updated) == 4
+    assert all(math.isfinite(r.mu) and math.isfinite(r.sigma) and r.sigma > 0.0 for r in updated)
+    # Reverse upset also remains finite with no overflow or ZeroDivisionError
+    upset = rate_ffa(extreme, [4, 1, 2, 3])
+    assert all(math.isfinite(r.mu) and math.isfinite(r.sigma) and r.sigma > 0.0 for r in upset)
+
+    store = ArenaStore(tmp_path / "mlai_bounds")
+    try:
+        with pytest.raises(ValueError, match="mu must be within"):
+            store.sync_mlai_leaderboard([{"botId": "pro_01", "mu": 1e9, "sigma": 2.0, "games": 10}])
+        with pytest.raises(ValueError, match="sigma must be within"):
+            store.sync_mlai_leaderboard([{"botId": "pro_01", "mu": 25.0, "sigma": 1e9, "games": 10}])
+    finally:
+        store.close()
+
+
+def test_prune_replays_clears_db_before_unlink_and_download_handles_missing_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ArenaStore(tmp_path / "prune_order")
+    try:
+        bots = [store.register_bot(f"PruneOrd-{i}")[0].bot_id for i in range(4)]
+        old_ms = int(time.time() * 1000) - 10 * 86_400_000
+        store.record_finished_match(
+            match_id="m-order-1",
+            mode="yonma",
+            round_mode="single",
+            rule_preset="tenhou",
+            seed_hex="0000000000000001",
+            started_at_ms=old_ms - 1000,
+            ended_at_ms=old_ms,
+            total_steps=10,
+            seat_bot_ids=bots,
+            scores=[40_000, 25_000, 20_000, 15_000],
+            ranks_1based=[1, 2, 3, 4],
+            payoffs_pt=[50_000, 5_000, -15_000, -40_000],
+            seat_timeouts=[0, 0, 0, 0],
+            bkr_bytes=b"BKR1-ORDER-TEST",
+        )
+
+        seen_relpath_at_unlink: list[str] = []
+        orig_unlink = Path.unlink
+
+        def _spy_unlink(self_path: Path, *args: Any, **kwargs: Any) -> None:
+            if self_path.name == "m-order-1.bkr":
+                with store._read_conn() as rconn:
+                    row = rconn.execute(
+                        "SELECT bkr_relpath FROM matches WHERE match_id = 'm-order-1'"
+                    ).fetchone()
+                seen_relpath_at_unlink.append(str(row["bkr_relpath"]))
+            return orig_unlink(self_path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", _spy_unlink)
+        res = store.prune_replays(max_age_days=1)
+        assert res["deletedFiles"] == 1
+        assert seen_relpath_at_unlink == [""]
+
+        # Simulate concurrent unlink right before Path.read_bytes() in get_match_bkr_bytes -> returns None
+        store.record_finished_match(
+            match_id="m-race-dl",
+            mode="yonma",
+            round_mode="single",
+            rule_preset="tenhou",
+            seed_hex="0000000000000002",
+            started_at_ms=old_ms,
+            ended_at_ms=old_ms + 1000,
+            total_steps=10,
+            seat_bot_ids=bots,
+            scores=[40_000, 25_000, 20_000, 15_000],
+            ranks_1based=[1, 2, 3, 4],
+            payoffs_pt=[50_000, 5_000, -15_000, -40_000],
+            seat_timeouts=[0, 0, 0, 0],
+            bkr_bytes=b"BKR1-RACE-DL",
+        )
+
+        def _vanished_read(_self: Path) -> bytes:
+            raise FileNotFoundError("unlinked concurrently")
+
+        monkeypatch.setattr(Path, "read_bytes", _vanished_read)
+        assert store.get_match_bkr_bytes("m-race-dl") is None
+    finally:
+        store.close()
+
+
+def test_low_hardening_oauth_nondict_client_batch_anchors_env_and_backfill_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+    from bakkai_arena.server.client import _feed_mjai_bot
+    from bakkai_arena.server.mlai_sync import _apply_foundation_cf_analytics_locked
+    from bakkai_arena.server.oauth import (
+        OAuthError,
+        OAuthProviderConfig,
+        exchange_code_and_fetch_profile,
+    )
+
+    # 1. OAuth non-dict JSON payloads raise OAuthError (not AttributeError)
+    async def _check_oauth() -> None:
+        transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=["not-a-dict"]))
+        for prov in ("github", "google", "x"):
+            with pytest.raises(OAuthError) as exc:
+                await exchange_code_and_fetch_profile(
+                    OAuthProviderConfig(prov, "cid", "csec"),
+                    code="c",
+                    code_verifier="v" * 48,
+                    redirect_uri="https://example.com/cb",
+                    transport=transport,
+                )
+            assert exc.value.code == "exchange_failed"
+
+    asyncio.run(_check_oauth())
+
+    # 2. _feed_mjai_bot runs sync loop in single to_thread call and returns final event's reply only
+    async def _check_mjai_feed() -> None:
+        thread_calls = 0
+        orig_to_thread = asyncio.to_thread
+
+        async def _count_to_thread(fn: Any, *a: Any, **kw: Any) -> Any:
+            nonlocal thread_calls
+            thread_calls += 1
+            return await orig_to_thread(fn, *a, **kw)
+
+        monkeypatch.setattr(asyncio, "to_thread", _count_to_thread)
+
+        class _Bot:
+            def __init__(self) -> None:
+                self.replies = ['{"type":"dahai"}', ""]
+                self.idx = 0
+
+            def react(self, _line: str) -> str:
+                out = self.replies[self.idx]
+                self.idx += 1
+                return out
+
+        bot = _Bot()
+        out = await _feed_mjai_bot(bot, [{"type": "start_kyoku"}, {"type": "tsumo"}])
+        assert thread_calls == 1
+        assert out == '{"type":"none"}'
+
+    asyncio.run(_check_mjai_feed())
+
+    # 3. builtin_anchors_disabled checks ARENA_DISABLE_BUILTIN_ANCHORS env var
+    monkeypatch.setenv("ARENA_DISABLE_BUILTIN_ANCHORS", "true")
+    store_no_anc = ArenaStore(tmp_path / "no_anc_env")
+    try:
+        assert store_no_anc.builtin_anchors_disabled() is True
+        assert store_no_anc.get_bot("anchor-fast-shanten") is None
+    finally:
+        store_no_anc.close()
+    monkeypatch.delenv("ARENA_DISABLE_BUILTIN_ANCHORS", raising=False)
+
+    # 4. backfill_match_styles safely skips escaping bkr_relpath; bot_ratings.last_seen_ms monotonic
+    store = ArenaStore(tmp_path / "low_store")
+    try:
+        bots = [store.register_bot(f"LowBot-{i}")[0].bot_id for i in range(4)]
+        base_ts = int(time.time() * 1000) + 100_000
+        # Record newer match then older match -> bot_ratings.last_seen_ms must stay at newer timestamp
+        store.record_finished_match(
+            match_id="m-newer",
+            mode="yonma",
+            round_mode="single",
+            rule_preset="tenhou",
+            seed_hex="0000000000000001",
+            started_at_ms=base_ts + 5000,
+            ended_at_ms=base_ts + 9000,
+            total_steps=10,
+            seat_bot_ids=bots,
+            scores=[40_000, 25_000, 20_000, 15_000],
+            ranks_1based=[1, 2, 3, 4],
+            payoffs_pt=[50_000, 5_000, -15_000, -40_000],
+            seat_timeouts=[0, 0, 0, 0],
+            bkr_bytes=b"",
+        )
+        store.record_finished_match(
+            match_id="m-older",
+            mode="yonma",
+            round_mode="single",
+            rule_preset="tenhou",
+            seed_hex="0000000000000002",
+            started_at_ms=base_ts + 1000,
+            ended_at_ms=base_ts + 2000,
+            total_steps=10,
+            seat_bot_ids=bots,
+            scores=[40_000, 25_000, 20_000, 15_000],
+            ranks_1based=[1, 2, 3, 4],
+            payoffs_pt=[50_000, 5_000, -15_000, -40_000],
+            seat_timeouts=[0, 0, 0, 0],
+            bkr_bytes=b"",
+        )
+        assert store.get_bot(bots[0], mode="yonma").last_seen_ms == base_ts + 9000
+
+        # Malicious path traversal bkr_relpath in DB must be skipped by backfill_match_styles
+        outside = tmp_path / "escape.bkr"
+        outside.write_bytes(b"not-a-valid-replay")
+        with store._lock, store._conn:
+            store._conn.execute(
+                "UPDATE matches SET bkr_relpath = '../escape.bkr' WHERE match_id = 'm-older'"
+            )
+        bf = store.backfill_match_styles()
+        assert bf["populated"] == 0 and bf["skipped"] >= 1
+
+        # 5. _apply_foundation_cf_analytics_locked must NOT insert duplicate pro_00 participant/style rows
+        #    for an opponent fallback seat (seat=0) when target_seat=2.
+        with store._lock, store._conn:
+            store._conn.execute(
+                """
+                INSERT INTO matches (
+                    match_id, mode, round_mode, rule_preset, seed_hex,
+                    started_at_ms, ended_at_ms, total_steps, bkr_relpath,
+                    bkr_size_bytes, bkr_sha256, seats_json, meta_json
+                ) VALUES ('cf-test-avg-s2', 'yonma', 'south', 'mleague', '01', 1000, 2000, 0, '', 0, '', '[]', '{}')
+                """
+            )
+            store._conn.execute(
+                """
+                INSERT INTO bot_match_participants (
+                    match_id, seat, bot_id, mode, ended_at_ms,
+                    score, rank, payoff_pt, ordinal_after, ordinal_delta, timeouts
+                ) VALUES ('cf-test-avg-s2', 2, 'pro_00', 'yonma', 2000, 30000, 2, 10000, 10.0, 0.5, 0)
+                """
+            )
+            ok = _apply_foundation_cf_analytics_locked(
+                store,
+                "cf-test-avg-s2",
+                target_seat=2,
+                ended_at_ms=2000,
+                seats_raw=[
+                    {"seat": 0, "model_id": "unknown_fallback", "is_fallback": True, "score": -5000, "rank": 4, "points": -55.0},
+                    {"seat": 1, "model_id": "pro_01", "score": 28000, "rank": 2, "points": 8.0},
+                    {"seat": 2, "model_id": "pro_00", "score": 35000, "rank": 1, "points": 55.0},
+                    {"seat": 3, "model_id": "pro_02", "score": 22000, "rank": 3, "points": -8.0},
+                ],
+                seat_styles_raw=[
+                    {"kyokus": 8, "discards": 80, "wins": 5},
+                    {"kyokus": 8, "discards": 80, "wins": 1, "deal_ins": 3, "deal_in_pts_sum": 24000},
+                    {"kyokus": 8, "discards": 80, "wins": 2, "win_pts_sum": 16000},
+                    {"kyokus": 8, "discards": 80, "wins": 0},
+                ],
+                pair_deal_ins_raw=[[1, 0, 2, 16000], [1, 2, 1, 8000]],
+            )
+            assert ok is True
+            pro00_parts = store._conn.execute(
+                "SELECT seat, score, rank, ordinal_after FROM bot_match_participants "
+                "WHERE match_id = 'cf-test-avg-s2' AND bot_id = 'pro_00'"
+            ).fetchall()
+            assert len(pro00_parts) == 1
+            assert int(pro00_parts[0]["seat"]) == 2
+            assert int(pro00_parts[0]["score"]) == 35000
+            assert float(pro00_parts[0]["ordinal_after"]) == pytest.approx(10.0)
+            pro00_styles = store._conn.execute(
+                "SELECT seat, wins, kyokus FROM bot_match_styles "
+                "WHERE match_id = 'cf-test-avg-s2' AND bot_id = 'pro_00'"
+            ).fetchall()
+            assert len(pro00_styles) == 1
+            assert int(pro00_styles[0]["seat"]) == 2 and int(pro00_styles[0]["wins"]) == 2
+
+        hist = store.get_bot_rating_history("pro_00", mode="yonma")
+        assert len(hist) == 1
+        assert hist[0]["matchId"] == "cf-test-avg-s2"
+        assert hist[0]["ordinalAfter"] == pytest.approx(10.0)
+        assert hist[0]["score"] == 35000
+        assert hist[0]["rank"] == 1
+
+        cf_matches, cf_total = store.list_bot_matches("pro_00", mode="yonma")
+        assert cf_total == 1
+        assert cf_matches[0]["botSeat"]["seat"] == 2
+        assert cf_matches[0]["botSeat"]["score"] == 35000
+
+        h2h = store.list_bot_head_to_head("pro_00", mode="yonma")
+        assert h2h is not None
+        by_opp = {o["botId"]: o for o in h2h["opponents"]}
+        assert set(by_opp.keys()) == {"pro_01", "pro_02"}
+        assert by_opp["pro_01"]["games"] == 1
+        assert by_opp["pro_01"]["oppToSelfDealIns"] == 1
+        assert by_opp["pro_01"]["oppToSelfDealInPts"] == 8000
+
+        h2h_det = store.get_bot_head_to_head_detail("pro_00", "pro_01", mode="yonma")
+        assert h2h_det is not None
+        assert h2h_det["summary"]["games"] == 1
+        assert h2h_det["recentMatches"][0]["selfSeat"]["seat"] == 2
+
+        det_pro00 = store.get_bot_detail("pro_00", mode="yonma")
+        assert det_pro00 is not None
+        assert det_pro00["careerStats"]["kyokus"] == 8
+        assert det_pro00["careerStats"]["wins"] == 2
+        assert det_pro00["careerStats"]["tobiCount"] == 0
+
+        agg_all = store._aggregate_bots_metrics_for_period(mode="yonma", period="all")
+        assert agg_all["bots"]["pro_00"]["games"] == 1
+        assert agg_all["bots"]["pro_00"]["kyokus"] == 8
+    finally:
+        store.close()
+
+
+def test_sqlite_indexes_explain_query_plan_and_analytics_gen_and_no_dup_get_bot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = create_arena_app(
+        data_dir=tmp_path / "perf_plan",
+        config=ArenaServerConfig(require_account=True, allow_open_registration=True),
+    )
+    store: ArenaStore = app.state.store
+
+    # 1. Verify EXPLAIN QUERY PLAN uses all new indexes & CROSS JOIN driving from `a`
+    with store._read_conn() as conn:
+        axis_plan = " ".join(
+            str(r["detail"])
+            for r in conn.execute(
+                """
+                EXPLAIN QUERY PLAN
+                WITH ranked AS (
+                    SELECT s.bot_id, s.kyokus, s.discards, s.open_hands, s.deal_ins,
+                           ROW_NUMBER() OVER (PARTITION BY s.bot_id ORDER BY s.ended_at_ms DESC, s.match_id DESC) AS rn
+                    FROM bot_match_styles s
+                    JOIN bots b ON b.bot_id = s.bot_id
+                    WHERE s.mode = 'yonma' AND COALESCE(b.is_disabled, 0) = 0
+                )
+                SELECT COUNT(*) FROM ranked WHERE rn <= 300 GROUP BY bot_id
+                """
+            ).fetchall()
+        )
+        assert "idx_bot_match_styles_mode_bot_ended" in axis_plan
+
+        period_s_plan = " ".join(
+            str(r["detail"])
+            for r in conn.execute(
+                """
+                EXPLAIN QUERY PLAN
+                SELECT s.bot_id, SUM(s.kyokus)
+                FROM bot_match_styles s
+                JOIN bots b ON b.bot_id = s.bot_id
+                WHERE s.mode = 'yonma' AND COALESCE(b.is_disabled, 0) = 0
+                  AND s.ended_at_ms >= 1000 AND s.ended_at_ms <= 2000
+                GROUP BY s.bot_id
+                """
+            ).fetchall()
+        )
+        assert "idx_bot_match_styles_mode_ended" in period_s_plan
+
+        period_p_plan = " ".join(
+            str(r["detail"])
+            for r in conn.execute(
+                """
+                EXPLAIN QUERY PLAN
+                SELECT MIN(ended_at_ms), MAX(ended_at_ms)
+                FROM bot_match_participants
+                WHERE mode = 'yonma'
+                """
+            ).fetchall()
+        )
+        assert "idx_bot_match_participants_mode_ended" in period_p_plan
+
+        bkr_plan = " ".join(
+            str(r["detail"])
+            for r in conn.execute(
+                """
+                EXPLAIN QUERY PLAN
+                SELECT COALESCE(SUM(bkr_size_bytes), 0)
+                FROM matches
+                WHERE bkr_relpath != ''
+                """
+            ).fetchall()
+        )
+        assert "idx_matches_bkr_active_bytes" in bkr_plan
+
+        h2h_plan_rows = [
+            str(r["detail"])
+            for r in conn.execute(
+                """
+                EXPLAIN QUERY PLAN
+                SELECT b.bot_id, COUNT(*)
+                FROM bot_match_participants a
+                CROSS JOIN bot_match_participants b
+                  ON b.mode = a.mode AND b.match_id = a.match_id
+                 AND b.seat != a.seat AND b.bot_id != a.bot_id
+                CROSS JOIN bots ob ON ob.bot_id = b.bot_id
+                WHERE a.bot_id = 'pro_01' AND a.mode = 'yonma'
+                GROUP BY b.bot_id
+                """
+            ).fetchall()
+        ]
+        assert h2h_plan_rows[0].startswith("SEARCH a USING INDEX")
+        assert "idx_bot_match_participants_match" in h2h_plan_rows[1]
+
+    # 2. Verify _analytics_gen is lock-free and NOT bumped by touch_bot_mode / session auth
+    with TestClient(app) as client:
+        r_u = client.post(
+            "/api/auth/register",
+            json={"username": "AnonCanManage", "password": "strong-password-1"},
+        )
+        hdr = {"Authorization": f"Bearer {r_u.json()['sessionToken']}"}
+        assert client.patch("/api/auth/me", headers=hdr, json={"isAnonymous": True}).status_code == 200
+        r_b = client.post("/api/bots/register", headers=hdr, json={"name": "AnonOwnedBot"})
+        bot_id = r_b.json()["bot"]["botId"]
+
+        ag_before = store._analytics_gen
+        store.touch_bot_mode(bot_id, "yonma")
+        store.authenticate_session(r_u.json()["sessionToken"])
+        assert store._analytics_gen == ag_before
+
+        # 3. GET /api/bots/{bot_id} must NOT call store.get_bot (only get_bot_detail) and still set canManage=True!
+        get_bot_calls = 0
+        orig_get_bot = store.get_bot
+
+        def _spy_get_bot(*a: Any, **kw: Any) -> Any:
+            nonlocal get_bot_calls
+            get_bot_calls += 1
+            return orig_get_bot(*a, **kw)
+
+        monkeypatch.setattr(store, "get_bot", _spy_get_bot)
+        det = client.get(f"/api/bots/{bot_id}?mode=yonma", headers=hdr)
+        assert det.status_code == 200
+        assert get_bot_calls == 0
+        assert det.json()["canManage"] is True
+        assert det.json()["bot"]["ownerUserId"] is None  # Still anonymous publicly
+
+
+def test_post_commit_analytics_gen_snapshot_cache_and_reader_pool_hygiene(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bakkai_arena.server.mlai_sync import import_foundation_analytics_jsonl
+    from bakkai_arena.server.style import STYLE_WINDOW_MATCHES, MatchSeatStyleStats
+
+    store = ArenaStore(tmp_path / "snap_cache_store")
+    try:
+        bots = [store.register_bot(f"SnapBot-{i}")[0].bot_id for i in range(4)]
+        now_ms = int(time.time() * 1000)
+        st_open = MatchSeatStyleStats(kyokus=12, discards=120, open_hands=6, deal_ins=1, wins=3)
+        st_closed = MatchSeatStyleStats(kyokus=12, discards=120, open_hands=0, deal_ins=3, wins=1)
+        store.record_finished_match(
+            match_id="m-snap-1",
+            mode="yonma",
+            round_mode="south",
+            rule_preset="tenhou",
+            seed_hex="0000000000000001",
+            started_at_ms=now_ms - 10_000,
+            ended_at_ms=now_ms - 5_000,
+            total_steps=100,
+            seat_bot_ids=bots,
+            scores=[40_000, 25_000, 20_000, 15_000],
+            ranks_1based=[1, 2, 3, 4],
+            payoffs_pt=[50_000, 5_000, -15_000, -40_000],
+            seat_timeouts=[0, 0, 0, 0],
+            bkr_bytes=b"",
+            seat_style_stats=[st_open, st_closed, st_closed, st_closed],
+        )
+
+        # 1. Post-commit _analytics_gen: rollback leaves _analytics_gen unchanged,
+        #    and in-transaction callbacks observe the pre-commit generation.
+        gen_before = store._analytics_gen
+        with pytest.raises(ValueError):
+            store.sync_mlai_leaderboard(
+                [
+                    {"botId": "pro_01", "games": 5, "mu": 26.0, "sigma": 5.0},
+                    {"botId": "pro_02", "games": -1, "mu": 25.0, "sigma": 5.0},
+                ],
+                mode="yonma",
+            )
+        assert store._analytics_gen == gen_before
+
+        observed_in_tx: list[tuple[int, bool]] = []
+        orig_get_locked = store._get_bot_locked
+
+        def _spy_get_locked(bid: str, mode: str = "yonma") -> Any:
+            observed_in_tx.append((store._analytics_gen, store._conn.in_transaction))
+            return orig_get_locked(bid, mode)
+
+        monkeypatch.setattr(store, "_get_bot_locked", _spy_get_locked)
+        store.update_bot_profile(bots[0], description="post-commit check", is_admin=True)
+        monkeypatch.setattr(store, "_get_bot_locked", orig_get_locked)
+        assert observed_in_tx == [(gen_before, True)]
+        assert store._analytics_gen == gen_before + 1
+
+        # Also check mlai_sync.import_foundation_analytics_jsonl bumps strictly post-commit
+        with store._lock, store._conn:
+            store._conn.execute(
+                """
+                INSERT INTO matches (
+                    match_id, mode, round_mode, rule_preset, seed_hex,
+                    started_at_ms, ended_at_ms, total_steps, bkr_relpath,
+                    bkr_size_bytes, bkr_sha256, seats_json, meta_json
+                ) VALUES ('cf-gen-avg-s0', 'yonma', 'south', 'mleague', '02', 1000, 2000, 0, '', 0, '', '[]', '{}')
+                """
+            )
+            store._conn.execute(
+                """
+                INSERT INTO bot_match_participants (
+                    match_id, seat, bot_id, mode, ended_at_ms,
+                    score, rank, payoff_pt, ordinal_after, ordinal_delta, timeouts
+                ) VALUES ('cf-gen-avg-s0', 0, 'pro_00', 'yonma', 2000, 30000, 1, 50000, 12.0, 0.2, 0)
+                """
+            )
+        jsonl_path = tmp_path / "cf_gen.jsonl"
+        jsonl_path.write_text(
+            json.dumps(
+                {
+                    "match_id": "cf-gen-avg-s0",
+                    "target_seat": 0,
+                    "seats": [
+                        {"seat": 0, "model_id": "pro_00", "score": 32000, "rank": 1, "points": 52.0},
+                        {"seat": 1, "model_id": "pro_01", "score": 26000, "rank": 2, "points": 6.0},
+                        {"seat": 2, "model_id": "pro_02", "score": 22000, "rank": 3, "points": -18.0},
+                        {"seat": 3, "model_id": "pro_03", "score": 20000, "rank": 4, "points": -40.0},
+                    ],
+                    "seat_styles": [{"kyokus": 4}] * 4,
+                    "pair_deal_ins": [],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        gen_before_cf = store._analytics_gen
+        cf_in_tx: list[tuple[int, bool]] = []
+        orig_insert_styles = store._insert_match_styles_locked
+
+        def _spy_styles(*a: Any, **kw: Any) -> Any:
+            cf_in_tx.append((store._analytics_gen, store._conn.in_transaction))
+            return orig_insert_styles(*a, **kw)
+
+        monkeypatch.setattr(store, "_insert_match_styles_locked", _spy_styles)
+        imp = import_foundation_analytics_jsonl(store, jsonl_path)
+        monkeypatch.setattr(store, "_insert_match_styles_locked", orig_insert_styles)
+        assert imp["updated"] == 1
+        assert cf_in_tx == [(gen_before_cf, True)]
+        assert store._analytics_gen == gen_before_cf + 1
+
+        # 2. Snapshot-pinned cache: an older pinned WAL snapshot must NEVER poison
+        #    `_analytics_cache` under a newer `_analytics_gen`.
+        store._analytics_cache.clear()
+        with store._read_snapshot() as pinned_conn:
+            # Execute a read so SQLite pins this connection's WAL read mark at gen G
+            pinned_conn.execute("SELECT 1 FROM bots LIMIT 1").fetchone()
+            gen_pinned = store._analytics_gen
+
+            # Concurrent writer disables bots[0] and advances _analytics_gen to G + 1
+            store.update_bot_profile(bots[0], is_disabled=True, is_admin=True)
+            gen_new = store._analytics_gen
+            assert gen_new == gen_pinned + 1
+
+            # Query through the older pinned snapshot: sees bots[0], must NOT cache under gen_new!
+            stale_agg = store._aggregate_bots_metrics_for_period(
+                mode="yonma", period="all", conn=pinned_conn
+            )
+            assert bots[0] in stale_agg["bots"]
+            _ = store._get_style_axis_scale_on_conn(pinned_conn, "yonma", STYLE_WINDOW_MATCHES)
+
+        # Verify cache was NOT poisoned for gen_new
+        for _k, (e_ver, _ts, _val) in store._analytics_cache.items():
+            assert e_ver != gen_new
+
+        # Fresh query at gen_new MUST exclude disabled bots[0]
+        fresh_agg = store._aggregate_bots_metrics_for_period(mode="yonma", period="all")
+        assert bots[0] not in fresh_agg["bots"]
+
+        # 3. Pool hygiene: a reader left `in_transaction` (e.g. failed ROLLBACK) must be closed,
+        #    NOT returned dirty to `_reader_idle`.
+        with store._read_conn() as dirty_conn:
+            dirty_conn.execute("BEGIN DEFERRED")
+            dirty_conn.execute("SELECT 1").fetchone()
+            assert dirty_conn.in_transaction is True
+        assert dirty_conn not in store._reader_idle
+        assert store._reader_in_use == 0
+        # Subsequent snapshot acquisition succeeds cleanly
+        with store._read_snapshot() as clean_conn:
+            assert clean_conn.execute("SELECT 1").fetchone()[0] == 1
+    finally:
+        store.close()
+
+
+def test_xff_duplicate_headers_percent_ip_and_mjai_sync_wrapper_awaitables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import warnings
+    from starlette.requests import Request
+    from bakkai_arena.server.app import _client_ip, _normalize_rate_limit_ip
+    from bakkai_arena.server.client import _feed_mjai_bot
+
+    # 1. `%zone` with empty IP prefix must normalize to "unknown", never ""
+    assert _normalize_rate_limit_ip("%foo") == "unknown"
+    assert _normalize_rate_limit_ip("  %eth0  ") == "unknown"
+    assert _normalize_rate_limit_ip("fe80::1%eth0") == "fe80::/64"
+
+    # 2. Duplicate X-Forwarded-For headers must be folded via getlist() so spoofed first header loses
+    cfg = ArenaServerConfig(trusted_proxies=("127.0.0.1/32",))
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/api/health",
+        "headers": [
+            (b"x-forwarded-for", b"1.2.3.4"),
+            (b"x-forwarded-for", b"198.51.100.7, 127.0.0.1"),
+        ],
+        "client": ("127.0.0.1", 54321),
+    }
+    req = Request(scope)
+    assert _client_ip(req, cfg) == "198.51.100.7"
+
+    # 3. _feed_mjai_bot with sync wrapper returning coroutines awaits ALL intermediate events
+    async def _check_wrappers() -> None:
+        seen: list[str] = []
+
+        class _SyncCoroWrapper:
+            async def _impl(self, line: str) -> str:
+                await asyncio.sleep(0)
+                ev = json.loads(line)
+                seen.append(str(ev["type"]))
+                return f'{{"type":"{ev["type"]}_ack"}}'
+
+            def react(self, line: str) -> Any:
+                return self._impl(line)
+
+        class _HybridSyncThenAsync:
+            def __init__(self) -> None:
+                self.seen: list[str] = []
+
+            async def _later(self, kind: str) -> str:
+                await asyncio.sleep(0)
+                self.seen.append(kind)
+                return f'{{"type":"{kind}_done"}}'
+
+            def react(self, line: str) -> Any:
+                kind = str(json.loads(line)["type"])
+                if kind == "start_kyoku":
+                    self.seen.append(kind)
+                    return ""
+                return self._later(kind)
+
+        class _LoopFutureWrapper:
+            def __init__(self) -> None:
+                self.seen: list[str] = []
+
+            def react(self, line: str) -> Any:
+                loop = asyncio.get_running_loop()
+                fut: asyncio.Future[str] = loop.create_future()
+                kind = str(json.loads(line)["type"])
+                self.seen.append(kind)
+                fut.set_result(f'{{"type":"{kind}_fut"}}')
+                return fut
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            res1 = await _feed_mjai_bot(
+                _SyncCoroWrapper(),
+                [{"type": "start_kyoku"}, {"type": "tsumo"}, {"type": "dahai"}],
+            )
+            assert seen == ["start_kyoku", "tsumo", "dahai"]
+            assert res1 == '{"type":"dahai_ack"}'
+
+            hybrid = _HybridSyncThenAsync()
+            res2 = await _feed_mjai_bot(
+                hybrid,
+                [{"type": "start_kyoku"}, {"type": "tsumo"}, {"type": "dahai"}],
+            )
+            assert hybrid.seen == ["start_kyoku", "tsumo", "dahai"]
+            assert res2 == '{"type":"dahai_done"}'
+
+            fut_bot = _LoopFutureWrapper()
+            res3 = await _feed_mjai_bot(
+                fut_bot,
+                [{"type": "start_kyoku"}, {"type": "tsumo"}],
+            )
+            assert fut_bot.seen == ["start_kyoku", "tsumo"]
+            assert res3 == '{"type":"tsumo_fut"}'
+
+            unawaited = [w for w in caught if "was never awaited" in str(w.message)]
+            assert not unawaited
+
+    asyncio.run(_check_wrappers())
+
+
+def test_room_end_spectator_eviction_and_stop_drains_evicted_writer_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Room lifecycle end & spawn_room rollback close room spectator WS cleanly
+    async def _check_eviction_and_stop() -> None:
+        store = ArenaStore(tmp_path / "spec_evict_store")
+        coord = ArenaCoordinator(
+            store,
+            ArenaServerConfig(mode="yonma", round_mode="single", anchor_fill_after_sec=60.0),
+        )
+        try:
+            class _CloseRecorderWS:
+                def __init__(self, *, block_send: bool = False) -> None:
+                    self.sent: list[str] = []
+                    self.closed_calls: list[tuple[int, str]] = []
+                    self.block_send = block_send
+                    self.send_started = asyncio.Event()
+
+                async def send_text(self, text: str) -> None:
+                    self.send_started.set()
+                    if self.block_send:
+                        await asyncio.sleep(60.0)
+                    self.sent.append(text)
+
+                async def close(self, code: int = 1000, reason: str = "") -> None:
+                    self.closed_calls.append((code, reason))
+
+            # Part A: Room finishes -> spectator evicted with code=1000 ("match finished")
+            anchors = [store.get_bot(bid, mode="yonma") for bid in (
+                "anchor-fast-shanten", "anchor-shanten-dama", "anchor-tsumogiri", "anchor-fast-shanten"
+            )]
+            assert all(a is not None for a in anchors)
+            mid = await coord.spawn_room([a for a in anchors if a is not None], mode="yonma")
+            assert mid is not None
+            ws_fin = _CloseRecorderWS()
+            coord.register_room_spectator(mid, ws_fin, client_ip="203.0.113.10")
+            assert coord._spectator_ip_counts.get("203.0.113.10") == 1
+            room_task = coord.room_tasks[mid]
+            await asyncio.wait_for(room_task, timeout=15.0)
+            # Let scheduled close task finish
+            await asyncio.sleep(0.05)
+            assert ws_fin not in coord._spectator_sessions
+            assert "203.0.113.10" not in coord._spectator_ip_counts
+            assert ws_fin.closed_calls == [(1000, "match finished")]
+
+            # Part B: spawn_room rollback closes attached spectators with code=1011 ("room aborted")
+            ws_abort = _CloseRecorderWS()
+            orig_create_task = asyncio.create_task
+
+            def _fail_room_task(coro: Any, *a: Any, **kw: Any) -> Any:
+                # Attach a room spectator right before create_task fails to exercise rollback path
+                for active_mid in list(coord.active_rooms.keys()):
+                    coord.register_room_spectator(active_mid, ws_abort, client_ip="203.0.113.11")
+                coro.close()
+                raise RuntimeError("simulated spawn failure")
+
+            monkeypatch.setattr(asyncio, "create_task", _fail_room_task)
+            with pytest.raises(RuntimeError, match="simulated spawn failure"):
+                await coord.spawn_room([a for a in anchors if a is not None], mode="yonma")
+            monkeypatch.setattr(asyncio, "create_task", orig_create_task)
+            await asyncio.sleep(0.05)
+            assert ws_abort not in coord._spectator_sessions
+            assert "203.0.113.11" not in coord._spectator_ip_counts
+            assert ws_abort.closed_calls == [(1011, "room aborted")]
+
+            # Part C: coordinator.stop() cancels & awaits already-evicted spectator writer tasks
+            ws_stuck = _CloseRecorderWS(block_send=True)
+            coord.register_room_spectator("m-evicted-writer", ws_stuck, client_ip="203.0.113.12")
+            sess = coord._spectator_sessions[ws_stuck]
+            writer_task = sess.task
+            assert writer_task is not None
+            assert writer_task in coord._bg_tasks
+            coord.enqueue_spectator_text(ws_stuck, '{"type":"ping"}')
+            await asyncio.wait_for(ws_stuck.send_started.wait(), timeout=2.0)
+            # Evict session BEFORE stop() so it is no longer in _spectator_sessions
+            coord._evict_spectator_session(sess, close_code=1000, close_reason="match finished")
+            assert ws_stuck not in coord._spectator_sessions
+            await coord.stop()
+            assert writer_task.done()
+            assert not coord._bg_tasks
+        finally:
+            await coord.stop()
+            store.close()
+
+    asyncio.run(_check_eviction_and_stop())
+
+
+def test_is_paused_ws_handshake_toctou_both_directions_and_matchmaker_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = create_arena_app(
+        data_dir=tmp_path / "pause_toctou",
+        config=ArenaServerConfig(
+            require_account=True,
+            allow_open_registration=True,
+            anchor_fill_after_sec=60.0,
+        ),
+    )
+    store: ArenaStore = app.state.store
+    coord: ArenaCoordinator = app.state.coordinator
+
+    with TestClient(app) as client:
+        r_u = client.post(
+            "/api/auth/register",
+            json={"username": "PauseRaceOwner", "password": "strong-password-1"},
+        )
+        owner_uid = r_u.json()["user"]["userId"]
+        hdr = {"Authorization": f"Bearer {r_u.json()['sessionToken']}"}
+        r_b = client.post(
+            "/api/bots/register",
+            headers=hdr,
+            json={"name": "PauseRaceBot", "protocolHint": "json"},
+        )
+        bot_id = r_b.json()["bot"]["botId"]
+        api_key = r_b.json()["apiKey"]
+
+        # Direction A: pause-during-accept (bot was unpaused during touch_bot_mode,
+        #              paused right before ws.accept completes -> must NOT auto-enqueue)
+        orig_touch = store.touch_bot_mode
+        raced_pause = False
+
+        def _touch_then_pause(bid: str, mode: str, **kw: Any) -> Any:
+            nonlocal raced_pause
+            prof = orig_touch(bid, mode, **kw)
+            if not raced_pause and prof is not None and bid == bot_id:
+                raced_pause = True
+                store.update_bot_profile(bot_id, owner_user_id=owner_uid, is_paused=True)
+                coord.pause_bot_connection(bot_id)
+            return prof
+
+        monkeypatch.setattr(store, "touch_bot_mode", _touch_then_pause)
+        with client.websocket_connect(
+            "/ws/play?wire=json&auto_queue=true",
+            headers={"Authorization": f"Bearer {api_key}"},
+        ) as ws_a:
+            welcome_a = ws_a.receive_json()
+            assert welcome_a["type"] == "welcome"
+            assert welcome_a["bot"]["isPaused"] is True
+            assert welcome_a["queued"] is False
+            assert coord.connections[bot_id].profile.is_paused is True
+            assert not coord.is_queued(bot_id, "yonma")
+        monkeypatch.setattr(store, "touch_bot_mode", orig_touch)
+
+        # Direction B: unpause-during-accept (bot is currently paused during touch_bot_mode,
+        #              unpaused right before ws.accept completes -> MUST auto-enqueue!)
+        raced_unpause = False
+
+        def _touch_then_unpause(bid: str, mode: str, **kw: Any) -> Any:
+            nonlocal raced_unpause
+            prof = orig_touch(bid, mode, **kw)
+            if not raced_unpause and prof is not None and bid == bot_id:
+                raced_unpause = True
+                assert prof.is_paused is True
+                store.update_bot_profile(bot_id, owner_user_id=owner_uid, is_paused=False)
+                coord.unpause_bot_connection(bot_id)
+            return prof
+
+        monkeypatch.setattr(store, "touch_bot_mode", _touch_then_unpause)
+        with client.websocket_connect(
+            "/ws/play?wire=json&auto_queue=true",
+            headers={"Authorization": f"Bearer {api_key}"},
+        ) as ws_b:
+            welcome_b = ws_b.receive_json()
+            assert welcome_b["type"] == "welcome"
+            assert welcome_b["bot"]["isPaused"] is False
+            assert welcome_b["queued"] is True
+            assert coord.connections[bot_id].profile.is_paused is False
+            assert coord.is_queued(bot_id, "yonma")
+        monkeypatch.setattr(store, "touch_bot_mode", orig_touch)
+
+    # Direction C: _try_form_matches syncs c.profile.is_paused when DB disagrees
+    async def _check_matchmaker_pause_sync() -> None:
+        store2 = ArenaStore(tmp_path / "pause_sync_mm")
+        coord2 = ArenaCoordinator(
+            store2,
+            ArenaServerConfig(mode="yonma", anchor_fill_after_sec=60.0),
+        )
+        try:
+            prof, _k = store2.register_bot("SyncPauseBot", mode_hint="yonma")
+
+            class _DummyWS:
+                async def send_text(self, _t: str) -> None:
+                    pass
+
+                async def close(self, code: int = 1000, reason: str = "") -> None:
+                    pass
+
+            conn = RemoteBotConnection(
+                profile=prof, wire_mode="json", ws=_DummyWS(), mode="yonma", auto_queue=True
+            )
+            await coord2.attach_connection(conn)
+            assert coord2.is_queued(prof.bot_id, "yonma")
+            assert conn.profile.is_paused is False
+            # Mutate DB directly without calling pause_bot_connection
+            store2.update_bot_profile(prof.bot_id, is_paused=True, is_admin=True)
+            await coord2._try_form_matches("yonma")
+            assert not coord2.is_queued(prof.bot_id, "yonma")
+            assert conn.profile.is_paused is True
+        finally:
+            await coord2.stop()
+            store2.close()
+
+    asyncio.run(_check_matchmaker_pause_sync())
+
+

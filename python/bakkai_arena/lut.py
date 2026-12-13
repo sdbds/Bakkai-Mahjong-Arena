@@ -22,18 +22,39 @@ def _unpack_v5_dict(raw: dict[str, Any] | None) -> dict[str, Any] | None:
     return out
 
 
+def _to_validated_u8(data: Any, name: str, max_val: int = 4) -> np.ndarray:
+    arr = np.asarray(data)
+    if arr.dtype.kind not in ("i", "u"):
+        raise ValueError(f"{name} must have an integer dtype, got {arr.dtype}")
+    if arr.size > 0:
+        if arr.dtype.kind == "i" and int(arr.min()) < 0:
+            raise ValueError(f"{name} values must be in 0..{max_val}")
+        if int(arr.max()) > max_val:
+            raise ValueError(f"{name} values must be in 0..{max_val}")
+    return np.ascontiguousarray(arr, dtype=np.uint8)
+
+
+def _validate_n_meld(n_meld: int) -> int:
+    if isinstance(n_meld, (bool, np.bool_)) or not isinstance(n_meld, (int, np.integer)):
+        raise ValueError(f"n_meld must be an integer in 0..4, got {type(n_meld).__name__}")
+    nm = int(n_meld)
+    if not 0 <= nm <= 4:
+        raise ValueError(f"n_meld must be in 0..4, got {nm}")
+    return nm
+
+
 def shanten_34(counts_34: np.ndarray | list[int], n_meld: int = 0) -> int:
-    arr = np.asarray(counts_34, dtype=np.uint8)
+    arr = _to_validated_u8(counts_34, "counts_34", 4)
     if arr.shape != (34,):
         raise ValueError(f"expected shape (34,), got {arr.shape}")
-    return int(_native.mahjax_shanten(arr.tolist(), int(n_meld)))
+    return int(_native.mahjax_shanten(arr.tolist(), _validate_n_meld(n_meld)))
 
 
 def shanten_34_3p(counts_34: np.ndarray | list[int], n_meld: int = 0) -> int:
-    arr = np.asarray(counts_34, dtype=np.uint8)
+    arr = _to_validated_u8(counts_34, "counts_34", 4)
     if arr.shape != (34,):
         raise ValueError(f"expected shape (34,), got {arr.shape}")
-    return int(_native.mahjax_shanten_3p(arr.tolist(), int(n_meld)))
+    return int(_native.mahjax_shanten_3p(arr.tolist(), _validate_n_meld(n_meld)))
 
 
 def wait_mask_34(
@@ -41,11 +62,16 @@ def wait_mask_34(
     n_meld: int = 0,
     owned_34: np.ndarray | list[int] | None = None,
 ) -> int:
-    arr = np.asarray(counts_34, dtype=np.uint8)
+    arr = _to_validated_u8(counts_34, "counts_34", 4)
     if arr.shape != (34,):
         raise ValueError(f"expected shape (34,), got {arr.shape}")
-    ow = None if owned_34 is None else np.asarray(owned_34, dtype=np.uint8).tolist()
-    return int(_native.mahjax_wait_mask(arr.tolist(), int(n_meld), ow))
+    ow = None
+    if owned_34 is not None:
+        ow_arr = _to_validated_u8(owned_34, "owned_34", 4)
+        if ow_arr.shape != (34,):
+            raise ValueError(f"expected owned_34 shape (34,), got {ow_arr.shape}")
+        ow = ow_arr.tolist()
+    return int(_native.mahjax_wait_mask(arr.tolist(), _validate_n_meld(n_meld), ow))
 
 
 def wait_mask_34_3p(
@@ -53,11 +79,16 @@ def wait_mask_34_3p(
     n_meld: int = 0,
     owned_34: np.ndarray | list[int] | None = None,
 ) -> int:
-    arr = np.asarray(counts_34, dtype=np.uint8)
+    arr = _to_validated_u8(counts_34, "counts_34", 4)
     if arr.shape != (34,):
         raise ValueError(f"expected shape (34,), got {arr.shape}")
-    ow = None if owned_34 is None else np.asarray(owned_34, dtype=np.uint8).tolist()
-    return int(_native.mahjax_wait_mask_3p(arr.tolist(), int(n_meld), ow))
+    ow = None
+    if owned_34 is not None:
+        ow_arr = _to_validated_u8(owned_34, "owned_34", 4)
+        if ow_arr.shape != (34,):
+            raise ValueError(f"expected owned_34 shape (34,), got {ow_arr.shape}")
+        ow = ow_arr.tolist()
+    return int(_native.mahjax_wait_mask_3p(arr.tolist(), _validate_n_meld(n_meld), ow))
 
 
 def waits_34(
@@ -82,12 +113,12 @@ def batch_shanten_cpu(
     counts_b34: np.ndarray,
     n_melds: np.ndarray | None = None,
 ) -> np.ndarray:
-    arr = np.ascontiguousarray(counts_b34, dtype=np.uint8)
+    arr = _to_validated_u8(counts_b34, "counts_b34", 4)
     if arr.ndim != 2 or arr.shape[1] != 34:
         raise ValueError(f"expected shape (B, 34), got {arr.shape}")
     nm_bytes = None
     if n_melds is not None:
-        nm_arr = np.ascontiguousarray(n_melds, dtype=np.uint8)
+        nm_arr = _to_validated_u8(n_melds, "n_melds", 4)
         if nm_arr.shape != (arr.shape[0],):
             raise ValueError(f"expected n_melds shape ({arr.shape[0]},), got {nm_arr.shape}")
         nm_bytes = nm_arr.tobytes()
@@ -99,12 +130,12 @@ def batch_shanten_3p_cpu(
     counts_b34: np.ndarray,
     n_melds: np.ndarray | None = None,
 ) -> np.ndarray:
-    arr = np.ascontiguousarray(counts_b34, dtype=np.uint8)
+    arr = _to_validated_u8(counts_b34, "counts_b34", 4)
     if arr.ndim != 2 or arr.shape[1] != 34:
         raise ValueError(f"expected shape (B, 34), got {arr.shape}")
     nm_bytes = None
     if n_melds is not None:
-        nm_arr = np.ascontiguousarray(n_melds, dtype=np.uint8)
+        nm_arr = _to_validated_u8(n_melds, "n_melds", 4)
         if nm_arr.shape != (arr.shape[0],):
             raise ValueError(f"expected n_melds shape ({arr.shape[0]},), got {nm_arr.shape}")
         nm_bytes = nm_arr.tobytes()
@@ -118,18 +149,18 @@ def batch_ukeire_4p_cpu(
     n_melds: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return `(shanten [B] int8, ukeire [B] uint16)` for standing 4P hands across ALL shanten >= 0."""
-    arr = np.ascontiguousarray(counts_b34, dtype=np.uint8)
+    arr = _to_validated_u8(counts_b34, "counts_b34", 4)
     if arr.ndim != 2 or arr.shape[1] != 34:
         raise ValueError(f"expected shape (B, 34), got {arr.shape}")
     unseen_bytes = None
     if unseen_b34 is not None:
-        u_arr = np.ascontiguousarray(unseen_b34, dtype=np.uint8)
+        u_arr = _to_validated_u8(unseen_b34, "unseen_b34", 4)
         if u_arr.shape != arr.shape:
             raise ValueError(f"expected unseen_b34 shape {arr.shape}, got {u_arr.shape}")
         unseen_bytes = u_arr.tobytes()
     nm_bytes = None
     if n_melds is not None:
-        nm_arr = np.ascontiguousarray(n_melds, dtype=np.uint8)
+        nm_arr = _to_validated_u8(n_melds, "n_melds", 4)
         if nm_arr.shape != (arr.shape[0],):
             raise ValueError(f"expected n_melds shape ({arr.shape[0]},), got {nm_arr.shape}")
         nm_bytes = nm_arr.tobytes()
@@ -159,13 +190,16 @@ def compute_deep_self_features(
     own_early_honors: int = 0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute `(tile_f [12, 34] float32, glob_f [28] float32)` tactical self features in Rust."""
+    c_u8 = _to_validated_u8(counts_34, "counts_34", 4)
+    u_u8 = _to_validated_u8(unseen_34, "unseen_34", 4)
+    dm_u8 = _to_validated_u8(dora_mult_34, "dora_mult_34", 255)
     t_bytes, g_bytes = _native.compute_deep_self_features(
-        np.asarray(counts_34, dtype=np.uint8).tolist(),
+        c_u8.tolist(),
         [bool(x) for x in aka_hand],
         own_melds,
-        np.asarray(unseen_34, dtype=np.uint8).tolist(),
+        u_u8.tolist(),
         [int(x) for x in dora_inds_37],
-        np.asarray(dora_mult_34, dtype=np.uint8).tolist(),
+        dm_u8.tolist(),
         [bool(x) for x in legal_disc_34],
         int(own_river_mask),
         int(seat),
@@ -202,14 +236,17 @@ def compute_call_lookahead(
     is_riichi: bool = False,
 ) -> np.ndarray:
     """Compute `[5, 10] float32` post-call lookahead features in Rust."""
+    c_u8 = _to_validated_u8(counts_34, "counts_34", 4)
+    u_u8 = _to_validated_u8(unseen_34, "unseen_34", 4)
+    dm_u8 = _to_validated_u8(dora_mult_34, "dora_mult_34", 255)
     km = None if kan_mask is None else [bool(x) for x in kan_mask]
     raw = _native.compute_call_lookahead(
-        np.asarray(counts_34, dtype=np.uint8).tolist(),
+        c_u8.tolist(),
         [bool(x) for x in aka_hand],
         own_melds,
-        np.asarray(unseen_34, dtype=np.uint8).tolist(),
+        u_u8.tolist(),
         [int(x) for x in dora_inds_37],
-        np.asarray(dora_mult_34, dtype=np.uint8).tolist(),
+        dm_u8.tolist(),
         [bool(x) for x in mask_46],
         bool(is_call_response),
         None if offered_t34 is None else int(offered_t34),

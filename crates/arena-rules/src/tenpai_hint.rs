@@ -26,19 +26,25 @@ pub enum ScoreTier {
 
 impl ScoreTier {
     pub fn from_score(score: &HandScore) -> Option<Self> {
+        Self::from_score_with_rule(score, &GameRule::default_tenhou())
+    }
+
+    pub fn from_score_with_rule(score: &HandScore, rule: &GameRule) -> Option<Self> {
         if !score.is_win {
             return None;
         }
-        if score.yakuman || score.han >= 13 {
+        if score.yakuman || (rule.kazoe_yakuman && score.han >= 13) {
             return Some(Self::Yakuman);
         }
+        if score.han >= 11 {
+            return Some(Self::Sanbaiman);
+        }
         match score.han {
-            11 | 12 => Some(Self::Sanbaiman),
             8..=10 => Some(Self::Baiman),
             6 | 7 => Some(Self::Haneman),
             5 => Some(Self::Mangan),
-            4 if score.fu >= 40 => Some(Self::Mangan),
-            3 if score.fu >= 70 => Some(Self::Mangan),
+            4 if score.fu >= 40 || (rule.kiriage_mangan && score.fu >= 30) => Some(Self::Mangan),
+            3 if score.fu >= 70 || (rule.kiriage_mangan && score.fu >= 60) => Some(Self::Mangan),
             _ => None,
         }
     }
@@ -114,6 +120,7 @@ pub struct PreviewRequest {
     pub double_riichi: bool,
     pub can_riichi: bool,
     pub ippatsu_eligible: bool,
+    pub rule: Option<GameRule>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,6 +149,7 @@ pub struct TenpaiHintInput {
     pub double_riichi: bool,
     pub ippatsu_eligible: bool,
     pub discard_candidates: Vec<DiscardCandidate>,
+    pub rule: Option<GameRule>,
 }
 
 fn kind_face(kind: u8) -> Result<String, &'static str> {
@@ -188,11 +196,22 @@ fn build_hint_yaku(
     seat_wind: u8,
     bonus: [Option<u32>; 4],
     cond: Option<YakuCondition>,
+    rule: &GameRule,
 ) -> Result<HintYaku, &'static str> {
     let raw_name = get_yaku_by_id(id)
         .map(|y| y.name)
         .ok_or("missing engine yaku name")?;
-    let yakuman_unit = u32::from(id >= 35);
+    let yakuman_unit = if id >= 35 {
+        match id {
+            47 if rule.is_junsei_chuurenpoutou_double => 2,
+            48 if rule.is_suuankou_tanki_double => 2,
+            49 if rule.is_kokushi_musou_13machi_double => 2,
+            50 if rule.is_daisuushii_double => 2,
+            _ => 1,
+        }
+    } else {
+        0
+    };
     let detail = annotate_yaku(
         id,
         &raw_name,
@@ -227,11 +246,12 @@ fn score_rank(
     mode: Mode,
     seat_wind: u8,
     tsumo: bool,
+    rule: &GameRule,
     s: &HandScore,
 ) -> (bool, Option<ScoreTier>, u32, u32) {
     (
         s.is_win,
-        ScoreTier::from_score(s),
+        ScoreTier::from_score_with_rule(s, rule),
         points_of(mode, seat_wind, s, tsumo).unwrap_or(0),
         s.han,
     )
@@ -241,10 +261,11 @@ fn pick_higher_score(
     mode: Mode,
     seat_wind: u8,
     tsumo: bool,
+    rule: &GameRule,
     a: HandScore,
     b: HandScore,
 ) -> HandScore {
-    if score_rank(mode, seat_wind, tsumo, &b) > score_rank(mode, seat_wind, tsumo, &a) {
+    if score_rank(mode, seat_wind, tsumo, rule, &b) > score_rank(mode, seat_wind, tsumo, rule, &a) {
         b
     } else {
         a
@@ -283,7 +304,7 @@ pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &
         }
         ind_seen[id as usize] = true;
     }
-    let rule = default_hint_rule(req.mode);
+    let rule = req.rule.unwrap_or_else(|| default_hint_rule(req.mode));
     let mut all_seen = owned_seen;
     let mut dedup_visible = Vec::new();
     for &id in req.visible_tiles.iter().chain(req.indicators.iter()) {
@@ -439,20 +460,21 @@ pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &
         {
             let aka_ron = eval_tile(awt, &cond_max_ron)?;
             let aka_tsumo = eval_tile(awt, &cond_max_tsumo)?;
-            max_ron = pick_higher_score(req.mode, req.seat_wind, false, max_ron, aka_ron);
-            max_tsumo = pick_higher_score(req.mode, req.seat_wind, true, max_tsumo, aka_tsumo);
+            max_ron = pick_higher_score(req.mode, req.seat_wind, false, &rule, max_ron, aka_ron);
+            max_tsumo =
+                pick_higher_score(req.mode, req.seat_wind, true, &rule, max_tsumo, aka_tsumo);
         }
 
         let ron = !furiten && base_ron.is_win;
         let (base_points, base_tier) = if ron {
             (
                 points_of(req.mode, req.seat_wind, &base_ron, false),
-                ScoreTier::from_score(&base_ron),
+                ScoreTier::from_score_with_rule(&base_ron, &rule),
             )
         } else if base_tsumo.is_win {
             (
                 points_of(req.mode, req.seat_wind, &base_tsumo, true),
-                ScoreTier::from_score(&base_tsumo),
+                ScoreTier::from_score_with_rule(&base_tsumo, &rule),
             )
         } else {
             (None, None)
@@ -460,13 +482,13 @@ pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &
 
         let max_ron_opt = (!furiten && max_ron.is_win).then(|| {
             (
-                ScoreTier::from_score(&max_ron),
+                ScoreTier::from_score_with_rule(&max_ron, &rule),
                 points_of(req.mode, req.seat_wind, &max_ron, false).unwrap_or(0),
             )
         });
         let max_tsumo_opt = max_tsumo.is_win.then(|| {
             (
-                ScoreTier::from_score(&max_tsumo),
+                ScoreTier::from_score_with_rule(&max_tsumo, &rule),
                 points_of(req.mode, req.seat_wind, &max_tsumo, true).unwrap_or(0),
             )
         });
@@ -485,12 +507,13 @@ pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &
 
         let min_tier = if ron {
             if base_tsumo.is_win {
-                ScoreTier::from_score(&base_ron).min(ScoreTier::from_score(&base_tsumo))
+                ScoreTier::from_score_with_rule(&base_ron, &rule)
+                    .min(ScoreTier::from_score_with_rule(&base_tsumo, &rule))
             } else {
-                ScoreTier::from_score(&base_ron)
+                ScoreTier::from_score_with_rule(&base_ron, &rule)
             }
         } else if base_tsumo.is_win {
-            ScoreTier::from_score(&base_tsumo)
+            ScoreTier::from_score_with_rule(&base_tsumo, &rule)
         } else {
             None
         };
@@ -577,6 +600,7 @@ pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &
                     req.seat_wind,
                     [None, None, None, None],
                     None,
+                    &rule,
                 )?);
             } else {
                 possible.push(build_hint_yaku(
@@ -588,6 +612,7 @@ pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &
                     Some(YakuCondition::Tiles {
                         tiles: matching_faces,
                     }),
+                    &rule,
                 )?);
             }
         }
@@ -623,8 +648,7 @@ pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &
     let mut certain = Vec::new();
     for &id in &ordered_ids {
         let in_all_base = evals.iter().all(|e| {
-            e.base_ron.is_win
-                && e.base_ron.yaku_ids.contains(&id)
+            (furiten || (e.base_ron.is_win && e.base_ron.yaku_ids.contains(&id)))
                 && e.base_tsumo.is_win
                 && e.base_tsumo.yaku_ids.contains(&id)
         });
@@ -642,6 +666,7 @@ pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &
                 req.seat_wind,
                 [None, None, None, None],
                 cond,
+                &rule,
             )?);
         }
     }
@@ -673,6 +698,7 @@ pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &
             req.seat_wind,
             [Some(certain_dora), None, None, None],
             None,
+            &rule,
         )?);
     }
     if certain_aka > 0 {
@@ -683,6 +709,7 @@ pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &
             req.seat_wind,
             [None, Some(certain_aka), None, None],
             None,
+            &rule,
         )?);
     }
     if certain_kita > 0 {
@@ -693,6 +720,7 @@ pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &
             req.seat_wind,
             [None, None, None, Some(certain_kita)],
             None,
+            &rule,
         )?);
     }
 
@@ -730,6 +758,7 @@ pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &
             req.seat_wind,
             [None, None, None, None],
             cond,
+            &rule,
         )?);
     }
 
@@ -755,6 +784,7 @@ pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &
                 req.seat_wind,
                 [Some(max_dora - certain_dora), None, None, None],
                 cond,
+                &rule,
             )?);
         }
         let max_aka = evals
@@ -778,6 +808,7 @@ pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &
                 req.seat_wind,
                 [None, Some(max_aka - certain_aka), None, None],
                 cond,
+                &rule,
             )?);
         }
     }
@@ -821,11 +852,17 @@ pub fn evaluate_preview(req: &PreviewRequest) -> Result<Option<TenpaiPreview>, &
 }
 
 pub fn compute_tenpai_hint(input: &TenpaiHintInput) -> Result<Option<TenpaiHint>, &'static str> {
+    let rule = input.rule.unwrap_or_else(|| default_hint_rule(input.mode));
     let closed = input.melds.iter().all(|m| m.kind == MeldKind::KanClosed);
+    let min_riichi_draws = if rule.allow_riichi_without_next_draw {
+        1
+    } else {
+        input.mode.seat_count()
+    };
     let can_riichi_by_rule = closed
         && !input.riichi_established
         && input.player_score >= 1000
-        && input.wall_remaining >= input.mode.seat_count();
+        && input.wall_remaining >= min_riichi_draws;
 
     let current = if input.concealed.len() + input.melds.len() * 3 == 13 {
         let tiles: Vec<u8> = input.concealed.iter().map(|(_, id)| *id).collect();
@@ -849,6 +886,7 @@ pub fn compute_tenpai_hint(input: &TenpaiHintInput) -> Result<Option<TenpaiHint>
             double_riichi: input.double_riichi,
             can_riichi: can_riichi_by_rule,
             ippatsu_eligible: input.ippatsu_eligible,
+            rule: Some(rule),
         })?
     } else {
         None
@@ -875,7 +913,6 @@ pub fn compute_tenpai_hint(input: &TenpaiHintInput) -> Result<Option<TenpaiHint>
             if full_analysis.shanten <= 0 {
                 type DiscardEvalKey = (u8, bool, bool);
                 type DiscardEvalPair = (Option<TenpaiPreview>, Option<TenpaiPreview>);
-                let rule = default_hint_rule(input.mode);
                 let mut eval_cache: BTreeMap<DiscardEvalKey, DiscardEvalPair> = BTreeMap::new();
                 for candidate in &input.discard_candidates {
                     let is_aka = rule.is_aka_tile(candidate.tile_id);
@@ -908,11 +945,12 @@ pub fn compute_tenpai_hint(input: &TenpaiHintInput) -> Result<Option<TenpaiHint>
                             missed_agari: false,
                             riichi_established: false,
                             declaring_riichi: false,
-                            double_riichi: false,
+                            double_riichi: input.double_riichi,
                             can_riichi: allow_riichi,
                             ippatsu_eligible: false,
+                            rule: Some(rule),
                         })?;
-                        let riichi = if candidate.riichi_allowed && dama.is_some() {
+                        let riichi = if allow_riichi && dama.is_some() {
                             evaluate_preview(&PreviewRequest {
                                 mode: input.mode,
                                 round_wind: input.round_wind,
@@ -929,6 +967,7 @@ pub fn compute_tenpai_hint(input: &TenpaiHintInput) -> Result<Option<TenpaiHint>
                                 double_riichi: input.double_riichi,
                                 can_riichi: false,
                                 ippatsu_eligible: true,
+                                rule: Some(rule),
                             })?
                         } else {
                             None
@@ -1039,6 +1078,7 @@ mod tests {
             double_riichi: false,
             can_riichi: true,
             ippatsu_eligible: false,
+            rule: None,
         }
     }
 
@@ -1150,6 +1190,7 @@ mod tests {
             double_riichi: false,
             ippatsu_eligible: false,
             discard_candidates,
+            rule: None,
         })
         .unwrap()
         .expect("hint");
@@ -1263,6 +1304,7 @@ mod tests {
             double_riichi: false,
             ippatsu_eligible: false,
             discard_candidates,
+            rule: None,
         })
         .unwrap()
         .expect("hint");
@@ -1513,6 +1555,7 @@ mod tests {
                 tile_id: drawn.1,
                 riichi_allowed: false,
             }],
+            rule: None,
         })
         .unwrap()
         .expect("hint");
@@ -1569,11 +1612,80 @@ mod tests {
                 tile_id: drawn.1,
                 riichi_allowed: false,
             }],
+            rule: None,
         })
         .unwrap()
         .expect("hint");
         assert!(
             !hint.previews["d0"]
+                .possible
+                .iter()
+                .any(|y| y.name == "立直")
+        );
+    }
+
+    #[test]
+    fn furiten_certain_includes_tsumo_and_custom_rule_honors_kiriage_and_riichi_draws() {
+        // Furiten closed tenpai (no non-tsumo yaku): Menzen Tsumo must appear in `certain`
+        // because ron is impossible while furiten.
+        let mut req_furiten = base_req(Mode::Yonma, "m12345p23499s678", &["z7"]);
+        req_furiten.missed_agari = true;
+        let preview = evaluate_preview(&req_furiten).unwrap().expect("tenpai");
+        assert!(
+            preview.certain.iter().any(|y| y.name == "門前清自摸和"),
+            "furiten closed tenpai must list Menzen Tsumo in certain, got {:?}",
+            preview.certain
+        );
+
+        // Custom GameRule with kiriage_mangan=true promotes 4 han 30 fu to Mangan.
+        // m234 p234 s678 p88 + s34 (waits 2s/5s); indicator p7 -> 2 dora on p88.
+        // On 2s ron: Tanyao(1) + Pinfu(1) + Dora(2) = 4 han 30 fu (7700 vs 8000 Mangan).
+        let mut req_kiriage = base_req(Mode::Yonma, "m234p23488s34678", &["p7"]);
+        req_kiriage.rule = Some(GameRule {
+            kiriage_mangan: false,
+            ..GameRule::default_tenhou()
+        });
+        let p_no_kiriage = evaluate_preview(&req_kiriage).unwrap().expect("tenpai");
+        assert_eq!(p_no_kiriage.min_tier, None);
+
+        req_kiriage.rule = Some(GameRule::default_mleague());
+        let p_kiriage = evaluate_preview(&req_kiriage).unwrap().expect("tenpai");
+        assert_eq!(p_kiriage.min_tier, Some(ScoreTier::Mangan));
+
+        // Custom GameRule with allow_riichi_without_next_draw=true allows riichi with wall_remaining < 4.
+        let (concealed, drawn, melds, indicators) =
+            parse_hand_with_draw(Mode::Yonma, "m334455p22345s34", "p9", &["p1"]);
+        let hint_allow = compute_tenpai_hint(&TenpaiHintInput {
+            mode: Mode::Yonma,
+            round_wind: 0,
+            seat_wind: 1,
+            wall_remaining: 2,
+            player_score: 25000,
+            concealed: concealed.clone(),
+            drawn: Some(drawn.clone()),
+            melds: melds.clone(),
+            kita_count: 0,
+            indicators: indicators.clone(),
+            visible_outside_own: Vec::new(),
+            own_river_kinds: Vec::new(),
+            missed_agari: false,
+            riichi_established: false,
+            double_riichi: false,
+            ippatsu_eligible: false,
+            discard_candidates: vec![DiscardCandidate {
+                tile_ref: "d0".into(),
+                tile_id: drawn.1,
+                riichi_allowed: true,
+            }],
+            rule: Some(GameRule {
+                allow_riichi_without_next_draw: true,
+                ..GameRule::default_tenhou()
+            }),
+        })
+        .unwrap()
+        .expect("hint");
+        assert!(
+            hint_allow.previews["d0"]
                 .possible
                 .iter()
                 .any(|y| y.name == "立直")

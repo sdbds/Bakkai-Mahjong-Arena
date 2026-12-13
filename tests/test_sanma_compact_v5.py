@@ -245,8 +245,10 @@ def test_sanma_lance_does_not_publish_mixed_teacher_versions(tmp_path):
     end = 8 + int.from_bytes(packet[4:8], "little")
     meta = json.loads(packet[8:end])
 
-    def packet_with_version(version):
+    def packet_with_version(version, group_tag="g0"):
         header = dict(meta)
+        header["groups"] = [f"{group_tag}:{g}" for g in meta["groups"]]
+        header["decision_ids"] = [f"{group_tag}:{d}" for d in meta["decision_ids"]]
         if version is None:
             del header["teacher_version"]
         else:
@@ -254,23 +256,432 @@ def test_sanma_lance_does_not_publish_mixed_teacher_versions(tmp_path):
         encoded = json.dumps(header).encode()
         return b"DTB5" + len(encoded).to_bytes(4, "little") + encoded + packet[end:]
 
-    old = packet_with_version("native-reader-sanma-v1.0")
-    unversioned = packet_with_version(None)
-    new = packet_with_version("native-reader-sanma-v1.1")
+    old = packet_with_version("native-reader-sanma-v1.0", "g0")
+    unversioned = packet_with_version(None, "g1")
+    new_a = packet_with_version("native-reader-sanma-v1.1", "g2")
+    new_b = packet_with_version("native-reader-sanma-v1.1", "g3")
     manifest = write_dtb5_stream_to_lance(old + unversioned, tmp_path, rows_per_batch=1)
     assert manifest["teacher_version"] == "native-reader-sanma-v1.0"
     version = CompactLanceV5SanmaStorage(tmp_path).dataset.version
 
-    for stream in (new + unversioned, old + new):
+    for stream in (new_a + unversioned, old + new_a):
         with pytest.raises((ValueError, OSError), match="teacher_version"):
             write_dtb5_stream_to_lance(io.BytesIO(stream), tmp_path, rows_per_batch=1)
         storage = CompactLanceV5SanmaStorage(tmp_path)
         assert storage.dataset.version == version
         assert storage.manifest == manifest
 
-    manifest = write_dtb5_stream_to_lance(new + new, tmp_path, rows_per_batch=1)
+    manifest = write_dtb5_stream_to_lance(new_a + new_b, tmp_path, rows_per_batch=1)
     assert manifest["teacher_version"] == "native-reader-sanma-v1.1"
     assert len(CompactLanceV5SanmaStorage(tmp_path)) == 2 * meta["rows"]
     with pytest.raises((ValueError, OSError), match="zero rows"):
         write_dtb5_stream_to_lance(b"", tmp_path)
     assert CompactLanceV5SanmaStorage(tmp_path).manifest == manifest
+
+
+def test_sanma_codec_bounds_validation_and_count_valid_parity():
+    """M-11 regression: sanma_codec validates header/var_blob bounds and keeps count_valid independent of shanten_valid."""
+    dtb5 = export_xml_sanma_dtb5("sanma-bounds-001", SAMPLE_SANMA_XML, call_response_per_kyoku=2)
+    pkt = next(iter_dtb5_packets(dtb5))
+    headers, var_blobs, ev_blobs = unpack_dtb5_packet_blobs(pkt)
+    prior = pkt["style_prior"]
+    codec = CompactV5SanmaCodec()
+
+    # 1. Invalid header scalars (rw=3, kyoku_0=3, self_rank=3, opp_r=3, opp_rank=3) must raise ValueError
+    for field_mut in (
+        lambda h: h.__setitem__("round_info", np.uint16((int(h["round_info"]) & ~3) | 3)),
+        lambda h: h.__setitem__("round_info", np.uint16((int(h["round_info"]) & ~(3 << 2)) | (3 << 2))),
+        lambda h: h.__setitem__("round_info", np.uint16((int(h["round_info"]) & ~(3 << 13)) | (3 << 13))),
+        lambda h: h["opp_meta"].__setitem__(0, np.uint8((int(h["opp_meta"][0]) & ~3) | 3)),
+        lambda h: h["opp_meta"].__setitem__(0, np.uint8((int(h["opp_meta"][0]) & ~(3 << 2)) | (3 << 2))),
+    ):
+        bad_h = headers[:1].copy()
+        field_mut(bad_h[0])
+        with pytest.raises(ValueError):
+            codec.decode(bad_h, var_blobs[:1], ev_blobs[:1], style_prior=prior[:1], as_torch=False)
+
+    # 2. Truncated var_blob, trailing garbage byte, and invalid candidate f29=29 must raise ValueError
+    with pytest.raises(ValueError):
+        codec.decode(headers[:1], [var_blobs[0][:-1]], ev_blobs[:1], style_prior=prior[:1], as_torch=False)
+    with pytest.raises(ValueError):
+        codec.decode(headers[:1], [var_blobs[0] + b"\x00"], ev_blobs[:1], style_prior=prior[:1], as_torch=False)
+    bad_f29 = bytearray(var_blobs[0])
+    if bad_f29[0] == 0:
+        bad_f29 = bytearray([1, 29]) + bad_f29[1:]
+    else:
+        bad_f29[1] = 29
+    with pytest.raises(ValueError):
+        codec.decode(headers[:1], [bytes(bad_f29)], ev_blobs[:1], style_prior=prior[:1], as_torch=False)
+
+    # 3. Clear shanten_valid bit (bit 4 of opp_meta) -> count_valid stays True, wait/tenpai/base_win valid become False
+    h_nosh = headers[:2].copy()
+    h_nosh[0]["opp_meta"][0] = np.uint8(int(h_nosh[0]["opp_meta"][0]) & ~(1 << 4))
+    cpu_out = codec.decode(h_nosh, var_blobs[:2], ev_blobs[:2], style_prior=prior[:2], as_torch=False)
+    assert bool(cpu_out["shanten_valid"][0, 0]) is False
+    assert bool(cpu_out["count_valid"][0, 0].all()) is True
+    assert bool(cpu_out["wait_valid"][0, 0].any()) is False
+    assert bool(cpu_out["tenpai_valid"][0, 0]) is False
+    assert bool(cpu_out["base_win_valid"][0, 0].any()) is False
+
+    if cuda_decode_v5_sanma_available():
+        diffs = verify_cuda_decode_v5_sanma_parity(
+            h_nosh, var_blobs[:2], ev_blobs[:2], style_prior=prior[:2], style_mode="live", atol=0.0
+        )
+        assert max(diffs.values()) == 0.0
+
+
+@pytest.mark.cuda
+def test_sanma_compact_v5_cuda_compact_and_packed_dict_parity():
+    """M-11 & P0 regression: exact CPU vs CUDA parity for compact=True/False, window=4, and packed 2D dict inputs."""
+    if not cuda_decode_v5_sanma_available():
+        pytest.skip("CUDA/CuPy unavailable")
+    import torch
+
+    from bakkai_arena.cache import decode_compact_v5_sanma_cuda
+
+    dtb5 = export_xml_sanma_dtb5("sanma-cuda-compact", SAMPLE_SANMA_XML, call_response_per_kyoku=2)
+    pkt = next(iter_dtb5_packets(dtb5))
+    headers, var_blobs, ev_blobs = unpack_dtb5_packet_blobs(pkt)
+    prior = pkt["style_prior"]
+    n = len(headers)
+
+    # Build packed 2D dict WITHOUT precomputed raw_ev_counts/cand_widths to exercise single-pass sizing too
+    ev_lens = np.fromiter((len(b) for b in ev_blobs), dtype=np.int32, count=n)
+    var_lens = np.fromiter((len(b) for b in var_blobs), dtype=np.int32, count=n)
+    ev_mat = np.zeros((n, max(1, int(ev_lens.max()))), dtype=np.uint8)
+    var_mat = np.zeros((n, max(1, int(var_lens.max()))), dtype=np.uint8)
+    for i in range(n):
+        if ev_lens[i]:
+            ev_mat[i, : ev_lens[i]] = np.frombuffer(ev_blobs[i], dtype=np.uint8)
+        if var_lens[i]:
+            var_mat[i, : var_lens[i]] = np.frombuffer(var_blobs[i], dtype=np.uint8)
+
+    raw_dict = {
+        "header_bytes": torch.from_numpy(headers.view(np.uint8).reshape(n, -1).copy()),
+        "ev_bytes": torch.from_numpy(ev_mat),
+        "ev_lens": torch.from_numpy(ev_lens),
+        "var_bytes": torch.from_numpy(var_mat),
+        "var_lens": torch.from_numpy(var_lens),
+        "style_prior_bytes": torch.from_numpy(prior.view(np.uint8).reshape(n, -1).copy()),
+    }
+
+    for compact in (False, True):
+        for window in (160, 4):
+            cpu_ref = CompactV5SanmaCodec().decode(
+                headers,
+                var_blobs,
+                ev_blobs,
+                window=window,
+                style_prior=prior,
+                style_mode="live",
+                as_torch=True,
+            )
+            gpu_from_blobs = decode_compact_v5_sanma_cuda(
+                headers,
+                var_blobs,
+                ev_blobs,
+                style_prior=prior,
+                device="cuda",
+                window=window,
+                style_mode="live",
+                compact=compact,
+            )
+            gpu_from_dict = decode_compact_v5_sanma_cuda(
+                raw_dict,
+                device="cuda",
+                window=window,
+                style_mode="live",
+                compact=compact,
+            )
+            for name, ref_t in cpu_ref.items():
+                for label, got_t in (("blobs", gpu_from_blobs[name].cpu()), ("dict", gpu_from_dict[name].cpu())):
+                    assert got_t.shape == ref_t.shape, f"{label} shape mismatch on {name}"
+                    if compact:
+                        exp_t = ref_t.to(dtype=got_t.dtype)
+                        if got_t.dtype == torch.float16:
+                            assert float((got_t.float() - exp_t.float()).abs().max().item()) <= 1e-3, (
+                                f"{label} fp16 diff on {name}"
+                            )
+                        else:
+                            assert torch.equal(got_t, exp_t), (
+                                f"{label} compact mismatch on {name} (window={window})"
+                            )
+                    else:
+                        assert got_t.dtype == ref_t.dtype, f"{label} dtype mismatch on {name}"
+                        if ref_t.dtype == torch.float32:
+                            assert float((got_t - ref_t).abs().max().item()) <= 1e-5, f"{label} diff on {name}"
+                        else:
+                            assert torch.equal(got_t, ref_t), f"{label} bitwise mismatch on {name} (window={window})"
+
+
+def test_sanma_count_events_matrix_rejects_out_of_bounds_lengths():
+    """Bug 3 unit regression: _count_events_matrix validates 0 <= el <= stride (ValueError, never IndexError)."""
+    from bakkai_arena.cache.sanma_cuda_decoder import _count_events_matrix
+
+    ev_mat = np.zeros((2, 8), dtype=np.uint8)
+    with pytest.raises(ValueError, match="out of range"):
+        _count_events_matrix(ev_mat, np.array([58, 0], dtype=np.int32))
+    with pytest.raises(ValueError, match="out of range"):
+        _count_events_matrix(ev_mat, np.array([0, -1], dtype=np.int32))
+
+
+@pytest.mark.cuda
+def test_sanma_compact_v5_cuda_packed_dict_prior_and_ev_lens_validation():
+    """Bug 2 & Bug 3 regressions: packed-dict style_prior_bytes parity/validation and CUDA ev_lens bounds check."""
+    if not cuda_decode_v5_sanma_available():
+        pytest.skip("CUDA/CuPy unavailable")
+    import torch
+
+    from bakkai_arena.cache import decode_compact_v5_sanma_cuda
+    from bakkai_arena.cache.sanma_schema import STYLE_PRIOR_SANMA_BYTES
+
+    dtb5 = export_xml_sanma_dtb5("sanma-cuda-packed-val", SAMPLE_SANMA_XML, call_response_per_kyoku=2)
+    pkt = next(iter_dtb5_packets(dtb5))
+    headers, var_blobs, ev_blobs = unpack_dtb5_packet_blobs(pkt)
+    n = len(headers)
+    assert n >= 2
+
+    # Populate distinct non-zero float16 values in style_prior so style_mode="prior" differs from "live".
+    prior = pkt["style_prior"].copy()
+    rng = np.random.default_rng(2026)
+    prior["opp_hist_packed"] = rng.uniform(0.1, 0.9, size=(n, 2, 25)).astype(np.float16)
+
+    ev_lens = np.fromiter((len(b) for b in ev_blobs), dtype=np.int32, count=n)
+    var_lens = np.fromiter((len(b) for b in var_blobs), dtype=np.int32, count=n)
+    ev_stride = max(1, int(ev_lens.max()))
+    var_stride = max(1, int(var_lens.max()))
+    ev_mat = np.zeros((n, ev_stride), dtype=np.uint8)
+    var_mat = np.zeros((n, var_stride), dtype=np.uint8)
+    for i in range(n):
+        if ev_lens[i]:
+            ev_mat[i, : ev_lens[i]] = np.frombuffer(ev_blobs[i], dtype=np.uint8)
+        if var_lens[i]:
+            var_mat[i, : var_lens[i]] = np.frombuffer(var_blobs[i], dtype=np.uint8)
+
+    sp_bytes = prior.view(np.uint8).reshape(n, STYLE_PRIOR_SANMA_BYTES).copy()
+    raw_dict = {
+        "header_bytes": torch.from_numpy(headers.view(np.uint8).reshape(n, -1).copy()),
+        "ev_bytes": torch.from_numpy(ev_mat),
+        "ev_lens": torch.from_numpy(ev_lens),
+        "var_bytes": torch.from_numpy(var_mat),
+        "var_lens": torch.from_numpy(var_lens),
+        "style_prior_bytes": torch.from_numpy(sp_bytes),
+    }
+
+    # Bug 2(a): packed-dict style_mode="prior" with valid (n, 100) style_prior_bytes matches CPU bit-exact on opp_hist
+    for compact in (False, True):
+        cpu_prior = CompactV5SanmaCodec().decode(
+            headers, var_blobs, ev_blobs, style_prior=prior, style_mode="prior", as_torch=True
+        )
+        gpu_live = decode_compact_v5_sanma_cuda(raw_dict, device="cuda", style_mode="live", compact=compact)
+        gpu_prior = decode_compact_v5_sanma_cuda(raw_dict, device="cuda", style_mode="prior", compact=compact)
+        assert not torch.equal(gpu_prior["opp_hist"].cpu(), gpu_live["opp_hist"].cpu())
+        for name, ref_t in cpu_prior.items():
+            got_t = gpu_prior[name].cpu()
+            assert got_t.shape == ref_t.shape, f"shape mismatch on {name}"
+            if compact:
+                exp_t = ref_t.to(dtype=got_t.dtype)
+                if name == "opp_hist":
+                    assert torch.equal(got_t.view(torch.uint16), exp_t.view(torch.uint16)), (
+                        "compact prior opp_hist must be bit-exact with CPU"
+                    )
+                elif got_t.dtype == torch.float16:
+                    assert float((got_t.float() - exp_t.float()).abs().max().item()) <= 1e-3, f"fp16 diff on {name}"
+                else:
+                    assert torch.equal(got_t, exp_t), f"compact mismatch on {name}"
+            else:
+                assert got_t.dtype == ref_t.dtype, f"dtype mismatch on {name}"
+                if name == "opp_hist":
+                    assert torch.equal(got_t, ref_t), "fp32 prior opp_hist must be bit-exact with CPU"
+                elif ref_t.dtype == torch.float32:
+                    assert float((got_t - ref_t).abs().max().item()) <= 1e-5, f"fp32 diff on {name}"
+                else:
+                    assert torch.equal(got_t, ref_t), f"bitwise mismatch on {name}"
+
+    # Bug 2(b): undersized (1, 100) or malformed style_prior_bytes must raise ValueError before kernel launch
+    bad_sp_dict = dict(raw_dict)
+    bad_sp_dict["style_prior_bytes"] = torch.from_numpy(sp_bytes[:1].copy())
+    with pytest.raises(ValueError, match="style_prior_bytes"):
+        decode_compact_v5_sanma_cuda(bad_sp_dict, device="cuda", style_mode="prior")
+
+    bad_sp_1d = dict(raw_dict)
+    bad_sp_1d["style_prior_bytes"] = torch.from_numpy(sp_bytes.reshape(-1).copy())
+    with pytest.raises(ValueError, match="style_prior_bytes"):
+        decode_compact_v5_sanma_cuda(bad_sp_1d, device="cuda", style_mode="prior")
+
+    # Bug 3: CUDA ev_lens with ev_lens[0] = ev_stride + 50 (and raw_ev_counts omitted) must raise ValueError, not IndexError
+    bad_ev_lens_cuda = torch.from_numpy(ev_lens.copy()).cuda()
+    bad_ev_lens_cuda[0] = ev_stride + 50
+    cuda_dict_oob = {
+        "header_bytes": raw_dict["header_bytes"].cuda(),
+        "ev_bytes": raw_dict["ev_bytes"].cuda(),
+        "ev_lens": bad_ev_lens_cuda,
+        "var_bytes": raw_dict["var_bytes"].cuda(),
+        "var_lens": raw_dict["var_lens"].cuda(),
+        "style_prior_bytes": raw_dict["style_prior_bytes"].cuda(),
+    }
+    assert "raw_ev_counts" not in cuda_dict_oob
+    with pytest.raises(ValueError, match="ev_lens"):
+        decode_compact_v5_sanma_cuda(cuda_dict_oob, device="cuda", style_mode="prior")
+
+    neg_ev_lens_cuda = torch.from_numpy(ev_lens.copy()).cuda()
+    neg_ev_lens_cuda[0] = -1
+    cuda_dict_neg = dict(cuda_dict_oob, ev_lens=neg_ev_lens_cuda)
+    with pytest.raises(ValueError, match="ev_lens"):
+        decode_compact_v5_sanma_cuda(cuda_dict_neg, device="cuda", style_mode="prior")
+
+
+def test_sanma_lance_store_integrity_rollback_and_zero_copy_unit(tmp_path, monkeypatch):
+    """M-15 regression (runs without live `lance`): Arrow zero-copy, integrity checks, bounded Session, rollback, index dedup."""
+    pa = pytest.importorskip("pyarrow")
+    from pathlib import Path
+    import types
+    from typing import Any
+
+    from bakkai_arena.cache import sanma_lance_store as sls
+    from bakkai_arena.cache.sanma_schema import HEADER_V5_SANMA_BYTES, STYLE_PRIOR_SANMA_BYTES
+
+    packet = export_xml_sanma_dtb5("sanma-m15", SAMPLE_SANMA_XML, call_response_per_kyoku=2)
+    end = 8 + int.from_bytes(packet[4:8], "little")
+    meta = json.loads(packet[8:end])
+    pkt = next(iter_dtb5_packets(packet))
+    headers, var_blobs, ev_blobs = unpack_dtb5_packet_blobs(pkt)
+    prior = pkt["style_prior"]
+    n = len(headers)
+
+    # 1. Zero-copy Arrow buffer extraction including sliced arrays
+    hdr_arr = sls._fixed_size_binary_from_ndarray(pa, headers, HEADER_V5_SANMA_BYTES, "header")
+    sp_arr = sls._fixed_size_binary_from_ndarray(pa, prior, STYLE_PRIOR_SANMA_BYTES, "style_prior")
+    np.testing.assert_array_equal(sls.arrow_to_headers_v5_sanma(hdr_arr).view(np.uint8), headers.view(np.uint8))
+    np.testing.assert_array_equal(sls.arrow_to_headers_v5_sanma(hdr_arr.slice(1)).view(np.uint8), headers[1:].view(np.uint8))
+    np.testing.assert_array_equal(sls.arrow_to_style_prior_v5_sanma(sp_arr.slice(1)).view(np.uint8), prior[1:].view(np.uint8))
+
+    def _rewrite_meta(mutator):
+        m = json.loads(json.dumps(meta))
+        mutator(m)
+        enc = json.dumps(m).encode()
+        return b"DTB5" + len(enc).to_bytes(4, "little") + enc + packet[end:]
+
+    # Build lightweight in-memory fake lance shim to exercise full write_dtb5_stream_to_lance + raw_batch logic
+    stored_tables: dict[str, Any] = {}
+    captured_kwargs: dict[str, Any] = {}
+    captured_sessions: list[dict[str, int]] = []
+    commit_fail_exc: list[BaseException | None] = [None]
+
+    class _FakeSession:
+        def __init__(self, *, index_cache_size_bytes: int, metadata_cache_size_bytes: int):
+            captured_sessions.append(
+                {
+                    "index_cache_size_bytes": index_cache_size_bytes,
+                    "metadata_cache_size_bytes": metadata_cache_size_bytes,
+                }
+            )
+
+    class _FakeFrag:
+        def __init__(self, idx: int, tbl):
+            self.idx = idx
+            self.tbl = tbl
+
+        def to_json(self):
+            return {"id": self.idx}
+
+        @classmethod
+        def from_json(cls, s: str):
+            return json.loads(s)
+
+    class _FakeOverwrite:
+        def __init__(self, schema, fragments):
+            self.schema = schema
+            self.fragments = fragments
+
+    class _FakeDataset:
+        def __init__(self, path, table, version=1):
+            self.path = str(path)
+            self._table = table
+            self.version = version
+            self.take_calls: list[list[int]] = []
+
+        def count_rows(self):
+            return self._table.num_rows
+
+        def take(self, indices, columns=None):
+            self.take_calls.append(list(indices))
+            sub = self._table.take(indices)
+            return sub.select(columns) if columns is not None else sub
+
+        @classmethod
+        def commit(cls, path, op, read_version=0):
+            if commit_fail_exc[0] is not None:
+                raise commit_fail_exc[0]
+            tbl = stored_tables[str(path)]
+            (Path(path) / "committed.marker").write_text("ok", encoding="utf-8")
+            return cls(path, tbl, version=read_version + 1)
+
+    def _fake_write_fragments(reader, ds_dir, **kwargs):
+        captured_kwargs.clear()
+        captured_kwargs.update(kwargs)
+        batches = list(reader)
+        tbl = pa.Table.from_batches(batches, schema=kwargs["schema"])
+        stored_tables[str(ds_dir)] = tbl
+        return [_FakeFrag(0, tbl)]
+
+    fake_lance = types.SimpleNamespace(
+        Session=_FakeSession,
+        LanceDataset=_FakeDataset,
+        LanceOperation=types.SimpleNamespace(Overwrite=_FakeOverwrite),
+        dataset=lambda path, version=None: _FakeDataset(path, stored_tables[str(path)], version=version or 1),
+    )
+    monkeypatch.setattr(sls, "_require_lance", lambda: (pa, fake_lance, _FakeFrag, _fake_write_fragments))
+
+    # 2. Valid write verifies bounded Session(0, 0), max_rows_per_file, max_bytes_per_file, and manifest
+    out_dir = tmp_path / "sanma_ds"
+    manifest = sls.write_dtb5_stream_to_lance(
+        packet, out_dir, rows_per_batch=2, max_rows_per_file=512, max_bytes_per_file=1 << 20
+    )
+    assert manifest["rows"] == n
+    assert captured_sessions[-1] == {"index_cache_size_bytes": 0, "metadata_cache_size_bytes": 0}
+    assert captured_kwargs["max_rows_per_file"] == 512
+    assert captured_kwargs["max_bytes_per_file"] == 1 << 20
+    # Copy stored table key to final swapped ds_path so fake lance.dataset can open it
+    stored_tables[str(out_dir / "data.lance")] = next(iter(stored_tables.values()))
+
+    # 3. Duplicate decision_id, missing group prefix, and non-contiguous groups are rejected
+    dup_pkt = _rewrite_meta(lambda m: m["decision_ids"].__setitem__(1, m["decision_ids"][0]))
+    with pytest.raises(ValueError, match="duplicate decision ID"):
+        sls.write_dtb5_stream_to_lance(dup_pkt, tmp_path / "bad_dup")
+
+    bad_prefix = _rewrite_meta(lambda m: m["decision_ids"].__setitem__(0, "wrong-prefix:0"))
+    with pytest.raises(ValueError, match="missing gameplay group prefix"):
+        sls.write_dtb5_stream_to_lance(bad_prefix, tmp_path / "bad_pref")
+
+    if n >= 3:
+        non_contig = _rewrite_meta(
+            lambda m: (
+                m.__setitem__("groups", ["gA", "gB", "gA"] + ["gA"] * (n - 3)),
+                m.__setitem__("decision_ids", [f"{g}:d{i}" for i, g in enumerate(["gA", "gB", "gA"] + ["gA"] * (n - 3))]),
+            )
+        )
+        with pytest.raises(ValueError, match="non-contiguous"):
+            sls.write_dtb5_stream_to_lance(non_contig, tmp_path / "bad_noncontig")
+
+    # 4. BaseException (KeyboardInterrupt) rollback preserves existing data.lance and cleans tmp dirs
+    commit_fail_exc[0] = KeyboardInterrupt("simulated interrupt")
+    with pytest.raises(KeyboardInterrupt):
+        sls.write_dtb5_stream_to_lance(packet, out_dir)
+    commit_fail_exc[0] = None
+    assert (out_dir / "data.lance" / "committed.marker").exists()
+    assert not list(out_dir.glob(".data.lance.tmp-*"))
+    assert not list(out_dir.glob(".data.lance.bak-*"))
+
+    # 5. raw_batch deduplicates repeated indices and rejects out-of-bounds indices
+    storage = sls.CompactLanceV5SanmaStorage(out_dir)
+    r_hdrs, r_vars, r_evs, r_sp = storage.raw_batch([1, 0, 1])
+    assert storage.dataset.take_calls[-1] == [0, 1]  # deduplicated take!
+    assert len(r_hdrs) == 3 and len(r_vars) == 3 and len(r_evs) == 3 and len(r_sp) == 3
+    np.testing.assert_array_equal(r_hdrs[0:1].view(np.uint8), r_hdrs[2:3].view(np.uint8))
+    np.testing.assert_array_equal(r_hdrs[1:2].view(np.uint8), headers[0:1].view(np.uint8))
+    assert r_vars[0] == var_blobs[1] and r_vars[2] == var_blobs[1] and r_evs[1] == ev_blobs[0]
+    with pytest.raises(IndexError):
+        storage.raw_batch([0, n])
+    with pytest.raises(IndexError):
+        storage.raw_batch([-1])

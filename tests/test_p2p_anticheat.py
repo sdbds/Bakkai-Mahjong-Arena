@@ -133,7 +133,9 @@ def test_p2p_cryptographic_anticheat_catches_tile_swap_and_fake_riichi() -> None
     assert slash["kind"] == "InvalidTileOpening"
     assert len(slash["witness_signatures"]) == 3
 
-    # 2. Fake concealed Riichi with non-tenpai hand caught at Post-Kyoku Cryptographic Audit!
+    # 2. Fake concealed Riichi with non-tenpai hand caught at Post-Kyoku Cryptographic Audit:
+    #    records verifiable SlashEvidence, applies Tenhou mangan chombo penalty, and completes
+    #    the kyoku cleanly without deadlocking!
     sess.submit_discard(
         0,
         drawn["slot"],
@@ -142,14 +144,42 @@ def test_p2p_cryptographic_anticheat_catches_tile_swap_and_fake_riichi() -> None
         tsumogiri=True,
         declare_riichi=True,
     )
-    caught_riichi = False
     while not sess.done():
-        try:
-            sess.step_default()
-        except ValueError as e:
-            err_riichi = json.loads(str(e))
-            assert err_riichi["CheatDetected"]["kind"] == "IllegalConcealedRiichi"
-            caught_riichi = True
-            break
-    assert caught_riichi is True
-    assert len(sess.slash_log()) == 2
+        sess.step_default()
+    assert sess.done() is True
+    log = sess.slash_log()
+    assert len(log) == 2
+    assert log[1]["culprit_seat"] == 0
+    assert log[1]["kind"] == "IllegalConcealedRiichi"
+    assert len(log[1]["witness_signatures"]) == 3
+    assert sum(sess.scores) == 100_000
+    assert sess.scores[0] <= 12_000
+
+
+def test_p2p_u8_range_validation_raises_value_error() -> None:
+    with pytest.raises(ValueError, match="num_players"):
+        ba.P2pSession("bad-np", num_players=-1)
+    with pytest.raises(ValueError, match="num_players"):
+        ba.P2pSession("bad-np", num_players=256)
+    with pytest.raises(ValueError, match="human_seats"):
+        ba.P2pSession("bad-hs", human_seats=[-1])
+    with pytest.raises(ValueError, match="seed"):
+        ba.P2pSession("bad-seed", seed=-1)
+
+    sess = ba.P2pSession("range-check", num_players=4, human_seats=[0], seed=7)
+    with pytest.raises(ValueError, match="seat"):
+        sess.peer_private_slot_count(-1)
+    with pytest.raises(ValueError, match="seat"):
+        sess.peer_private_slot_count(256)
+    with pytest.raises(ValueError, match="seat"):
+        sess.current_hand_slots(-1)
+    with pytest.raises(ValueError, match="seat"):
+        sess.submit_discard(-1, 0, 0, bytes(48))
+    with pytest.raises(ValueError, match="slot"):
+        sess.submit_discard(0, 256, 0, bytes(48))
+    with pytest.raises(ValueError, match="claimed_tid"):
+        sess.submit_discard(0, 0, 256, bytes(48))
+    with pytest.raises(ValueError, match="crashed_seat"):
+        sess.disconnect_peer(-1, [0])
+    with pytest.raises(ValueError, match="voter_seats"):
+        sess.disconnect_peer(0, [256])

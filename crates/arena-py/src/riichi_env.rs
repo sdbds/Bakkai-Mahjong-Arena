@@ -823,8 +823,14 @@ impl RiichiEnv {
         with_variant!(self, |s| s.round_wind)
     }
     #[setter]
-    pub fn set_round_wind(&mut self, v: u8) {
+    pub fn set_round_wind(&mut self, v: u8) -> PyResult<()> {
+        if v >= 4 {
+            return Err(PyValueError::new_err(format!(
+                "round_wind {v} out of range (expected 0..4)"
+            )));
+        }
         with_variant_mut!(self, |s| s.round_wind = v);
+        Ok(())
     }
 
     pub fn _reveal_kan_dora(&mut self) {
@@ -857,6 +863,13 @@ impl RiichiEnv {
         }
         if let Some(ref sc) = scores {
             validate_len("scores", sc.len(), np)?;
+        }
+        if let Some(rw) = round_wind
+            && rw >= 4
+        {
+            return Err(PyValueError::new_err(format!(
+                "round_wind {rw} out of range (expected 0..4)"
+            )));
         }
         with_variant_mut!(self, |s| {
             if let Some(o) = oya {
@@ -1039,6 +1052,13 @@ impl RiichiEnv {
         if let Some(ref sc) = scores {
             validate_len("scores", sc.len(), np)?;
         }
+        if let Some(rw) = round_wind
+            && rw >= 4
+        {
+            return Err(PyValueError::new_err(format!(
+                "round_wind {rw} out of range (expected 0..4)"
+            )));
+        }
         if let Some(ref w) = wall {
             match &self.variant {
                 GameStateVariant::FourPlayer(_) => {
@@ -1100,6 +1120,10 @@ impl RiichiEnv {
         py: Python<'py>,
         actions: HashMap<u8, AnyAction>,
     ) -> PyResult<Py<PyAny>> {
+        if !self.external_mjai_log.is_empty() {
+            self.external_mjai_log.clear();
+            self.external_mjai_cursors = [0; 4];
+        }
         let actions: HashMap<u8, Action> = actions.into_iter().map(|(k, v)| (k, v.0)).collect();
         py.detach(|| self.variant.step(&actions));
         if self.variant.last_error().is_some() {

@@ -1,5 +1,6 @@
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::fmt;
 
 /// Maximum container nesting depth accepted by [`parse`], aligned with `serde_json`'s
@@ -7,8 +8,11 @@ use std::fmt;
 pub const MAX_PARSE_DEPTH: usize = 127;
 
 /// Reject bare JSON integer tokens (no decimal point or exponent) outside `[i64::MIN, u64::MAX]`
-/// before `serde_json` silently widens them to lossy `f64` values and causes digest collisions.
-fn validate_integer_tokens(bytes: &[u8]) -> Result<(), &'static str> {
+/// before `serde_json` silently widens them to lossy `f64` values and causes digest collisions,
+/// and normalize bare integer `-0` tokens to integer `0` so `-0` parses identically to `0`
+/// (while leaving `-0.0` / `-0e0` as floats normalized to `0.0`).
+fn validate_and_normalize_integer_tokens(bytes: &[u8]) -> Result<Cow<'_, [u8]>, &'static str> {
+    let mut normalized: Option<Vec<u8>> = None;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -57,6 +61,19 @@ fn validate_integer_tokens(bytes: &[u8]) -> Result<(), &'static str> {
                     token
                         .parse::<i64>()
                         .map_err(|_| "JSON integer out of range")?;
+                    if &bytes[digits_start..digits_end] == b"0"
+                        && (start == 0
+                            || matches!(
+                                bytes[start - 1],
+                                b' ' | b'\t' | b'\r' | b'\n' | b'[' | b',' | b':'
+                            ))
+                    {
+                        // Replace leading '-' with ASCII whitespace so `serde_json` parses bare
+                        // `-0` as integer `0` without changing byte offsets or allowing invalid
+                        // adjacent tokens (e.g., `1-0` stays untouched and fails parsing).
+                        let buf = normalized.get_or_insert_with(|| bytes.to_vec());
+                        buf[start] = b' ';
+                    }
                 } else {
                     token
                         .parse::<u64>()
@@ -67,7 +84,10 @@ fn validate_integer_tokens(bytes: &[u8]) -> Result<(), &'static str> {
         }
         i += 1;
     }
-    Ok(())
+    Ok(match normalized {
+        Some(buf) => Cow::Owned(buf),
+        None => Cow::Borrowed(bytes),
+    })
 }
 
 pub fn parse(bytes: &[u8], max_bytes: usize, max_depth: usize) -> Result<Value, &'static str> {
@@ -77,8 +97,8 @@ pub fn parse(bytes: &[u8], max_bytes: usize, max_depth: usize) -> Result<Value, 
     if max_depth > MAX_PARSE_DEPTH {
         return Err("JSON max_depth exceeds limit");
     }
-    validate_integer_tokens(bytes)?;
-    let mut parser = serde_json::Deserializer::from_slice(bytes);
+    let normalized = validate_and_normalize_integer_tokens(bytes)?;
+    let mut parser = serde_json::Deserializer::from_slice(&normalized);
     let value = StrictValue {
         depth: 0,
         max_depth,

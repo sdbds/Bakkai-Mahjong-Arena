@@ -85,10 +85,26 @@ mod tests {
         );
         assert_eq!(digest(&-0.0_f64).unwrap(), digest(&0.0_f64).unwrap());
         assert_eq!(parse(b"-0.0", 64, 8), parse(b"0.0", 64, 8));
-        assert!(
-            !serde_json::to_string(&parse(b"-0", 64, 8).unwrap())
-                .unwrap()
-                .starts_with('-')
+        assert_eq!(
+            serde_json::to_string(&parse(b"-0.0", 64, 8).unwrap()).unwrap(),
+            "0.0"
         );
+
+        let neg_zero = parse(b"-0", 64, 8).unwrap();
+        let pos_zero = parse(b"0", 64, 8).unwrap();
+        assert_eq!(neg_zero, pos_zero);
+        assert_eq!(serde_json::to_string(&neg_zero).unwrap(), "0");
+        assert_eq!(digest(&neg_zero).unwrap(), digest(&pos_zero).unwrap());
+        assert_eq!(serde_json::from_value::<i64>(neg_zero).unwrap(), 0);
+
+        let obj_neg = parse(br#"{"-0":-0,"a":[-0,-0.0,0]}"#, 64, 8).unwrap();
+        let obj_pos = parse(br#"{"-0":0,"a":[0,0.0,0]}"#, 64, 8).unwrap();
+        assert_eq!(obj_neg, obj_pos);
+        assert_eq!(digest(&obj_neg).unwrap(), digest(&obj_pos).unwrap());
+
+        // Malformed negative-zero variants remain strictly rejected.
+        assert!(parse(b"-00", 64, 8).is_err());
+        assert!(parse(b"-01", 64, 8).is_err());
+        assert!(parse(b"1-0", 64, 8).is_err());
     }
 }

@@ -189,6 +189,8 @@ pub struct OnlineV5Tracker {
     pub counts34: [u8; 34],
     pub aka_hand: [bool; 3],
     pub own_meld_aka: [bool; 3],
+    aka_hand_cnt: [u8; 3],
+    own_meld_aka_cnt: [u8; 3],
     pub own_open_melds: u8,
     pub dora_inds34: Vec<u8>,
     pub indicators37: Vec<u8>,
@@ -222,6 +224,8 @@ impl OnlineV5Tracker {
             counts34: [0; 34],
             aka_hand: [false; 3],
             own_meld_aka: [false; 3],
+            aka_hand_cnt: [0; 3],
+            own_meld_aka_cnt: [0; 3],
             own_open_melds: 0,
             dora_inds34: Vec::with_capacity(5),
             indicators37: Vec::with_capacity(5),
@@ -255,6 +259,8 @@ impl OnlineV5Tracker {
         self.counts34 = [0; 34];
         self.aka_hand = [false; 3];
         self.own_meld_aka = [false; 3];
+        self.aka_hand_cnt = [0; 3];
+        self.own_meld_aka_cnt = [0; 3];
         self.own_open_melds = 0;
         self.dora_inds34.clear();
         self.indicators37.clear();
@@ -317,7 +323,9 @@ impl OnlineV5Tracker {
                     let t34 = face37_to_t34(f);
                     self.counts34[t34] += 1;
                     if f >= 34 {
-                        self.aka_hand[usize::from(f - 34)] = true;
+                        let s = usize::from(f - 34);
+                        self.aka_hand_cnt[s] = self.aka_hand_cnt[s].saturating_add(1);
+                        self.aka_hand[s] = true;
                     }
                 }
             }
@@ -467,7 +475,9 @@ impl OnlineV5Tracker {
                             let t34 = face37_to_t34(f37);
                             self.counts34[t34] += 1;
                             if f37 >= 34 {
-                                self.aka_hand[usize::from(f37 - 34)] = true;
+                                let s = usize::from(f37 - 34);
+                                self.aka_hand_cnt[s] = self.aka_hand_cnt[s].saturating_add(1);
+                                self.aka_hand[s] = true;
                             }
                         }
                     }
@@ -603,7 +613,9 @@ impl OnlineV5Tracker {
             self.counts34[t34] += 1;
             let is_r = f37 >= 34;
             if is_r {
-                self.aka_hand[t34 / 9] = true;
+                let s = t34 / 9;
+                self.aka_hand_cnt[s] = self.aka_hand_cnt[s].saturating_add(1);
+                self.aka_hand[s] = true;
             }
             self.drawn_t34 = Some(t34 as u8);
             self.drawn_is_red = is_r;
@@ -634,7 +646,9 @@ impl OnlineV5Tracker {
         if actor == self.seat {
             self.counts34[t34] = self.counts34[t34].saturating_sub(1);
             if is_r {
-                self.aka_hand[t34 / 9] = false;
+                let s = t34 / 9;
+                self.aka_hand_cnt[s] = self.aka_hand_cnt[s].saturating_sub(1);
+                self.aka_hand[s] = self.aka_hand_cnt[s] > 0;
             }
             self.drawn_t34 = None;
             self.drawn_is_red = false;
@@ -716,12 +730,16 @@ impl OnlineV5Tracker {
                 let t34 = face37_to_t34(cf);
                 self.counts34[t34] = self.counts34[t34].saturating_sub(1);
                 if cf >= 34 {
-                    self.aka_hand[t34 / 9] = false;
+                    let s = t34 / 9;
+                    self.aka_hand_cnt[s] = self.aka_hand_cnt[s].saturating_sub(1);
+                    self.aka_hand[s] = self.aka_hand_cnt[s] > 0;
                 }
             }
             for &mf in &tiles37[..len] {
                 if mf >= 34 {
-                    self.own_meld_aka[face37_to_t34(mf) / 9] = true;
+                    let s = face37_to_t34(mf) / 9;
+                    self.own_meld_aka_cnt[s] = self.own_meld_aka_cnt[s].saturating_add(1);
+                    self.own_meld_aka[s] = true;
                 }
             }
             self.just_called_self = matches!(kind, PubMeldKind::Chi | PubMeldKind::Pon);
@@ -750,13 +768,21 @@ impl OnlineV5Tracker {
         if actor == self.seat {
             self.counts34[t34] = 0;
             if t34 == 4 || t34 == 13 || t34 == 22 {
-                self.aka_hand[t34 / 9] = false;
-                if btiles.iter().any(|&f| f >= 34) {
-                    self.own_meld_aka[t34 / 9] = true;
+                let s = t34 / 9;
+                self.aka_hand_cnt[s] = 0;
+                self.aka_hand[s] = false;
+                let red_cnt = btiles.iter().filter(|&&f| f >= 34).count() as u8;
+                if red_cnt > 0 {
+                    self.own_meld_aka_cnt[s] = self.own_meld_aka_cnt[s].saturating_add(red_cnt);
+                    self.own_meld_aka[s] = true;
                 }
             }
             self.drawn_t34 = None;
             self.drawn_is_red = false;
+        } else {
+            self.offered_t34 = Some(t34 as u8);
+            self.offered_is_red = btiles.iter().any(|&f| f >= 34);
+            self.offered_from_rel = Some((actor + 4 - self.seat) % 4);
         }
         self.pub_events.push(PubEvent::KanDeclared {
             actor,
@@ -809,11 +835,18 @@ impl OnlineV5Tracker {
         if actor == self.seat {
             self.counts34[t34] = self.counts34[t34].saturating_sub(1);
             if added_f37 >= 34 {
-                self.aka_hand[t34 / 9] = false;
-                self.own_meld_aka[t34 / 9] = true;
+                let s = t34 / 9;
+                self.aka_hand_cnt[s] = self.aka_hand_cnt[s].saturating_sub(1);
+                self.aka_hand[s] = self.aka_hand_cnt[s] > 0;
+                self.own_meld_aka_cnt[s] = self.own_meld_aka_cnt[s].saturating_add(1);
+                self.own_meld_aka[s] = true;
             }
             self.drawn_t34 = None;
             self.drawn_is_red = false;
+        } else {
+            self.offered_t34 = Some(t34 as u8);
+            self.offered_is_red = added_f37 >= 34;
+            self.offered_from_rel = Some((actor + 4 - self.seat) % 4);
         }
     }
 
@@ -2366,5 +2399,31 @@ mod tests {
             "consumed": ["5m", "5m", "5m", "5m"]
         })));
         assert_eq!(tr.own_meld_aka, [false; 3]);
+    }
+
+    #[test]
+    fn mjai_start_kyoku_tracks_multi_aka_hand_counts() {
+        let mut tr = OnlineV5Tracker::new(0);
+        assert!(tr.feed_mjai_value(&serde_json::json!({
+            "type": "start_kyoku",
+            "bakaze": "E",
+            "kyoku": 1,
+            "honba": 0,
+            "kyotaku": 0,
+            "oya": 0,
+            "scores": [25000, 25000, 25000, 25000],
+            "dora_marker": "1m",
+            "tehais": [["5pr", "5pr", "1m", "2m", "3m", "4m", "5m", "6m", "7m", "1s", "2s", "3s", "4s"], [], [], []]
+        })));
+        assert_eq!(tr.aka_hand_cnt[1], 2);
+        assert!(tr.aka_hand[1]);
+        assert!(tr.feed_mjai_value(&serde_json::json!({
+            "type": "dahai",
+            "actor": 0,
+            "pai": "5pr",
+            "tsumogiri": false
+        })));
+        assert_eq!(tr.aka_hand_cnt[1], 1);
+        assert!(tr.aka_hand[1], "second red 5p must remain tracked in hand");
     }
 }

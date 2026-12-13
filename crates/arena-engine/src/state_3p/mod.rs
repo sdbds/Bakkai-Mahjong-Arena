@@ -200,63 +200,99 @@ impl GameState3P {
             return;
         }
 
-        // Validation
+        // Validation (O(1) fast-path for common Discard/Pass without generating full legal Vec)
         let mut normalized_kan = None;
         for pid in 0..NP {
             if let Some(act) = actions.get(&(pid as u8)) {
-                let legals = self._get_legal_actions_internal(pid as u8);
-                let is_valid = legals.iter().any(|l| {
-                    if l.action_type != act.action_type {
-                        return false;
-                    }
-
-                    if act.action_type == ActionType::Kakan {
-                        normalized_kan = act.resolve_kakan(l);
-                        return normalized_kan.is_some();
-                    }
-
-                    let tiles_match = l.tile == act.tile;
-                    let consumes_match = l.consume_tiles == act.consume_tiles;
-
-                    if tiles_match {
-                        if consumes_match {
-                            return true;
-                        }
-                        if act.consume_tiles.is_empty()
-                            && matches!(
-                                l.action_type,
-                                ActionType::Discard
-                                    | ActionType::Riichi
-                                    | ActionType::Tsumo
-                                    | ActionType::Ron
-                                    | ActionType::Pass
+                let fast_valid = if self.is_done {
+                    Some(false)
+                } else if act.action_type == ActionType::Pass
+                    && self.phase == Phase::WaitResponse
+                    && act.tile.is_none()
+                    && act.consume_tiles.is_empty()
+                {
+                    Some(true)
+                } else if act.action_type == ActionType::Discard
+                    && self.phase == Phase::WaitAct
+                    && pid as u8 == self.current_player
+                    && act.consume_tiles.is_empty()
+                {
+                    let p = &self.players[pid];
+                    if p.riichi_stage {
+                        None
+                    } else if let Some(tile) = act.tile {
+                        if p.riichi_declared {
+                            Some(self.drawn_tile == Some(tile))
+                        } else {
+                            Some(
+                                p.hand.contains(&tile)
+                                    && !p.forbidden_discards.iter().any(|&f| f / 4 == tile / 4),
                             )
-                        {
-                            return true;
                         }
+                    } else {
+                        Some(false)
                     }
+                } else {
+                    None
+                };
 
-                    if consumes_match && l.action_type == ActionType::Ankan {
-                        // An omitted or equivalent physical copy denotes the same kan.
-                        normalized_kan = act
-                            .tile
-                            .is_none_or(|t| l.consume_tiles.contains(&t))
-                            .then(|| l.clone());
-                        return normalized_kan.is_some();
-                    }
+                let is_valid = if let Some(v) = fast_valid {
+                    v
+                } else {
+                    let legals = self._get_legal_actions_internal(pid as u8);
+                    legals.iter().any(|l| {
+                        if l.action_type != act.action_type {
+                            return false;
+                        }
 
-                    if act.tile.is_none() {
-                        return matches!(
-                            l.action_type,
-                            ActionType::Tsumo
-                                | ActionType::Ron
-                                | ActionType::Riichi
-                                | ActionType::KyushuKyuhai
-                                | ActionType::Kita
-                        );
-                    }
-                    false
-                });
+                        if act.action_type == ActionType::Kakan {
+                            normalized_kan = act.resolve_kakan(l);
+                            return normalized_kan.is_some();
+                        }
+
+                        let tiles_match = l.tile == act.tile;
+                        let consumes_match = l.consume_tiles == act.consume_tiles;
+
+                        if tiles_match {
+                            if consumes_match {
+                                return true;
+                            }
+                            if act.consume_tiles.is_empty()
+                                && matches!(
+                                    l.action_type,
+                                    ActionType::Discard
+                                        | ActionType::Riichi
+                                        | ActionType::Tsumo
+                                        | ActionType::Ron
+                                        | ActionType::Pass
+                                )
+                            {
+                                return true;
+                            }
+                        }
+
+                        if consumes_match && l.action_type == ActionType::Ankan {
+                            // An omitted or equivalent physical copy denotes the same kan.
+                            normalized_kan = act
+                                .tile
+                                .is_none_or(|t| l.consume_tiles.contains(&t))
+                                .then(|| l.clone());
+                            return normalized_kan.is_some();
+                        }
+
+                        if act.tile.is_none() {
+                            return matches!(
+                                l.action_type,
+                                ActionType::Tsumo
+                                    | ActionType::Ron
+                                    | ActionType::Riichi
+                                    | ActionType::KyushuKyuhai
+                                    | ActionType::Kita
+                            );
+                        }
+                        false
+                    })
+                };
 
                 if !is_valid {
                     let reason = format!("Error: Illegal Action by Player {}", pid);
@@ -339,6 +375,15 @@ impl GameState3P {
                             p.ippatsu_cycle = false;
                         }
                         let tile = act.tile.or(act.consume_tiles.first().copied()).unwrap_or(0);
+                        let mut consumed = [0u8; 4];
+                        for (idx, &ct) in act.consume_tiles.iter().take(4).enumerate() {
+                            consumed[idx] = ct;
+                        }
+                        self.push_event(EngineEvent::Ankan {
+                            actor: pid,
+                            pai: tile,
+                            consumed,
+                        });
                         let mut chankan_ronners = Vec::new();
                         if self.rule.allows_ron_on_ankan_for_kokushi_musou {
                             for i in 0..NP as u8 {
@@ -1332,34 +1377,19 @@ impl GameState3P {
             self.wall.rinshan_draw_count += 1;
             self.is_rinshan_flag = true;
 
-            match action.action_type {
-                ActionType::Ankan => {
-                    let tile = action.tile.unwrap_or_else(|| action.consume_tiles[0]);
-                    let mut consumed = [0u8; 4];
-                    for (idx, &ct) in action.consume_tiles.iter().take(4).enumerate() {
-                        consumed[idx] = ct;
-                    }
-                    self.push_event(EngineEvent::Ankan {
-                        actor: pid,
-                        pai: tile,
-                        consumed,
-                    });
+            if action.action_type == ActionType::Daiminkan
+                && let Some((target, tile)) = self.last_discard
+            {
+                let mut consumed = [0u8; 3];
+                for (idx, &ct) in action.consume_tiles.iter().take(3).enumerate() {
+                    consumed[idx] = ct;
                 }
-                ActionType::Daiminkan => {
-                    if let Some((target, tile)) = self.last_discard {
-                        let mut consumed = [0u8; 3];
-                        for (idx, &ct) in action.consume_tiles.iter().take(3).enumerate() {
-                            consumed[idx] = ct;
-                        }
-                        self.push_event(EngineEvent::Daiminkan {
-                            actor: pid,
-                            target,
-                            pai: tile,
-                            consumed,
-                        });
-                    }
-                }
-                _ => {}
+                self.push_event(EngineEvent::Daiminkan {
+                    actor: pid,
+                    target,
+                    pai: tile,
+                    consumed,
+                });
             }
 
             // Reveal any pending doras from previous kans

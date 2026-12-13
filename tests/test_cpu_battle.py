@@ -192,3 +192,77 @@ print("PURE_CPU_OK", res.total_decisions, len(hdrs))
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"Pure-CPU subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "PURE_CPU_OK" in proc.stdout
+
+
+@pytest.mark.parametrize("preserve_aka", [False, True])
+def test_tsumogiri_agent_3p_fused_riichi_and_multi_aka(preserve_aka: bool) -> None:
+    """H-8 regression: 3P TsumogiriAgent must not misclassify under fuse_riichi_discard=True or multi-aka rules."""
+    import json
+
+    rule = ba.GameRule(aka_man=0, aka_pin=2, aka_sou=2)
+    vec = ba.VecEnv(
+        2,
+        base_seed=404,
+        game_mode="3p-red-single",
+        rule=rule,
+        skip_single_action=False,
+        auto_win=False,
+        preserve_aka_actions=preserve_aka,
+        fuse_riichi_discard=True,
+        record_mjai_log=True,
+        stop_on_done=True,
+        threads=1,
+    )
+    expected_actions = 99 if preserve_aka else 97
+    assert vec.action_space == expected_actions
+
+    agent = TsumogiriAgent()
+    finished = []
+    for _ in range(400):
+        batch = vec.observe()
+        if len(batch) == 0:
+            break
+        acts = agent.select_actions(batch)
+        for i, act in enumerate(acts.tolist()):
+            assert bool(batch.legal_mask[i, act]), f"TsumogiriAgent picked illegal action {act} (preserve_aka={preserve_aka})"
+        finished.extend(vec.step(acts))
+        if len(finished) >= 2:
+            break
+
+    assert len(finished) == 2
+    total_dahais = 0
+    for fm in finished:
+        evs = [json.loads(line) for line in fm.mjai_log]
+        dahais = [ev for ev in evs if ev["type"] == "dahai"]
+        total_dahais += len(dahais)
+        tedashis = [ev for ev in dahais if not ev["tsumogiri"]]
+        assert len(tedashis) == 0, (
+            f"3P TsumogiriAgent (preserve_aka={preserve_aka}, fuse_riichi_discard=True) "
+            f"produced {len(tedashis)}/{len(dahais)} tedashis"
+        )
+    assert total_dahais >= 20
+
+
+def test_cpu_battle_stop_on_done_completes_exact_target_games() -> None:
+    """P1 regression: run_cpu_battle with num_games not divisible by num_envs completes exact target games cleanly."""
+    s1 = run_cpu_battle(
+        [TsumogiriAgent(), FirstLegalAgent(), TsumogiriAgent(), FirstLegalAgent()],
+        num_games=6,
+        num_envs=4,
+        game_mode="4p-red-single",
+        rule="tenhou",
+        base_seed=303,
+        threads=2,
+    )
+    s2 = run_cpu_battle(
+        [TsumogiriAgent(), FirstLegalAgent(), TsumogiriAgent(), FirstLegalAgent()],
+        num_games=6,
+        num_envs=4,
+        game_mode="4p-red-single",
+        rule="tenhou",
+        base_seed=303,
+        threads=2,
+    )
+    assert s1.num_games == 6
+    assert [m.game_id for m in s1.matches] == list(range(6))
+    assert [m.scores for m in s1.matches] == [m.scores for m in s2.matches]

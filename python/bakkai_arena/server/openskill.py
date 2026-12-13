@@ -46,6 +46,16 @@ def ordinal(mu: float, sigma: float, z: float = Z_DEFAULT) -> float:
     return float(mu) - float(z) * float(sigma)
 
 
+def _logaddexp(a: float, b: float) -> float:
+    if a == -math.inf:
+        return b
+    if b == -math.inf:
+        return a
+    if a >= b:
+        return a + math.log1p(math.exp(b - a))
+    return b + math.log1p(math.exp(a - b))
+
+
 def _plackett_luce_strict(
     mus: Sequence[float],
     variances: Sequence[float],
@@ -59,27 +69,28 @@ def _plackett_luce_strict(
     if not math.isfinite(c) or c <= 0.0:
         raise ValueError(f"scale parameter c must be finite and > 0, got {c!r}")
     k = len(order)
+    if k == 0:
+        return [], []
     scaled = [mus[i] / c for i in range(k)]
-    max_s = max(scaled) if scaled else 0.0
-    exps = [math.exp(s - max_s) for s in scaled]
 
-    # Suffix sums S_pos = sum_{p >= pos} exp(mu[order[p]] / c)
-    suffix_sums = [0.0] * k
-    acc = 0.0
+    # Suffix log-sums L_pos = log(sum_{p >= pos} exp(mu[order[p]] / c)) via log-sum-exp
+    suffix_log_sums = [0.0] * k
+    acc = -math.inf
     for pos in range(k - 1, -1, -1):
-        acc += exps[order[pos]]
-        suffix_sums[pos] = acc
+        acc = _logaddexp(acc, scaled[order[pos]])
+        suffix_log_sums[pos] = acc
 
     omegas = [0.0] * k
     deltas = [0.0] * k
     for pos_i, i in enumerate(order):
         v_i = variances[i]
         gamma_i = math.sqrt(v_i) / c
-        e_i = exps[i]
+        s_i = scaled[i]
         omega_sum = 0.0
         delta_sum = 0.0
         for pos_q in range(pos_i + 1):
-            p_iq = e_i / suffix_sums[pos_q]
+            diff = s_i - suffix_log_sums[pos_q]
+            p_iq = 1.0 if diff >= 0.0 else math.exp(diff)
             omega_sum += (1.0 if pos_q == pos_i else 0.0) - p_iq
             delta_sum += p_iq * (1.0 - p_iq)
         omegas[i] = (v_i / c) * omega_sum

@@ -757,7 +757,7 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
 
     let mut oya = 0usize;
     let mut round_wind = Wind::East;
-    let mut honba = 0i64;
+    let mut honba_remaining = 0i64;
     let mut kyotaku_pts = 0i64;
     let mut live_wall = if is_sanma { 55u32 } else { 70u32 };
     let mut any_call_so_far = false;
@@ -854,7 +854,7 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
                 }
                 oya = seat_index_opt(ev, "oya", np_cnt).unwrap_or(0);
                 stats[oya].oya_kyokus += 1;
-                honba = ev.get("honba").and_then(Value::as_i64).unwrap_or(0).max(0);
+                honba_remaining = ev.get("honba").and_then(Value::as_i64).unwrap_or(0).max(0);
                 kyotaku_pts = ev
                     .get("kyotaku")
                     .and_then(Value::as_i64)
@@ -1750,7 +1750,7 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
                         if gain > stats[actor].max_win_pts {
                             stats[actor].max_win_pts = gain;
                         }
-                        let honba_bonus = honba * (np_cnt as i64 - 1) * 100;
+                        let honba_bonus = honba_remaining * (np_cnt as i64 - 1) * 100;
                         let base_hand_pts = if let Some(target) = target_opt
                             && target != actor
                             && target < arr.len()
@@ -1761,6 +1761,7 @@ fn extract_match_analytics_core(events: &[Value], num_players: usize) -> MatchAn
                             (gain - kyotaku_pts - honba_bonus).max(0)
                         };
                         kyotaku_pts = 0;
+                        honba_remaining = 0;
                         let (mangan_fl, haneman_fl, yakuman_fl) = if is_sanma && is_tsumo {
                             if actor == oya {
                                 (8_000, 12_000, 32_000)
@@ -2277,5 +2278,23 @@ mod tests {
         assert_eq!(st_draw[2].tenpai_kyokus, 0);
         assert_eq!(st_draw[3].ryukyoku_tenpai, 1);
         assert_eq!(st_draw[3].tenpai_kyokus, 1);
+    }
+
+    #[test]
+    fn test_double_ron_second_winner_does_not_subtract_honba_bonus() {
+        // 4P kyoku with honba=2 (600 honba bonus): seat 1 (head-bump winner) gets 8000 + 600 = 8600,
+        // seat 2 (2nd winner) gets pure 8000 mangan (0 honba). Both must count as mangan_wins!
+        let evs = vec![
+            serde_json::json!({"type": "start_kyoku", "oya": 0, "honba": 2, "kyotaku": 1, "scores": [25000, 25000, 25000, 25000]}),
+            serde_json::json!({"type": "hora", "actor": 1, "target": 0, "deltas": [-8600, 9600, 0, 0]}),
+            serde_json::json!({"type": "hora", "actor": 2, "target": 0, "deltas": [-8000, 0, 8000, 0]}),
+            serde_json::json!({"type": "end_kyoku"}),
+        ];
+        let (st, _) = extract_match_analytics_core(&evs, 4);
+        assert_eq!(st[1].mangan_wins, 1);
+        assert_eq!(
+            st[2].mangan_wins, 1,
+            "2nd winner on double ron must not subtract honba again"
+        );
     }
 }

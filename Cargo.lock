@@ -128,6 +128,7 @@ dependencies = [
  "ml-kem",
  "p384",
  "rand",
+ "rayon",
  "serde",
  "serde_json",
  "sha2 0.10.9",

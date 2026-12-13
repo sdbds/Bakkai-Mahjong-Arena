@@ -284,7 +284,9 @@ fn collect_files_recursive(roots: &[PathBuf], exts: &[&str]) -> Result<Vec<PathB
     Ok(out)
 }
 
-fn sanma_game_id_from_path(path: &std::path::Path) -> String {
+const MAX_DECOMPRESSED_REPLAY_BYTES: u64 = 128 * 1024 * 1024;
+
+fn sanma_game_id_from_path(path: &std::path::Path, roots: &[PathBuf]) -> String {
     let stripped = if path
         .extension()
         .and_then(|e| e.to_str())
@@ -294,25 +296,66 @@ fn sanma_game_id_from_path(path: &std::path::Path) -> String {
     } else {
         path.to_path_buf()
     };
-    stripped
-        .file_stem()
+    let stem_path = stripped.with_extension("");
+    // Preserve relative subdirectory hierarchy under matching root to prevent filename collisions
+    // across subdirectories (e.g. `2024/0001.xml.gz` vs `2025/0001.xml.gz`).
+    for root in roots {
+        if root.is_dir()
+            && let Ok(rel) = stem_path.strip_prefix(root)
+        {
+            let parts: Vec<&str> = rel
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(os) => os.to_str(),
+                    _ => None,
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !parts.is_empty() {
+                return parts.join("__");
+            }
+        }
+    }
+    stem_path
+        .file_name()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("sanma-game")
         .to_owned()
 }
 
-fn read_text_maybe_gz(path: &std::path::Path) -> Result<String> {
+fn read_bytes_maybe_gz_limited(path: &std::path::Path) -> Result<Vec<u8>> {
     use std::io::Read;
     let raw = std::fs::read(path)?;
     if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
-        let mut dec = MultiGzDecoder::new(raw.as_slice());
-        let mut s = String::new();
-        dec.read_to_string(&mut s)?;
-        Ok(s)
+        let mut dec = MultiGzDecoder::new(raw.as_slice()).take(MAX_DECOMPRESSED_REPLAY_BYTES + 1);
+        let mut buf = Vec::new();
+        dec.read_to_end(&mut buf)?;
+        if buf.len() as u64 > MAX_DECOMPRESSED_REPLAY_BYTES {
+            return Err(format!(
+                "decompressed replay {} exceeds {} MiB limit",
+                path.display(),
+                MAX_DECOMPRESSED_REPLAY_BYTES >> 20
+            )
+            .into());
+        }
+        Ok(buf)
     } else {
-        Ok(String::from_utf8_lossy(&raw).into_owned())
+        if raw.len() as u64 > MAX_DECOMPRESSED_REPLAY_BYTES {
+            return Err(format!(
+                "replay {} exceeds {} MiB limit",
+                path.display(),
+                MAX_DECOMPRESSED_REPLAY_BYTES >> 20
+            )
+            .into());
+        }
+        Ok(raw)
     }
+}
+
+fn read_text_maybe_gz(path: &std::path::Path) -> Result<String> {
+    let buf = read_bytes_maybe_gz_limited(path)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn run_sanma_export(args: &Args) -> Result<()> {
@@ -324,10 +367,15 @@ fn run_sanma_export(args: &Args) -> Result<()> {
     use rayon::prelude::*;
 
     let from_xml = !args.sanma_xml.is_empty();
-    let files = if from_xml {
-        collect_files_recursive(&args.sanma_xml, &[".mjlog", ".xml", ".mjlog.gz", ".xml.gz"])?
+    let roots = if from_xml {
+        &args.sanma_xml
     } else {
-        collect_files_recursive(&args.sanma_bkr, &[".bkr", ".bkr.gz"])?
+        &args.sanma_bkr
+    };
+    let files = if from_xml {
+        collect_files_recursive(roots, &[".mjlog", ".xml", ".mjlog.gz", ".xml.gz"])?
+    } else {
+        collect_files_recursive(roots, &[".bkr", ".bkr.gz"])?
     };
 
     if let Some(bkr_dir) = &args.convert_sanma_bkr {
@@ -343,59 +391,18 @@ fn run_sanma_export(args: &Args) -> Result<()> {
         seed: args.stage_seed,
     };
 
-    let selected: Vec<(usize, PathBuf)> = files
+    let selected: Vec<(String, PathBuf)> = files
         .into_iter()
         .enumerate()
-        .filter(|(i, p)| {
+        .filter_map(|(i, p)| {
             if i % args.game_stride != args.game_rem {
-                return false;
+                return None;
             }
-            let gid = sanma_game_id_from_path(p);
-            split_of_sanma_game(&gid, args.test_per_mille, args.cal_per_mille) == args.split
+            let gid = sanma_game_id_from_path(&p, roots);
+            (split_of_sanma_game(&gid, args.test_per_mille, args.cal_per_mille) == args.split)
+                .then_some((gid, p))
         })
         .take(args.limit_games)
-        .collect();
-
-    type SanmaGameExport = (
-        Vec<arena_cache::dtb5_sanma::SanmaTrainingRow>,
-        SanmaExportStats,
-    );
-    type SanmaGameResult = (String, std::result::Result<SanmaGameExport, String>);
-    let results: Vec<SanmaGameResult> = selected
-        .par_iter()
-        .map(|(_, path)| {
-            let gid = sanma_game_id_from_path(path);
-            let res = (|| -> std::result::Result<_, String> {
-                let doc = if from_xml {
-                    let xml = read_text_maybe_gz(path).map_err(|e| e.to_string())?;
-                    let d =
-                        xml_to_bkr_sanma_hanchan_aka(&xml, BkrRecorderConfig::compact_selfplay())?;
-                    if let Some(bkr_dir) = &args.convert_sanma_bkr {
-                        let bytes = d.to_bytes()?;
-                        let out_p = bkr_dir.join(format!("{gid}.bkr"));
-                        std::fs::write(out_p, bytes).map_err(|e| e.to_string())?;
-                    }
-                    d
-                } else {
-                    let raw = std::fs::read(path).map_err(|e| e.to_string())?;
-                    let bytes = if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
-                        use std::io::Read;
-                        let mut dec = MultiGzDecoder::new(raw.as_slice());
-                        let mut buf = Vec::new();
-                        dec.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-                        buf
-                    } else {
-                        raw
-                    };
-                    BkrDocument::from_bytes(&bytes)?
-                };
-                let mut st = SanmaExportStats::default();
-                let rows =
-                    export_bkr_sanma_rows(&gid, &doc, opts, &mut st).map_err(|e| e.to_string())?;
-                Ok((rows, st))
-            })();
-            (gid, res)
-        })
         .collect();
 
     let mut output = BufWriter::with_capacity(256 << 10, std::io::stdout().lock());
@@ -416,55 +423,96 @@ fn run_sanma_export(args: &Args) -> Result<()> {
     let mut total_written = 0usize;
     let mut buf_rows = Vec::with_capacity(args.chunk);
 
-    for (gid, res) in results {
+    type SanmaGameExport = (
+        Vec<arena_cache::dtb5_sanma::SanmaTrainingRow>,
+        SanmaExportStats,
+    );
+    type SanmaGameResult<'a> = (&'a str, std::result::Result<SanmaGameExport, String>);
+    // Process in bounded parallel batches so peak RAM stays O(batch_games) instead of O(corpus).
+    const SANMA_PAR_BATCH: usize = 64;
+    for batch in selected.chunks(SANMA_PAR_BATCH) {
         if total_written >= args.limit {
             break;
         }
-        match res {
-            Ok((rows, st)) => {
-                let remaining = args.limit - total_written;
-                agg.games_processed += st.games_processed;
-                agg.kyokus_processed += st.kyokus_processed;
-                agg.kyokus_rejected += st.kyokus_rejected;
-                agg.kita_events += st.kita_events;
-                agg.call_response_rows_rejected += st.call_response_rows_rejected;
-                agg.audit_ron_not_eligible += st.audit_ron_not_eligible;
-                if rows.len() <= remaining {
-                    agg.rows_emitted += rows.len() as u64;
-                    agg.call_response_rows += st.call_response_rows;
-                    agg.kita_declared_rows += st.kita_declared_rows;
-                } else {
-                    agg.rows_emitted += remaining as u64;
-                    agg.call_response_rows += rows[..remaining]
-                        .iter()
-                        .filter(|r| r.observation.phase == DecisionPhase::CallResponse)
-                        .count() as u64;
-                    agg.kita_declared_rows += rows[..remaining]
-                        .iter()
-                        .filter(|r| {
-                            r.observation.phase == DecisionPhase::CallResponse
-                                && r.decision_id.contains(":kita:")
-                        })
-                        .count() as u64;
-                }
-                for row in rows.into_iter().take(remaining) {
-                    buf_rows.push(row);
-                    total_written += 1;
-                    if buf_rows.len() >= args.chunk {
-                        write_compact_v5_sanma_packet(
-                            &mut output,
-                            &buf_rows,
-                            args.window,
-                            args.split,
-                            &args.format_tag,
+        let results: Vec<SanmaGameResult<'_>> = batch
+            .par_iter()
+            .map(|(gid, path)| {
+                let res = (|| -> std::result::Result<_, String> {
+                    let doc = if from_xml {
+                        let xml = read_text_maybe_gz(path).map_err(|e| e.to_string())?;
+                        let d = xml_to_bkr_sanma_hanchan_aka(
+                            &xml,
+                            BkrRecorderConfig::compact_selfplay(),
                         )?;
-                        buf_rows.clear();
+                        if let Some(bkr_dir) = &args.convert_sanma_bkr {
+                            let bytes = d.to_bytes()?;
+                            let out_p = bkr_dir.join(format!("{gid}.bkr"));
+                            std::fs::write(out_p, bytes).map_err(|e| e.to_string())?;
+                        }
+                        d
+                    } else {
+                        let bytes = read_bytes_maybe_gz_limited(path).map_err(|e| e.to_string())?;
+                        BkrDocument::from_bytes(&bytes)?
+                    };
+                    let mut st = SanmaExportStats::default();
+                    let rows = export_bkr_sanma_rows(gid, &doc, opts, &mut st)
+                        .map_err(|e| e.to_string())?;
+                    Ok((rows, st))
+                })();
+                (gid.as_str(), res)
+            })
+            .collect();
+
+        for (gid, res) in results {
+            if total_written >= args.limit {
+                break;
+            }
+            match res {
+                Ok((rows, st)) => {
+                    let remaining = args.limit - total_written;
+                    agg.games_processed += st.games_processed;
+                    agg.kyokus_processed += st.kyokus_processed;
+                    agg.kyokus_rejected += st.kyokus_rejected;
+                    agg.kita_events += st.kita_events;
+                    agg.call_response_rows_rejected += st.call_response_rows_rejected;
+                    agg.audit_ron_not_eligible += st.audit_ron_not_eligible;
+                    if rows.len() <= remaining {
+                        agg.rows_emitted += rows.len() as u64;
+                        agg.call_response_rows += st.call_response_rows;
+                        agg.kita_declared_rows += st.kita_declared_rows;
+                    } else {
+                        agg.rows_emitted += remaining as u64;
+                        agg.call_response_rows += rows[..remaining]
+                            .iter()
+                            .filter(|r| r.observation.phase == DecisionPhase::CallResponse)
+                            .count() as u64;
+                        agg.kita_declared_rows += rows[..remaining]
+                            .iter()
+                            .filter(|r| {
+                                r.observation.phase == DecisionPhase::CallResponse
+                                    && r.decision_id.contains(":kita:")
+                            })
+                            .count() as u64;
+                    }
+                    for row in rows.into_iter().take(remaining) {
+                        buf_rows.push(row);
+                        total_written += 1;
+                        if buf_rows.len() >= args.chunk {
+                            write_compact_v5_sanma_packet(
+                                &mut output,
+                                &buf_rows,
+                                args.window,
+                                args.split,
+                                &args.format_tag,
+                            )?;
+                            buf_rows.clear();
+                        }
                     }
                 }
-            }
-            Err(err) => {
-                games_quarantined += 1;
-                write_reject(&mut reject_writer, &json!({"game_id": gid, "reason": err}))?;
+                Err(err) => {
+                    games_quarantined += 1;
+                    write_reject(&mut reject_writer, &json!({"game_id": gid, "reason": err}))?;
+                }
             }
         }
     }

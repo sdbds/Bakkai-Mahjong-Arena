@@ -1083,6 +1083,12 @@ pub fn bkr_to_mjai(doc: &BkrDocument) -> Result<Vec<Value>, String> {
             "scores": scores,
             "tehais": tehais,
         }));
+        for &extra_dora in kyoku.init_dora_tids.iter().skip(1) {
+            out.push(json!({
+                "type": "dora",
+                "dora_marker": tid_to_mjai_with_rule(extra_dora, rule),
+            }));
+        }
 
         for &word in &kyoku.events {
             let actor = word.actor();
@@ -1420,5 +1426,42 @@ mod tests {
         };
         assert_ne!(sw.yaku_mask.0 & (1u64 << yaku::ID_DOUBLE_RIICHI), 0);
         assert_eq!(sw.yaku_mask.0 & (1u64 << yaku::ID_IPPATSU), 0);
+    }
+
+    #[test]
+    fn bkr_to_mjai_emits_additional_initial_dora_markers() {
+        let events = vec![
+            json!({"type": "start_game"}),
+            json!({
+                "type": "start_kyoku",
+                "bakaze": "E",
+                "kyoku": 1,
+                "honba": 0,
+                "kyotaku": 0,
+                "oya": 0,
+                "dora_marker": "1m",
+                "scores": [25000, 25000, 25000, 25000],
+                "tehais": [
+                    ["1m","2m","3m","4m","5m","6m","7m","8m","9m","1p","2p","3p","E"],
+                    ["1p","2p","3p","4p","5p","6p","7p","8p","9p","1s","2s","3s","S"],
+                    ["1s","2s","3s","4s","5s","6s","7s","8s","9s","E","S","W","N"],
+                    ["2m","3m","4m","5p","6p","7p","4s","5s","6s","P","P","F","F"]
+                ]
+            }),
+            json!({"type": "ryukyoku", "delta": [0, 0, 0, 0], "tehais": [[], [], [], []]}),
+            json!({"type": "end_kyoku"}),
+            json!({"type": "end_game", "scores": [25000, 25000, 25000, 25000]}),
+        ];
+        let mut doc = mjai_to_bkr(&events, None, BkrRecorderConfig::compact_selfplay()).unwrap();
+        // Inject a 2nd initial dora indicator (e.g. from Tenhou XML seed with multiple initial doras).
+        doc.kyokus[0].init_dora_tids.push(40); // 2p
+        let exported = bkr_to_mjai(&doc).unwrap();
+        let sk_idx = exported
+            .iter()
+            .position(|e| e["type"] == "start_kyoku")
+            .unwrap();
+        assert_eq!(exported[sk_idx]["dora_marker"], "1m");
+        assert_eq!(exported[sk_idx + 1]["type"], "dora");
+        assert_eq!(exported[sk_idx + 1]["dora_marker"], "2p");
     }
 }

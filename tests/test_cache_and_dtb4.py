@@ -189,3 +189,51 @@ def test_cuda_decode_compact_v4_bitwise_parity() -> None:
     assert out["tiles"].dtype == __import__("torch").float32
     assert pre["ev_c"].shape[0] == len(headers)
     assert pre["event_state_v6"].shape[2] == 22
+
+
+@pytest.mark.cuda
+def test_cuda_decode_compact_v4_poisoned_arena_and_max_fu_guard() -> None:
+    """Verify partial-zero arena leaves zero uninitialized bytes and max_fu guard enforces manifest cap."""
+    if not ba.cache.cuda_decode_v4_available():
+        pytest.skip("CUDA + CuPy + PyTorch required for GPU CompactV4 decode test")
+    import torch
+
+    _, mjai_jsonl = _sample_mjai_game_jsonl(seed=105)
+    dtb4 = ba.cache.export_mjai_game_dtb4(
+        "cuda-dtb4-seed105",
+        mjai_jsonl,
+        split="train",
+        per_kyoku=8,
+        call_response_per_kyoku=2,
+    )
+    pkt = next(ba.cache.iter_dtb4_packets(dtb4))
+    headers, var_blobs, ev_blobs = ba.cache.unpack_dtb4_packet_blobs(pkt)
+
+    # Poison caching allocator memory with 0xA5 so any uninitialized byte in dense arena would fail parity
+    poison = torch.full((32 * 1024 * 1024,), 0xA5, dtype=torch.uint8, device="cuda")
+    del poison
+    ba.cache.verify_cuda_decode_v4_parity(headers, var_blobs, ev_blobs, device="cuda")
+
+    # Verify return_predecoded_events=True determinism across two different allocator poisons
+    raw = ba.cache.pack_raw_v4_blobs(headers, var_blobs, ev_blobs, as_torch=True)
+    out1, pre1 = ba.cache.decode_compact_v4_cuda(raw, device="cuda", compact=True, return_predecoded_events=True)
+    poison2 = torch.full((32 * 1024 * 1024,), 0x5A, dtype=torch.uint8, device="cuda")
+    del poison2
+    out2, pre2 = ba.cache.decode_compact_v4_cuda(raw, device="cuda", compact=True, return_predecoded_events=True)
+    for col in out1:
+        assert torch.equal(out1[col].contiguous().view(torch.uint8), out2[col].contiguous().view(torch.uint8))
+    for k, v1 in pre1.items():
+        if isinstance(v1, dict):
+            for sk, sv1 in v1.items():
+                assert torch.equal(sv1.contiguous().view(torch.uint8), pre2[k][sk].contiguous().view(torch.uint8))
+        else:
+            assert torch.equal(v1.contiguous().view(torch.uint8), pre2[k].contiguous().view(torch.uint8))
+
+    # Verify max_fu < 6 guard rejects any row whose actual fu_code exceeds max_fu
+    fu_valid = out1["fu_valid"].cpu().numpy()
+    fu_target = out1["fu_target"].cpu().numpy()
+    if bool(fu_valid.any()):
+        max_present = int(fu_target[fu_valid].max())
+        if max_present > 0:
+            with pytest.raises(ValueError, match="exceeds manifest max_fu"):
+                ba.cache.decode_compact_v4_cuda(raw, device="cuda", compact=True, max_fu=max_present - 1)

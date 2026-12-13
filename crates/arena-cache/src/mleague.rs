@@ -277,8 +277,9 @@ fn convert_record_inner(
             "rule_binding".into(),
             serde_json::to_value(binding).map_err(err)?,
         );
-    let observation: PublicObservation = serde_json::from_value(observation).map_err(err)?;
-    let public = observation.clone().validate()?;
+    let raw_observation: PublicObservation = serde_json::from_value(observation).map_err(err)?;
+    let public = raw_observation.validate()?;
+    let observation = public.public().clone();
     let is_call_window = observation.phase == DecisionPhase::CallResponse;
     let selected = if is_call_window {
         record.selected.unwrap_or(CandidateKey {

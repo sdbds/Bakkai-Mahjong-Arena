@@ -14,20 +14,21 @@ use zeroize::Zeroize;
 
 use crate::crypto::{
     MlDsa87Keypair, MlDsa87PublicKey, MlDsa87Sig, MlKem1024EncapsKey, MlKem1024Keypair,
-    P384_POINT_BYTES, P384_SCALAR_BYTES, P384PointBytes, P384ScalarBytes, Scalar384,
+    P384_POINT_BYTES, P384_SCALAR_BYTES, P384Point, P384PointBytes, P384ScalarBytes, Scalar384,
     SignedPqSealedEnvelope, StateHash, is_valid_tile_for_players, pq_open, pq_seal_authenticated,
     pq_verify_authenticated_envelope, random_index, sha384_digest,
 };
 use crate::mental_deck::{
     EscrowCommitmentBundle, EscrowSharePackage, MentalDeckError, MentalDeckPeer,
-    ProactiveResharePackage, TileSlotProof, canonical_tile_ids, reshare_commitment_digest,
+    ProactiveResharePackage, TileSlotProof, canonical_tile_ids, initial_basis_deck,
+    reshare_commitment_digest, validate_encrypted_deck,
 };
 use crate::quorum_table::{
     CheatKind, CommitmentBroadcastAck, CommitmentPhase, CommonLockRevealMsg, EpochChangeCert,
     EscrowCommitmentBroadcast, MAX_SLASH_LOG, P2pError, P2pIntegrityMode, PublicKyokuBoard,
     PublicSlotShareMsg, QuorumCertificate, QuorumVote, ReshareCommitmentBroadcast, SeatIdentity,
     SeatRole, SlashEvidence, SlotUnlockShareMsg, StageAShuffleMsg, UnlockShareKind,
-    VerifiedSeatAction, bot_approval_signing_payload, canonical_bot_action_payload,
+    VerifiedSeatAction, WallSlotLayout, bot_approval_signing_payload, canonical_bot_action_payload,
     commitment_ack_signing_payload, common_lock_reveal_signing_payload, discard_signing_payload,
     epoch_signing_payload, escrow_broadcast_signing_payload, private_unlock_share_aad,
     public_slot_share_signing_payload, required_quorum, reshare_broadcast_signing_payload,
@@ -51,11 +52,13 @@ pub(crate) type ReshareDigestKey = (u32, u32, u8, u8);
 const UNLOCK_SHARE_PT_LEN: usize = 4 + P384_SCALAR_BYTES;
 const COMMIT_HISTORY_WINDOW: u32 = 4;
 const MAX_COMMIT_CACHE_ENTRIES: usize = 256;
+const MAX_ACKS_PER_CALL: usize = 64;
+const MAX_SLOT_SHARE_MSGS: usize = 16;
 
-fn stage_a_out_deck_digest(out_deck: &[P384PointBytes]) -> StateHash {
-    let mut buf = Vec::with_capacity(4 + out_deck.len() * P384_POINT_BYTES);
-    buf.extend_from_slice(&(out_deck.len() as u32).to_le_bytes());
-    for pt in out_deck {
+fn deck_digest(deck: &[P384PointBytes]) -> StateHash {
+    let mut buf = Vec::with_capacity(4 + deck.len() * P384_POINT_BYTES);
+    buf.extend_from_slice(&(deck.len() as u32).to_le_bytes());
+    for pt in deck {
         buf.extend_from_slice(pt.as_bytes());
     }
     sha384_digest(&buf)
@@ -152,8 +155,13 @@ fn verify_all_acks(
     required_ackers: &[u8],
     acks: &[CommitmentBroadcastAck],
 ) -> Result<(), P2pError> {
-    if required_ackers.is_empty() {
+    if required_ackers.is_empty() || required_ackers.len() > 4 {
         return Err(P2pError::QuorumNotMet { have: 0, need: 1 });
+    }
+    if acks.len() > MAX_ACKS_PER_CALL {
+        return Err(P2pError::InvalidTransition(
+            "too many commitment broadcast acknowledgements",
+        ));
     }
     let expected: HashSet<u8> = required_ackers.iter().copied().collect();
     if expected.len() != required_ackers.len() {
@@ -174,6 +182,11 @@ fn verify_all_acks(
                 "unexpected seat in commitment broadcast acknowledgements",
             ));
         }
+        if seen.contains(&ack.acker_seat) {
+            return Err(P2pError::InvalidTransition(
+                "duplicate commitment broadcast acknowledgement",
+            ));
+        }
         verify_commitment_broadcast_ack(
             phase,
             match_id,
@@ -185,11 +198,7 @@ fn verify_all_acks(
             expected_digest,
             ack,
         )?;
-        if !seen.insert(ack.acker_seat) {
-            return Err(P2pError::InvalidTransition(
-                "duplicate commitment broadcast acknowledgement",
-            ));
-        }
+        seen.insert(ack.acker_seat);
     }
     if seen.len() != expected.len() {
         return Err(P2pError::QuorumNotMet {
@@ -205,10 +214,15 @@ fn verify_all_acks(
 pub struct StagedKyokuDeck {
     owner_seat: u8,
     match_id: String,
+    epoch: u32,
     kyoku_index: u32,
+    pub oya: u8,
     deck_peer: Option<MentalDeckPeer>,
     common_lock_commits: BTreeMap<u8, P384PointBytes>,
-    stage_a_out_digests: BTreeMap<u8, StateHash>,
+    /// `seat -> (in_deck_digest, out_deck_digest)` for each verified Stage A transition.
+    stage_a_transitions: BTreeMap<u8, (StateHash, StateHash)>,
+    /// `owner_seat -> (in_deck_digest, out_deck_digest)` for each installed Stage B transition.
+    stage_b_transitions: BTreeMap<u8, (StateHash, StateHash)>,
     escrow_commit_digests: BTreeMap<u8, StateHash>,
     initial_own_slots: BTreeMap<u8, (u8, TileSlotProof)>,
 }
@@ -217,10 +231,19 @@ impl fmt::Debug for StagedKyokuDeck {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StagedKyokuDeck")
             .field("owner_seat", &self.owner_seat)
+            .field("epoch", &self.epoch)
             .field("kyoku_index", &self.kyoku_index)
+            .field("oya", &self.oya)
             .field("has_deck_peer", &self.deck_peer.is_some())
             .field("recorded_stage_a_commits", &self.common_lock_commits.len())
-            .field("recorded_stage_a_decks", &self.stage_a_out_digests.len())
+            .field(
+                "recorded_stage_a_transitions",
+                &self.stage_a_transitions.len(),
+            )
+            .field(
+                "recorded_stage_b_transitions",
+                &self.stage_b_transitions.len(),
+            )
             .field("recorded_escrow_digests", &self.escrow_commit_digests.len())
             .field("staged_own_slots", &self.initial_own_slots.len())
             .finish_non_exhaustive()
@@ -343,8 +366,8 @@ pub struct P2pPeerNode {
     slash_log: Vec<SlashEvidence>,
     quorum_log: Vec<QuorumCertificate>,
     epoch_history: Vec<EpochChangeCert>,
-    common_lock_commits: BTreeMap<(u32, u8), P384PointBytes>,
-    escrow_commit_digests: BTreeMap<(u32, u8), StateHash>,
+    common_lock_commits: BTreeMap<(u32, u32, u8), P384PointBytes>,
+    escrow_commit_digests: BTreeMap<(u32, u32, u8), StateHash>,
     stage_b_acked_digests: BTreeMap<(u32, u32, u8), StateHash>,
     reshare_commit_digests: BTreeMap<ReshareDigestKey, StateHash>,
 }
@@ -455,15 +478,17 @@ impl P2pPeerNode {
                 "invalid seat identities or roles length",
             ));
         }
-        let mut seen_dsa = HashSet::with_capacity(np);
-        let mut seen_kem = HashSet::with_capacity(np);
+        let mut seen_dsa: HashSet<&[u8]> = HashSet::with_capacity(np);
+        let mut seen_kem: HashSet<&[u8]> = HashSet::with_capacity(np);
         for (idx, id) in identities.iter().enumerate() {
             if id.seat as usize != idx {
                 return Err(P2pError::InvalidTransition(
                     "seat identities must be ordered",
                 ));
             }
-            if !seen_dsa.insert(&id.ml_dsa_pubkey) || !seen_kem.insert(&id.ml_kem_encaps_key) {
+            if !seen_dsa.insert(id.ml_dsa_pubkey.as_bytes())
+                || !seen_kem.insert(id.ml_kem_encaps_key.as_bytes())
+            {
                 return Err(P2pError::InvalidTransition(
                     "duplicate seat public key in identities",
                 ));
@@ -535,7 +560,90 @@ impl P2pPeerNode {
                 "staged kyoku deck does not belong to this peer node or match",
             ));
         }
+        if staged.epoch != self.epoch {
+            return Err(P2pError::StaleEpoch {
+                got: staged.epoch,
+                current: self.epoch,
+            });
+        }
+        if staged.oya >= self.num_players {
+            return Err(P2pError::InvalidTransition(
+                "staged kyoku oya seat out of range",
+            ));
+        }
         Ok(())
+    }
+
+    fn verify_staged_stage_a_chain(&self, staged: &StagedKyokuDeck) -> Result<StateHash, P2pError> {
+        let dp = staged
+            .deck_peer
+            .as_ref()
+            .ok_or(P2pError::InvalidTransition("missing staged deck peer"))?;
+        if dp.human_seats.len() < 2 {
+            return Err(P2pError::InvalidTransition(
+                "staged kyoku deck requires at least 2 active humans",
+            ));
+        }
+        let mut expected_in = deck_digest(&initial_basis_deck(self.num_players));
+        for &seat in &dp.human_seats {
+            let &(a_in, a_out) =
+                staged
+                    .stage_a_transitions
+                    .get(&seat)
+                    .ok_or(P2pError::InvalidTransition(
+                        "missing Stage A transition in staged kyoku deck",
+                    ))?;
+            if a_in != expected_in {
+                return Err(P2pError::InvalidTransition(
+                    "Stage A deck chain continuity mismatch",
+                ));
+            }
+            expected_in = a_out;
+        }
+        Ok(expected_in)
+    }
+
+    fn check_staged_chain_complete<'a>(
+        &self,
+        staged: &'a StagedKyokuDeck,
+    ) -> Result<&'a MentalDeckPeer, P2pError> {
+        self.check_staged_deck(staged)?;
+        let dp = staged
+            .deck_peer
+            .as_ref()
+            .ok_or(P2pError::InvalidTransition("missing staged deck peer"))?;
+        if dp.locked_wall.len() != dp.num_slots {
+            return Err(P2pError::InvalidTransition(
+                "staged kyoku deck is missing finalized locked_wall",
+            ));
+        }
+        let mut expected_in = self.verify_staged_stage_a_chain(staged)?;
+        for &seat in &dp.human_seats {
+            if dp.threshold_for_owner(seat).is_none() {
+                return Err(P2pError::InvalidTransition(
+                    "staged kyoku deck is missing installed escrow bundle",
+                ));
+            }
+            let &(b_in, b_out) =
+                staged
+                    .stage_b_transitions
+                    .get(&seat)
+                    .ok_or(P2pError::InvalidTransition(
+                        "missing Stage B transition in staged kyoku deck",
+                    ))?;
+            if b_in != expected_in {
+                return Err(P2pError::InvalidTransition(
+                    "Stage A -> Stage B deck chain continuity mismatch",
+                ));
+            }
+            expected_in = b_out;
+        }
+        if expected_in != deck_digest(&dp.locked_wall) {
+            return Err(P2pError::InvalidTransition(
+                "final Stage B output does not match locked_wall",
+            ));
+        }
+        Ok(dp)
     }
 
     fn check_staged_reshare(&self, staged: &StagedReshare) -> Result<(), P2pError> {
@@ -564,13 +672,15 @@ impl P2pPeerNode {
 
     fn prune_old_commitment_maps(&mut self, anchor_kyoku: u32) {
         let min_kyoku = anchor_kyoku.saturating_sub(COMMIT_HISTORY_WINDOW);
-        self.common_lock_commits.retain(|&(k, _), _| k >= min_kyoku);
+        let min_epoch = self.epoch.saturating_sub(COMMIT_HISTORY_WINDOW);
+        self.common_lock_commits
+            .retain(|&(ep, k, _), _| ep >= min_epoch && k >= min_kyoku);
         self.escrow_commit_digests
-            .retain(|&(k, _), _| k >= min_kyoku);
+            .retain(|&(ep, k, _), _| ep >= min_epoch && k >= min_kyoku);
         self.stage_b_acked_digests
-            .retain(|&(_, k, _), _| k >= min_kyoku);
+            .retain(|&(ep, k, _), _| ep >= min_epoch && k >= min_kyoku);
         self.reshare_commit_digests
-            .retain(|&(ep, k, _, _), _| ep >= self.epoch || k >= min_kyoku);
+            .retain(|&(ep, k, _, _), _| ep >= min_epoch && k >= min_kyoku);
     }
 
     fn validate_certified_reshare_context(
@@ -817,10 +927,23 @@ impl P2pPeerNode {
 
     // --- Stage A / Stage B Mental-Deck Protocol (Transactional via `StagedKyokuDeck`) ---
 
-    /// Initialize fresh ephemeral lock scalars for `kyoku_index` across `active_humans`.
+    /// Initialize fresh ephemeral lock scalars for `kyoku_index` with dealer `oya = 0` across
+    /// `active_humans`. Use [`Self::begin_kyoku_deck_with_oya`] when staging a kyoku whose dealer
+    /// (`oya`) is non-zero.
     pub fn begin_kyoku_deck(
         &self,
         kyoku_index: u32,
+        active_humans: Vec<u8>,
+        rng: &mut impl CryptoRng,
+    ) -> Result<StagedKyokuDeck, P2pError> {
+        self.begin_kyoku_deck_with_oya(kyoku_index, 0, active_humans, rng)
+    }
+
+    /// Initialize fresh ephemeral lock scalars for `(kyoku_index, oya)` across `active_humans`.
+    pub fn begin_kyoku_deck_with_oya(
+        &self,
+        kyoku_index: u32,
+        oya: u8,
         active_humans: Vec<u8>,
         rng: &mut impl CryptoRng,
     ) -> Result<StagedKyokuDeck, P2pError> {
@@ -832,14 +955,19 @@ impl P2pPeerNode {
                 "mental deck requires cryptographic quorum mode",
             ));
         }
+        if oya >= self.num_players {
+            return Err(P2pError::InvalidTransition("oya seat out of range"));
+        }
         let expected_humans = self.sorted_online_humans();
         if expected_humans.len() < 2 || active_humans != expected_humans {
             return Err(P2pError::InvalidTransition(
                 "active_humans must equal sorted current online human seats with length >= 2",
             ));
         }
-        if kyoku_index < self.kyoku_index {
-            return Err(P2pError::InvalidTransition("kyoku_index must be monotonic"));
+        if kyoku_index < self.kyoku_index || kyoku_index > self.kyoku_index.saturating_add(1) {
+            return Err(P2pError::InvalidTransition(
+                "kyoku_index must be current or next kyoku",
+            ));
         }
         let dp = MentalDeckPeer::try_new(self.seat, self.num_players, active_humans, rng)
             .map_err(P2pError::MentalDeck)?;
@@ -848,17 +976,20 @@ impl P2pPeerNode {
         Ok(StagedKyokuDeck {
             owner_seat: self.seat,
             match_id: self.match_id.clone(),
+            epoch: self.epoch,
             kyoku_index,
+            oya,
             deck_peer: Some(dp),
             common_lock_commits,
-            stage_a_out_digests: BTreeMap::new(),
+            stage_a_transitions: BTreeMap::new(),
+            stage_b_transitions: BTreeMap::new(),
             escrow_commit_digests: BTreeMap::new(),
             initial_own_slots: BTreeMap::new(),
         })
     }
 
     /// Execute Stage A shuffle + common lock and return a signed [`StageAShuffleMsg`] committing
-    /// to `Q_common = common_lock * G` prior to Stage B.
+    /// to `Q_common = common_lock * G` and `in_deck_digest` prior to Stage B.
     pub fn stage_a_shuffle(
         &self,
         staged: &StagedKyokuDeck,
@@ -873,27 +1004,33 @@ impl P2pPeerNode {
         let out_deck = dp
             .round1_shuffle_and_common_lock(incoming_deck, rng)
             .map_err(P2pError::MentalDeck)?;
+        let in_deck_digest = deck_digest(incoming_deck);
         let common_lock_commit = dp.common_lock_commit();
         let payload = stage_a_signing_payload(
             &self.match_id,
+            staged.epoch,
             staged.kyoku_index,
             self.seat,
+            &in_deck_digest,
             &common_lock_commit,
             &out_deck,
         );
         let signature = self.ml_dsa_keypair.sign(&payload);
         Ok(StageAShuffleMsg {
             match_id: self.match_id.clone(),
+            epoch: staged.epoch,
             kyoku_index: staged.kyoku_index,
             sender_seat: self.seat,
+            in_deck_digest,
             common_lock_commit,
             out_deck,
             signature,
         })
     }
 
-    /// Verify a peer's signed [`StageAShuffleMsg`] and pin both its pre-Stage-B `common_lock_commit`
-    /// and `out_deck` SHA-384 digest inside `staged`, rejecting equivocation on conflict.
+    /// Verify a peer's signed [`StageAShuffleMsg`], validate every encrypted point in `out_deck`,
+    /// enforce strict Stage A deck chaining from `initial_basis_deck`, and pin `common_lock_commit`
+    /// plus `(in_deck_digest, out_deck_digest)` inside `staged`, rejecting equivocation on conflict.
     pub fn verify_and_record_stage_a_on_staged(
         &self,
         staged: &mut StagedKyokuDeck,
@@ -904,11 +1041,11 @@ impl P2pPeerNode {
             .deck_peer
             .as_ref()
             .ok_or(P2pError::InvalidTransition("missing staged deck peer"))?;
-        if !dp.human_seats.contains(&msg.sender_seat) {
+        let Some(pos) = dp.human_seats.iter().position(|&s| s == msg.sender_seat) else {
             return Err(P2pError::InvalidTransition(
                 "Stage A sender is not in active human cohort",
             ));
-        }
+        };
         if msg.out_deck.len() != dp.num_slots {
             return Err(P2pError::MentalDeck(MentalDeckError::InvalidDeckSize {
                 got: msg.out_deck.len(),
@@ -918,11 +1055,35 @@ impl P2pPeerNode {
         verify_stage_a_shuffle_msg(
             &self.match_id,
             &self.identities,
+            staged.epoch,
             staged.kyoku_index,
             msg.sender_seat,
             msg,
         )?;
-        let out_digest = stage_a_out_deck_digest(&msg.out_deck);
+        if P384Point::decompress(&msg.common_lock_commit).is_none() {
+            return Err(P2pError::MentalDeck(MentalDeckError::MalformedCurvePoint {
+                slot: 0,
+            }));
+        }
+        validate_encrypted_deck(&msg.out_deck, dp.num_slots).map_err(P2pError::MentalDeck)?;
+        let expected_in = if pos == 0 {
+            deck_digest(&initial_basis_deck(self.num_players))
+        } else {
+            let prev_seat = dp.human_seats[pos - 1];
+            staged
+                .stage_a_transitions
+                .get(&prev_seat)
+                .map(|&(_, prev_out)| prev_out)
+                .ok_or(P2pError::InvalidTransition(
+                    "previous Stage A transition missing for deck chaining",
+                ))?
+        };
+        if msg.in_deck_digest != expected_in {
+            return Err(P2pError::InvalidTransition(
+                "Stage A in_deck_digest does not chain from prior deck",
+            ));
+        }
+        let out_digest = deck_digest(&msg.out_deck);
         if let Some(prev) = staged.common_lock_commits.get(&msg.sender_seat)
             && *prev != msg.common_lock_commit
         {
@@ -932,8 +1093,8 @@ impl P2pPeerNode {
                 },
             ));
         }
-        if let Some(prev_out) = staged.stage_a_out_digests.get(&msg.sender_seat)
-            && *prev_out != out_digest
+        if let Some(&prev_tr) = staged.stage_a_transitions.get(&msg.sender_seat)
+            && prev_tr != (msg.in_deck_digest, out_digest)
         {
             return Err(P2pError::MentalDeck(
                 MentalDeckError::CommitmentEquivocation {
@@ -946,13 +1107,13 @@ impl P2pPeerNode {
             .entry(msg.sender_seat)
             .or_insert(msg.common_lock_commit);
         staged
-            .stage_a_out_digests
+            .stage_a_transitions
             .entry(msg.sender_seat)
-            .or_insert(out_digest);
+            .or_insert((msg.in_deck_digest, out_digest));
         Ok(())
     }
 
-    /// Execute Stage B per-slot re-locking and Feldman VSS sharing with full match/kyoku context
+    /// Execute Stage B per-slot re-locking and Feldman VSS sharing with full match/epoch/kyoku context
     /// binding, emitting the sender-signed [`EscrowCommitmentBroadcast`] and per-recipient
     /// sender-authenticated [`SignedPqSealedEnvelope`]s.
     pub fn stage_b_lock_and_escrow(
@@ -963,24 +1124,40 @@ impl P2pPeerNode {
         rng: &mut impl CryptoRng,
     ) -> Result<StageBLockOutput, P2pError> {
         self.check_staged_deck(staged)?;
+        let last_stage_a_out = self.verify_staged_stage_a_chain(staged)?;
+        let epoch = staged.epoch;
         let kyoku_index = staged.kyoku_index;
         let dp = staged
             .deck_peer
             .as_mut()
             .ok_or(P2pError::InvalidTransition("missing staged deck peer"))?;
+        if dp.human_seats.first().copied() == Some(self.seat)
+            && deck_digest(shuffled_deck) != last_stage_a_out
+        {
+            return Err(P2pError::InvalidTransition(
+                "first Stage B input deck does not match final Stage A output",
+            ));
+        }
         let (next_deck, bundle, pkgs) = dp
             .round2_apply_slot_locks_and_escrow_with_context(
                 &self.match_id,
+                epoch,
                 kyoku_index,
                 shuffled_deck,
                 threshold,
                 rng,
             )
             .map_err(P2pError::MentalDeck)?;
-        let commitment_digest =
-            bundle.commitment_digest(&self.match_id, kyoku_index, shuffled_deck, &next_deck);
+        let commitment_digest = bundle.commitment_digest(
+            &self.match_id,
+            epoch,
+            kyoku_index,
+            shuffled_deck,
+            &next_deck,
+        );
         let bcast_payload = escrow_broadcast_signing_payload(
             &self.match_id,
+            epoch,
             kyoku_index,
             self.seat,
             bundle.threshold,
@@ -989,6 +1166,7 @@ impl P2pPeerNode {
         );
         let broadcast = EscrowCommitmentBroadcast {
             match_id: self.match_id.clone(),
+            epoch,
             kyoku_index,
             owner_seat: self.seat,
             threshold: bundle.threshold,
@@ -1004,6 +1182,7 @@ impl P2pPeerNode {
             let signed_env = pkg
                 .seal_authenticated_for_peer(
                     &self.match_id,
+                    epoch,
                     kyoku_index,
                     &self.ml_dsa_keypair,
                     &target_id.ml_kem_encaps_key,
@@ -1015,9 +1194,69 @@ impl P2pPeerNode {
         Ok((next_deck, bundle, broadcast, sealed_envs))
     }
 
-    /// Verify a Stage B [`EscrowCommitmentBroadcast`] against `expected_kyoku_index` and the
-    /// pinned pre-Stage-B `common_lock_commit`, reject equivocation against any prior broadcast
-    /// digest or echo ACK recorded on `self`, prune stale entries, and return a signed echo ACK.
+    /// Verify a peer's signed [`StageAShuffleMsg`] and pin its `common_lock_commit` directly on
+    /// `self` for non-staged callers using [`Self::verify_and_record_commit_broadcast`].
+    /// Transactional multi-party flows should prefer [`Self::verify_and_record_stage_a_on_staged`].
+    pub fn verify_and_record_stage_a(
+        &mut self,
+        expected_kyoku_index: u32,
+        msg: &StageAShuffleMsg,
+    ) -> Result<(), P2pError> {
+        if self.roles.get(usize::from(msg.sender_seat)) != Some(&SeatRole::OnlineHuman) {
+            return Err(P2pError::SeatNotActive {
+                seat: msg.sender_seat,
+            });
+        }
+        verify_stage_a_shuffle_msg(
+            &self.match_id,
+            &self.identities,
+            self.epoch,
+            expected_kyoku_index,
+            msg.sender_seat,
+            msg,
+        )?;
+        if expected_kyoku_index < self.kyoku_index
+            || expected_kyoku_index > self.kyoku_index.saturating_add(1)
+        {
+            return Err(P2pError::InvalidTransition(
+                "kyoku_index out of range for Stage A commit",
+            ));
+        }
+        let expected_slots = if self.num_players == 3 { 108 } else { 136 };
+        if P384Point::decompress(&msg.common_lock_commit).is_none() {
+            return Err(P2pError::MentalDeck(MentalDeckError::MalformedCurvePoint {
+                slot: 0,
+            }));
+        }
+        validate_encrypted_deck(&msg.out_deck, expected_slots).map_err(P2pError::MentalDeck)?;
+        let key = (self.epoch, expected_kyoku_index, msg.sender_seat);
+        if let Some(&prev_q) = self.common_lock_commits.get(&key)
+            && prev_q != msg.common_lock_commit
+        {
+            return Err(P2pError::MentalDeck(
+                MentalDeckError::CommitmentEquivocation {
+                    owner_seat: msg.sender_seat,
+                },
+            ));
+        }
+        self.prune_old_commitment_maps(self.kyoku_index);
+        if self.common_lock_commits.len() >= MAX_COMMIT_CACHE_ENTRIES
+            && !self.common_lock_commits.contains_key(&key)
+        {
+            return Err(P2pError::InvalidTransition(
+                "common lock commit cache capacity exceeded",
+            ));
+        }
+        self.common_lock_commits
+            .entry(key)
+            .or_insert(msg.common_lock_commit);
+        Ok(())
+    }
+
+    /// Verify a Stage B [`EscrowCommitmentBroadcast`] against `(self.epoch, expected_kyoku_index)`
+    /// and the pinned pre-Stage-B `common_lock_commit`, reject equivocation against any prior
+    /// broadcast digest or echo ACK recorded on `self`, prune stale entries, and return a signed
+    /// echo ACK. Transactional callers should prefer [`Self::verify_and_record_commit_broadcast_on_staged`].
     pub fn verify_and_record_commit_broadcast(
         &mut self,
         expected_kyoku_index: u32,
@@ -1031,16 +1270,19 @@ impl P2pPeerNode {
         verify_escrow_commitment_broadcast(
             &self.match_id,
             &self.identities,
+            self.epoch,
             expected_kyoku_index,
             broadcast.owner_seat,
             broadcast,
         )?;
-        if expected_kyoku_index < self.kyoku_index.saturating_sub(COMMIT_HISTORY_WINDOW) {
+        if expected_kyoku_index < self.kyoku_index
+            || expected_kyoku_index > self.kyoku_index.saturating_add(1)
+        {
             return Err(P2pError::InvalidTransition(
-                "stale kyoku_index for escrow commitment broadcast",
+                "kyoku_index out of range for escrow commitment broadcast",
             ));
         }
-        let key = (expected_kyoku_index, broadcast.owner_seat);
+        let key = (self.epoch, expected_kyoku_index, broadcast.owner_seat);
         let prev_q =
             self.common_lock_commits
                 .get(&key)
@@ -1064,8 +1306,7 @@ impl P2pPeerNode {
                 },
             ));
         }
-        let ack_key = (self.epoch, expected_kyoku_index, broadcast.owner_seat);
-        if let Some(prev_ack) = self.stage_b_acked_digests.get(&ack_key)
+        if let Some(prev_ack) = self.stage_b_acked_digests.get(&key)
             && *prev_ack != broadcast.commitment_digest
         {
             return Err(P2pError::MentalDeck(
@@ -1078,7 +1319,7 @@ impl P2pPeerNode {
         if (self.escrow_commit_digests.len() >= MAX_COMMIT_CACHE_ENTRIES
             && !self.escrow_commit_digests.contains_key(&key))
             || (self.stage_b_acked_digests.len() >= MAX_COMMIT_CACHE_ENTRIES
-                && !self.stage_b_acked_digests.contains_key(&ack_key))
+                && !self.stage_b_acked_digests.contains_key(&key))
         {
             return Err(P2pError::InvalidTransition(
                 "escrow commitment digest cache capacity exceeded",
@@ -1088,7 +1329,7 @@ impl P2pPeerNode {
             .entry(key)
             .or_insert(broadcast.commitment_digest);
         self.stage_b_acked_digests
-            .entry(ack_key)
+            .entry(key)
             .or_insert(broadcast.commitment_digest);
         Ok(self.sign_commitment_ack(
             CommitmentPhase::StageBEscrow,
@@ -1109,9 +1350,12 @@ impl P2pPeerNode {
         broadcast: &EscrowCommitmentBroadcast,
     ) -> Result<CommitmentBroadcastAck, P2pError> {
         self.check_staged_deck(staged)?;
+        let epoch = staged.epoch;
         let ki = staged.kyoku_index;
-        if ki < self.kyoku_index {
-            return Err(P2pError::InvalidTransition("staged kyoku_index is stale"));
+        if ki < self.kyoku_index || ki > self.kyoku_index.saturating_add(1) {
+            return Err(P2pError::InvalidTransition(
+                "staged kyoku_index out of range",
+            ));
         }
         let dp = staged
             .deck_peer
@@ -1125,6 +1369,7 @@ impl P2pPeerNode {
         verify_escrow_commitment_broadcast(
             &self.match_id,
             &self.identities,
+            epoch,
             ki,
             broadcast.owner_seat,
             broadcast,
@@ -1152,7 +1397,8 @@ impl P2pPeerNode {
                 },
             ));
         }
-        if let Some(prev_committed) = self.escrow_commit_digests.get(&(ki, broadcast.owner_seat))
+        let ack_key = (epoch, ki, broadcast.owner_seat);
+        if let Some(prev_committed) = self.escrow_commit_digests.get(&ack_key)
             && *prev_committed != broadcast.commitment_digest
         {
             return Err(P2pError::MentalDeck(
@@ -1161,7 +1407,6 @@ impl P2pPeerNode {
                 },
             ));
         }
-        let ack_key = (self.epoch, ki, broadcast.owner_seat);
         if let Some(prev_ack) = self.stage_b_acked_digests.get(&ack_key)
             && *prev_ack != broadcast.commitment_digest
         {
@@ -1188,7 +1433,7 @@ impl P2pPeerNode {
             .or_insert(broadcast.commitment_digest);
         Ok(self.sign_commitment_ack(
             CommitmentPhase::StageBEscrow,
-            self.epoch,
+            epoch,
             ki,
             broadcast.owner_seat,
             broadcast.owner_seat,
@@ -1197,8 +1442,9 @@ impl P2pPeerNode {
     }
 
     /// Verify unanimous peer echo ACKs for `broadcast`, match `bundle`'s canonical digest,
-    /// authenticate & decrypt `sealed_pkg`, verify Stage B DLEQ + Feldman commitments, and install
-    /// `owner_seat`'s escrow state inside `staged`.
+    /// enforce Stage A -> Stage B -> `locked_wall` deck chain continuity, authenticate & decrypt
+    /// `sealed_pkg`, verify Stage B DLEQ + Feldman commitments, and install `owner_seat`'s escrow
+    /// state inside `staged`.
     #[expect(
         clippy::too_many_arguments,
         reason = "Installation needs the staged deck, both deck snapshots and peer messages together."
@@ -1215,10 +1461,13 @@ impl P2pPeerNode {
         sealed_pkg: &SignedPqSealedEnvelope,
     ) -> Result<(), P2pError> {
         self.check_staged_deck(staged)?;
+        let last_stage_a_out = self.verify_staged_stage_a_chain(staged)?;
+        let epoch = staged.epoch;
         let kyoku_index = staged.kyoku_index;
         verify_escrow_commitment_broadcast(
             &self.match_id,
             &self.identities,
+            epoch,
             kyoku_index,
             bundle.owner_seat,
             broadcast,
@@ -1254,7 +1503,7 @@ impl P2pPeerNode {
         }
         if let Some(acked_digest) =
             self.stage_b_acked_digests
-                .get(&(self.epoch, kyoku_index, bundle.owner_seat))
+                .get(&(epoch, kyoku_index, bundle.owner_seat))
             && *acked_digest != broadcast.commitment_digest
         {
             return Err(P2pError::MentalDeck(
@@ -1277,17 +1526,55 @@ impl P2pPeerNode {
                 },
             ));
         }
-        let active_humans = staged
-            .deck_peer
-            .as_ref()
-            .ok_or(P2pError::InvalidTransition("missing staged deck peer"))?
-            .human_seats
-            .clone();
+        let (active_humans, existing_wall_digest) = {
+            let dp = staged
+                .deck_peer
+                .as_ref()
+                .ok_or(P2pError::InvalidTransition("missing staged deck peer"))?;
+            let wall_dig = (!dp.locked_wall.is_empty()).then(|| deck_digest(&dp.locked_wall));
+            (dp.human_seats.clone(), wall_dig)
+        };
+        let Some(pos) = active_humans.iter().position(|&s| s == bundle.owner_seat) else {
+            return Err(P2pError::InvalidTransition(
+                "escrow owner is not in active human cohort",
+            ));
+        };
+        let in_digest = deck_digest(stage_b_in_deck);
+        let out_digest = deck_digest(stage_b_out_deck);
+        if pos == 0 {
+            if in_digest != last_stage_a_out {
+                return Err(P2pError::InvalidTransition(
+                    "Stage B[0] input deck does not match Stage A final output",
+                ));
+            }
+        } else if let Some(&(_, prev_out)) = staged.stage_b_transitions.get(&active_humans[pos - 1])
+            && prev_out != in_digest
+        {
+            return Err(P2pError::InvalidTransition(
+                "Stage B input deck does not chain from previous Stage B output",
+            ));
+        }
+        if let Some(&next_seat) = active_humans.get(pos + 1)
+            && let Some(&(next_in, _)) = staged.stage_b_transitions.get(&next_seat)
+            && out_digest != next_in
+        {
+            return Err(P2pError::InvalidTransition(
+                "Stage B output deck does not chain to next Stage B input",
+            ));
+        }
+        if pos + 1 == active_humans.len()
+            && let Some(wall_dig) = existing_wall_digest
+            && out_digest != wall_dig
+        {
+            return Err(P2pError::InvalidTransition(
+                "final Stage B output does not match staged locked_wall",
+            ));
+        }
         verify_all_acks(
             CommitmentPhase::StageBEscrow,
             &self.match_id,
             &self.identities,
-            self.epoch,
+            epoch,
             kyoku_index,
             bundle.owner_seat,
             bundle.owner_seat,
@@ -1297,6 +1584,7 @@ impl P2pPeerNode {
         )?;
         let actual_digest = bundle.commitment_digest(
             &self.match_id,
+            epoch,
             kyoku_index,
             stage_b_in_deck,
             stage_b_out_deck,
@@ -1317,6 +1605,7 @@ impl P2pPeerNode {
             .ml_dsa_pubkey;
         let my_pkg = EscrowSharePackage::open_authenticated_from_envelope(
             &self.match_id,
+            epoch,
             kyoku_index,
             bundle.owner_seat,
             sender_pk,
@@ -1339,6 +1628,7 @@ impl P2pPeerNode {
             .ok_or(P2pError::InvalidTransition("missing staged deck peer"))?;
         dp.receive_and_verify_escrow_with_context(
             &self.match_id,
+            epoch,
             kyoku_index,
             bundle,
             &my_pkg,
@@ -1347,7 +1637,11 @@ impl P2pPeerNode {
             stage_b_out_deck,
             Some(&expected_q),
         )
-        .map_err(P2pError::MentalDeck)
+        .map_err(P2pError::MentalDeck)?;
+        staged
+            .stage_b_transitions
+            .insert(bundle.owner_seat, (in_digest, out_digest));
+        Ok(())
     }
 
     /// Lock the final Stage B encrypted wall on `staged` prior to opening initial slots.
@@ -1357,15 +1651,27 @@ impl P2pPeerNode {
         final_deck: Vec<P384PointBytes>,
     ) -> Result<(), P2pError> {
         self.check_staged_deck(staged)?;
+        let final_dig = deck_digest(&final_deck);
         let dp = staged
             .deck_peer
             .as_mut()
             .ok_or(P2pError::InvalidTransition("missing staged deck peer"))?;
+        if let Some(&last_seat) = dp.human_seats.last()
+            && let Some(&(_, last_b_out)) = staged.stage_b_transitions.get(&last_seat)
+            && last_b_out != final_dig
+        {
+            return Err(P2pError::InvalidTransition(
+                "final locked_wall does not match final Stage B output",
+            ));
+        }
         dp.set_final_locked_wall(final_deck)
             .map_err(P2pError::MentalDeck)
     }
 
     /// Produce an authenticated encrypted slot unlock share for `recipient_seat` from `staged`.
+    /// Strictly restricted to finalized decks with all escrows installed and initial deal slots
+    /// belonging to `recipient_seat` (its 13 haipai slots under `(num_players, staged.oya)`, plus
+    /// the dealer's initial 14th draw `13 * num_players` iff `recipient_seat == staged.oya`).
     pub fn produce_private_unlock_share_on_staged(
         &self,
         staged: &StagedKyokuDeck,
@@ -1373,11 +1679,14 @@ impl P2pPeerNode {
         recipient_seat: u8,
         rng: &mut impl CryptoRng,
     ) -> Result<SlotUnlockShareMsg, P2pError> {
-        self.check_staged_deck(staged)?;
-        let dp = staged
-            .deck_peer
-            .as_ref()
-            .ok_or(P2pError::InvalidTransition("missing staged deck peer"))?;
+        let dp = self.check_staged_chain_complete(staged)?;
+        let layout = WallSlotLayout::new(self.num_players, staged.oya);
+        if layout.initial_private_slot_owner(staged.oya, usize::from(slot)) != Some(recipient_seat)
+        {
+            return Err(P2pError::InvalidTransition(
+                "staged private unlock slot does not belong to recipient_seat",
+            ));
+        }
         self.build_private_unlock_share(
             dp,
             staged.kyoku_index,
@@ -1388,34 +1697,40 @@ impl P2pPeerNode {
         )
     }
 
-    /// Produce a sender-signed plaintext slot unlock share from `staged` (used for initial Dora).
+    /// Produce a sender-signed plaintext slot unlock share from `staged` (strictly restricted to
+    /// finalized decks with all escrows installed and initial Dora indicator `dora_slots[0]`).
     pub fn produce_public_unlock_share_on_staged(
         &self,
         staged: &StagedKyokuDeck,
         slot: u8,
     ) -> Result<PublicSlotShareMsg, P2pError> {
-        self.check_staged_deck(staged)?;
-        let dp = staged
-            .deck_peer
-            .as_ref()
-            .ok_or(P2pError::InvalidTransition("missing staged deck peer"))?;
+        let dp = self.check_staged_chain_complete(staged)?;
+        let expected_dora0_slot = dp.num_slots.saturating_sub(5);
+        if usize::from(slot) != expected_dora0_slot {
+            return Err(P2pError::InvalidTransition(
+                "staged public unlock is restricted to initial dora indicator slot",
+            ));
+        }
         self.build_public_unlock_share(dp, staged.kyoku_index, slot, self.seat)
     }
 
     /// Authenticate, decrypt, combine private unlock shares for `slot` on `staged`, and cache
-    /// the opened tile privately inside `staged`.
+    /// the opened tile privately inside `staged`. Strictly restricted to `self.seat`'s own
+    /// initial haipai slots (and opening draw slot iff `self.seat == staged.oya`).
     pub fn receive_private_slot_shares_on_staged(
         &self,
         staged: &mut StagedKyokuDeck,
         slot: u8,
         msgs: &[SlotUnlockShareMsg],
     ) -> Result<(), P2pError> {
-        self.check_staged_deck(staged)?;
+        let dp = self.check_staged_chain_complete(staged)?;
+        let layout = WallSlotLayout::new(self.num_players, staged.oya);
+        if layout.initial_private_slot_owner(staged.oya, usize::from(slot)) != Some(self.seat) {
+            return Err(P2pError::InvalidTransition(
+                "staged private unlock slot does not belong to this peer",
+            ));
+        }
         let kyoku_index = staged.kyoku_index;
-        let dp = staged
-            .deck_peer
-            .as_ref()
-            .ok_or(P2pError::InvalidTransition("missing staged deck peer"))?;
         let (tid, proof) = self.decrypt_private_shares_with_dp(dp, kyoku_index, slot, msgs)?;
         staged.initial_own_slots.insert(slot, (tid, proof));
         Ok(())
@@ -1428,16 +1743,20 @@ impl P2pPeerNode {
         slot: u8,
         msgs: &[PublicSlotShareMsg],
     ) -> Result<(u8, TileSlotProof), P2pError> {
-        self.check_staged_deck(staged)?;
-        let dp = staged
-            .deck_peer
-            .as_ref()
-            .ok_or(P2pError::InvalidTransition("missing staged deck peer"))?;
+        let dp = self.check_staged_chain_complete(staged)?;
+        let expected_dora0_slot = dp.num_slots.saturating_sub(5);
+        if usize::from(slot) != expected_dora0_slot {
+            return Err(P2pError::InvalidTransition(
+                "staged public unlock is restricted to initial dora indicator slot",
+            ));
+        }
         self.decrypt_public_shares_with_dp(dp, staged.kyoku_index, slot, msgs)
     }
 
-    /// Atomically commit a fully initialized [`StagedKyokuDeck`] into this peer node.
-    pub fn commit_staged_kyoku(&mut self, mut staged: StagedKyokuDeck) -> Result<(), P2pError> {
+    pub(crate) fn validate_commit_staged_kyoku(
+        &self,
+        staged: &StagedKyokuDeck,
+    ) -> Result<(), P2pError> {
         if self.is_done {
             return Err(P2pError::InvalidTransition("match already finished"));
         }
@@ -1446,37 +1765,21 @@ impl P2pPeerNode {
                 "mental deck requires cryptographic quorum mode",
             ));
         }
-        self.check_staged_deck(&staged)?;
+        let dp_ref = self.check_staged_chain_complete(staged)?;
         let ki = staged.kyoku_index;
-        if ki < self.kyoku_index {
-            return Err(P2pError::InvalidTransition("kyoku_index must be monotonic"));
+        if ki < self.kyoku_index || ki > self.kyoku_index.saturating_add(1) {
+            return Err(P2pError::InvalidTransition(
+                "kyoku_index must be current or next kyoku",
+            ));
         }
         let expected_humans = self.sorted_online_humans();
-        let dp_ref = staged
-            .deck_peer
-            .as_ref()
-            .ok_or(P2pError::InvalidTransition(
-                "staged kyoku deck already consumed",
-            ))?;
         if expected_humans.len() < 2 || dp_ref.human_seats != expected_humans {
             return Err(P2pError::InvalidTransition(
                 "active_humans must equal sorted current online human seats with length >= 2",
             ));
         }
-        if dp_ref.locked_wall.is_empty() {
-            return Err(P2pError::InvalidTransition(
-                "staged kyoku deck is missing finalized locked_wall",
-            ));
-        }
-        for &seat in &dp_ref.human_seats {
-            if dp_ref.threshold_for_owner(seat).is_none() {
-                return Err(P2pError::InvalidTransition(
-                    "staged kyoku deck is missing installed escrow bundle",
-                ));
-            }
-        }
         for (&owner, &digest) in &staged.escrow_commit_digests {
-            if let Some(&prev) = self.escrow_commit_digests.get(&(ki, owner))
+            if let Some(&prev) = self.escrow_commit_digests.get(&(staged.epoch, ki, owner))
                 && prev != digest
             {
                 return Err(P2pError::MentalDeck(
@@ -1484,6 +1787,14 @@ impl P2pPeerNode {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// Atomically commit a fully initialized [`StagedKyokuDeck`] into this peer node.
+    pub fn commit_staged_kyoku(&mut self, mut staged: StagedKyokuDeck) -> Result<(), P2pError> {
+        self.validate_commit_staged_kyoku(&staged)?;
+        let epoch = staged.epoch;
+        let ki = staged.kyoku_index;
         let dp = staged.deck_peer.take().ok_or(P2pError::InvalidTransition(
             "staged kyoku deck already consumed",
         ))?;
@@ -1495,10 +1806,11 @@ impl P2pPeerNode {
         self.integrity_mode = P2pIntegrityMode::CryptographicQuorumVerified;
         self.prune_old_commitment_maps(ki);
         for (seat, commit) in std::mem::take(&mut staged.common_lock_commits) {
-            self.common_lock_commits.insert((ki, seat), commit);
+            self.common_lock_commits.insert((epoch, ki, seat), commit);
         }
         for (owner, digest) in std::mem::take(&mut staged.escrow_commit_digests) {
-            self.escrow_commit_digests.insert((ki, owner), digest);
+            self.escrow_commit_digests
+                .insert((epoch, ki, owner), digest);
         }
         Ok(())
     }
@@ -1529,7 +1841,7 @@ impl P2pPeerNode {
         let assigned_to_recipient =
             board.slot_owner.get(slot_idx).copied().flatten() == Some(recipient_seat);
         let audit_or_end =
-            self.is_done || board.is_done || board.remaining_draws() == 0 || self.kyoku_audit_open;
+            self.is_done || board.is_done || board.kyoku_settled || self.kyoku_audit_open;
         if !assigned_to_recipient && !audit_or_end {
             return Err(P2pError::InvalidTransition(
                 "slot is not assigned to recipient_seat on current board",
@@ -1573,12 +1885,22 @@ impl P2pPeerNode {
                 current: last.revision,
             });
         }
-        if next_board.roles != self.roles
+        if next_board.num_players != self.num_players
+            || next_board.roles != self.roles
             || next_board.integrity_mode != self.integrity_mode
             || next_board.completed_kyokus_len != self.kyoku_index
         {
             return Err(P2pError::InvalidTransition(
                 "certified draw board metadata mismatch",
+            ));
+        }
+        let dp = self
+            .deck_peer
+            .as_ref()
+            .ok_or(P2pError::InvalidTransition("missing active deck peer"))?;
+        if dp.locked_wall.as_slice() != next_board.locked_wall.as_ref() {
+            return Err(P2pError::InvalidTransition(
+                "certified draw board locked_wall mismatch",
             ));
         }
         let expected_hash = next_board.canonical_hash(self.epoch, cert.revision);
@@ -1591,10 +1913,6 @@ impl P2pPeerNode {
             &expected_hash,
             cert,
         )?;
-        let dp = self
-            .deck_peer
-            .as_ref()
-            .ok_or(P2pError::InvalidTransition("missing active deck peer"))?;
         let slot_idx = usize::from(slot);
         if slot_idx >= dp.locked_wall.len() || slot_idx >= next_board.locked_wall.len() {
             return Err(P2pError::InvalidTransition("slot index out of range"));
@@ -1656,7 +1974,7 @@ impl P2pPeerNode {
             .flatten()
             .is_some();
         let audit_or_end =
-            self.is_done || board.is_done || board.remaining_draws() == 0 || self.kyoku_audit_open;
+            self.is_done || board.is_done || board.kyoku_settled || self.kyoku_audit_open;
         if !is_dora && !is_bot_owned && !is_public_already && !audit_or_end {
             return Err(P2pError::InvalidTransition(
                 "slot is not eligible for public unlock on current board",
@@ -1706,7 +2024,7 @@ impl P2pPeerNode {
             || self
                 .board
                 .as_ref()
-                .is_some_and(|b| b.is_done || b.remaining_draws() == 0);
+                .is_some_and(|b| b.is_done || b.kyoku_settled);
         if !audit_or_end {
             return Err(P2pError::InvalidTransition(
                 "cannot reveal Stage A common_lock before kyoku end or audit",
@@ -1715,12 +2033,14 @@ impl P2pPeerNode {
         let common_lock = dp.reveal_common_lock();
         let payload = common_lock_reveal_signing_payload(
             &self.match_id,
+            self.epoch,
             self.kyoku_index,
             self.seat,
             &common_lock,
         );
         Ok(CommonLockRevealMsg {
             match_id: self.match_id.clone(),
+            epoch: self.epoch,
             kyoku_index: self.kyoku_index,
             seat: self.seat,
             common_lock,
@@ -1865,10 +2185,15 @@ impl P2pPeerNode {
         slot: u8,
         msgs: &[SlotUnlockShareMsg],
     ) -> Result<(u8, TileSlotProof), P2pError> {
+        if msgs.len() > MAX_SLOT_SHARE_MSGS {
+            return Err(P2pError::InvalidTransition(
+                "too many private slot unlock share messages",
+            ));
+        }
         let slot_idx = slot as usize;
         let mut direct_scalars: Vec<(u8, Scalar384)> = Vec::with_capacity(dp.human_seats.len());
         let mut offline_shares: BTreeMap<u8, Vec<(u8, P384ScalarBytes)>> = BTreeMap::new();
-        let mut seen_pair: HashSet<(u8, u8)> = HashSet::with_capacity(msgs.len() + 4);
+        let mut seen_pair: HashSet<(u8, u8)> = HashSet::with_capacity(msgs.len());
 
         for msg in msgs {
             if msg.match_id != self.match_id {
@@ -1896,6 +2221,13 @@ impl P2pPeerNode {
                 zeroize_raw_share_map(&mut offline_shares);
                 return Err(P2pError::InvalidTransition(
                     "invalid private slot unlock share routing header",
+                ));
+            }
+            if seen_pair.contains(&(msg.target_human_seat, msg.sender_seat)) {
+                zeroize_scalar_pairs(&mut direct_scalars);
+                zeroize_raw_share_map(&mut offline_shares);
+                return Err(P2pError::InvalidTransition(
+                    "duplicate private slot unlock share",
                 ));
             }
             let Some(sender_id) = self.identities.get(msg.sender_seat as usize) else {
@@ -1927,13 +2259,7 @@ impl P2pPeerNode {
                     reason: "invalid ML-DSA-87 signature on private slot unlock share",
                 });
             }
-            if !seen_pair.insert((msg.target_human_seat, msg.sender_seat)) {
-                zeroize_scalar_pairs(&mut direct_scalars);
-                zeroize_raw_share_map(&mut offline_shares);
-                return Err(P2pError::InvalidTransition(
-                    "duplicate private slot unlock share",
-                ));
-            }
+            seen_pair.insert((msg.target_human_seat, msg.sender_seat));
             let Some(mut pt) = pq_open(&self.ml_kem_keypair, &aad, &msg.sealed.envelope) else {
                 zeroize_scalar_pairs(&mut direct_scalars);
                 zeroize_raw_share_map(&mut offline_shares);
@@ -2052,12 +2378,26 @@ impl P2pPeerNode {
         slot: u8,
         msgs: &[PublicSlotShareMsg],
     ) -> Result<(u8, TileSlotProof), P2pError> {
+        if msgs.len() > MAX_SLOT_SHARE_MSGS {
+            return Err(P2pError::InvalidTransition(
+                "too many public slot share messages",
+            ));
+        }
         let slot_idx = slot as usize;
         let mut direct_scalars: Vec<(u8, Scalar384)> = Vec::with_capacity(dp.human_seats.len());
         let mut offline_shares: BTreeMap<u8, Vec<(u8, P384ScalarBytes)>> = BTreeMap::new();
         let mut seen_pair: HashSet<(u8, u8)> = HashSet::with_capacity(msgs.len());
 
         for msg in msgs {
+            if !dp.human_seats.contains(&msg.target_human_seat)
+                || seen_pair.contains(&(msg.target_human_seat, msg.sender_seat))
+            {
+                zeroize_scalar_pairs(&mut direct_scalars);
+                zeroize_raw_share_map(&mut offline_shares);
+                return Err(P2pError::InvalidTransition(
+                    "duplicate or out-of-cohort public slot share",
+                ));
+            }
             if let Err(e) = verify_public_slot_share_msg(
                 &self.match_id,
                 &self.identities,
@@ -2071,15 +2411,7 @@ impl P2pPeerNode {
                 zeroize_raw_share_map(&mut offline_shares);
                 return Err(e);
             }
-            if !dp.human_seats.contains(&msg.target_human_seat)
-                || !seen_pair.insert((msg.target_human_seat, msg.sender_seat))
-            {
-                zeroize_scalar_pairs(&mut direct_scalars);
-                zeroize_raw_share_map(&mut offline_shares);
-                return Err(P2pError::InvalidTransition(
-                    "duplicate or out-of-cohort public slot share",
-                ));
-            }
+            seen_pair.insert((msg.target_human_seat, msg.sender_seat));
             match msg.kind {
                 UnlockShareKind::DirectUnlock => {
                     let d = match dp.verify_peer_unlock_scalar(
@@ -2269,6 +2601,15 @@ impl P2pPeerNode {
             None,
             expected_new_threshold,
         )?;
+        let dp = self
+            .deck_peer
+            .as_ref()
+            .ok_or(P2pError::InvalidTransition("missing active deck peer"))?;
+        if !dp.human_seats.contains(&expected_offline_seat) {
+            return Err(P2pError::InvalidTransition(
+                "reshare offline_seat is not in active human deck cohort",
+            ));
+        }
         if !expected_quorum_seats.contains(&broadcast.sender_seat) {
             return Err(P2pError::InvalidTransition(
                 "reshare broadcast sender not in expected quorum",
@@ -2343,6 +2684,11 @@ impl P2pPeerNode {
                 },
             ));
         }
+        if staged_digests.len() >= MAX_COMMIT_CACHE_ENTRIES && !staged_digests.contains_key(&key) {
+            return Err(P2pError::InvalidTransition(
+                "staged reshare commitment digest cache capacity exceeded",
+            ));
+        }
         staged_digests
             .entry(key)
             .or_insert(broadcast.commitment_digest);
@@ -2384,6 +2730,14 @@ impl P2pPeerNode {
             expected_new_threshold,
             expected_unopened_slots,
         )?;
+        self.prune_old_commitment_maps(self.kyoku_index);
+        if self.reshare_commit_digests.len() >= MAX_COMMIT_CACHE_ENTRIES
+            && !self.reshare_commit_digests.contains_key(&key)
+        {
+            return Err(P2pError::InvalidTransition(
+                "reshare commitment digest cache capacity exceeded",
+            ));
+        }
         self.reshare_commit_digests
             .entry(key)
             .or_insert(broadcast.commitment_digest);
@@ -2459,6 +2813,11 @@ impl P2pPeerNode {
                 BTreeMap::new(),
             ),
         };
+        if !dp.human_seats.contains(&offline_seat) {
+            return Err(P2pError::InvalidTransition(
+                "reshare offline_seat is not in active human deck cohort",
+            ));
+        }
         if broadcasts.len() != quorum_seats.len() || sealed_for_me.len() != quorum_seats.len() {
             return Err(P2pError::MentalDeck(
                 MentalDeckError::InvalidReshareBundle {
@@ -2609,8 +2968,10 @@ impl P2pPeerNode {
         if !matches!(self.num_players, 3 | 4) {
             return Err(P2pError::InvalidTransition("peer node is not bound"));
         }
-        if kyoku_index < self.kyoku_index {
-            return Err(P2pError::InvalidTransition("kyoku_index must be monotonic"));
+        if kyoku_index < self.kyoku_index || kyoku_index > self.kyoku_index.saturating_add(1) {
+            return Err(P2pError::InvalidTransition(
+                "kyoku_index must be current or next kyoku",
+            ));
         }
         let online_count = self
             .roles
@@ -2642,21 +3003,25 @@ impl P2pPeerNode {
         })
     }
 
-    pub(crate) fn commit_fresh_single_survivor_wall(
-        &mut self,
-        mut staged: StagedLocalWall,
+    pub(crate) fn validate_commit_fresh_single_survivor_wall(
+        &self,
+        staged: &StagedLocalWall,
     ) -> Result<(), P2pError> {
         if self.is_done {
             return Err(P2pError::InvalidTransition("match already finished"));
         }
-        self.check_staged_local_wall(&staged)?;
+        self.check_staged_local_wall(staged)?;
         if self.sorted_online_humans() != [self.seat] {
             return Err(P2pError::InvalidTransition(
                 "single-survivor wall requires self to be the sole online human",
             ));
         }
-        if staged.kyoku_index < self.kyoku_index {
-            return Err(P2pError::InvalidTransition("kyoku_index must be monotonic"));
+        if staged.kyoku_index < self.kyoku_index
+            || staged.kyoku_index > self.kyoku_index.saturating_add(1)
+        {
+            return Err(P2pError::InvalidTransition(
+                "kyoku_index must be current or next kyoku",
+            ));
         }
         let num_slots = if self.num_players == 3 { 108 } else { 136 };
         if staged.wall.len() != num_slots {
@@ -2664,6 +3029,14 @@ impl P2pPeerNode {
                 "staged local wall length mismatch",
             ));
         }
+        Ok(())
+    }
+
+    pub(crate) fn commit_fresh_single_survivor_wall(
+        &mut self,
+        mut staged: StagedLocalWall,
+    ) -> Result<(), P2pError> {
+        self.validate_commit_fresh_single_survivor_wall(&staged)?;
         self.clear_ephemeral_secrets();
         self.integrity_mode = P2pIntegrityMode::SingleSurvivorUnrated;
         self.kyoku_index = staged.kyoku_index;
@@ -2985,41 +3358,73 @@ impl P2pPeerNode {
         Ok((self.seat, self.ml_dsa_keypair.sign(&payload)))
     }
 
-    /// Independently verify an inbound [`QuorumCertificate`] against `next_board` and strictly
-    /// monotonic `(epoch, revision)` ordering before advancing this node's replicated view.
-    pub fn apply_quorum_certificate(
-        &mut self,
-        cert: QuorumCertificate,
-        next_board: PublicKyokuBoard,
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Pre-flight QC validator accepts optional post-stage overrides so multi-peer commits validate atomically before mutation."
+    )]
+    pub(crate) fn validate_apply_quorum_certificate_with_overrides(
+        &self,
+        cert: &QuorumCertificate,
+        next_board: &PublicKyokuBoard,
         is_done: bool,
         kyoku_index: u32,
+        expected_kyoku_index: u32,
+        expected_prev_qc: Option<(u32, u32)>,
+        expected_mode: P2pIntegrityMode,
+        expected_locked_wall: Option<&[P384PointBytes]>,
     ) -> Result<(), P2pError> {
         if self.is_done {
             return Err(P2pError::InvalidTransition("match already finished"));
         }
-        if cert.revision < self.revision {
+        let min_rev = expected_prev_qc.map_or(self.revision, |(_, r)| r);
+        if cert.revision < min_rev {
             return Err(P2pError::StaleRevision {
                 got: cert.revision,
-                current: self.revision,
+                current: min_rev,
             });
         }
-        if let Some(last) = self.quorum_log.last()
-            && (cert.epoch, cert.revision) <= (last.epoch, last.revision)
+        let last_pair = expected_prev_qc.or_else(|| {
+            self.quorum_log
+                .last()
+                .map(|last| (last.epoch, last.revision))
+        });
+        if let Some((last_ep, last_rev)) = last_pair
+            && (cert.epoch, cert.revision) <= (last_ep, last_rev)
         {
             return Err(P2pError::StaleRevision {
                 got: cert.revision,
-                current: last.revision,
+                current: last_rev,
             });
         }
         if kyoku_index != next_board.completed_kyokus_len
-            || kyoku_index < self.kyoku_index
+            || kyoku_index != expected_kyoku_index
+            || next_board.num_players != self.num_players
             || is_done != next_board.is_done
             || next_board.roles != self.roles
-            || next_board.integrity_mode != self.integrity_mode
+            || next_board.integrity_mode != expected_mode
         {
             return Err(P2pError::InvalidTransition(
                 "quorum certificate metadata does not match replicated board or node state",
             ));
+        }
+        match expected_mode {
+            P2pIntegrityMode::CryptographicQuorumVerified => {
+                let wall = expected_locked_wall
+                    .or_else(|| self.deck_peer.as_ref().map(|dp| dp.locked_wall.as_slice()))
+                    .ok_or(P2pError::InvalidTransition("missing active deck peer"))?;
+                if wall != next_board.locked_wall.as_ref() {
+                    return Err(P2pError::InvalidTransition(
+                        "quorum certificate board locked_wall mismatch",
+                    ));
+                }
+            }
+            P2pIntegrityMode::SingleSurvivorUnrated => {
+                if !next_board.locked_wall.is_empty() {
+                    return Err(P2pError::InvalidTransition(
+                        "single-survivor board must not carry encrypted locked_wall",
+                    ));
+                }
+            }
         }
         let expected_hash = next_board.canonical_hash(self.epoch, cert.revision);
         verify_quorum_certificate(
@@ -3029,7 +3434,28 @@ impl P2pPeerNode {
             self.epoch,
             cert.revision,
             &expected_hash,
+            cert,
+        )
+    }
+
+    /// Independently verify an inbound [`QuorumCertificate`] against `next_board` and strictly
+    /// monotonic `(epoch, revision)` ordering before advancing this node's replicated view.
+    pub fn apply_quorum_certificate(
+        &mut self,
+        cert: QuorumCertificate,
+        next_board: PublicKyokuBoard,
+        is_done: bool,
+        kyoku_index: u32,
+    ) -> Result<(), P2pError> {
+        self.validate_apply_quorum_certificate_with_overrides(
             &cert,
+            &next_board,
+            is_done,
+            kyoku_index,
+            self.kyoku_index,
+            None,
+            self.integrity_mode,
+            None,
         )?;
         self.revision = cert.revision;
         self.kyoku_index = kyoku_index;
@@ -3039,15 +3465,13 @@ impl P2pPeerNode {
         Ok(())
     }
 
-    /// Independently verify an inbound [`EpochChangeCert`] and atomically install the new roles,
-    /// epoch, and any staged proactive reshare or single-survivor local wall.
-    pub fn apply_epoch_change_cert(
-        &mut self,
+    pub(crate) fn validate_apply_epoch_change_cert(
+        &self,
         crashed_seat: u8,
-        cert: EpochChangeCert,
-        staged_reshare: Option<StagedReshare>,
-        staged_local_wall: Option<StagedLocalWall>,
-    ) -> Result<(), P2pError> {
+        cert: &EpochChangeCert,
+        staged_reshare: Option<&StagedReshare>,
+        staged_local_wall: Option<&StagedLocalWall>,
+    ) -> Result<(Vec<SeatRole>, usize), P2pError> {
         if self.is_done {
             return Err(P2pError::InvalidTransition("match already finished"));
         }
@@ -3063,7 +3487,7 @@ impl P2pPeerNode {
             self.epoch,
             self.revision,
             crashed_seat,
-            &cert,
+            cert,
         )?;
         let mut new_roles = self.roles.clone();
         new_roles[crashed_seat as usize] = SeatRole::DisconnectedBotTakeover;
@@ -3077,7 +3501,7 @@ impl P2pPeerNode {
                 "staged local wall is only permitted when transitioning to 1 online survivor",
             ));
         }
-        if let Some(ref local) = staged_local_wall {
+        if let Some(local) = staged_local_wall {
             self.check_staged_local_wall(local)?;
             if local.kyoku_index != self.kyoku_index {
                 return Err(P2pError::InvalidTransition(
@@ -3090,7 +3514,39 @@ impl P2pPeerNode {
                 ));
             }
         }
-        if let Some(ref sr) = staged_reshare {
+        let target_threshold = usize::from(cert.threshold_after);
+        let mut needs_reshare = false;
+        let mut unopened_slots = Vec::new();
+        if online_after >= 2
+            && self.integrity_mode == P2pIntegrityMode::CryptographicQuorumVerified
+            && let Some(ref cur_dp) = self.deck_peer
+        {
+            for sl in 0..cur_dp.num_slots {
+                let is_public = self
+                    .board
+                    .as_ref()
+                    .and_then(|b| b.slot_public_tid.get(sl))
+                    .and_then(|opt| *opt)
+                    .is_some();
+                if !is_public {
+                    unopened_slots.push(sl);
+                    for &owner_h in &cur_dp.human_seats {
+                        if cur_dp
+                            .threshold_for_owner_slot(owner_h, sl)
+                            .is_some_and(|t| t > target_threshold)
+                        {
+                            needs_reshare = true;
+                        }
+                    }
+                }
+            }
+        }
+        if needs_reshare && staged_reshare.is_none() {
+            return Err(P2pError::InvalidTransition(
+                "mandatory proactive reshare missing for epoch threshold reduction",
+            ));
+        }
+        if let Some(sr) = staged_reshare {
             if online_after < 2 || self.integrity_mode == P2pIntegrityMode::SingleSurvivorUnrated {
                 return Err(P2pError::InvalidTransition(
                     "staged reshare requires at least 2 online survivors in cryptographic quorum mode",
@@ -3108,10 +3564,30 @@ impl P2pPeerNode {
                     "staged reshare kyoku_index mismatch",
                 ));
             }
-            if sr.deck_peer.is_none() {
-                return Err(P2pError::InvalidTransition(
-                    "staged reshare already consumed",
-                ));
+            let sr_dp = sr.deck_peer.as_ref().ok_or(P2pError::InvalidTransition(
+                "staged reshare already consumed",
+            ))?;
+            if let Some(ref cur_dp) = self.deck_peer {
+                if sr_dp.human_seats != cur_dp.human_seats
+                    || sr_dp.num_slots != cur_dp.num_slots
+                    || sr_dp.locked_wall != cur_dp.locked_wall
+                {
+                    return Err(P2pError::InvalidTransition(
+                        "staged reshare deck metadata does not match active deck",
+                    ));
+                }
+                for &owner_h in &cur_dp.human_seats {
+                    for &sl in &unopened_slots {
+                        if !sr_dp
+                            .threshold_for_owner_slot(owner_h, sl)
+                            .is_some_and(|t| t > 0 && t <= target_threshold)
+                        {
+                            return Err(P2pError::InvalidTransition(
+                                "staged reshare did not reduce all unopened slot thresholds",
+                            ));
+                        }
+                    }
+                }
             }
             for (key, digest) in &sr.pending_commit_digests {
                 if let Some(prev) = self.reshare_commit_digests.get(key)
@@ -3122,6 +3598,23 @@ impl P2pPeerNode {
                     ));
                 }
             }
+            let min_kyoku = self.kyoku_index.saturating_sub(COMMIT_HISTORY_WINDOW);
+            let min_epoch = cert.new_epoch.saturating_sub(COMMIT_HISTORY_WINDOW);
+            let retained_count = self
+                .reshare_commit_digests
+                .keys()
+                .filter(|&&(ep, ki, _, _)| ep >= min_epoch && ki >= min_kyoku)
+                .count();
+            let new_count = sr
+                .pending_commit_digests
+                .keys()
+                .filter(|k| !self.reshare_commit_digests.contains_key(*k))
+                .count();
+            if retained_count.saturating_add(new_count) > MAX_COMMIT_CACHE_ENTRIES {
+                return Err(P2pError::InvalidTransition(
+                    "reshare commitment digest cache capacity exceeded",
+                ));
+            }
         }
         if online_after == 1
             && self.single_survivor_local_wall.is_empty()
@@ -3131,13 +3624,32 @@ impl P2pPeerNode {
                 "missing staged local wall for single-survivor transition",
             ));
         }
+        Ok((new_roles, online_after))
+    }
+
+    /// Independently verify an inbound [`EpochChangeCert`] and atomically install the new roles,
+    /// epoch, and any staged proactive reshare or single-survivor local wall.
+    pub fn apply_epoch_change_cert(
+        &mut self,
+        crashed_seat: u8,
+        cert: EpochChangeCert,
+        staged_reshare: Option<StagedReshare>,
+        staged_local_wall: Option<StagedLocalWall>,
+    ) -> Result<(), P2pError> {
+        let (new_roles, online_after) = self.validate_apply_epoch_change_cert(
+            crashed_seat,
+            &cert,
+            staged_reshare.as_ref(),
+            staged_local_wall.as_ref(),
+        )?;
         if let Some(mut sr) = staged_reshare {
             if let Some(dp) = sr.deck_peer.take() {
                 self.deck_peer = Some(dp);
             }
             let min_kyoku = self.kyoku_index.saturating_sub(COMMIT_HISTORY_WINDOW);
+            let min_epoch = cert.new_epoch.saturating_sub(COMMIT_HISTORY_WINDOW);
             self.reshare_commit_digests
-                .retain(|&(ep, ki, _, _), _| ep >= cert.new_epoch || ki >= min_kyoku);
+                .retain(|&(ep, ki, _, _), _| ep >= min_epoch && ki >= min_kyoku);
             self.reshare_commit_digests
                 .extend(std::mem::take(&mut sr.pending_commit_digests));
         }
@@ -3156,7 +3668,7 @@ impl P2pPeerNode {
             board.roles = self.roles.clone();
             board.integrity_mode = self.integrity_mode;
             if self.integrity_mode == P2pIntegrityMode::SingleSurvivorUnrated {
-                board.locked_wall.clear();
+                board.clear_locked_wall();
                 for s in 0..4 {
                     if s != self.seat as usize {
                         board.riichi_audit_slots[s] = None;
@@ -3169,6 +3681,7 @@ impl P2pPeerNode {
     }
 
     /// Verify witness `ML-DSA-87` signatures on `ev` and append it to this node's bounded `slash_log`.
+    /// Enforces a witness floor of at least `self.quorum_threshold.min(eligible_witnesses).max(1)`.
     pub fn record_verified_slash(
         &mut self,
         ev: SlashEvidence,
@@ -3179,12 +3692,20 @@ impl P2pPeerNode {
                 "slash evidence match_id mismatch",
             ));
         }
+        let eligible_witnesses = self
+            .roles
+            .iter()
+            .enumerate()
+            .filter(|&(idx, &role)| role == SeatRole::OnlineHuman && idx as u8 != ev.culprit_seat)
+            .count();
+        let floor = self.quorum_threshold.min(eligible_witnesses).max(1);
+        let effective_min_witnesses = min_witnesses.max(floor);
         verify_slash_evidence(
             &self.match_id,
             &self.identities,
             &self.roles,
             &ev,
-            min_witnesses,
+            effective_min_witnesses,
         )?;
         if self.slash_log.len() < MAX_SLASH_LOG && !is_duplicate_slash(&self.slash_log, &ev) {
             self.slash_log.push(ev);

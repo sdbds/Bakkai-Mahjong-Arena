@@ -359,17 +359,35 @@ __global__ void mahjax_wait_mask_kernel(
 """
 
 _COMPILED_MODULE: Any = None
+_COMPILED_KERNELS: tuple[Any, Any, Any] | None = None
+_EXT_STREAM_CACHE: dict[tuple[int, int], Any] = {}
+_EXT_STREAM_CACHE_MAX = 64
 
 
 def _get_cupy_kernels() -> tuple[Any, Any, Any]:
-    global _COMPILED_MODULE
-    if _COMPILED_MODULE is None:
+    global _COMPILED_MODULE, _COMPILED_KERNELS
+    if _COMPILED_KERNELS is None:
         _COMPILED_MODULE = cp.RawModule(code=_CUDA_MAHJAX_SRC, options=("-std=c++14",))
-    return (
-        _COMPILED_MODULE.get_function("mahjax_shanten_kernel"),
-        _COMPILED_MODULE.get_function("mahjax_discard_shanten_kernel"),
-        _COMPILED_MODULE.get_function("mahjax_wait_mask_kernel"),
-    )
+        _COMPILED_KERNELS = (
+            _COMPILED_MODULE.get_function("mahjax_shanten_kernel"),
+            _COMPILED_MODULE.get_function("mahjax_discard_shanten_kernel"),
+            _COMPILED_MODULE.get_function("mahjax_wait_mask_kernel"),
+        )
+    return _COMPILED_KERNELS
+
+
+def _get_ext_stream(dev_idx: int, torch_stream: Any) -> Any:
+    key = (dev_idx, int(torch_stream.cuda_stream))
+    ext = _EXT_STREAM_CACHE.get(key)
+    if ext is None:
+        if len(_EXT_STREAM_CACHE) >= _EXT_STREAM_CACHE_MAX:
+            _EXT_STREAM_CACHE.clear()
+        if hasattr(cp.cuda.Stream, "from_external") and hasattr(torch_stream, "__cuda_stream__"):
+            ext = cp.cuda.Stream.from_external(torch_stream)
+        else:
+            ext = cp.cuda.ExternalStream(torch_stream.cuda_stream)
+        _EXT_STREAM_CACHE[key] = ext
+    return ext
 
 
 def _ptr(t: torch.Tensor) -> int:
@@ -403,11 +421,7 @@ class GpuHandEvaluator:
         dev_idx = torch.cuda.current_device() if self.device.index is None else int(self.device.index)
         torch_stream = torch.cuda.current_stream(dev_idx)
         with cp.cuda.Device(dev_idx):
-            if hasattr(cp.cuda.Stream, "from_external"):
-                ext_stream = cp.cuda.Stream.from_external(torch_stream)
-            else:
-                ext_stream = cp.cuda.ExternalStream(torch_stream.cuda_stream)
-            with ext_stream:
+            with _get_ext_stream(dev_idx, torch_stream):
                 fn(grid, block, args)
 
     def _encode_codes_torch(self, counts: torch.Tensor) -> torch.Tensor:
@@ -471,31 +485,45 @@ class GpuHandEvaluator:
         best = torch.where(closed, torch.minimum(best, special), best)
         return (best - 1).to(torch.int8)
 
+    def _to_u8(
+        self,
+        data: torch.Tensor | np.ndarray,
+        name: str,
+        max_val: int = 4,
+        *,
+        validate: bool = True,
+    ) -> torch.Tensor:
+        if not isinstance(data, torch.Tensor):
+            arr = np.asarray(data)
+            if validate:
+                if arr.dtype.kind not in ("i", "u"):
+                    raise ValueError(f"{name} must have an integer dtype, got {arr.dtype}")
+                if arr.size > 0:
+                    if arr.dtype.kind == "i" and int(arr.min()) < 0:
+                        raise ValueError(f"{name} values must be in 0..{max_val}")
+                    if int(arr.max()) > max_val:
+                        raise ValueError(f"{name} values must be in 0..{max_val}")
+            return torch.from_numpy(np.ascontiguousarray(arr, dtype=np.uint8)).to(device=self.device)
+        if data.dtype == torch.bool or data.is_floating_point() or data.is_complex():
+            raise ValueError(f"{name} must have an integer dtype, got {data.dtype}")
+        t_dev = data if data.device == self.device else data.to(device=self.device)
+        if validate and t_dev.numel() > 0:
+            if t_dev.is_signed():
+                if bool(((t_dev < 0) | (t_dev > max_val)).any()):
+                    raise ValueError(f"{name} values must be in 0..{max_val}")
+            elif bool((t_dev > max_val).any()):
+                raise ValueError(f"{name} values must be in 0..{max_val}")
+        if t_dev.dtype == torch.uint8 and t_dev.is_contiguous():
+            return t_dev
+        return t_dev.to(dtype=torch.uint8).contiguous()
+
     def _to_validated_u8(
         self,
         data: torch.Tensor | np.ndarray,
         name: str,
         max_val: int = 4,
     ) -> torch.Tensor:
-        if not isinstance(data, torch.Tensor):
-            arr = np.asarray(data)
-            if arr.dtype.kind not in ("i", "u"):
-                raise ValueError(f"{name} must have an integer dtype, got {arr.dtype}")
-            if arr.size > 0:
-                if arr.dtype.kind == "i" and int(arr.min()) < 0:
-                    raise ValueError(f"{name} values must be in 0..{max_val}")
-                if int(arr.max()) > max_val:
-                    raise ValueError(f"{name} values must be in 0..{max_val}")
-            return torch.from_numpy(np.ascontiguousarray(arr, dtype=np.uint8)).to(device=self.device)
-        if data.dtype == torch.bool or data.is_floating_point() or data.is_complex():
-            raise ValueError(f"{name} must have an integer dtype, got {data.dtype}")
-        t_dev = data.to(device=self.device)
-        if t_dev.numel() > 0:
-            if t_dev.is_signed() and bool((t_dev < 0).any()):
-                raise ValueError(f"{name} values must be in 0..{max_val}")
-            if bool((t_dev > max_val).any()):
-                raise ValueError(f"{name} values must be in 0..{max_val}")
-        return t_dev.to(dtype=torch.uint8).contiguous()
+        return self._to_u8(data, name, max_val, validate=True)
 
     @staticmethod
     def _validate_batch_inputs(
@@ -505,35 +533,26 @@ class GpuHandEvaluator:
         vis_t: torch.Tensor | None = None,
     ) -> None:
         b = c.shape[0]
-        if c.numel() > 0 and bool((c > 4).any()):
-            raise ValueError("counts_b34 values must be in 0..4")
-        if nm_t is not None:
-            if nm_t.shape != (b,):
-                raise ValueError(f"expected n_melds shape ({b},), got {tuple(nm_t.shape)}")
-            if nm_t.numel() > 0 and bool((nm_t > 4).any()):
-                raise ValueError("n_melds values must be in 0..4")
-        if ow_t is not None:
-            if ow_t.shape != (b, NUM_TILE_TYPES):
-                raise ValueError(f"expected owned_b34 shape ({b}, {NUM_TILE_TYPES}), got {tuple(ow_t.shape)}")
-            if ow_t.numel() > 0 and bool((ow_t > 4).any()):
-                raise ValueError("owned_b34 values must be in 0..4")
-        if vis_t is not None:
-            if vis_t.shape != (b, NUM_TILE_TYPES):
-                raise ValueError(f"expected visible_b34 shape ({b}, {NUM_TILE_TYPES}), got {tuple(vis_t.shape)}")
-            if vis_t.numel() > 0 and bool((vis_t > 4).any()):
-                raise ValueError("visible_b34 values must be in 0..4")
+        if nm_t is not None and nm_t.shape != (b,):
+            raise ValueError(f"expected n_melds shape ({b},), got {tuple(nm_t.shape)}")
+        if ow_t is not None and ow_t.shape != (b, NUM_TILE_TYPES):
+            raise ValueError(f"expected owned_b34 shape ({b}, {NUM_TILE_TYPES}), got {tuple(ow_t.shape)}")
+        if vis_t is not None and vis_t.shape != (b, NUM_TILE_TYPES):
+            raise ValueError(f"expected visible_b34 shape ({b}, {NUM_TILE_TYPES}), got {tuple(vis_t.shape)}")
 
     def batch_shanten(
         self,
         counts_b34: torch.Tensor | np.ndarray,
         n_melds: torch.Tensor | np.ndarray | None = None,
+        *,
+        validate: bool = True,
     ) -> torch.Tensor:
         """Evaluate exact shanten (`-1..=8`) for `B` hands `[B, 34]` on GPU."""
-        c = self._to_validated_u8(counts_b34, "counts_b34", 4)
+        c = self._to_u8(counts_b34, "counts_b34", 4, validate=validate)
         if c.ndim != 2 or c.shape[1] != NUM_TILE_TYPES:
             raise ValueError(f"expected (B, 34), got {tuple(c.shape)}")
         b = c.shape[0]
-        nm_t = None if n_melds is None else self._to_validated_u8(n_melds, "n_melds", 4)
+        nm_t = None if n_melds is None else self._to_u8(n_melds, "n_melds", 4, validate=validate)
         self._validate_batch_inputs(c, nm_t=nm_t)
         if b == 0:
             return torch.empty((0,), dtype=torch.int8, device=self.device)
@@ -563,13 +582,15 @@ class GpuHandEvaluator:
         self,
         counts_b34: torch.Tensor | np.ndarray,
         n_melds: torch.Tensor | np.ndarray | None = None,
+        *,
+        validate: bool = True,
     ) -> torch.Tensor:
         """Evaluate post-discard shanten `[B, 34] int8` (`14` sentinel for absent tiles) on GPU."""
-        c = self._to_validated_u8(counts_b34, "counts_b34", 4)
+        c = self._to_u8(counts_b34, "counts_b34", 4, validate=validate)
         if c.ndim != 2 or c.shape[1] != NUM_TILE_TYPES:
             raise ValueError(f"expected (B, 34), got {tuple(c.shape)}")
         b = c.shape[0]
-        nm_t = None if n_melds is None else self._to_validated_u8(n_melds, "n_melds", 4)
+        nm_t = None if n_melds is None else self._to_u8(n_melds, "n_melds", 4, validate=validate)
         self._validate_batch_inputs(c, nm_t=nm_t)
         if b == 0:
             return torch.empty((0, 34), dtype=torch.int8, device=self.device)
@@ -613,14 +634,16 @@ class GpuHandEvaluator:
         counts_b34: torch.Tensor | np.ndarray,
         n_melds: torch.Tensor | np.ndarray | None = None,
         owned_b34: torch.Tensor | np.ndarray | None = None,
+        *,
+        validate: bool = True,
     ) -> torch.Tensor:
         """Compute exact 34-tile structural wait masks `[B, 34] bool` for 13-tile hands on GPU."""
-        c = self._to_validated_u8(counts_b34, "counts_b34", 4)
+        c = self._to_u8(counts_b34, "counts_b34", 4, validate=validate)
         if c.ndim != 2 or c.shape[1] != NUM_TILE_TYPES:
             raise ValueError(f"expected (B, 34), got {tuple(c.shape)}")
         b = c.shape[0]
-        nm_t = None if n_melds is None else self._to_validated_u8(n_melds, "n_melds", 4)
-        ow_t = None if owned_b34 is None else self._to_validated_u8(owned_b34, "owned_b34", 4)
+        nm_t = None if n_melds is None else self._to_u8(n_melds, "n_melds", 4, validate=validate)
+        ow_t = None if owned_b34 is None else self._to_u8(owned_b34, "owned_b34", 4, validate=validate)
         self._validate_batch_inputs(c, nm_t=nm_t, ow_t=ow_t)
         if b == 0:
             return torch.empty((0, 34), dtype=torch.bool, device=self.device)
@@ -643,7 +666,7 @@ class GpuHandEvaluator:
                     _ptr(out_u8),
                 ),
             )
-            return out_u8 != 0
+            return out_u8.view(torch.bool)
 
         # Vectorized PyTorch fallback: test adding each tile k in 0..34 (`shanten == -1`)
         ow = c if ow_t is None else ow_t
@@ -660,19 +683,21 @@ class GpuHandEvaluator:
         counts_b34: torch.Tensor | np.ndarray,
         visible_b34: torch.Tensor | np.ndarray | None = None,
         n_melds: torch.Tensor | np.ndarray | None = None,
+        *,
+        validate: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return `(discard_shanten [B, 34] int8, ukeire_counts [B, 34] uint8)` for 14-tile hands.
 
         Wait-for-tenpai / shanten-advancing tile acceptance counts are computed on GPU.
         """
-        c = self._to_validated_u8(counts_b34, "counts_b34", 4)
+        c = self._to_u8(counts_b34, "counts_b34", 4, validate=validate)
         if c.ndim != 2 or c.shape[1] != NUM_TILE_TYPES:
             raise ValueError(f"expected (B, 34), got {tuple(c.shape)}")
         b = c.shape[0]
-        nm_t = None if n_melds is None else self._to_validated_u8(n_melds, "n_melds", 4)
-        vis_u8 = None if visible_b34 is None else self._to_validated_u8(visible_b34, "visible_b34", 4)
+        nm_t = None if n_melds is None else self._to_u8(n_melds, "n_melds", 4, validate=validate)
+        vis_u8 = None if visible_b34 is None else self._to_u8(visible_b34, "visible_b34", 4, validate=validate)
         self._validate_batch_inputs(c, nm_t=nm_t, vis_t=vis_u8)
-        disc_sh = self.batch_discard_shanten(c, n_melds=nm_t)  # [B, 34]
+        disc_sh = self.batch_discard_shanten(c, n_melds=nm_t, validate=False)  # [B, 34]
         if vis_u8 is None:
             rem = (4 - c.to(torch.int16)).clamp_min(0)  # [B, 34]
         else:
@@ -686,7 +711,7 @@ class GpuHandEvaluator:
             sub_hands = c[rows_idx].clone()
             sub_hands[torch.arange(rows_idx.numel(), device=self.device), k_idx] -= 1
             sub_nm = None if nm_t is None else nm_t[rows_idx]
-            waits = self.batch_wait_mask(sub_hands, n_melds=sub_nm)  # [M, 34]
+            waits = self.batch_wait_mask(sub_hands, n_melds=sub_nm, validate=False)  # [M, 34]
             sub_rem = rem[rows_idx]
             uke_vals = (waits.to(torch.int16) * sub_rem).sum(dim=-1).clamp(0, 255).to(torch.uint8)
             ukeire[rows_idx, k_idx] = uke_vals
@@ -715,7 +740,9 @@ class GpuHandEvaluator:
                 can_add = (ch_h < 4) & (ch_rem > 0)
                 plus1 = (ch_h.unsqueeze(1) + self._eye34_u8.unsqueeze(0)).clamp_max(4)  # [C, 34, 34]
                 ch_nm = None if sub_nm is None else sub_nm[start:end].unsqueeze(1).expand(ch_c, 34).reshape(ch_c * 34)
-                sh_after = self.batch_shanten(plus1.reshape(ch_c * 34, 34), n_melds=ch_nm).reshape(ch_c, 34)
+                sh_after = self.batch_shanten(
+                    plus1.reshape(ch_c * 34, 34), n_melds=ch_nm, validate=False
+                ).reshape(ch_c, 34)
                 adv = can_add & (sh_after < ch_tgt)
                 uke_hi[start:end] = (adv.to(torch.int16) * ch_rem).sum(dim=-1).clamp(0, 255).to(torch.uint8)
             ukeire[rows_idx, k_idx] = uke_hi

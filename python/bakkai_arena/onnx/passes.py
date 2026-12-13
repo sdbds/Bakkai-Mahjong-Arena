@@ -347,7 +347,8 @@ def lower_gemm_to_matmul_add(
                 beta = float(attrs["beta"].f) if "beta" in attrs else 1.0
                 trans_a = int(attrs["transA"].i) if "transA" in attrs else 0
                 trans_b = int(attrs["transB"].i) if "transB" in attrs else 0
-                if trans_a == 0 and alpha == 1.0 and beta == 1.0:
+                has_bias = len(n.input) >= 3 and bool(n.input[2])
+                if trans_a == 0 and alpha == 1.0 and (not has_bias or beta == 1.0):
                     if trans_b == 1:
                         b_use = transposed_cache.get(b_name)
                         if b_use is None:
@@ -360,7 +361,7 @@ def lower_gemm_to_matmul_add(
                         b_use = b_name
                     base_node_name = n.name if n.name else f"gemm_{idx}"
                     mm_node_name = _alloc_name(used_node_names, f"{base_node_name}__mm")
-                    if len(n.input) >= 3 and n.input[2]:
+                    if has_bias:
                         mm_out = _alloc_name(used_names, f"{n.output[0]}__mm")
                         add_node_name = _alloc_name(used_node_names, f"{base_node_name}__add")
                         new_nodes.append(helper.make_node("MatMul", [n.input[0], b_use], [mm_out], name=mm_node_name))
@@ -529,15 +530,14 @@ def select_matmul_nodes_for_quantization(
         if min(d0, d1) < int(min_dim) or (d0 * d1) < int(min_weight_elems):
             continue
         if require_convrot8_eligible:
+            if not direct_weight:
+                continue
             if n.op_type == "MatMul":
-                if not direct_weight:
-                    continue
                 k_dim, n_dim = d0, d1
             else:
                 attrs = {a.name: a for a in n.attribute}
                 tb = int(attrs["transB"].i) if "transB" in attrs else 0
-                effective_tb = (tb == 1) ^ transposed
-                k_dim, n_dim = (d1, d0) if effective_tb else (d0, d1)
+                k_dim, n_dim = (d1, d0) if tb == 1 else (d0, d1)
             if not linear_is_convrot8_eligible(k_dim, n_dim, max_rotation_size):
                 continue
         lname = f"{n.name} {w_name}".lower()
@@ -823,6 +823,9 @@ def fuse_ort_contrib_ops(
         b_dt = dtypes.get(b_src)
         if a_dt not in _FUSED_MATMUL_DTYPES or b_dt != a_dt:
             continue
+        sh_a = shapes.get(a_in)
+        if sh_a is None or len(sh_a) < 2:
+            continue
         perm = None
         for a in tr_node.attribute:
             if a.name == "perm":
@@ -1012,6 +1015,8 @@ def optimize_and_quantize_onnx(
     min_weight_elems: int = 4096,
 ) -> tuple[onnx.ModelProto, dict[str, Any]]:
     """Run the standard ONNX optimization and optional ConvRot8/FP16 pipeline on `model_proto`."""
+    if quantize_convrot8 and weight_fp16:
+        raise ValueError("quantize_convrot8 and weight_fp16 are mutually exclusive")
     assert_no_control_flow_subgraphs(model_proto, pass_name="optimize_and_quantize_onnx")
     need_shapes = bool(ort_simplified_layernorm or ort_contrib_fusion)
     known_shapes = infer_tensor_shapes(model_proto) if need_shapes else None

@@ -1,5 +1,7 @@
 //! PyO3 bindings for GIL-free `ArenaVecEnv` and `ArenaRolloutPool`.
 
+use std::sync::{Arc, OnceLock};
+
 use arena_env::rollout_pool::{ArenaRolloutPool, BranchOutcome, RolloutSpec};
 use arena_env::vec_env::{
     ArenaBatch, ArenaEnvConfig, ArenaVecEnv, FinishedMatch, MAX_CONCEALED, MAX_DISCARDS, MAX_DORA,
@@ -345,10 +347,32 @@ fn parse_game_mode(mode: &str) -> PyResult<u8> {
     }
 }
 
+static DEFAULT_THREAD_POOL: OnceLock<Arc<rayon::ThreadPool>> = OnceLock::new();
+
+fn get_or_build_thread_pool(threads: usize) -> PyResult<Arc<rayon::ThreadPool>> {
+    if threads == 0 {
+        if let Some(pool) = DEFAULT_THREAD_POOL.get() {
+            return Ok(Arc::clone(pool));
+        }
+        let built = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(0)
+                .build()
+                .map_err(val_err)?,
+        );
+        return Ok(Arc::clone(DEFAULT_THREAD_POOL.get_or_init(|| built)));
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .map(Arc::new)
+        .map_err(val_err)
+}
+
 #[pyclass(name = "NativeVecEnv", module = "bakkai_arena._native")]
 pub struct NativeVecEnv {
     inner: ArenaVecEnv,
-    pool: rayon::ThreadPool,
+    pool: Arc<rayon::ThreadPool>,
 }
 
 #[pymethods]
@@ -420,10 +444,7 @@ impl NativeVecEnv {
             track_kyoku_stats,
         };
         let preset_walls = walls.unwrap_or_default();
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .map_err(val_err)?;
+        let pool = get_or_build_thread_pool(threads)?;
         let inner = if let Some(explicit_seeds) = seeds {
             if explicit_seeds.is_empty() {
                 return Err(val_err("seeds must not be empty"));
@@ -528,8 +549,14 @@ impl NativeVecEnv {
         self.inner.drain_mjai_for_seat(env, seat).map_err(val_err)
     }
 
-    pub fn drain_mjai_batch(&mut self, targets: Vec<(u32, u8)>) -> PyResult<Vec<Vec<String>>> {
-        self.inner.drain_mjai_batch(&targets).map_err(val_err)
+    pub fn drain_mjai_batch(
+        &mut self,
+        py: Python<'_>,
+        targets: Vec<(u32, u8)>,
+    ) -> PyResult<Vec<Vec<String>>> {
+        let inner = &mut self.inner;
+        py.detach(|| inner.drain_mjai_batch(&targets))
+            .map_err(val_err)
     }
 
     pub fn raw_legal_actions(&self, env: usize, seat: u8) -> Option<Vec<PyAction>> {
@@ -617,10 +644,11 @@ impl NativeVecEnv {
             })
             .collect();
         let config = *self.inner.config();
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .map_err(val_err)?;
+        let pool = if threads == 0 || threads == self.pool.current_num_threads() {
+            Arc::clone(&self.pool)
+        } else {
+            get_or_build_thread_pool(threads)?
+        };
         let rollout = py
             .detach(|| pool.install(|| ArenaRolloutPool::spawn(variant, config, &specs)))
             .map_err(val_err)?;
@@ -634,7 +662,7 @@ impl NativeVecEnv {
 #[pyclass(name = "NativeRolloutPool", module = "bakkai_arena._native")]
 pub struct NativeRolloutPool {
     inner: ArenaRolloutPool,
-    pool: rayon::ThreadPool,
+    pool: Arc<rayon::ThreadPool>,
 }
 
 #[pymethods]
@@ -688,10 +716,7 @@ impl NativeRolloutPool {
             })
             .collect();
         let variant = &env.variant;
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .map_err(val_err)?;
+        let pool = get_or_build_thread_pool(threads)?;
         let inner = py
             .detach(|| pool.install(|| ArenaRolloutPool::spawn(variant, config, &specs)))
             .map_err(val_err)?;

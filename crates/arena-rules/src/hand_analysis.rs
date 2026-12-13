@@ -100,6 +100,7 @@ pub fn native_structural_yaku_certificate<E>(
             seat_wind: conditions.player_wind,
             yaku: &score.yaku_ids,
             fu: score.fu,
+            double_wind_4fu: true,
         },
         charge,
     )
@@ -626,13 +627,14 @@ pub(crate) fn score_checked_with_rule(
     } else {
         vec![]
     };
-    let result = hand::calc_score_native(
+    let result = hand::calc_score_native_with_rule(
         tiles.to_vec(),
         melds,
         win_tile,
         indicators.to_vec(),
         ura,
         &conditions,
+        rule,
     );
     Ok(HandScore {
         is_win: result.is_win,
@@ -906,6 +908,7 @@ mod native_certificate_tests {
                 seat_wind: 1,
                 yaku: &score.yaku_ids,
                 fu: score.fu,
+                double_wind_4fu: true,
             })
             .is_some()
         );

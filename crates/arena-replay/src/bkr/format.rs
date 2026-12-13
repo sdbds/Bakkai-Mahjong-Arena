@@ -68,13 +68,21 @@ const CRC32_TABLE: [u32; 256] = make_crc32_table();
 
 /// Deterministic IEEE 802.3 CRC-32 used for per-kyoku integrity checks.
 #[inline]
-pub fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
+pub fn crc32_ieee_update(mut crc: u32, bytes: &[u8]) -> u32 {
     for &b in bytes {
         let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
         crc = (crc >> 8) ^ CRC32_TABLE[idx];
     }
-    !crc
+    crc
+}
+
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
+    !crc32_ieee_update(0xFFFF_FFFFu32, bytes)
+}
+
+pub fn crc32_ieee_pair(a: &[u8], b: &[u8]) -> u32 {
+    let crc = crc32_ieee_update(0xFFFF_FFFFu32, a);
+    !crc32_ieee_update(crc, b)
 }
 
 /// Compute the 32-byte canonical SHA-256 rule hash over `(num_players, pack_game_rule(rule))`.
