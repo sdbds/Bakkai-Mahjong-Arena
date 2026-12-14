@@ -45,7 +45,9 @@ pub fn zxid_to_mjai(zx_id: i64) -> Result<String, String> {
         0x105 => Ok("5pr".to_owned()),
         0x115 => Ok("5sr".to_owned()),
         0x125 => Ok("5mr".to_owned()),
-        _ => Err(format!("invalid Riichi City tile id: 0x{zx_id:x} ({zx_id})")),
+        _ => Err(format!(
+            "invalid Riichi City tile id: 0x{zx_id:x} ({zx_id})"
+        )),
     }
 }
 
@@ -58,17 +60,16 @@ fn tile_kind(mj: &str) -> &str {
 }
 
 fn extract_hand_records(root: &Value) -> Option<&[Value]> {
-    if let Some(arr) = root.get("handRecord").and_then(Value::as_array) {
-        if !arr.is_empty() {
-            return Some(arr.as_slice());
-        }
+    if let Some(arr) = root.get("handRecord").and_then(Value::as_array)
+        && !arr.is_empty()
+    {
+        return Some(arr.as_slice());
     }
-    if let Some(data) = root.get("data") {
-        if let Some(arr) = data.get("handRecord").and_then(Value::as_array) {
-            if !arr.is_empty() {
-                return Some(arr.as_slice());
-            }
-        }
+    if let Some(data) = root.get("data")
+        && let Some(arr) = data.get("handRecord").and_then(Value::as_array)
+        && !arr.is_empty()
+    {
+        return Some(arr.as_slice());
     }
     None
 }
@@ -102,8 +103,8 @@ fn quan_feng_to_bakaze(quan_feng: i64) -> Result<&'static str, String> {
 
 /// Convert a Riichi City JSON replay string into canonical MJAI events.
 pub fn riichicity_json_to_mjai(json_text: &str) -> Result<RiichiCityReplay, String> {
-    let root: Value = serde_json::from_str(json_text)
-        .map_err(|e| format!("invalid Riichi City JSON: {e}"))?;
+    let root: Value =
+        serde_json::from_str(json_text).map_err(|e| format!("invalid Riichi City JSON: {e}"))?;
     let hand_records = extract_hand_records(&root)
         .ok_or_else(|| "Riichi City JSON missing non-empty handRecord array".to_owned())?;
 
@@ -201,10 +202,7 @@ pub fn riichicity_json_to_mjai(json_text: &str) -> Result<RiichiCityReplay, Stri
                 .and_then(Value::as_i64)
                 .unwrap_or(0x31),
         )?;
-        let chang_ci_1based = record
-            .get("changCi")
-            .and_then(Value::as_i64)
-            .unwrap_or(1);
+        let chang_ci_1based = record.get("changCi").and_then(Value::as_i64).unwrap_or(1);
         if chang_ci_1based < 1 || chang_ci_1based as usize > player_count {
             return Err(format!("invalid Riichi City changCi: {chang_ci_1based}"));
         }
@@ -242,21 +240,19 @@ pub fn riichicity_json_to_mjai(json_text: &str) -> Result<RiichiCityReplay, Stri
         let mut ura_markers: Vec<String> = Vec::new();
         let ps_len = pai_shan.len();
         for offset in [5usize, 7, 9, 11, 13] {
-            if ps_len >= offset {
-                if let Some(id) = pai_shan[ps_len - offset].as_i64() {
-                    if let Ok(t) = zxid_to_mjai(id) {
-                        dora_markers.push(t);
-                    }
-                }
+            if ps_len >= offset
+                && let Some(id) = pai_shan[ps_len - offset].as_i64()
+                && let Ok(t) = zxid_to_mjai(id)
+            {
+                dora_markers.push(t);
             }
         }
         for offset in [6usize, 8, 10, 12, 14] {
-            if ps_len >= offset {
-                if let Some(id) = pai_shan[ps_len - offset].as_i64() {
-                    if let Ok(t) = zxid_to_mjai(id) {
-                        ura_markers.push(t);
-                    }
-                }
+            if ps_len >= offset
+                && let Some(id) = pai_shan[ps_len - offset].as_i64()
+                && let Ok(t) = zxid_to_mjai(id)
+            {
+                ura_markers.push(t);
             }
         }
         let initial_dora = dora_markers
@@ -373,18 +369,18 @@ pub fn riichicity_json_to_mjai(json_text: &str) -> Result<RiichiCityReplay, Stri
                                 .and_then(Value::as_i64)
                                 .ok_or_else(|| "Riichi City discard missing card".to_owned())?;
                             let pai = zxid_to_mjai(card_id)?;
-                            let tsumogiri = match data.get("move_cards_pos").and_then(Value::as_array)
-                            {
-                                None => true,
-                                Some(pos_arr) => {
-                                    last_in_card.is_some()
-                                        && pos_arr
-                                            .first()
-                                            .and_then(Value::as_u64)
-                                            .map(|p| p as usize == hand_lens[actor] + 1)
-                                            .unwrap_or(false)
-                                }
-                            };
+                            let tsumogiri =
+                                match data.get("move_cards_pos").and_then(Value::as_array) {
+                                    None => true,
+                                    Some(pos_arr) => {
+                                        last_in_card.is_some()
+                                            && pos_arr
+                                                .first()
+                                                .and_then(Value::as_u64)
+                                                .map(|p| p as usize == hand_lens[actor] + 1)
+                                                .unwrap_or(false)
+                                    }
+                                };
                             let is_riichi = data
                                 .get("is_li_zhi")
                                 .and_then(Value::as_bool)
@@ -402,7 +398,7 @@ pub fn riichicity_json_to_mjai(json_text: &str) -> Result<RiichiCityReplay, Stri
                             last_discard_actor = Some(actor);
                             last_in_card = None;
                         }
-                        2 | 3 | 4 => {
+                        2..=4 => {
                             // Chi
                             flush_riichi(&mut pending_riichi_actor, &mut events);
                             hand_lens[actor] = hand_lens[actor].saturating_sub(3);
@@ -555,10 +551,9 @@ pub fn riichicity_json_to_mjai(json_text: &str) -> Result<RiichiCityReplay, Stri
                             if let (Some(uid), Some(delta)) = (
                                 p.get("user_id").and_then(Value::as_i64),
                                 p.get("point_profit").and_then(Value::as_i64),
-                            ) {
-                                if let Ok(s) = seat_of(uid) {
-                                    deltas[s] = delta;
-                                }
+                            ) && let Ok(s) = seat_of(uid)
+                            {
+                                deltas[s] = delta;
                             }
                         }
                     }
@@ -567,12 +562,8 @@ pub fn riichicity_json_to_mjai(json_text: &str) -> Result<RiichiCityReplay, Stri
                         0 => {
                             // Ron (single or multi-ron)
                             pending_riichi_actor = None;
-                            let target = last_discard_actor.unwrap_or_else(|| {
-                                deltas
-                                    .iter()
-                                    .position(|&d| d < 0)
-                                    .unwrap_or(0)
-                            });
+                            let target = last_discard_actor
+                                .unwrap_or_else(|| deltas.iter().position(|&d| d < 0).unwrap_or(0));
                             let winners: Vec<usize> = deltas
                                 .iter()
                                 .enumerate()
@@ -606,10 +597,7 @@ pub fn riichicity_json_to_mjai(json_text: &str) -> Result<RiichiCityReplay, Stri
                         1 => {
                             // Tsumo
                             flush_riichi(&mut pending_riichi_actor, &mut events);
-                            let winner = deltas
-                                .iter()
-                                .position(|&d| d > 0)
-                                .unwrap_or(0);
+                            let winner = deltas.iter().position(|&d| d > 0).unwrap_or(0);
                             let mut ev_h = Map::new();
                             ev_h.insert("type".to_owned(), json!("hora"));
                             ev_h.insert("actor".to_owned(), json!(winner));

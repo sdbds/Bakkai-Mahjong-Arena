@@ -283,13 +283,8 @@ fn holojong_rec_detect_mjai_and_bkr_roundtrip() {
     assert_eq!(parsed.events.first().unwrap()["type"], "start_game");
     assert_eq!(parsed.events.last().unwrap()["type"], "end_game");
 
-    let (fmt, bkr) = convert_replay_to_bkr(
-        &rec,
-        None,
-        None,
-        BkrRecorderConfig::compact_selfplay(),
-    )
-    .unwrap();
+    let (fmt, bkr) =
+        convert_replay_to_bkr(&rec, None, None, BkrRecorderConfig::compact_selfplay()).unwrap();
     assert_eq!(fmt, ReplayFormat::Holojong);
     assert_eq!(bkr.kyokus.len(), 1);
 
@@ -321,8 +316,18 @@ fn riichicity_json_detect_mjai_and_bkr_roundtrip() {
     let parsed = riichicity_json_to_mjai(&raw_json).unwrap();
     assert_eq!(parsed.names, vec!["Alice", "Bob", "Carol", "Dave"]);
     assert_eq!(parsed.player_count, 4);
-    assert!(parsed.events.iter().any(|e| e["type"] == "tsumo" && e["pai"] == "W"));
-    assert!(parsed.events.iter().any(|e| e["type"] == "dahai" && e["tsumogiri"] == true));
+    assert!(
+        parsed
+            .events
+            .iter()
+            .any(|e| e["type"] == "tsumo" && e["pai"] == "W")
+    );
+    assert!(
+        parsed
+            .events
+            .iter()
+            .any(|e| e["type"] == "dahai" && e["tsumogiri"] == true)
+    );
 
     let (fmt, bkr) = convert_replay_to_bkr(
         raw_json.as_bytes(),

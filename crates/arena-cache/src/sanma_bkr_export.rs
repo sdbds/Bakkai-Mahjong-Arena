@@ -23,12 +23,12 @@ use arena_replay::{
     BkrDocument, BkrKyoku, BkrRecorderConfig, BkrStatus, BkrTableState, EventOpcode, EventWord32,
     KyokuSettlement, TenhouGoType, xml_to_bkr_sanma_hanchan_aka,
 };
-use rayon::prelude::*;
-use sha2::{Digest, Sha256};
 use arena_rules::notation::MeldKind as RuleMeldKind;
 use arena_rules::reader_teacher::{
     ReaderInput, ReaderLabelsSanma, ReaderMeld, ReaderRuleProfile, generate_sanma,
 };
+use rayon::prelude::*;
+use sha2::{Digest, Sha256};
 
 pub const SANMA_COVERAGE_KEYS: [&str; 10] = [
     "ron", "count", "wait", "tenpai", "shanten", "base_win", "yaku", "shape", "han", "fu",
@@ -1222,8 +1222,7 @@ fn export_one_sanma_kyoku(
                                 .candidates
                                 .iter()
                                 .position(|c| {
-                                    c.face == disc_f29
-                                        && c.declares_riichi == word.dahai_riichi()
+                                    c.face == disc_f29 && c.declares_riichi == word.dahai_riichi()
                                 })
                                 .or_else(|| {
                                     row.observation
@@ -1336,7 +1335,9 @@ fn export_one_sanma_kyoku(
                     } else {
                         None
                     };
-                    let audit_row = check_row.or(owned_audit.as_ref()).unwrap();
+                    let audit_row = check_row.or(owned_audit.as_ref()).ok_or_else(|| {
+                        CacheError("missing audit row for robbed-Kita ron".into())
+                    })?;
                     let ron_ok = audit_row.reader_labels[winner_oi].base_win_target
                         [TileFace29::NORTH.index() * 2];
                     if !ron_ok {
@@ -1423,7 +1424,9 @@ fn export_one_sanma_kyoku(
                                 (winner_abs + SEAT_COUNT_3P - other_viewer) % SEAT_COUNT_3P - 1;
                             let owned_audit = if built_for_viewer[other_viewer].is_none() {
                                 Some(build_decision_row_with_mode(
-                                    format!("{game_id}:k{k_idx}:e{ev_idx}:kakan-audit:s{other_viewer}"),
+                                    format!(
+                                        "{game_id}:k{k_idx}:e{ev_idx}:kakan-audit:s{other_viewer}"
+                                    ),
                                     group.clone(),
                                     opts.split,
                                     other_viewer,
@@ -1448,7 +1451,9 @@ fn export_one_sanma_kyoku(
                             let audit_row = built_for_viewer[other_viewer]
                                 .as_ref()
                                 .or(owned_audit.as_ref())
-                                .unwrap();
+                                .ok_or_else(|| {
+                                    CacheError("missing audit row for robbed-Kan ron".into())
+                                })?;
                             let rl = &audit_row.reader_labels[winner_oi];
                             let furiten_mask = st.own_river_mask64[winner_abs]
                                 | st.riichi_pass_mask64[winner_abs]
@@ -1504,10 +1509,11 @@ fn export_one_sanma_kyoku(
                                 .filter(|&t| !matches!(t, 0 | 8 | 9 | 17 | 18 | 26 | 27..=33))
                                 .map(|t| c[t])
                                 .sum();
-                            let yc_distinct = [0usize, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33]
-                                .iter()
-                                .filter(|&&t| c[t] > 0)
-                                .count();
+                            let yc_distinct =
+                                [0usize, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33]
+                                    .iter()
+                                    .filter(|&&t| c[t] > 0)
+                                    .count();
                             let is_kokushi_hand = non_yc_cnt == 0
                                 && (yc_distinct == 13 || (yc_distinct == 12 && c[ankan_t34] == 0));
                             let is_kokushi_cand = st.meld_counts[winner_abs] == 0
@@ -1774,29 +1780,29 @@ pub fn inspect_sanma_bkr_doc(doc: &BkrDocument) -> Result<SanmaBkrInspection> {
             room_tier = Some(gt.room_tier.as_str().to_owned());
             is_soku = Some(gt.is_soku);
         }
-        if let Some(t_val) = meta.get("room_tier") {
-            if !t_val.is_null() {
-                let t = t_val
-                    .as_str()
-                    .ok_or_else(|| CacheError("invalid BKR metadata room_tier".into()))?;
-                room_tier = Some(t.to_owned());
-            }
+        if let Some(t_val) = meta.get("room_tier")
+            && !t_val.is_null()
+        {
+            let t = t_val
+                .as_str()
+                .ok_or_else(|| CacheError("invalid BKR metadata room_tier".into()))?;
+            room_tier = Some(t.to_owned());
         }
-        if let Some(s_val) = meta.get("is_soku") {
-            if !s_val.is_null() {
-                let s = s_val
-                    .as_bool()
-                    .ok_or_else(|| CacheError("invalid BKR metadata is_soku".into()))?;
-                is_soku = Some(s);
-            }
+        if let Some(s_val) = meta.get("is_soku")
+            && !s_val.is_null()
+        {
+            let s = s_val
+                .as_bool()
+                .ok_or_else(|| CacheError("invalid BKR metadata is_soku".into()))?;
+            is_soku = Some(s);
         }
-        if let Some(gid_val) = meta.get("game_id") {
-            if !gid_val.is_null() {
-                let gid = gid_val
-                    .as_str()
-                    .ok_or_else(|| CacheError("invalid BKR metadata game_id".into()))?;
-                game_id = Some(gid.to_owned());
-            }
+        if let Some(gid_val) = meta.get("game_id")
+            && !gid_val.is_null()
+        {
+            let gid = gid_val
+                .as_str()
+                .ok_or_else(|| CacheError("invalid BKR metadata game_id".into()))?;
+            game_id = Some(gid.to_owned());
         }
     }
 
@@ -1885,12 +1891,16 @@ pub fn scan_sanma_var_coverage_row(h: &[u8], vb: &[u8], cov: &mut [u64; 10]) -> 
     let k = usize::from(vb[0]);
     let mut vp = 1 + k;
     if vp >= vb.len() {
-        return Err(CacheError("truncated Sanma var_blob before ron section".into()));
+        return Err(CacheError(
+            "truncated Sanma var_blob before ron section".into(),
+        ));
     }
     let nr = usize::from(vb[vp]);
     vp += 1 + nr;
     if vp + 7 > vb.len() {
-        return Err(CacheError("truncated Sanma var_blob before count mask".into()));
+        return Err(CacheError(
+            "truncated Sanma var_blob before count mask".into(),
+        ));
     }
     if (vb[vp + 6] & 0xC0) != 0 {
         return Err(CacheError("invalid Sanma count mask upper bits".into()));
@@ -1900,30 +1910,40 @@ pub fn scan_sanma_var_coverage_row(h: &[u8], vb: &[u8], cov: &mut [u64; 10]) -> 
     let n_nz = u64::from_le_bytes(cmask).count_ones() as usize;
     vp += 7 + (n_nz * 2).div_ceil(8);
     if vp >= vb.len() {
-        return Err(CacheError("truncated Sanma var_blob before wait section".into()));
+        return Err(CacheError(
+            "truncated Sanma var_blob before wait section".into(),
+        ));
     }
     let nw = usize::from(vb[vp]);
     vp += 1 + nw;
     if vp >= vb.len() {
-        return Err(CacheError("truncated Sanma var_blob before shape section".into()));
+        return Err(CacheError(
+            "truncated Sanma var_blob before shape section".into(),
+        ));
     }
     let ns = usize::from(vb[vp]);
     vp += 1;
     if vp + 2 * ns > vb.len() {
-        return Err(CacheError("truncated Sanma var_blob inside shape section".into()));
+        return Err(CacheError(
+            "truncated Sanma var_blob inside shape section".into(),
+        ));
     }
     if ns > 0 {
         cov[7] += 1; // shape
     }
     vp += 2 * ns;
     if vp >= vb.len() {
-        return Err(CacheError("truncated Sanma var_blob before win section".into()));
+        return Err(CacheError(
+            "truncated Sanma var_blob before win section".into(),
+        ));
     }
     let nwin = usize::from(vb[vp]);
     vp += 1;
     let end = vp + 7 * nwin;
     if end != vb.len() {
-        return Err(CacheError("truncated or trailing bytes in Sanma var_blob win section".into()));
+        return Err(CacheError(
+            "truncated or trailing bytes in Sanma var_blob win section".into(),
+        ));
     }
     if nwin > 0 {
         cov[6] += 1; // yaku
@@ -1971,7 +1991,9 @@ pub fn scan_sanma_var_coverage_csr(
     const HDR_BYTES: usize = crate::sanma_schema::HEADER_V5_SANMA_BYTES;
     if var_offs.is_empty() {
         if !header_bytes.is_empty() {
-            return Err(CacheError("empty var_offs with non-empty header_bytes".into()));
+            return Err(CacheError(
+                "empty var_offs with non-empty header_bytes".into(),
+            ));
         }
         return Ok([0u64; 10]);
     }
@@ -2015,17 +2037,26 @@ pub fn scan_sanma_var_coverage_csr_le(
 ) -> Result<[u64; 10]> {
     const HDR_BYTES: usize = crate::sanma_schema::HEADER_V5_SANMA_BYTES;
     if !var_offs_le.len().is_multiple_of(4) {
-        return Err(CacheError("var_offs_le length must be a multiple of 4".into()));
+        return Err(CacheError(
+            "var_offs_le length must be a multiple of 4".into(),
+        ));
     }
     let n_offs = var_offs_le.len() / 4;
     if n_offs == 0 {
         if !header_bytes.is_empty() {
-            return Err(CacheError("empty var_offs with non-empty header_bytes".into()));
+            return Err(CacheError(
+                "empty var_offs with non-empty header_bytes".into(),
+            ));
         }
         return Ok([0u64; 10]);
     }
     let n = n_offs - 1;
-    let first = u32::from_le_bytes(var_offs_le[0..4].try_into().unwrap()) as usize;
+    let first = u32::from_le_bytes([
+        var_offs_le[0],
+        var_offs_le[1],
+        var_offs_le[2],
+        var_offs_le[3],
+    ]) as usize;
     if first > var_data.len() {
         return Err(CacheError(format!(
             "invalid CSR var_offs[0]={first} for var_data len {}",
@@ -2044,7 +2075,12 @@ pub fn scan_sanma_var_coverage_csr_le(
     let mut prev = first;
     for i in 0..n {
         let base = (i + 1) * 4;
-        let next = u32::from_le_bytes(var_offs_le[base..base + 4].try_into().unwrap()) as usize;
+        let next = u32::from_le_bytes([
+            var_offs_le[base],
+            var_offs_le[base + 1],
+            var_offs_le[base + 2],
+            var_offs_le[base + 3],
+        ]) as usize;
         if prev > next || next > var_data.len() {
             return Err(CacheError(format!(
                 "invalid CSR var_offs[{i}]={prev}..{next} for var_data len {}",
@@ -2105,7 +2141,9 @@ pub fn pack_raw_v5_sanma_blobs_native(
             let b0 = eb[pos];
             if b0 < 0x80 {
                 if b0 == 3 {
-                    return Err(CacheError("invalid 3P draw actor opcode 0x03 in Sanma events blob".into()));
+                    return Err(CacheError(
+                        "invalid 3P draw actor opcode 0x03 in Sanma events blob".into(),
+                    ));
                 }
                 ev_non_draw.push(u8::from(b0 >= 3));
                 pos += 1;
@@ -2115,7 +2153,9 @@ pub fn pack_raw_v5_sanma_blobs_native(
             } else {
                 ev_non_draw.push(1);
                 if pos + 1 >= el {
-                    return Err(CacheError("truncated meld opcode in Sanma events blob".into()));
+                    return Err(CacheError(
+                        "truncated meld opcode in Sanma events blob".into(),
+                    ));
                 }
                 let nt = usize::from(eb[pos + 1] & 0x0F);
                 pos += 2 + nt;
@@ -2173,7 +2213,9 @@ pub fn scan_raw_v5_sanma_row_counts(
         } else {
             ev_non_draw.push(1);
             if pos + 1 >= el {
-                return Err(CacheError("truncated meld opcode in Sanma events blob".into()));
+                return Err(CacheError(
+                    "truncated meld opcode in Sanma events blob".into(),
+                ));
             }
             let nt = usize::from(eb[pos + 1] & 0x0F);
             pos += 2 + nt;
@@ -2206,7 +2248,9 @@ pub fn pack_raw_v5_sanma_csr_native(
     let total_var: usize = var_blobs.iter().map(|b| b.len()).sum();
     let total_ev: usize = ev_blobs.iter().map(|b| b.len()).sum();
     if total_var > u32::MAX as usize || total_ev > u32::MAX as usize {
-        return Err(CacheError("Sanma CSR batch exceeds u32 byte offset limit".into()));
+        return Err(CacheError(
+            "Sanma CSR batch exceeds u32 byte offset limit".into(),
+        ));
     }
     let mut var_offs = Vec::with_capacity(n + 1);
     let mut ev_offs = Vec::with_capacity(n + 1);
@@ -3077,7 +3121,10 @@ mod tests {
 
         let packed = pack_raw_v5_sanma_blobs_native(&var_refs, &ev_refs, None).unwrap();
         assert_eq!(packed.n, rows.len());
-        assert_eq!(packed.cand_widths[0], rows[0].observation.candidates.len() as i32);
+        assert_eq!(
+            packed.cand_widths[0],
+            rows[0].observation.candidates.len() as i32
+        );
 
         // Verify window truncation on pack_raw_v5_sanma_blobs_native matches suffix counts.
         let packed_w2 = pack_raw_v5_sanma_blobs_native(&var_refs, &ev_refs, Some(2)).unwrap();
@@ -3097,7 +3144,13 @@ mod tests {
         let scanned_csr = scan_sanma_var_coverage_csr(&hdr_bytes, &var_offs, &var_data).unwrap();
         assert_eq!(scanned_csr, scanned);
         let trunc = vec![1u8, 0u8]; // truncated var_blob
-        assert!(scan_sanma_var_coverage(&hdr_bytes[..crate::sanma_schema::HEADER_V5_SANMA_BYTES], &[trunc.as_slice()]).is_err());
+        assert!(
+            scan_sanma_var_coverage(
+                &hdr_bytes[..crate::sanma_schema::HEADER_V5_SANMA_BYTES],
+                &[trunc.as_slice()]
+            )
+            .is_err()
+        );
 
         // Verify following_ron_winners skips CallPassMeta & TimeExt before Hora.
         let evs = [
@@ -3199,11 +3252,9 @@ mod tests {
 
     #[test]
     fn round5_header_only_dtb5_bit_exact_csr_pack_and_per_kyoku_zero() {
-        let doc = xml_to_bkr_sanma_hanchan_aka(
-            sample_sanma_xml(),
-            BkrRecorderConfig::compact_selfplay(),
-        )
-        .unwrap();
+        let doc =
+            xml_to_bkr_sanma_hanchan_aka(sample_sanma_xml(), BkrRecorderConfig::compact_selfplay())
+                .unwrap();
         let opts = SanmaExportOptions {
             split: Split::Train,
             window: 160,
@@ -3217,11 +3268,20 @@ mod tests {
         let mut s_hdr = SanmaExportStats::default();
         let rows_hdr = export_bkr_sanma_rows_inner("g-r5", &doc, opts, &mut s_hdr, false).unwrap();
         assert_eq!(rows_full.len(), rows_hdr.len());
-        assert!(rows_hdr.iter().all(|r| r.features.tiles.is_empty() && r.features.events.is_empty()));
+        assert!(
+            rows_hdr
+                .iter()
+                .all(|r| r.features.tiles.is_empty() && r.features.events.is_empty())
+        );
 
-        let (dtb_full, _) = pack_rows_and_optional_counts(&rows_full, opts, "compact-v5-sanma", false).unwrap();
-        let (dtb_hdr, _) = pack_rows_and_optional_counts(&rows_hdr, opts, "compact-v5-sanma", false).unwrap();
-        assert_eq!(dtb_full, dtb_hdr, "P0 #1 header-only export MUST be byte-for-byte identical to full export");
+        let (dtb_full, _) =
+            pack_rows_and_optional_counts(&rows_full, opts, "compact-v5-sanma", false).unwrap();
+        let (dtb_hdr, _) =
+            pack_rows_and_optional_counts(&rows_hdr, opts, "compact-v5-sanma", false).unwrap();
+        assert_eq!(
+            dtb_full, dtb_hdr,
+            "P0 #1 header-only export MUST be byte-for-byte identical to full export"
+        );
 
         // L8: per_kyoku == Some(0) emits 0 discard rows without f32::INFINITY ipw
         let opts_z = SanmaExportOptions {
@@ -3243,7 +3303,13 @@ mod tests {
         assert_eq!(csr.raw_ev_counts, dense.raw_ev_counts);
         assert_eq!(csr.compact_ev_counts, dense.compact_ev_counts);
         assert_eq!(csr.cand_widths, dense.cand_widths);
-        assert_eq!(csr.var_offs, vec![0u32, v0.len() as u32, (v0.len() + v1.len()) as u32]);
-        assert_eq!(csr.ev_offs, vec![0u32, e0.len() as u32, (e0.len() + e1.len()) as u32]);
+        assert_eq!(
+            csr.var_offs,
+            vec![0u32, v0.len() as u32, (v0.len() + v1.len()) as u32]
+        );
+        assert_eq!(
+            csr.ev_offs,
+            vec![0u32, e0.len() as u32, (e0.len() + e1.len()) as u32]
+        );
     }
 }

@@ -7,7 +7,9 @@
 use arena_lut::rule::GameRule;
 use serde_json::Value;
 
-use crate::bkr::{BKR_MAGIC, BkrDocument, BkrRecorderConfig, bkr_to_mjai, mjai_to_bkr, tenhou_xml_to_bkr};
+use crate::bkr::{
+    BKR_MAGIC, BkrDocument, BkrRecorderConfig, bkr_to_mjai, mjai_to_bkr, tenhou_xml_to_bkr,
+};
 use crate::holojong::{holojong_rec_to_bkr, holojong_rec_to_mjai, is_holojong_rec};
 use crate::mjai::parse_mjai_jsonl;
 use crate::riichicity::{is_riichicity_json, riichicity_json_to_bkr, riichicity_json_to_mjai};
@@ -53,7 +55,7 @@ impl ReplayFormat {
 
 /// Detect the replay format from raw bytes without requiring a filename extension.
 pub fn detect_replay_format(data: &[u8]) -> Option<ReplayFormat> {
-    if data.len() >= BKR_MAGIC.len() && &data[..BKR_MAGIC.len()] == BKR_MAGIC {
+    if data.len() >= BKR_MAGIC.len() && data[..BKR_MAGIC.len()] == BKR_MAGIC {
         return Some(ReplayFormat::Bkr);
     }
     if is_holojong_rec(data) {
@@ -61,19 +63,19 @@ pub fn detect_replay_format(data: &[u8]) -> Option<ReplayFormat> {
     }
     let text = std::str::from_utf8(data).ok()?;
     let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-    if trimmed.starts_with("<mjloggm") || trimmed.starts_with("<?xml") && trimmed.contains("<mjloggm")
+    if trimmed.starts_with("<mjloggm")
+        || trimmed.starts_with("<?xml") && trimmed.contains("<mjloggm")
     {
         return Some(ReplayFormat::TenhouXml);
     }
     if is_riichicity_json(trimmed) {
         return Some(ReplayFormat::RiichiCity);
     }
-    if let Some(first_line) = trimmed.lines().find(|l| !l.trim().is_empty()) {
-        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(first_line) {
-            if obj.get("type").and_then(Value::as_str).is_some() {
-                return Some(ReplayFormat::Mjai);
-            }
-        }
+    if let Some(first_line) = trimmed.lines().find(|l| !l.trim().is_empty())
+        && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(first_line)
+        && obj.get("type").and_then(Value::as_str).is_some()
+    {
+        return Some(ReplayFormat::Mjai);
     }
     None
 }
@@ -87,8 +89,9 @@ pub fn convert_replay_to_bkr(
 ) -> Result<(ReplayFormat, BkrDocument), String> {
     let detected = match format {
         Some(f) => f,
-        None => detect_replay_format(data)
-            .ok_or_else(|| "unable to detect replay format".to_owned())?,
+        None => {
+            detect_replay_format(data).ok_or_else(|| "unable to detect replay format".to_owned())?
+        }
     };
     let doc = match detected {
         ReplayFormat::Bkr => BkrDocument::from_bytes(data)?,
@@ -120,8 +123,9 @@ pub fn convert_replay_to_mjai(
 ) -> Result<(ReplayFormat, Vec<Value>), String> {
     let detected = match format {
         Some(f) => f,
-        None => detect_replay_format(data)
-            .ok_or_else(|| "unable to detect replay format".to_owned())?,
+        None => {
+            detect_replay_format(data).ok_or_else(|| "unable to detect replay format".to_owned())?
+        }
     };
     let events = match detected {
         ReplayFormat::Bkr => {

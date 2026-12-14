@@ -86,10 +86,10 @@ impl MsgVal {
         match self {
             MsgVal::Map(entries) => {
                 for (k, v) in entries {
-                    if let MsgVal::Str(ks) = k {
-                        if ks == key {
-                            return Some(v);
-                        }
+                    if let MsgVal::Str(ks) = k
+                        && ks == key
+                    {
+                        return Some(v);
                     }
                 }
                 None
@@ -218,15 +218,21 @@ impl<'a> MsgpackReader<'a> {
             0xC3 => Ok(MsgVal::Bool(true)),
             0xC4 => {
                 let len = usize::from(self.read_u8()?);
-                Ok(MsgVal::Bin(self.read_bytes(len, self.max_bin_bytes)?.to_vec()))
+                Ok(MsgVal::Bin(
+                    self.read_bytes(len, self.max_bin_bytes)?.to_vec(),
+                ))
             }
             0xC5 => {
                 let len = usize::from(self.read_u16()?);
-                Ok(MsgVal::Bin(self.read_bytes(len, self.max_bin_bytes)?.to_vec()))
+                Ok(MsgVal::Bin(
+                    self.read_bytes(len, self.max_bin_bytes)?.to_vec(),
+                ))
             }
             0xC6 => {
                 let len = self.read_u32()? as usize;
-                Ok(MsgVal::Bin(self.read_bytes(len, self.max_bin_bytes)?.to_vec()))
+                Ok(MsgVal::Bin(
+                    self.read_bytes(len, self.max_bin_bytes)?.to_vec(),
+                ))
             }
             0xC7 => {
                 let len = usize::from(self.read_u8()?);
@@ -276,23 +282,38 @@ impl<'a> MsgpackReader<'a> {
             0xD3 => Ok(MsgVal::Int(self.read_u64()? as i64)),
             0xD4 => {
                 let code = self.read_u8()? as i8;
-                Ok(MsgVal::Ext(code, self.read_bytes(1, self.max_bin_bytes)?.to_vec()))
+                Ok(MsgVal::Ext(
+                    code,
+                    self.read_bytes(1, self.max_bin_bytes)?.to_vec(),
+                ))
             }
             0xD5 => {
                 let code = self.read_u8()? as i8;
-                Ok(MsgVal::Ext(code, self.read_bytes(2, self.max_bin_bytes)?.to_vec()))
+                Ok(MsgVal::Ext(
+                    code,
+                    self.read_bytes(2, self.max_bin_bytes)?.to_vec(),
+                ))
             }
             0xD6 => {
                 let code = self.read_u8()? as i8;
-                Ok(MsgVal::Ext(code, self.read_bytes(4, self.max_bin_bytes)?.to_vec()))
+                Ok(MsgVal::Ext(
+                    code,
+                    self.read_bytes(4, self.max_bin_bytes)?.to_vec(),
+                ))
             }
             0xD7 => {
                 let code = self.read_u8()? as i8;
-                Ok(MsgVal::Ext(code, self.read_bytes(8, self.max_bin_bytes)?.to_vec()))
+                Ok(MsgVal::Ext(
+                    code,
+                    self.read_bytes(8, self.max_bin_bytes)?.to_vec(),
+                ))
             }
             0xD8 => {
                 let code = self.read_u8()? as i8;
-                Ok(MsgVal::Ext(code, self.read_bytes(16, self.max_bin_bytes)?.to_vec()))
+                Ok(MsgVal::Ext(
+                    code,
+                    self.read_bytes(16, self.max_bin_bytes)?.to_vec(),
+                ))
             }
             0xD9 => {
                 let len = usize::from(self.read_u8()?);
@@ -525,7 +546,10 @@ fn parse_shoupai(val: &MsgVal) -> Result<Vec<String>, String> {
         }
     }
     if tiles.len() != 13 {
-        return Err(format!("expected 13 initial hand tiles, got {}", tiles.len()));
+        return Err(format!(
+            "expected 13 initial hand tiles, got {}",
+            tiles.len()
+        ));
     }
     Ok(tiles)
 }
@@ -561,23 +585,23 @@ fn parse_kyotaku(val: Option<&MsgVal>) -> Result<i64, String> {
         }
         return Err(format!("invalid lizhibang: {n}"));
     }
-    if let Some(arr) = v.as_array() {
-        if arr.len() == 5 {
-            let mut total = 0i64;
-            for (item, &unit) in arr.iter().zip(TENBOU_VALUES.iter()) {
-                let c = item
-                    .as_i64()
-                    .ok_or_else(|| "invalid lizhibang tenbou count".to_owned())?;
-                if !(0..=100).contains(&c) {
-                    return Err("invalid lizhibang tenbou count".to_owned());
-                }
-                total += c * unit;
+    if let Some(arr) = v.as_array()
+        && arr.len() == 5
+    {
+        let mut total = 0i64;
+        for (item, &unit) in arr.iter().zip(TENBOU_VALUES.iter()) {
+            let c = item
+                .as_i64()
+                .ok_or_else(|| "invalid lizhibang tenbou count".to_owned())?;
+            if !(0..=100).contains(&c) {
+                return Err("invalid lizhibang tenbou count".to_owned());
             }
-            if total % 1000 != 0 {
-                return Err(format!("non-1000 kyotaku stick sum: {total}"));
-            }
-            return Ok(total / 1000);
+            total += c * unit;
         }
+        if total % 1000 != 0 {
+            return Err(format!("non-1000 kyotaku stick sum: {total}"));
+        }
+        return Ok(total / 1000);
     }
     Err("invalid lizhibang".to_owned())
 }
@@ -632,7 +656,13 @@ fn extract_players(player_info: &MsgVal) -> Result<Vec<String>, String> {
         };
         by_seat.insert(seat, name);
     }
-    Ok((0..seat_count).map(|s| by_seat.remove(&s).unwrap()).collect())
+    (0..seat_count)
+        .map(|s| {
+            by_seat
+                .remove(&s)
+                .ok_or_else(|| format!("missing player seat {s}"))
+        })
+        .collect()
 }
 
 fn validate_game_rules(game_info: &MsgVal, player_count: usize) -> Result<(), String> {
@@ -657,17 +687,17 @@ fn validate_game_rules(game_info: &MsgVal, player_count: usize) -> Result<(), St
             "unsupported starting score (expected {expected_start} for {player_count}P)"
         ));
     }
-    if let Some(aka_arr) = rule.get(35).and_then(MsgVal::as_array) {
-        if aka_arr.len() == 3 {
-            let aka: Option<Vec<i64>> = aka_arr.iter().map(MsgVal::as_i64).collect();
-            if let Some(a) = aka {
-                if player_count == 3 {
-                    if a != [0, 1, 1] && a != [1, 1, 1] {
-                        return Err("unsupported 3P aka dora configuration".to_owned());
-                    }
-                } else if a != [1, 1, 1] {
-                    return Err("unsupported 4P aka dora configuration".to_owned());
+    if let Some(aka_arr) = rule.get(35).and_then(MsgVal::as_array)
+        && aka_arr.len() == 3
+    {
+        let aka: Option<Vec<i64>> = aka_arr.iter().map(MsgVal::as_i64).collect();
+        if let Some(a) = aka {
+            if player_count == 3 {
+                if a != [0, 1, 1] && a != [1, 1, 1] {
+                    return Err("unsupported 3P aka dora configuration".to_owned());
                 }
+            } else if a != [1, 1, 1] {
+                return Err("unsupported 4P aka dora configuration".to_owned());
             }
         }
     }
@@ -704,7 +734,7 @@ fn is_meld_string(s: &str) -> bool {
     (3..=6).contains(&rest.len())
         && rest
             .chars()
-            .all(|c| ('0'..='9').contains(&c) || matches!(c, '-' | '=' | '+'))
+            .all(|c: char| c.is_ascii_digit() || matches!(c, '-' | '=' | '+'))
 }
 
 fn is_babei_m(s: &str) -> bool {
@@ -714,15 +744,20 @@ fn is_babei_m(s: &str) -> bool {
     )
 }
 
-fn parse_meld_tokens(meld_str: &str) -> Result<(char, Vec<(String, Option<char>)>), String> {
+type MeldToken = (String, Option<char>);
+type ParsedMeldTokens = (char, Vec<MeldToken>);
+
+fn parse_meld_tokens(meld_str: &str) -> Result<ParsedMeldTokens, String> {
     if !is_meld_string(meld_str) {
         return Err(format!("invalid meld string: {meld_str:?}"));
     }
     let mut chars = meld_str.chars();
-    let suit = chars.next().unwrap();
-    let mut tokens: Vec<(String, Option<char>)> = Vec::with_capacity(4);
+    let suit = chars
+        .next()
+        .ok_or_else(|| format!("empty meld string: {meld_str:?}"))?;
+    let mut tokens: Vec<MeldToken> = Vec::with_capacity(4);
     for ch in chars {
-        if ('0'..='9').contains(&ch) {
+        if ch.is_ascii_digit() {
             tokens.push((majiang_tile(suit, ch)?, None));
         } else if matches!(ch, '-' | '=' | '+') {
             let last = tokens
@@ -826,12 +861,11 @@ pub fn holojong_rec_to_mjai(data: &[u8]) -> Result<HolojongReplay, String> {
         Ok((jushu + mu) % player_count)
     };
 
-    let flush_pending_riichi =
-        |pending: &mut Option<usize>, events: &mut Vec<Value>| {
-            if let Some(actor) = pending.take() {
-                events.push(json!({"type": "reach_accepted", "actor": actor}));
-            }
-        };
+    let flush_pending_riichi = |pending: &mut Option<usize>, events: &mut Vec<Value>| {
+        if let Some(actor) = pending.take() {
+            events.push(json!({"type": "reach_accepted", "actor": actor}));
+        }
+    };
 
     for entry in raw_logs {
         let pair = entry
@@ -1020,7 +1054,9 @@ pub fn holojong_rec_to_mjai(data: &[u8]) -> Result<HolojongReplay, String> {
             if hules.is_empty() {
                 return Err("hules list is empty".to_owned());
             }
-            let outer_raw = payload.map_get("Fenpei").or_else(|| payload.map_get("fenpei"));
+            let outer_raw = payload
+                .map_get("Fenpei")
+                .or_else(|| payload.map_get("fenpei"));
             let outer_deltas = match outer_raw {
                 Some(MsgVal::Nil) | None => None,
                 Some(v) => Some(rotate_menfeng_scores(Some(v), jushu, player_count)?),
@@ -1065,19 +1101,19 @@ pub fn holojong_rec_to_mjai(data: &[u8]) -> Result<HolojongReplay, String> {
                     if let Some(d) = &per_hule_deltas[h_idx] {
                         ev.insert("deltas".to_owned(), json!(d));
                     }
-                } else if h_idx == hules.len() - 1 {
-                    if let Some(d) = &outer_deltas {
-                        ev.insert("deltas".to_owned(), json!(d));
-                    }
+                } else if h_idx == hules.len() - 1
+                    && let Some(d) = &outer_deltas
+                {
+                    ev.insert("deltas".to_owned(), json!(d));
                 }
-                if let Some(fubaopai) = h.map_get("fubaopai").and_then(MsgVal::as_array) {
-                    if !fubaopai.is_empty() {
-                        let mut ura = Vec::with_capacity(fubaopai.len());
-                        for t in fubaopai {
-                            ura.push(majiang_tile_str(Some(t))?);
-                        }
-                        ev.insert("ura_markers".to_owned(), json!(ura));
+                if let Some(fubaopai) = h.map_get("fubaopai").and_then(MsgVal::as_array)
+                    && !fubaopai.is_empty()
+                {
+                    let mut ura = Vec::with_capacity(fubaopai.len());
+                    for t in fubaopai {
+                        ura.push(majiang_tile_str(Some(t))?);
                     }
+                    ev.insert("ura_markers".to_owned(), json!(ura));
                 }
                 events.push(Value::Object(ev));
             }
@@ -1095,11 +1131,11 @@ pub fn holojong_rec_to_mjai(data: &[u8]) -> Result<HolojongReplay, String> {
             flush_pending_riichi(&mut pending_riichi_actor, &mut events);
             let mut ev_ryu = Map::new();
             ev_ryu.insert("type".to_owned(), json!("ryukyoku"));
-            if let Some(fp) = payload.map_get("fenpei") {
-                if !matches!(fp, MsgVal::Nil) {
-                    let deltas = rotate_menfeng_scores(Some(fp), jushu, player_count)?;
-                    ev_ryu.insert("deltas".to_owned(), json!(deltas));
-                }
+            if let Some(fp) = payload.map_get("fenpei")
+                && !matches!(fp, MsgVal::Nil)
+            {
+                let deltas = rotate_menfeng_scores(Some(fp), jushu, player_count)?;
+                ev_ryu.insert("deltas".to_owned(), json!(deltas));
             }
             events.push(Value::Object(ev_ryu));
             events.push(json!({"type": "end_kyoku"}));
@@ -1113,17 +1149,17 @@ pub fn holojong_rec_to_mjai(data: &[u8]) -> Result<HolojongReplay, String> {
             if in_kyoku {
                 return Err("jieju arrived inside unfinished kyoku".to_owned());
             }
-            if let Some(defen) = payload.map_get("defen") {
-                if !matches!(defen, MsgVal::Nil) {
-                    let arr = defen
-                        .as_array()
-                        .ok_or_else(|| "invalid jieju final scores".to_owned())?;
-                    if arr.len() != player_count {
-                        return Err("invalid jieju final scores".to_owned());
-                    }
-                    for s_val in arr {
-                        parse_int_score(s_val)?;
-                    }
+            if let Some(defen) = payload.map_get("defen")
+                && !matches!(defen, MsgVal::Nil)
+            {
+                let arr = defen
+                    .as_array()
+                    .ok_or_else(|| "invalid jieju final scores".to_owned())?;
+                if arr.len() != player_count {
+                    return Err("invalid jieju final scores".to_owned());
+                }
+                for s_val in arr {
+                    parse_int_score(s_val)?;
                 }
             }
             has_jieju = true;
@@ -1132,70 +1168,67 @@ pub fn holojong_rec_to_mjai(data: &[u8]) -> Result<HolojongReplay, String> {
 
         // Shape-based handling for Babei / Kan / Rinshan / Kaigang unionIds
         if in_kyoku {
-            if let Some(bp) = payload.map_get("baopai").and_then(MsgVal::as_str) {
-                if !payload.map_contains("shoupai")
-                    && !payload.map_contains("defen")
-                    && is_tile_token(bp)
-                {
-                    let marker = majiang_tile_str(Some(&MsgVal::Str(bp.to_owned())))?;
-                    events.push(json!({"type": "dora", "dora_marker": marker}));
-                    continue;
-                }
+            if let Some(bp) = payload.map_get("baopai").and_then(MsgVal::as_str)
+                && !payload.map_contains("shoupai")
+                && !payload.map_contains("defen")
+                && is_tile_token(bp)
+            {
+                let marker = majiang_tile_str(Some(&MsgVal::Str(bp.to_owned())))?;
+                events.push(json!({"type": "dora", "dora_marker": marker}));
+                continue;
             }
-            if is_sanma {
-                if let (Some(l_val), Some(m_str)) = (
+            if is_sanma
+                && let (Some(l_val), Some(m_str)) = (
                     payload.map_get("l"),
                     payload.map_get("m").and_then(MsgVal::as_str),
-                ) {
-                    if l_val.as_i64().is_some() && is_babei_m(m_str) {
-                        flush_pending_riichi(&mut pending_riichi_actor, &mut events);
-                        let actor = abs_seat(Some(l_val), jushu)?;
-                        remove_from_hand(&mut hands[actor], &["N".to_owned()])?;
-                        events.push(json!({"type": "kita", "actor": actor, "pai": "N"}));
-                        last_discard_actor = None;
-                        last_discard_tile = None;
-                        continue;
-                    }
-                }
+                )
+                && l_val.as_i64().is_some()
+                && is_babei_m(m_str)
+            {
+                flush_pending_riichi(&mut pending_riichi_actor, &mut events);
+                let actor = abs_seat(Some(l_val), jushu)?;
+                remove_from_hand(&mut hands[actor], &["N".to_owned()])?;
+                events.push(json!({"type": "kita", "actor": actor, "pai": "N"}));
+                last_discard_actor = None;
+                last_discard_tile = None;
+                continue;
             }
             if let (Some(l_val), Some(m_str)) = (
                 payload.map_get("l"),
                 payload.map_get("m").and_then(MsgVal::as_str),
-            ) {
-                if l_val.as_i64().is_some() && is_meld_string(m_str) {
-                    let actor = abs_seat(Some(l_val), jushu)?;
-                    handle_meld(
-                        in_kyoku,
-                        is_sanma,
-                        actor,
-                        m_str,
-                        &mut hands,
-                        &mut pons,
-                        &mut pending_riichi_actor,
-                        &mut last_discard_actor,
-                        &mut last_discard_tile,
-                        &mut events,
-                    )?;
-                    continue;
-                }
+            ) && l_val.as_i64().is_some()
+                && is_meld_string(m_str)
+            {
+                let actor = abs_seat(Some(l_val), jushu)?;
+                handle_meld(
+                    in_kyoku,
+                    is_sanma,
+                    actor,
+                    m_str,
+                    &mut hands,
+                    &mut pons,
+                    &mut pending_riichi_actor,
+                    &mut last_discard_actor,
+                    &mut last_discard_tile,
+                    &mut events,
+                )?;
+                continue;
             }
             if let (Some(l_val), Some(p_str)) = (
                 payload.map_get("l"),
                 payload.map_get("p").and_then(MsgVal::as_str),
-            ) {
-                if l_val.as_i64().is_some()
-                    && !payload.map_contains("lizhiflag")
-                    && is_tile_token(p_str)
-                {
-                    flush_pending_riichi(&mut pending_riichi_actor, &mut events);
-                    let actor = abs_seat(Some(l_val), jushu)?;
-                    let pai = majiang_tile_str(Some(&MsgVal::Str(p_str.to_owned())))?;
-                    hands[actor].push(pai.clone());
-                    events.push(json!({"type": "tsumo", "actor": actor, "pai": pai}));
-                    last_discard_actor = None;
-                    last_discard_tile = None;
-                    continue;
-                }
+            ) && l_val.as_i64().is_some()
+                && !payload.map_contains("lizhiflag")
+                && is_tile_token(p_str)
+            {
+                flush_pending_riichi(&mut pending_riichi_actor, &mut events);
+                let actor = abs_seat(Some(l_val), jushu)?;
+                let pai = majiang_tile_str(Some(&MsgVal::Str(p_str.to_owned())))?;
+                hands[actor].push(pai.clone());
+                events.push(json!({"type": "tsumo", "actor": actor, "pai": pai}));
+                last_discard_actor = None;
+                last_discard_tile = None;
+                continue;
             }
         }
     }
@@ -1203,14 +1236,14 @@ pub fn holojong_rec_to_mjai(data: &[u8]) -> Result<HolojongReplay, String> {
     if !has_jieju || in_kyoku || rounds == 0 {
         return Err("hololive mahjong replay is incomplete (missing jieju)".to_owned());
     }
-    if let Some(res_outer) = root[4].as_array() {
-        if let Some(first) = res_outer.first() {
-            let res_scores = first
-                .as_array()
-                .ok_or_else(|| "hololive mahjong replay missing final scores".to_owned())?;
-            if res_scores.len() != player_count {
-                return Err("hololive mahjong replay missing final scores".to_owned());
-            }
+    if let Some(res_outer) = root[4].as_array()
+        && let Some(first) = res_outer.first()
+    {
+        let res_scores = first
+            .as_array()
+            .ok_or_else(|| "hololive mahjong replay missing final scores".to_owned())?;
+        if res_scores.len() != player_count {
+            return Err("hololive mahjong replay missing final scores".to_owned());
         }
     }
 
@@ -1223,7 +1256,10 @@ pub fn holojong_rec_to_mjai(data: &[u8]) -> Result<HolojongReplay, String> {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Holojong replay state transition helper mirrors per-kyoku mutable state"
+)]
 fn handle_meld(
     in_kyoku: bool,
     is_sanma: bool,
@@ -1264,7 +1300,9 @@ fn handle_meld(
     }
 
     if markers.len() != 1 {
-        return Err(format!("expected one direction marker in meld: {meld_str:?}"));
+        return Err(format!(
+            "expected one direction marker in meld: {meld_str:?}"
+        ));
     }
     let (mk_idx, mk) = markers[0];
 

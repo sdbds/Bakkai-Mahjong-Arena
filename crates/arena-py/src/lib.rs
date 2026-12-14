@@ -16,14 +16,13 @@ use arena_p2p::{
     P2P_CRYPTO_SUITE, P2pMatchSession, P384_SCALAR_BYTES, P384ScalarBytes, TileSlotProof,
 };
 use arena_replay::{
-    BkrDocument, BkrRecorder, BkrRecorderConfig, CommittedSeatInput, JournalWriter,
-    SIDECAR_FRAME_BYTES, bkr_to_mjai, deal_fingerprint, mask_events_for_seat, mjai_to_bkr,
-    parse_mjai_jsonl, parse_tenhou_archive_line, read_journal, sidecar_frames_to_raw_bytes,
-    ReplayFormat, convert_replay_to_bkr, convert_replay_to_mjai, detect_replay_format,
-    extract_holojong_players, holojong_rec_to_bkr, holojong_rec_to_mjai, riichicity_json_to_bkr,
-    riichicity_json_to_mjai, tenhou_xml_to_bkr, tenhou_xml_to_bkr_sanma_hanchan_aka,
-    tenhou_xml_to_mjai, validate_mjai_game,
-    write_mjai_jsonl,
+    BkrDocument, BkrRecorder, BkrRecorderConfig, CommittedSeatInput, JournalWriter, ReplayFormat,
+    SIDECAR_FRAME_BYTES, bkr_to_mjai, convert_replay_to_bkr, convert_replay_to_mjai,
+    deal_fingerprint, detect_replay_format, extract_holojong_players, holojong_rec_to_bkr,
+    holojong_rec_to_mjai, mask_events_for_seat, mjai_to_bkr, parse_mjai_jsonl,
+    parse_tenhou_archive_line, read_journal, riichicity_json_to_bkr, riichicity_json_to_mjai,
+    sidecar_frames_to_raw_bytes, tenhou_xml_to_bkr, tenhou_xml_to_bkr_sanma_hanchan_aka,
+    tenhou_xml_to_mjai, validate_mjai_game, write_mjai_jsonl,
 };
 use arena_rules::game::Game;
 use pyo3::exceptions::PyValueError;
@@ -1459,6 +1458,18 @@ fn sanma_counts_to_pydict<'py>(
     Ok(d)
 }
 
+type SanmaDtb5AuditReturn<'py> = (
+    Bound<'py, PyBytes>,
+    Bound<'py, PyDict>,
+    Option<Bound<'py, PyDict>>,
+);
+type SanmaInspectBatchItem<'py> = (Option<Bound<'py, PyDict>>, Option<String>);
+type SanmaExportBatchItem<'py> = (
+    Option<Bound<'py, PyBytes>>,
+    Option<Bound<'py, PyDict>>,
+    Option<String>,
+);
+
 #[pyfunction]
 #[pyo3(signature = (
     game_id,
@@ -1488,11 +1499,7 @@ fn export_bkr_sanma_dtb5_with_audit<'py>(
     seed: u64,
     format_tag: &str,
     include_counts: bool,
-) -> PyResult<(
-    Bound<'py, PyBytes>,
-    Bound<'py, PyDict>,
-    Option<Bound<'py, PyDict>>,
-)> {
+) -> PyResult<SanmaDtb5AuditReturn<'py>> {
     let sp = parse_split_str(split)?;
     let gid = game_id.to_owned();
     let raw = bkr_bytes.to_vec();
@@ -1553,11 +1560,7 @@ fn export_xml_sanma_dtb5_with_audit<'py>(
     seed: u64,
     format_tag: &str,
     include_counts: bool,
-) -> PyResult<(
-    Bound<'py, PyBytes>,
-    Bound<'py, PyDict>,
-    Option<Bound<'py, PyDict>>,
-)> {
+) -> PyResult<SanmaDtb5AuditReturn<'py>> {
     let sp = parse_split_str(split)?;
     let gid = game_id.to_owned();
     let xml = xml_text.to_owned();
@@ -1628,7 +1631,7 @@ fn inspect_sanma_xml<'py>(py: Python<'py>, xml_text: &str) -> PyResult<Bound<'py
 fn inspect_sanma_batch<'py>(
     py: Python<'py>,
     items: Vec<(bool, Vec<u8>)>,
-) -> PyResult<Vec<(Option<Bound<'py, PyDict>>, Option<String>)>> {
+) -> PyResult<Vec<SanmaInspectBatchItem<'py>>> {
     let results =
         py.detach(move || arena_cache::sanma_bkr_export::inspect_sanma_sources_batch(&items));
     let mut out = Vec::with_capacity(results.len());
@@ -1666,13 +1669,7 @@ fn export_sanma_batch_with_audit<'py>(
     chunk_size: usize,
     seed: u64,
     format_tag: &str,
-) -> PyResult<
-    Vec<(
-        Option<Bound<'py, PyBytes>>,
-        Option<Bound<'py, PyDict>>,
-        Option<String>,
-    )>,
-> {
+) -> PyResult<Vec<SanmaExportBatchItem<'py>>> {
     let sp = parse_split_str(split)?;
     let tag = format_tag.to_owned();
     let opts = arena_cache::sanma_bkr_export::SanmaExportOptions {
@@ -1743,11 +1740,14 @@ impl<'py> PyBytesHolder<'py> {
         Ok(Self::Owned(buf.to_vec(py)?))
     }
 
-    fn view<'a>(&'a self, py: Python<'a>) -> ByteAccess<'a> {
+    fn view<'a>(&'a self, py: Python<'a>) -> PyResult<ByteAccess<'a>> {
         match self {
-            Self::Bytes(b) => ByteAccess::Slice(b.as_bytes()),
-            Self::Buffer(buf) => ByteAccess::Cells(buf.as_slice(py).expect("checked contiguous")),
-            Self::Owned(v) => ByteAccess::Slice(v.as_slice()),
+            Self::Bytes(b) => Ok(ByteAccess::Slice(b.as_bytes())),
+            Self::Buffer(buf) => Ok(ByteAccess::Cells(
+                buf.as_slice(py)
+                    .ok_or_else(|| val_err("buffer is not C-contiguous"))?,
+            )),
+            Self::Owned(v) => Ok(ByteAccess::Slice(v.as_slice())),
         }
     }
 }
@@ -1804,9 +1804,9 @@ fn scan_sanma_var_coverage_csr<'py>(
     let hdr_h = PyBytesHolder::from_any(py, header_bytes)?;
     let offs_h = PyBytesHolder::from_any(py, var_offs_bytes)?;
     let vdata_h = PyBytesHolder::from_any(py, var_data)?;
-    let hdr = hdr_h.view(py);
-    let offs = offs_h.view(py);
-    let vd = vdata_h.view(py);
+    let hdr = hdr_h.view(py)?;
+    let offs = offs_h.view(py)?;
+    let vd = vdata_h.view(py)?;
 
     if !offs.len().is_multiple_of(4) {
         return Err(val_err("var_offs_le length must be a multiple of 4"));
@@ -1872,8 +1872,9 @@ fn pack_raw_v5_sanma_csr_native<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let vrefs: Vec<&[u8]> = var_blobs.iter().map(|v| v.as_bytes()).collect();
     let erefs: Vec<&[u8]> = ev_blobs.iter().map(|v| v.as_bytes()).collect();
-    let packed = arena_cache::sanma_bkr_export::pack_raw_v5_sanma_csr_native(&vrefs, &erefs, window)
-        .map_err(val_err)?;
+    let packed =
+        arena_cache::sanma_bkr_export::pack_raw_v5_sanma_csr_native(&vrefs, &erefs, window)
+            .map_err(val_err)?;
     let u32_bytes = |vals: &[u32]| -> Vec<u8> {
         let mut b = Vec::with_capacity(vals.len() * 4);
         for &x in vals {
@@ -1890,8 +1891,14 @@ fn pack_raw_v5_sanma_csr_native<'py>(
     };
     let d = PyDict::new(py);
     d.set_item("n", packed.n)?;
-    d.set_item("var_offs_bytes", PyByteArray::new(py, &u32_bytes(&packed.var_offs)))?;
-    d.set_item("ev_offs_bytes", PyByteArray::new(py, &u32_bytes(&packed.ev_offs)))?;
+    d.set_item(
+        "var_offs_bytes",
+        PyByteArray::new(py, &u32_bytes(&packed.var_offs)),
+    )?;
+    d.set_item(
+        "ev_offs_bytes",
+        PyByteArray::new(py, &u32_bytes(&packed.ev_offs)),
+    )?;
     d.set_item(
         "raw_ev_counts_bytes",
         PyByteArray::new(py, &i32_bytes(&packed.raw_ev_counts)),
@@ -1926,10 +1933,10 @@ fn scan_raw_v5_sanma_csr_counts<'py>(
     let vd_h = PyBytesHolder::from_any(py, var_data)?;
     let eo_h = PyBytesHolder::from_any(py, ev_offs_bytes)?;
     let ed_h = PyBytesHolder::from_any(py, ev_data)?;
-    let vo = vo_h.view(py);
-    let vd = vd_h.view(py);
-    let eo = eo_h.view(py);
-    let ed = ed_h.view(py);
+    let vo = vo_h.view(py)?;
+    let vd = vd_h.view(py)?;
+    let eo = eo_h.view(py)?;
+    let ed = ed_h.view(py)?;
 
     if !vo.len().is_multiple_of(4) || !eo.len().is_multiple_of(4) {
         return Err(val_err("CSR offsets byte length must be a multiple of 4"));
@@ -1937,7 +1944,9 @@ fn scan_raw_v5_sanma_csr_counts<'py>(
     let n_vo = vo.len() / 4;
     let n_eo = eo.len() / 4;
     if n_vo != n_eo {
-        return Err(val_err(format!("var_offs len {n_vo} != ev_offs len {n_eo}")));
+        return Err(val_err(format!(
+            "var_offs len {n_vo} != ev_offs len {n_eo}"
+        )));
     }
     let n = n_vo.saturating_sub(1);
     let mut raw_ev_counts = Vec::<i32>::with_capacity(n);
@@ -1983,12 +1992,18 @@ fn scan_raw_v5_sanma_csr_counts<'py>(
     };
     let d = PyDict::new(py);
     d.set_item("n", n)?;
-    d.set_item("raw_ev_counts_bytes", PyByteArray::new(py, &i32_bytes(&raw_ev_counts)))?;
+    d.set_item(
+        "raw_ev_counts_bytes",
+        PyByteArray::new(py, &i32_bytes(&raw_ev_counts)),
+    )?;
     d.set_item(
         "compact_ev_counts_bytes",
         PyByteArray::new(py, &i32_bytes(&compact_ev_counts)),
     )?;
-    d.set_item("cand_widths_bytes", PyByteArray::new(py, &i32_bytes(&cand_widths)))?;
+    d.set_item(
+        "cand_widths_bytes",
+        PyByteArray::new(py, &i32_bytes(&cand_widths)),
+    )?;
     Ok(d)
 }
 
@@ -2002,8 +2017,9 @@ fn pack_raw_v5_sanma_blobs_native<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let vrefs: Vec<&[u8]> = var_blobs.iter().map(|v| v.as_bytes()).collect();
     let erefs: Vec<&[u8]> = ev_blobs.iter().map(|v| v.as_bytes()).collect();
-    let packed = arena_cache::sanma_bkr_export::pack_raw_v5_sanma_blobs_native(&vrefs, &erefs, window)
-        .map_err(val_err)?;
+    let packed =
+        arena_cache::sanma_bkr_export::pack_raw_v5_sanma_blobs_native(&vrefs, &erefs, window)
+            .map_err(val_err)?;
     let i32_bytes = |vals: &[i32]| -> Vec<u8> {
         let mut b = Vec::with_capacity(vals.len() * 4);
         for &x in vals {
