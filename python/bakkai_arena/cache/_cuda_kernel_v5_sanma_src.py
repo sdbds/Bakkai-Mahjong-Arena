@@ -421,7 +421,7 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
             bool in_prefix = (e_idx < keep_from);
             int out_i = e_idx - keep_from;
             FeatT* erow = nullptr;
-            if (!in_prefix && out_i >= 0 && out_i < max_l) {
+            if (out_events != nullptr && out_event_valid != nullptr && !in_prefix && out_i >= 0 && out_i < max_l) {
                 out_event_valid[(size_t)row * max_l + out_i] = FL_ONE;
                 erow = out_events + ((size_t)row * max_l + out_i) * 84;
             }
@@ -976,7 +976,9 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
                                     uint8_t smask = vb[vp + k * 2 + 1];
                                     if (slot < 58) {
                                         size_t base = ((size_t)row * 58 + slot) * 7;
-                                        out_shape_valid[base + sh] = 1;
+                                        if (sh == 0 && out_shape_valid != nullptr) {
+                                            out_shape_valid[(size_t)row * 58 + slot] = 1;
+                                        }
                                         if ((smask >> sh) & 1) out_shape_target[base + sh] = FL_ONE;
                                     }
                                 }
@@ -993,7 +995,7 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
                                             if (lane == 0) {
                                                 out_base_win_target[widx] = FL_ONE;
                                                 out_han_target[widx] = (IdxT)rec[1];
-                                                out_han_valid[widx] = 1;
+                                                if (out_han_valid != nullptr) out_han_valid[widx] = 1;
                                                 uint8_t fu_code = (rec[6] >> 5) & 7;
                                                 if (fu_code < 7) {
                                                     out_fu_target[widx] = (IdxT)fu_code;
@@ -1007,7 +1009,7 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
                                                         | ((uint64_t)(rec[6] & 0x1F) << 32);
                                             size_t ybase = widx * 35;
                                             for (int y = lane; y < 35; y += 32) {
-                                                out_yaku_valid[ybase + y] = 1;
+                                                if (out_yaku_valid != nullptr) out_yaku_valid[ybase + y] = 1;
                                                 if ((ym >> y) & 1ULL) out_yaku_target[ybase + y] = FL_ONE;
                                             }
                                         }

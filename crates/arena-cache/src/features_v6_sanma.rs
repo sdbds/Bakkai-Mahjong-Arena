@@ -852,6 +852,81 @@ pub fn build_v6_sanma_features(
     })
 }
 
+/// Lightweight scalar-only feature builder for `DTB5S` export (`encode_header_v5_sanma`).
+///
+/// Runs full `obs.validate()` and computes the exact scalar `global_ctx` / `opp_ctx` / `unknown_red` /
+/// `opp_hist` fields serialized into the 180-byte `HEADER_V5_SANMA`, skipping ~60 KB/row of dead
+/// `tiles` (`[2, 27, 96]`), `events` (`[T, 84]`), `prefix_summary` (`[326]`), and event replay work.
+pub fn build_v6_sanma_header_features(
+    obs: &PublicObservationSanma,
+    window: usize,
+) -> Result<DefenseFeaturesV6Sanma> {
+    let inv: InventorySanma = obs.validate()?;
+
+    let scores = [obs.seats[0].score, obs.seats[1].score, obs.seats[2].score];
+    let (ranks, ordered_scores) = seat_ranks_3p(&scores, obs.dealer.index(), obs.kyoku);
+    let is_all_last = (obs.round_wind == 1 && obs.kyoku == 3) || obs.round_wind >= 2;
+    let under_40k_all_last = is_all_last && ordered_scores[0] < 40_000;
+    let honba_ron_unit = if obs.rule_honba_200 { 200 } else { 300 };
+    let pot_bonus = i32::from(obs.honba) * honba_ron_unit + i32::from(obs.riichi_sticks) * 1000;
+
+    let mut g = [0.0f32; GLOBAL_CTX_SANMA_DIM];
+    g[9] = f32::from(under_40k_all_last);
+    g[12] = (pot_bonus.clamp(0, 10_000) as f32) / 5000.0;
+    g[31] = ((scores[0] - 35_000) as f32 / 35_000.0).clamp(-2.0, 2.5);
+    g[32 + ranks[0]] = 1.0;
+    g[38] = f32::from(inv.pending_kita_count > 0);
+    g[39] = f32::from(inv.pending_kan_present);
+
+    let mut opp_ctx = [[0.0f32; OPP_CTX_SANMA_DIM]; OPP_COUNT_3P];
+    for (oi, oc) in opp_ctx.iter_mut().enumerate() {
+        let s = oi + 1;
+        oc[15] = ((scores[s] - 35_000) as f32 / 35_000.0).clamp(-2.0, 2.5);
+        let diff_self = scores[s] - scores[0];
+        oc[16] = (diff_self as f32 / 25_000.0).clamp(-2.0, 2.0);
+        oc[17] = (diff_self as f32 / 4000.0).tanh();
+        let rs = ranks[s];
+        oc[18 + rs] = 1.0;
+        let gap_above = if rs == 0 {
+            0
+        } else {
+            ordered_scores[rs - 1] - scores[s]
+        };
+        let gap_below = if rs == 2 {
+            0
+        } else {
+            scores[s] - ordered_scores[rs + 1]
+        };
+        let gap_1st = ordered_scores[0] - scores[s];
+        let gap_3rd = scores[s] - ordered_scores[2];
+        oc[21] = (gap_above as f32 / 20_000.0).clamp(0.0, 2.0);
+        oc[22] = (((gap_above - pot_bonus).max(0)) as f32 / 4000.0).tanh();
+        oc[23] = (gap_below as f32 / 20_000.0).clamp(0.0, 2.0);
+        oc[24] = (gap_below as f32 / 4000.0).tanh();
+        oc[25] = (gap_1st as f32 / 25_000.0).clamp(0.0, 2.0);
+        oc[26] = (gap_3rd as f32 / 25_000.0).clamp(0.0, 2.0);
+        oc[27] =
+            f32::from(is_all_last && obs.dealer.index() == s && rs == 0 && scores[s] >= 40_000);
+    }
+
+    let opp_hist = match obs.opp_tallies {
+        Some(t) => [t[0].to_opp_hist_row(), t[1].to_opp_hist_row()],
+        None => [[0.0f32; OPP_HIST_DIM]; OPP_COUNT_3P],
+    };
+
+    Ok(DefenseFeaturesV6Sanma {
+        tiles: Vec::new(),
+        global_ctx: g,
+        opp_ctx,
+        events: Vec::new(),
+        prefix_summary: [0.0f32; PREFIX_SANMA_DIM],
+        unknown_red: inv.unknown_red,
+        opp_hist,
+        candidates: Vec::new(),
+        window,
+    })
+}
+
 pub fn default_zero_tallies_sanma() -> [StyleTallySanma; OPP_COUNT_3P] {
     [StyleTallySanma::default(), StyleTallySanma::default()]
 }

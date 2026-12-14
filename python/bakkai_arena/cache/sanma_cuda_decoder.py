@@ -132,6 +132,23 @@ def _count_events_matrix(ev_mat_np: np.ndarray, ev_lens_np: np.ndarray) -> int:
     return max_l
 
 
+def _count_events_csr(ev_data_np: np.ndarray, ev_offs_np: np.ndarray) -> int:
+    max_l = 1
+    n = max(0, int(ev_offs_np.shape[0]) - 1)
+    mv = memoryview(ev_data_np).cast("B")
+    total = len(mv)
+    for i in range(n):
+        s = int(ev_offs_np[i])
+        e = int(ev_offs_np[i + 1])
+        if s > e or e > total:
+            raise ValueError(f"CSR ev_offs[{i}]={s}..{e} out of range [0, {total}]")
+        if e > s:
+            cnt = _count_events_in_buffer(mv[s:e], e - s)
+            if cnt > max_l:
+                max_l = cnt
+    return max_l
+
+
 _COMPACT_F16_KEYS = (
     "tiles",
     "global_ctx",
@@ -168,7 +185,10 @@ def decode_compact_v5_sanma_cuda(
     window: int | None = None,
     device: str | Any = "cuda",
     compact: bool = False,
-) -> dict[str, Any]:
+    compact_width_pad: int | None = None,
+    return_predecoded_events: bool = False,
+    drop_raw_events: bool = False,
+) -> dict[str, Any] | tuple[dict[str, Any], dict[str, Any]]:
     """Decode raw `CompactV5-Sanma` bytes directly into GPU VRAM tensors via a fused CuPy kernel.
 
     Accepts either `(headers, var_blobs, ev_blobs, ...)` or a packed raw batch dict produced by
@@ -201,13 +221,19 @@ def decode_compact_v5_sanma_cuda(
 
         if is_packed_dict:
             raw = headers
+            packed_win = int(raw["window"]) if "window" in raw else None
             win = (
-                int(raw["window"])
-                if (window is None and "window" in raw)
+                packed_win
+                if (window is None and packed_win is not None)
                 else (DEFAULT_WINDOW_SANMA if window is None else int(window))
             )
             if win < 1:
                 raise ValueError(f"window must be >= 1, got {win}")
+            # H2: Clamped raw_ev_counts are invalid if caller requests a LARGER window than packed_win.
+            # M1: compact_ev_counts is evaluated after raw_max_l is known so packed_win=None with
+            # raw_max_l > win does not trust untruncated counts.
+            trust_raw_ev_counts = packed_win is None or win <= packed_win
+            trust_compact_ev_counts = False
 
             def _as_u8_tensor(val: Any) -> torch.Tensor:
                 if isinstance(val, torch.Tensor):
@@ -225,71 +251,175 @@ def decode_compact_v5_sanma_cuda(
                     arr = arr.copy()
                 return torch.from_numpy(np.ascontiguousarray(arr))
 
+            def _as_u32_as_i32_tensor(val: Any) -> torch.Tensor:
+                if isinstance(val, torch.Tensor):
+                    if val.dtype == torch.int32:
+                        return val
+                    if val.dtype == torch.uint32:
+                        return val.view(torch.int32)
+                    return val.to(dtype=torch.int32)
+                arr = np.asarray(val, dtype=np.uint32)
+                if not arr.flags.writeable:
+                    arr = arr.copy()
+                return torch.from_numpy(np.ascontiguousarray(arr).view(np.int32))
+
             hdr_t = _as_u8_tensor(raw["header_bytes"])
             if hdr_t.ndim != 2 or int(hdr_t.shape[1]) != HEADER_V5_SANMA_BYTES:
                 raise ValueError(
                     f"header_bytes must have shape [N, {HEADER_V5_SANMA_BYTES}], got {tuple(hdr_t.shape)}"
                 )
             n = int(hdr_t.shape[0])
+            is_csr_dict = ("ev_offs" in raw) and ("var_offs" in raw)
 
-            ev_t = _as_u8_tensor(raw["ev_bytes"])
-            ev_l_t = _as_i32_tensor(raw["ev_lens"])
-            var_t = _as_u8_tensor(raw["var_bytes"])
-            var_l_t = _as_i32_tensor(raw["var_lens"])
+            if is_csr_dict:
+                ev_t = _as_u8_tensor(raw["ev_bytes"])
+                ev_o_t = _as_u32_as_i32_tensor(raw["ev_offs"])
+                var_t = _as_u8_tensor(raw["var_bytes"])
+                var_o_t = _as_u32_as_i32_tensor(raw["var_offs"])
+                if ev_t.ndim != 1:
+                    raise ValueError(f"CSR ev_bytes must be 1D, got {tuple(ev_t.shape)}")
+                if var_t.ndim != 1:
+                    raise ValueError(f"CSR var_bytes must be 1D, got {tuple(var_t.shape)}")
+                if ev_o_t.ndim != 1 or int(ev_o_t.shape[0]) != n + 1:
+                    raise ValueError(f"CSR ev_offs must have shape [{n + 1}], got {tuple(ev_o_t.shape)}")
+                if var_o_t.ndim != 1 or int(var_o_t.shape[0]) != n + 1:
+                    raise ValueError(f"CSR var_offs must have shape [{n + 1}], got {tuple(var_o_t.shape)}")
+                ev_stride = 0
+                var_stride = 0
+                if n > 0:
+                    if ev_o_t.device.type == "cpu":
+                        eo_np = ev_o_t.numpy().view(np.uint32)
+                        if int(eo_np[-1]) > int(ev_t.numel()) or bool((eo_np[1:] < eo_np[:-1]).any()):
+                            raise ValueError("CSR ev_offs out of range or non-monotonic")
+                    if var_o_t.device.type == "cpu":
+                        vo_np = var_o_t.numpy().view(np.uint32)
+                        if int(vo_np[-1]) > int(var_t.numel()) or bool((vo_np[1:] < vo_np[:-1]).any()):
+                            raise ValueError("CSR var_offs out of range or non-monotonic")
 
-            if ev_t.ndim != 2 or int(ev_t.shape[0]) != n:
-                raise ValueError(f"ev_bytes must have shape [{n}, W], got {tuple(ev_t.shape)}")
-            if var_t.ndim != 2 or int(var_t.shape[0]) != n:
-                raise ValueError(f"var_bytes must have shape [{n}, W], got {tuple(var_t.shape)}")
-            if ev_l_t.ndim != 1 or int(ev_l_t.shape[0]) != n:
-                raise ValueError(f"ev_lens must have shape [{n}], got {tuple(ev_l_t.shape)}")
-            if var_l_t.ndim != 1 or int(var_l_t.shape[0]) != n:
-                raise ValueError(f"var_lens must have shape [{n}], got {tuple(var_l_t.shape)}")
+                    if trust_raw_ev_counts and "max_raw_ev_count" in raw:
+                        raw_max_l = int(raw["max_raw_ev_count"])
+                    elif trust_raw_ev_counts and "raw_ev_counts" in raw:
+                        rec = raw["raw_ev_counts"]
+                        if isinstance(rec, torch.Tensor) and rec.device.type != "cpu":
+                            raise ValueError("raw_ev_counts must stay on CPU (or provide scalar max_raw_ev_count)")
+                        raw_max_l = int(rec.max().item()) if isinstance(rec, torch.Tensor) else int(np.max(rec))
+                    else:
+                        ev_np = ev_t.detach().cpu().contiguous().numpy()
+                        eo_np = ev_o_t.detach().cpu().numpy().view(np.uint32)
+                        if int(eo_np[-1]) > int(ev_np.size) or bool((eo_np[1:] < eo_np[:-1]).any()):
+                            raise ValueError("CSR ev_offs out of range or non-monotonic")
+                        raw_max_l = _count_events_csr(ev_np, eo_np)
+                    max_l = max(1, min(raw_max_l, win))
+                    trust_compact_ev_counts = (
+                        (packed_win is not None and win == packed_win)
+                        or (packed_win is None and raw_max_l <= win)
+                    )
 
-            ev_stride = int(ev_t.shape[1])
-            var_stride = int(var_t.shape[1])
-
-            if n > 0:
-                if ev_l_t.device.type == "cpu":
-                    el_min = int(ev_l_t.min().item())
-                    el_max = int(ev_l_t.max().item())
-                    if el_min < 0 or el_max > ev_stride:
-                        raise ValueError(f"ev_lens values out of range [0, {ev_stride}]: [{el_min}, {el_max}]")
-                if var_l_t.device.type == "cpu":
-                    vl_min = int(var_l_t.min().item())
-                    vl_max = int(var_l_t.max().item())
-                    if vl_min < 0 or vl_max > var_stride:
-                        raise ValueError(f"var_lens values out of range [0, {var_stride}]: [{vl_min}, {vl_max}]")
-
-                if "raw_ev_counts" in raw:
-                    rec = raw["raw_ev_counts"]
-                    raw_max_l = int(rec.max().item()) if isinstance(rec, torch.Tensor) else int(np.max(rec))
+                    if "max_cand_width" in raw:
+                        max_k = max(1, int(raw["max_cand_width"]))
+                    elif "cand_widths" in raw:
+                        cw = raw["cand_widths"]
+                        if isinstance(cw, torch.Tensor) and cw.device.type != "cpu":
+                            raise ValueError("cand_widths must stay on CPU (or provide scalar max_cand_width)")
+                        max_k = max(1, int(cw.max().item()) if isinstance(cw, torch.Tensor) else int(np.max(cw)))
+                    else:
+                        vo_np = var_o_t.detach().cpu().numpy().view(np.uint32)
+                        var_np = var_t.detach().cpu().numpy()
+                        nz = vo_np[1:] > vo_np[:-1]
+                        max_k = max(1, int(var_np[vo_np[:-1][nz]].max())) if bool(nz.any()) else 1
                 else:
-                    ev_np = ev_t.detach().cpu().contiguous().numpy()
-                    ev_l_np = ev_l_t.detach().cpu().numpy()
-                    el_min = int(ev_l_np.min())
-                    el_max = int(ev_l_np.max())
-                    if el_min < 0 or el_max > ev_stride:
-                        raise ValueError(f"ev_lens values out of range [0, {ev_stride}]: [{el_min}, {el_max}]")
-                    raw_max_l = _count_events_matrix(ev_np, ev_l_np)
-                max_l = max(1, min(raw_max_l, win))
+                    max_l, max_k = 1, 1
 
-                if "cand_widths" in raw:
-                    cw = raw["cand_widths"]
-                    max_k = max(1, int(cw.max().item()) if isinstance(cw, torch.Tensor) else int(np.max(cw)))
-                elif var_stride > 0:
-                    nz_var = var_l_t > 0
-                    if bool(nz_var.any()):
-                        max_k = max(1, int(var_t[nz_var, 0].max().item()))
+                d_ev = (
+                    ev_t.to(device=dev, non_blocking=True).contiguous()
+                    if ev_t.numel() > 0
+                    else torch.zeros((1,), dtype=torch.uint8, device=dev)
+                )
+                d_evo = ev_o_t.to(device=dev, non_blocking=True).contiguous()
+                d_var = (
+                    var_t.to(device=dev, non_blocking=True).contiguous()
+                    if var_t.numel() > 0
+                    else torch.zeros((1,), dtype=torch.uint8, device=dev)
+                )
+                d_varo = var_o_t.to(device=dev, non_blocking=True).contiguous()
+            else:
+                ev_t = _as_u8_tensor(raw["ev_bytes"])
+                ev_l_t = _as_i32_tensor(raw["ev_lens"])
+                var_t = _as_u8_tensor(raw["var_bytes"])
+                var_l_t = _as_i32_tensor(raw["var_lens"])
+
+                if ev_t.ndim != 2 or int(ev_t.shape[0]) != n:
+                    raise ValueError(f"ev_bytes must have shape [{n}, W], got {tuple(ev_t.shape)}")
+                if var_t.ndim != 2 or int(var_t.shape[0]) != n:
+                    raise ValueError(f"var_bytes must have shape [{n}, W], got {tuple(var_t.shape)}")
+                if ev_l_t.ndim != 1 or int(ev_l_t.shape[0]) != n:
+                    raise ValueError(f"ev_lens must have shape [{n}], got {tuple(ev_l_t.shape)}")
+                if var_l_t.ndim != 1 or int(var_l_t.shape[0]) != n:
+                    raise ValueError(f"var_lens must have shape [{n}], got {tuple(var_l_t.shape)}")
+
+                ev_stride = int(ev_t.shape[1])
+                var_stride = int(var_t.shape[1])
+
+                if n > 0:
+                    if ev_l_t.device.type == "cpu":
+                        el_min = int(ev_l_t.min().item())
+                        el_max = int(ev_l_t.max().item())
+                        if el_min < 0 or el_max > ev_stride:
+                            raise ValueError(f"ev_lens values out of range [0, {ev_stride}]: [{el_min}, {el_max}]")
+                    if var_l_t.device.type == "cpu":
+                        vl_min = int(var_l_t.min().item())
+                        vl_max = int(var_l_t.max().item())
+                        if vl_min < 0 or vl_max > var_stride:
+                            raise ValueError(f"var_lens values out of range [0, {var_stride}]: [{vl_min}, {vl_max}]")
+
+                    if trust_raw_ev_counts and "max_raw_ev_count" in raw:
+                        raw_max_l = int(raw["max_raw_ev_count"])
+                    elif trust_raw_ev_counts and "raw_ev_counts" in raw:
+                        rec = raw["raw_ev_counts"]
+                        if isinstance(rec, torch.Tensor) and rec.device.type != "cpu":
+                            raise ValueError("raw_ev_counts must stay on CPU (or provide scalar max_raw_ev_count)")
+                        raw_max_l = int(rec.max().item()) if isinstance(rec, torch.Tensor) else int(np.max(rec))
+                    else:
+                        ev_np = ev_t.detach().cpu().contiguous().numpy()
+                        ev_l_np = ev_l_t.detach().cpu().numpy()
+                        el_min = int(ev_l_np.min())
+                        el_max = int(ev_l_np.max())
+                        if el_min < 0 or el_max > ev_stride:
+                            raise ValueError(f"ev_lens values out of range [0, {ev_stride}]: [{el_min}, {el_max}]")
+                        raw_max_l = _count_events_matrix(ev_np, ev_l_np)
+                    max_l = max(1, min(raw_max_l, win))
+                    trust_compact_ev_counts = (
+                        (packed_win is not None and win == packed_win)
+                        or (packed_win is None and raw_max_l <= win)
+                    )
+
+                    if "max_cand_width" in raw:
+                        max_k = max(1, int(raw["max_cand_width"]))
+                    elif "cand_widths" in raw:
+                        cw = raw["cand_widths"]
+                        if isinstance(cw, torch.Tensor) and cw.device.type != "cpu":
+                            raise ValueError("cand_widths must stay on CPU (or provide scalar max_cand_width)")
+                        max_k = max(1, int(cw.max().item()) if isinstance(cw, torch.Tensor) else int(np.max(cw)))
+                    elif var_stride > 0:
+                        nz_var = var_l_t > 0
+                        if bool(nz_var.any()):
+                            max_k = max(1, int(var_t[nz_var, 0].max().item()))
+                        else:
+                            max_k = 1
                     else:
                         max_k = 1
                 else:
-                    max_k = 1
-            else:
-                max_l, max_k = 1, 1
+                    max_l, max_k = 1, 1
+
+                d_ev = ev_t.to(device=dev, non_blocking=True).contiguous()
+                d_evl = ev_l_t.to(device=dev, non_blocking=True).contiguous()
+                d_var = var_t.to(device=dev, non_blocking=True).contiguous()
+                d_varl = var_l_t.to(device=dev, non_blocking=True).contiguous()
 
             sp_u8 = raw.get("style_prior_bytes")
-            if sp_u8 is not None and style_mode == "prior":
+            if style_mode == "prior":
+                if sp_u8 is None:
+                    raise ValueError("style_mode='prior' requires style_prior_bytes")
                 sp_t = _as_u8_tensor(sp_u8)
                 if sp_t.ndim != 2 or tuple(sp_t.shape) != (n, STYLE_PRIOR_SANMA_BYTES):
                     raise ValueError(
@@ -298,14 +428,8 @@ def decode_compact_v5_sanma_cuda(
                 d_sp = sp_t.to(device=dev, non_blocking=True).contiguous()
             else:
                 d_sp = None
-                if sp_u8 is None and style_mode == "prior":
-                    style_mode = "live"
 
             d_h = hdr_t.to(device=dev, non_blocking=True).contiguous()
-            d_ev = ev_t.to(device=dev, non_blocking=True).contiguous()
-            d_evl = ev_l_t.to(device=dev, non_blocking=True).contiguous()
-            d_var = var_t.to(device=dev, non_blocking=True).contiguous()
-            d_varl = var_l_t.to(device=dev, non_blocking=True).contiguous()
         else:
             if var_blobs is None or ev_blobs is None:
                 raise ValueError("var_blobs and ev_blobs are required when headers is not a packed dict")
@@ -325,15 +449,15 @@ def decode_compact_v5_sanma_cuda(
                 h_arr = h_arr.copy()
             d_h = torch.from_numpy(h_arr).to(device=dev, non_blocking=True)
 
-            if style_prior is not None and style_mode == "prior":
+            if style_mode == "prior":
+                if style_prior is None:
+                    raise ValueError("style_mode='prior' requires style_prior")
                 sp_arr = np.ascontiguousarray(style_prior).view(np.uint8).reshape(n, STYLE_PRIOR_SANMA_BYTES)
                 if not sp_arr.flags.writeable:
                     sp_arr = sp_arr.copy()
                 d_sp = torch.from_numpy(sp_arr).to(device=dev, non_blocking=True)
             else:
                 d_sp = None
-                if style_prior is None and style_mode == "prior":
-                    style_mode = "live"
 
             ev_offs = np.empty(n + 1, dtype=np.uint32)
             var_offs = np.empty(n + 1, dtype=np.uint32)
@@ -363,13 +487,25 @@ def decode_compact_v5_sanma_cuda(
         idx_dt = torch.uint8 if compact else torch.int64
         idx_sz = 1 if compact else 8
 
-        # Exact kernel argument order (28 output buffers)
-        specs: tuple[tuple[str, tuple[int, ...], Any, int], ...] = (
+        # Exact kernel argument order (28 output slots; optional nullptr slots skip dense VRAM allocation).
+        # - shape_valid uses compact 1-ch [N, 2, 29] expanded to [N, 2, 29, 7] (stride-0).
+        # - yaku_valid is omitted (nullptr) and aliased as stride-0 expand of han_valid (unlocking
+        #   35x faster `_yaku_decision_mean_compact_sanma`).
+        # - In compact=True mode, han_valid is omitted (nullptr) and aliased directly to bool base_win_target.
+        # L5 + P0 #3: Allocate raw `events`/`event_valid` OUTSIDE the monolithic `arena` whenever
+        # `drop_raw_events=True`: if `not return_predecoded_events`, omit allocation entirely (nullptr);
+        # if `return_predecoded_events`, use a dedicated temporary buffer freed immediately after compaction.
+        separate_ev_buf = bool(drop_raw_events and return_predecoded_events and n > 0)
+        omit_ev_buf = bool(drop_raw_events and (not return_predecoded_events))
+        ev_spec_shp = None if (omit_ev_buf or separate_ev_buf) else (n, max_l, EVENT_SANMA_DIM)
+        evv_spec_shp = None if (omit_ev_buf or separate_ev_buf) else (n, max_l)
+
+        specs: tuple[tuple[str, tuple[int, ...] | None, Any, int], ...] = (
             ("tiles", (n, OPP_COUNT_3P, SANMA27_COUNT, TILE_SANMA_DIM), feat_dt, feat_sz),
             ("global_ctx", (n, GLOBAL_CTX_SANMA_DIM), feat_dt, feat_sz),
             ("opp_ctx", (n, OPP_COUNT_3P, OPP_CTX_SANMA_DIM), feat_dt, feat_sz),
-            ("events", (n, max_l, EVENT_SANMA_DIM), feat_dt, feat_sz),
-            ("event_valid", (n, max_l), flag_dt, flag_sz),
+            ("events", ev_spec_shp, feat_dt, feat_sz),
+            ("event_valid", evv_spec_shp, flag_dt, flag_sz),
             ("prefix", (n, PREFIX_SANMA_DIM), feat_dt, feat_sz),
             ("candidates", (n, max_k, CAND_SANMA_DIM), feat_dt, feat_sz),
             ("candidate_valid", (n, max_k), torch.bool, 1),
@@ -383,21 +519,24 @@ def decode_compact_v5_sanma_cuda(
             ("ron_target", (n, max_k, OPP_COUNT_3P), flag_dt, flag_sz),
             ("ron_valid", (n, max_k, OPP_COUNT_3P), torch.bool, 1),
             ("shape_target", (n, OPP_COUNT_3P, SANMA29_COUNT, 7), flag_dt, flag_sz),
-            ("shape_valid", (n, OPP_COUNT_3P, SANMA29_COUNT, 7), torch.bool, 1),
+            ("_shape_valid_1", (n, OPP_COUNT_3P, SANMA29_COUNT), torch.bool, 1),
             ("base_win_target", (n, OPP_COUNT_3P, SANMA29_COUNT, 2), flag_dt, flag_sz),
             ("base_win_valid", (n, OPP_COUNT_3P, SANMA29_COUNT, 2), torch.bool, 1),
             ("yaku_target", (n, OPP_COUNT_3P, SANMA29_COUNT, 2, 35), flag_dt, flag_sz),
-            ("yaku_valid", (n, OPP_COUNT_3P, SANMA29_COUNT, 2, 35), torch.bool, 1),
+            ("_yaku_valid_skip", None, torch.bool, 0),
             ("han_target", (n, OPP_COUNT_3P, SANMA29_COUNT, 2), idx_dt, idx_sz),
-            ("han_valid", (n, OPP_COUNT_3P, SANMA29_COUNT, 2), torch.bool, 1),
+            ("_han_valid_skip" if compact else "han_valid", None if compact else (n, OPP_COUNT_3P, SANMA29_COUNT, 2), torch.bool, 0 if compact else 1),
             ("fu_target", (n, OPP_COUNT_3P, SANMA29_COUNT, 2), idx_dt, idx_sz),
             ("fu_valid", (n, OPP_COUNT_3P, SANMA29_COUNT, 2), torch.bool, 1),
             ("inverse_probability", (n,), torch.float32, 4),
         )
 
         cur_off = 0
-        layout_offs: list[tuple[str, tuple[int, ...], Any, int, int]] = []
+        layout_offs: list[tuple[str, tuple[int, ...] | None, Any, int, int]] = []
         for name, shp, dt, elem_sz in specs:
+            if shp is None:
+                layout_offs.append((name, None, dt, 0, 0))
+                continue
             cur_off = (cur_off + 15) & ~15
             nbytes = int(np.prod(shp)) * elem_sz
             layout_offs.append((name, shp, dt, cur_off, nbytes))
@@ -407,7 +546,20 @@ def decode_compact_v5_sanma_cuda(
         out: dict[str, Any] = {}
         arena_base_ptr = int(arena.data_ptr())
         out_ptrs: list[int] = []
+        ev_tmp_events = None
+        ev_tmp_valid = None
+        if separate_ev_buf:
+            ev_tmp_events = torch.zeros((n, max_l, EVENT_SANMA_DIM), dtype=feat_dt, device=dev)
+            ev_tmp_valid = torch.zeros((n, max_l), dtype=flag_dt, device=dev)
         for name, shp, dt, off, nbytes in layout_offs:
+            if shp is None:
+                if separate_ev_buf and name == "events":
+                    out_ptrs.append(int(ev_tmp_events.data_ptr()))
+                elif separate_ev_buf and name == "event_valid":
+                    out_ptrs.append(int(ev_tmp_valid.data_ptr()))
+                else:
+                    out_ptrs.append(0)
+                continue
             sl = arena[off : off + nbytes]
             out[name] = sl.view(dt).reshape(shp)
             out_ptrs.append(arena_base_ptr + off)
@@ -437,10 +589,78 @@ def decode_compact_v5_sanma_cuda(
                 )
                 kernel((n,), (64,), args)
 
+        shape_v1 = out.pop("_shape_valid_1")
+        out["shape_valid"] = shape_v1.unsqueeze(-1).expand(n, OPP_COUNT_3P, SANMA29_COUNT, 7)
+        if compact:
+            out["han_valid"] = out["base_win_target"]
+        out["yaku_valid"] = out["han_valid"].unsqueeze(-1).expand(n, OPP_COUNT_3P, SANMA29_COUNT, 2, 35)
         sv_b = out["shanten_valid"]
         out["count_valid"] = _get_one_bool(dev).expand(n, OPP_COUNT_3P, SANMA27_COUNT)
         out["wait_valid"] = sv_b.unsqueeze(-1).expand(n, OPP_COUNT_3P, SANMA27_COUNT)
         out["tenpai_valid"] = sv_b
+        if return_predecoded_events:
+            from defense_reader.event_state_sanma import (
+                EVENT_STATE_SANMA_FIELDS,
+                compact_events_sanma,
+                event_state_v6_sanma,
+            )
+
+            if n == 0:
+                eff_w = max(1, int(compact_width_pad)) if compact_width_pad is not None else 1
+                predecoded = dict(
+                    ev_c=torch.empty((0, eff_w, EVENT_SANMA_DIM), dtype=torch.float32, device=dev),
+                    ev_v_c=torch.empty((0, eff_w), dtype=torch.bool, device=dev),
+                    after_draw=torch.empty((0, eff_w), dtype=torch.bool, device=dev),
+                    at_draw=torch.empty((0,), dtype=torch.bool, device=dev),
+                    after_call=torch.empty((0, eff_w), dtype=torch.bool, device=dev),
+                    after_kita=torch.empty((0, eff_w), dtype=torch.bool, device=dev),
+                    event_state_sanma=torch.empty(
+                        (0, eff_w, len(EVENT_STATE_SANMA_FIELDS)), dtype=torch.float32, device=dev
+                    ),
+                )
+            else:
+                ev_src = ev_tmp_events if separate_ev_buf else out["events"]
+                ev_v = ev_tmp_valid if separate_ev_buf else out["event_valid"]
+                ev_f = ev_src.float()
+                req_comp_w: int | None = None
+                if is_packed_dict and trust_compact_ev_counts and "compact_ev_counts" in raw:
+                    cec = raw["compact_ev_counts"]
+                    if isinstance(cec, torch.Tensor):
+                        if cec.device.type == "cpu":
+                            req_comp_w = max(1, int(cec.max().item()))
+                    else:
+                        req_comp_w = max(1, int(np.max(cec)))
+                if compact_width_pad is not None:
+                    pad_w = max(1, int(compact_width_pad))
+                    if req_comp_w is None:
+                        req_comp_w = max(1, int((ev_v.bool() & ~(ev_f[..., 3] > 0.5)).sum(1).amax().item()))
+                    # H1: Match V4 pad-floor semantics (never silently truncate trailing non-Draw events!).
+                    eff_w = max(req_comp_w, pad_w)
+                else:
+                    eff_w = req_comp_w
+                ev_c, ev_v_c, after_draw, at_draw, after_call, after_kita = compact_events_sanma(
+                    ev_f, ev_v, eff_w
+                )
+                del ev_f, ev_src, ev_tmp_events, ev_tmp_valid
+                es_sanma = event_state_v6_sanma(
+                    ev_c, out["prefix"].float(), ev_v_c, after_call=after_call, after_kita=after_kita
+                )
+                predecoded = dict(
+                    ev_c=ev_c,
+                    ev_v_c=ev_v_c,
+                    after_draw=after_draw,
+                    at_draw=at_draw,
+                    after_call=after_call,
+                    after_kita=after_kita,
+                    event_state_sanma=es_sanma,
+                )
+            if drop_raw_events:
+                out.pop("events", None)
+                out.pop("event_valid", None)
+            return out, predecoded
+        if drop_raw_events:
+            out.pop("events", None)
+            out.pop("event_valid", None)
         return out
 
 

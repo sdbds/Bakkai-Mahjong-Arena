@@ -24,6 +24,17 @@ pub enum TenhouRoomTier {
     Houou,
 }
 
+impl TenhouRoomTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ippan => "Ippan",
+            Self::Joukyuu => "Joukyuu",
+            Self::Tokujou => "Tokujou",
+            Self::Houou => "Houou",
+        }
+    }
+}
+
 /// Decoded `<GO type="..." />` bitmask metadata from a Tenhou `.mjlog`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TenhouGoType {
@@ -1145,6 +1156,14 @@ fn tenhou_xml_to_bkr_inner(
         }
     }
 
+    let metadata = go_type.map(|gt| {
+        serde_json::json!({
+            "source": "tenhou",
+            "go_type": gt.raw,
+            "room_tier": gt.room_tier.as_str(),
+            "is_soku": gt.is_soku,
+        })
+    });
     let mut doc = BkrDocument {
         game_mode,
         status,
@@ -1154,7 +1173,7 @@ fn tenhou_xml_to_bkr_inner(
         seed: 0,
         seat_dice: [1, 1],
         rule: eff_rule,
-        metadata: None,
+        metadata,
         kyokus,
         final_scores,
         final_ranks,

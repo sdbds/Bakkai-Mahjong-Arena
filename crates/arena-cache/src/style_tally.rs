@@ -598,6 +598,8 @@ pub fn parse_mjai_face(pai: &str) -> Result<TileFace> {
 
 pub use crate::sanma_schema::{OPP_HIST_SANMA_ACTIVE_COLS, OPP_HIST_SANMA_ACTIVE_DIM};
 
+pub const TALLY_SANMA_DIM: usize = TALLY_DIM + 5;
+
 /// Causal 3-player Sanma opponent behaviour tally (`StyleTally` + 4 Kita/high-threat behavioral fields).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StyleTallySanma {
@@ -610,6 +612,19 @@ pub struct StyleTallySanma {
 }
 
 impl StyleTallySanma {
+    #[inline]
+    pub fn to_i64_array(self) -> [i64; TALLY_SANMA_DIM] {
+        let base = self.base.to_i64_array();
+        let mut out = [0i64; TALLY_SANMA_DIM];
+        out[..TALLY_DIM].copy_from_slice(&base);
+        out[TALLY_DIM] = i64::from(self.kitas);
+        out[TALLY_DIM + 1] = i64::from(self.north_discards);
+        out[TALLY_DIM + 2] = i64::from(self.late_kitas);
+        out[TALLY_DIM + 3] = i64::from(self.facing_high_kita_discards);
+        out[TALLY_DIM + 4] = i64::from(self.facing_high_kita_pushes);
+        out
+    }
+
     pub fn to_opp_hist_row(&self) -> [f32; OPP_HIST_DIM] {
         let mut row = opp_hist_row(&self.base);
         let hands = u64::from(self.base.hands).max(1);

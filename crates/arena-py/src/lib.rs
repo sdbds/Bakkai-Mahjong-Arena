@@ -19,13 +19,16 @@ use arena_replay::{
     BkrDocument, BkrRecorder, BkrRecorderConfig, CommittedSeatInput, JournalWriter,
     SIDECAR_FRAME_BYTES, bkr_to_mjai, deal_fingerprint, mask_events_for_seat, mjai_to_bkr,
     parse_mjai_jsonl, parse_tenhou_archive_line, read_journal, sidecar_frames_to_raw_bytes,
-    tenhou_xml_to_bkr, tenhou_xml_to_bkr_sanma_hanchan_aka, tenhou_xml_to_mjai, validate_mjai_game,
+    ReplayFormat, convert_replay_to_bkr, convert_replay_to_mjai, detect_replay_format,
+    extract_holojong_players, holojong_rec_to_bkr, holojong_rec_to_mjai, riichicity_json_to_bkr,
+    riichicity_json_to_mjai, tenhou_xml_to_bkr, tenhou_xml_to_bkr_sanma_hanchan_aka,
+    tenhou_xml_to_mjai, validate_mjai_game,
     write_mjai_jsonl,
 };
 use arena_rules::game::Game;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyByteArray, PyBytes, PyDict};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rayon::prelude::*;
@@ -669,6 +672,146 @@ fn tenhou_xml_to_mjai_jsonl(py: Python<'_>, xml: String) -> PyResult<String> {
 }
 
 #[pyfunction]
+fn detect_replay_format_bytes(data: &[u8]) -> Option<String> {
+    detect_replay_format(data).map(|f| f.as_str().to_owned())
+}
+
+#[pyfunction]
+fn extract_holojong_players_bytes(py: Python<'_>, data: &[u8]) -> PyResult<Vec<String>> {
+    let raw = data.to_vec();
+    py.detach(move || extract_holojong_players(&raw))
+        .map_err(val_err)
+}
+
+#[pyfunction]
+fn holojong_rec_to_mjai_jsonl(py: Python<'_>, data: &[u8]) -> PyResult<String> {
+    let raw = data.to_vec();
+    py.detach(move || -> Result<String, String> {
+        let parsed = holojong_rec_to_mjai(&raw)?;
+        let mut buf = Vec::new();
+        write_mjai_jsonl(&mut buf, &parsed.events)?;
+        String::from_utf8(buf).map_err(|e| e.to_string())
+    })
+    .map_err(val_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (data, rule=None, record_pass_meta=false, include_sidecar=false))]
+fn holojong_rec_to_bkr_bytes<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    rule: Option<&PyGameRule>,
+    record_pass_meta: bool,
+    include_sidecar: bool,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let raw = data.to_vec();
+    let r = rule.map(|g| g.inner);
+    let cfg = BkrRecorderConfig {
+        record_pass_meta,
+        include_sidecar,
+        sidecar_preserves_aka: false,
+        saki_table_variant: false,
+    };
+    let buf = py
+        .detach(move || -> Result<Vec<u8>, String> {
+            let doc = holojong_rec_to_bkr(&raw, r, cfg)?;
+            doc.to_bytes()
+        })
+        .map_err(val_err)?;
+    Ok(PyBytes::new(py, &buf))
+}
+
+#[pyfunction]
+fn riichicity_json_to_mjai_jsonl(py: Python<'_>, json_text: String) -> PyResult<String> {
+    py.detach(move || -> Result<String, String> {
+        let parsed = riichicity_json_to_mjai(&json_text)?;
+        let mut buf = Vec::new();
+        write_mjai_jsonl(&mut buf, &parsed.events)?;
+        String::from_utf8(buf).map_err(|e| e.to_string())
+    })
+    .map_err(val_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (json_text, rule=None, record_pass_meta=false, include_sidecar=false))]
+fn riichicity_json_to_bkr_bytes<'py>(
+    py: Python<'py>,
+    json_text: &str,
+    rule: Option<&PyGameRule>,
+    record_pass_meta: bool,
+    include_sidecar: bool,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let text = json_text.to_owned();
+    let r = rule.map(|g| g.inner);
+    let cfg = BkrRecorderConfig {
+        record_pass_meta,
+        include_sidecar,
+        sidecar_preserves_aka: false,
+        saki_table_variant: false,
+    };
+    let buf = py
+        .detach(move || -> Result<Vec<u8>, String> {
+            let doc = riichicity_json_to_bkr(&text, r, cfg)?;
+            doc.to_bytes()
+        })
+        .map_err(val_err)?;
+    Ok(PyBytes::new(py, &buf))
+}
+
+#[pyfunction]
+#[pyo3(signature = (data, format=None, rule=None, record_pass_meta=false, include_sidecar=false))]
+fn convert_replay_to_bkr_bytes<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    format: Option<&str>,
+    rule: Option<&PyGameRule>,
+    record_pass_meta: bool,
+    include_sidecar: bool,
+) -> PyResult<(String, Bound<'py, PyBytes>)> {
+    let raw = data.to_vec();
+    let parsed_fmt = match format {
+        Some(f) => ReplayFormat::parse_name(f).map_err(val_err)?,
+        None => None,
+    };
+    let r = rule.map(|g| g.inner);
+    let cfg = BkrRecorderConfig {
+        record_pass_meta,
+        include_sidecar,
+        sidecar_preserves_aka: false,
+        saki_table_variant: false,
+    };
+    let (fmt_name, buf) = py
+        .detach(move || -> Result<(String, Vec<u8>), String> {
+            let (fmt, doc) = convert_replay_to_bkr(&raw, parsed_fmt, r, cfg)?;
+            Ok((fmt.as_str().to_owned(), doc.to_bytes()?))
+        })
+        .map_err(val_err)?;
+    Ok((fmt_name, PyBytes::new(py, &buf)))
+}
+
+#[pyfunction]
+#[pyo3(signature = (data, format=None))]
+fn convert_replay_to_mjai_jsonl(
+    py: Python<'_>,
+    data: &[u8],
+    format: Option<&str>,
+) -> PyResult<(String, String)> {
+    let raw = data.to_vec();
+    let parsed_fmt = match format {
+        Some(f) => ReplayFormat::parse_name(f).map_err(val_err)?,
+        None => None,
+    };
+    py.detach(move || -> Result<(String, String), String> {
+        let (fmt, events) = convert_replay_to_mjai(&raw, parsed_fmt)?;
+        let mut buf = Vec::new();
+        write_mjai_jsonl(&mut buf, &events)?;
+        let jsonl = String::from_utf8(buf).map_err(|e| e.to_string())?;
+        Ok((fmt.as_str().to_owned(), jsonl))
+    })
+    .map_err(val_err)
+}
+
+#[pyfunction]
 fn parse_tenhou_archive_json(py: Python<'_>, line: String) -> PyResult<String> {
     py.detach(move || {
         let game = parse_tenhou_archive_line(&line)?;
@@ -1244,6 +1387,659 @@ fn export_xml_sanma_dtb5<'py>(
     Ok(PyBytes::new(py, &buf))
 }
 
+fn sanma_stats_to_pydict<'py>(
+    py: Python<'py>,
+    stats: &arena_cache::sanma_bkr_export::SanmaExportStats,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("games_processed", stats.games_processed)?;
+    d.set_item("kyokus_processed", stats.kyokus_processed)?;
+    d.set_item("kyokus_rejected", stats.kyokus_rejected)?;
+    d.set_item("rows_emitted", stats.rows_emitted)?;
+    d.set_item("discard_rows", stats.discard_rows)?;
+    d.set_item("call_response_rows", stats.call_response_rows)?;
+    d.set_item("kita_events", stats.kita_events)?;
+    d.set_item("kita_declared_rows", stats.kita_declared_rows)?;
+    d.set_item("kakan_declared_rows", stats.kakan_declared_rows)?;
+    d.set_item(
+        "call_response_rows_rejected",
+        stats.call_response_rows_rejected,
+    )?;
+    d.set_item("audit_ron_not_eligible", stats.audit_ron_not_eligible)?;
+    d.set_item("kyoku_reject_reasons", &stats.kyoku_reject_reasons)?;
+    let cov = PyDict::new(py);
+    let cnt = PyDict::new(py);
+    for (idx, &k) in arena_cache::sanma_bkr_export::SANMA_COVERAGE_KEYS
+        .iter()
+        .enumerate()
+    {
+        cov.set_item(k, stats.label_coverage[idx])?;
+        cnt.set_item(k, stats.label_counts[idx])?;
+    }
+    d.set_item("label_coverage", cov)?;
+    d.set_item("label_counts", cnt)?;
+    d.set_item("ron_eligible_rows", stats.ron_eligible_rows)?;
+    d.set_item("ron_positive_labels", stats.ron_positive_labels)?;
+    d.set_item("ipw_min", stats.ipw_min)?;
+    d.set_item("ipw_max", stats.ipw_max)?;
+    d.set_item("ipw_sum", stats.ipw_sum)?;
+    Ok(d)
+}
+
+fn sanma_counts_to_pydict<'py>(
+    py: Python<'py>,
+    counts: &arena_cache::sanma_bkr_export::SanmaAuditCounts,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    let n = counts.completed_hands.len();
+    let mut live_bytes = Vec::with_capacity(n * 2 * 26 * 8);
+    let mut prior_bytes = Vec::with_capacity(n * 2 * 26 * 8);
+    for row in &counts.live26 {
+        for opp in row {
+            for &v in opp {
+                live_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    for row in &counts.prior26 {
+        for opp in row {
+            for &v in opp {
+                prior_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    d.set_item("group", &counts.groups)?;
+    d.set_item("decision_id", &counts.decision_ids)?;
+    d.set_item(
+        "completed_hands_bytes",
+        PyBytes::new(py, &counts.completed_hands),
+    )?;
+    d.set_item("live26_bytes", PyBytes::new(py, &live_bytes))?;
+    d.set_item("prior26_bytes", PyBytes::new(py, &prior_bytes))?;
+    Ok(d)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    game_id,
+    bkr_bytes,
+    split="train",
+    per_kyoku=None,
+    call_response_per_kyoku=64,
+    window=160,
+    chunk_size=128,
+    seed=42,
+    format_tag="compact-v5-sanma",
+    include_counts=false
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "BKR and XML audit exporters share the same Python DTB5 sampling options"
+)]
+fn export_bkr_sanma_dtb5_with_audit<'py>(
+    py: Python<'py>,
+    game_id: &str,
+    bkr_bytes: &[u8],
+    split: &str,
+    per_kyoku: Option<usize>,
+    call_response_per_kyoku: usize,
+    window: usize,
+    chunk_size: usize,
+    seed: u64,
+    format_tag: &str,
+    include_counts: bool,
+) -> PyResult<(
+    Bound<'py, PyBytes>,
+    Bound<'py, PyDict>,
+    Option<Bound<'py, PyDict>>,
+)> {
+    let sp = parse_split_str(split)?;
+    let gid = game_id.to_owned();
+    let raw = bkr_bytes.to_vec();
+    let tag = format_tag.to_owned();
+    let opts = arena_cache::sanma_bkr_export::SanmaExportOptions {
+        split: sp,
+        window,
+        chunk_size,
+        per_kyoku,
+        call_response_per_kyoku,
+        seed,
+    };
+    let (buf, stats, counts) = py
+        .detach(move || {
+            arena_cache::sanma_bkr_export::export_bkr_sanma_dtb5_with_audit(
+                &gid,
+                &raw,
+                opts,
+                &tag,
+                include_counts,
+            )
+        })
+        .map_err(val_err)?;
+    let py_stats = sanma_stats_to_pydict(py, &stats)?;
+    let py_counts = counts
+        .as_ref()
+        .map(|c| sanma_counts_to_pydict(py, c))
+        .transpose()?;
+    Ok((PyBytes::new(py, &buf), py_stats, py_counts))
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    game_id,
+    xml_text,
+    split="train",
+    per_kyoku=None,
+    call_response_per_kyoku=64,
+    window=160,
+    chunk_size=128,
+    seed=42,
+    format_tag="compact-v5-sanma",
+    include_counts=false
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "BKR and XML audit exporters share the same Python DTB5 sampling options"
+)]
+fn export_xml_sanma_dtb5_with_audit<'py>(
+    py: Python<'py>,
+    game_id: &str,
+    xml_text: &str,
+    split: &str,
+    per_kyoku: Option<usize>,
+    call_response_per_kyoku: usize,
+    window: usize,
+    chunk_size: usize,
+    seed: u64,
+    format_tag: &str,
+    include_counts: bool,
+) -> PyResult<(
+    Bound<'py, PyBytes>,
+    Bound<'py, PyDict>,
+    Option<Bound<'py, PyDict>>,
+)> {
+    let sp = parse_split_str(split)?;
+    let gid = game_id.to_owned();
+    let xml = xml_text.to_owned();
+    let tag = format_tag.to_owned();
+    let opts = arena_cache::sanma_bkr_export::SanmaExportOptions {
+        split: sp,
+        window,
+        chunk_size,
+        per_kyoku,
+        call_response_per_kyoku,
+        seed,
+    };
+    let (buf, stats, counts) = py
+        .detach(move || {
+            arena_cache::sanma_bkr_export::export_xml_sanma_dtb5_with_audit(
+                &gid,
+                &xml,
+                opts,
+                &tag,
+                include_counts,
+            )
+        })
+        .map_err(val_err)?;
+    let py_stats = sanma_stats_to_pydict(py, &stats)?;
+    let py_counts = counts
+        .as_ref()
+        .map(|c| sanma_counts_to_pydict(py, c))
+        .transpose()?;
+    Ok((PyBytes::new(py, &buf), py_stats, py_counts))
+}
+
+fn sanma_inspection_to_pydict<'py>(
+    py: Python<'py>,
+    info: &arena_cache::sanma_bkr_export::SanmaBkrInspection,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("status", &info.status)?;
+    d.set_item("is_target_rules", info.is_target_rules)?;
+    d.set_item("all_kyokus_settled", info.all_kyokus_settled)?;
+    d.set_item("gameplay_hash", &info.gameplay_hash)?;
+    d.set_item("room_tier", &info.room_tier)?;
+    d.set_item("is_soku", info.is_soku)?;
+    d.set_item("started_at_ms", info.started_at_ms)?;
+    d.set_item("game_id", &info.game_id)?;
+    d.set_item("kyoku_count", info.kyoku_count)?;
+    Ok(d)
+}
+
+#[pyfunction]
+fn inspect_sanma_bkr<'py>(py: Python<'py>, bkr_bytes: &[u8]) -> PyResult<Bound<'py, PyDict>> {
+    let raw = bkr_bytes.to_vec();
+    let info = py
+        .detach(move || arena_cache::sanma_bkr_export::inspect_sanma_bkr_bytes(&raw))
+        .map_err(val_err)?;
+    sanma_inspection_to_pydict(py, &info)
+}
+
+#[pyfunction]
+fn inspect_sanma_xml<'py>(py: Python<'py>, xml_text: &str) -> PyResult<Bound<'py, PyDict>> {
+    let xml = xml_text.to_owned();
+    let info = py
+        .detach(move || arena_cache::sanma_bkr_export::inspect_sanma_xml_str(&xml))
+        .map_err(val_err)?;
+    sanma_inspection_to_pydict(py, &info)
+}
+
+#[pyfunction]
+fn inspect_sanma_batch<'py>(
+    py: Python<'py>,
+    items: Vec<(bool, Vec<u8>)>,
+) -> PyResult<Vec<(Option<Bound<'py, PyDict>>, Option<String>)>> {
+    let results =
+        py.detach(move || arena_cache::sanma_bkr_export::inspect_sanma_sources_batch(&items));
+    let mut out = Vec::with_capacity(results.len());
+    for res in results {
+        match res {
+            Ok(info) => out.push((Some(sanma_inspection_to_pydict(py, &info)?), None)),
+            Err(err) => out.push((None, Some(err))),
+        }
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    items,
+    split="train",
+    per_kyoku=None,
+    call_response_per_kyoku=64,
+    window=160,
+    chunk_size=128,
+    seed=42,
+    format_tag="compact-v5-sanma"
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Batch Rayon exporter mirrors single-game DTB5 sampling options"
+)]
+fn export_sanma_batch_with_audit<'py>(
+    py: Python<'py>,
+    items: Vec<(String, bool, Vec<u8>)>,
+    split: &str,
+    per_kyoku: Option<usize>,
+    call_response_per_kyoku: usize,
+    window: usize,
+    chunk_size: usize,
+    seed: u64,
+    format_tag: &str,
+) -> PyResult<
+    Vec<(
+        Option<Bound<'py, PyBytes>>,
+        Option<Bound<'py, PyDict>>,
+        Option<String>,
+    )>,
+> {
+    let sp = parse_split_str(split)?;
+    let tag = format_tag.to_owned();
+    let opts = arena_cache::sanma_bkr_export::SanmaExportOptions {
+        split: sp,
+        window,
+        chunk_size,
+        per_kyoku,
+        call_response_per_kyoku,
+        seed,
+    };
+    let results = py.detach(move || {
+        arena_cache::sanma_bkr_export::export_sanma_batch_with_audit(&items, opts, &tag)
+    });
+    let mut out = Vec::with_capacity(results.len());
+    for res in results {
+        match res {
+            Ok((buf, stats)) => out.push((
+                Some(PyBytes::new(py, &buf)),
+                Some(sanma_stats_to_pydict(py, &stats)?),
+                None,
+            )),
+            Err(err) => out.push((None, None, Some(err))),
+        }
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+fn scan_sanma_var_coverage<'py>(
+    py: Python<'py>,
+    header_bytes: &[u8],
+    var_blobs: Vec<Bound<'py, PyBytes>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let refs: Vec<&[u8]> = var_blobs.iter().map(|v| v.as_bytes()).collect();
+    let cov = arena_cache::sanma_bkr_export::scan_sanma_var_coverage(header_bytes, &refs)
+        .map_err(val_err)?;
+    let d = PyDict::new(py);
+    for (idx, &k) in arena_cache::sanma_bkr_export::SANMA_COVERAGE_KEYS
+        .iter()
+        .enumerate()
+    {
+        d.set_item(k, cov[idx])?;
+    }
+    Ok(d)
+}
+
+enum PyBytesHolder<'py> {
+    Bytes(Bound<'py, PyBytes>),
+    Buffer(pyo3::buffer::PyBuffer<u8>),
+    Owned(Vec<u8>),
+}
+
+#[derive(Clone, Copy)]
+enum ByteAccess<'a> {
+    Slice(&'a [u8]),
+    Cells(&'a [pyo3::buffer::ReadOnlyCell<u8>]),
+}
+
+impl<'py> PyBytesHolder<'py> {
+    fn from_any(py: Python<'py>, obj: &Bound<'py, PyAny>) -> PyResult<Self> {
+        if let Ok(b) = obj.cast::<PyBytes>() {
+            return Ok(Self::Bytes(b.clone()));
+        }
+        let buf = pyo3::buffer::PyBuffer::<u8>::get(obj)?;
+        if buf.as_slice(py).is_some() {
+            return Ok(Self::Buffer(buf));
+        }
+        Ok(Self::Owned(buf.to_vec(py)?))
+    }
+
+    fn view<'a>(&'a self, py: Python<'a>) -> ByteAccess<'a> {
+        match self {
+            Self::Bytes(b) => ByteAccess::Slice(b.as_bytes()),
+            Self::Buffer(buf) => ByteAccess::Cells(buf.as_slice(py).expect("checked contiguous")),
+            Self::Owned(v) => ByteAccess::Slice(v.as_slice()),
+        }
+    }
+}
+
+impl<'a> ByteAccess<'a> {
+    #[inline]
+    fn len(self) -> usize {
+        match self {
+            Self::Slice(s) => s.len(),
+            Self::Cells(c) => c.len(),
+        }
+    }
+
+    #[inline]
+    fn read_u32_le(self, off: usize) -> u32 {
+        match self {
+            Self::Slice(s) => u32::from_le_bytes([s[off], s[off + 1], s[off + 2], s[off + 3]]),
+            Self::Cells(c) => u32::from_le_bytes([
+                c[off].get(),
+                c[off + 1].get(),
+                c[off + 2].get(),
+                c[off + 3].get(),
+            ]),
+        }
+    }
+
+    #[inline]
+    fn slice_into<'b>(self, start: usize, end: usize, scratch: &'b mut Vec<u8>) -> &'b [u8]
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::Slice(s) => &s[start..end],
+            Self::Cells(c) => {
+                scratch.clear();
+                scratch.reserve(end - start);
+                for cell in &c[start..end] {
+                    scratch.push(cell.get());
+                }
+                scratch.as_slice()
+            }
+        }
+    }
+}
+
+#[pyfunction]
+fn scan_sanma_var_coverage_csr<'py>(
+    py: Python<'py>,
+    header_bytes: &Bound<'py, PyAny>,
+    var_offs_bytes: &Bound<'py, PyAny>,
+    var_data: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyDict>> {
+    const HDR_BYTES: usize = arena_cache::sanma_schema::HEADER_V5_SANMA_BYTES;
+    let hdr_h = PyBytesHolder::from_any(py, header_bytes)?;
+    let offs_h = PyBytesHolder::from_any(py, var_offs_bytes)?;
+    let vdata_h = PyBytesHolder::from_any(py, var_data)?;
+    let hdr = hdr_h.view(py);
+    let offs = offs_h.view(py);
+    let vd = vdata_h.view(py);
+
+    if !offs.len().is_multiple_of(4) {
+        return Err(val_err("var_offs_le length must be a multiple of 4"));
+    }
+    let n_offs = offs.len() / 4;
+    let mut cov = [0u64; 10];
+    if n_offs == 0 {
+        if hdr.len() != 0 {
+            return Err(val_err("empty var_offs with non-empty header_bytes"));
+        }
+    } else {
+        let n = n_offs - 1;
+        let first = offs.read_u32_le(0) as usize;
+        if first > vd.len() {
+            return Err(val_err(format!(
+                "invalid CSR var_offs[0]={first} for var_data len {}",
+                vd.len()
+            )));
+        }
+        if hdr.len() != n * HDR_BYTES {
+            return Err(val_err(format!(
+                "header_bytes length {} != {} * {HDR_BYTES}",
+                hdr.len(),
+                n
+            )));
+        }
+        cov[1] = n as u64;
+        let mut prev = first;
+        let mut hdr_scratch = Vec::<u8>::with_capacity(HDR_BYTES);
+        let mut row_scratch = Vec::<u8>::with_capacity(256);
+        for i in 0..n {
+            let next = offs.read_u32_le((i + 1) * 4) as usize;
+            if prev > next || next > vd.len() {
+                return Err(val_err(format!(
+                    "invalid CSR var_offs[{i}]={prev}..{next} for var_data len {}",
+                    vd.len()
+                )));
+            }
+            let h = hdr.slice_into(i * HDR_BYTES, (i + 1) * HDR_BYTES, &mut hdr_scratch);
+            let vb = vd.slice_into(prev, next, &mut row_scratch);
+            arena_cache::sanma_bkr_export::scan_sanma_var_coverage_row(h, vb, &mut cov)
+                .map_err(val_err)?;
+            prev = next;
+        }
+    }
+    let d = PyDict::new(py);
+    for (idx, &k) in arena_cache::sanma_bkr_export::SANMA_COVERAGE_KEYS
+        .iter()
+        .enumerate()
+    {
+        d.set_item(k, cov[idx])?;
+    }
+    Ok(d)
+}
+
+#[pyfunction]
+#[pyo3(signature = (var_blobs, ev_blobs, window=None))]
+fn pack_raw_v5_sanma_csr_native<'py>(
+    py: Python<'py>,
+    var_blobs: Vec<Bound<'py, PyBytes>>,
+    ev_blobs: Vec<Bound<'py, PyBytes>>,
+    window: Option<usize>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let vrefs: Vec<&[u8]> = var_blobs.iter().map(|v| v.as_bytes()).collect();
+    let erefs: Vec<&[u8]> = ev_blobs.iter().map(|v| v.as_bytes()).collect();
+    let packed = arena_cache::sanma_bkr_export::pack_raw_v5_sanma_csr_native(&vrefs, &erefs, window)
+        .map_err(val_err)?;
+    let u32_bytes = |vals: &[u32]| -> Vec<u8> {
+        let mut b = Vec::with_capacity(vals.len() * 4);
+        for &x in vals {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        b
+    };
+    let i32_bytes = |vals: &[i32]| -> Vec<u8> {
+        let mut b = Vec::with_capacity(vals.len() * 4);
+        for &x in vals {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        b
+    };
+    let d = PyDict::new(py);
+    d.set_item("n", packed.n)?;
+    d.set_item("var_offs_bytes", PyByteArray::new(py, &u32_bytes(&packed.var_offs)))?;
+    d.set_item("ev_offs_bytes", PyByteArray::new(py, &u32_bytes(&packed.ev_offs)))?;
+    d.set_item(
+        "raw_ev_counts_bytes",
+        PyByteArray::new(py, &i32_bytes(&packed.raw_ev_counts)),
+    )?;
+    d.set_item(
+        "compact_ev_counts_bytes",
+        PyByteArray::new(py, &i32_bytes(&packed.compact_ev_counts)),
+    )?;
+    d.set_item(
+        "cand_widths_bytes",
+        PyByteArray::new(py, &i32_bytes(&packed.cand_widths)),
+    )?;
+    d.set_item("var_data_bytes", PyByteArray::new(py, &packed.var_data))?;
+    d.set_item("ev_data_bytes", PyByteArray::new(py, &packed.ev_data))?;
+    Ok(d)
+}
+
+#[pyfunction]
+#[pyo3(signature = (var_offs_bytes, var_data, ev_offs_bytes, ev_data, window=None))]
+fn scan_raw_v5_sanma_csr_counts<'py>(
+    py: Python<'py>,
+    var_offs_bytes: &Bound<'py, PyAny>,
+    var_data: &Bound<'py, PyAny>,
+    ev_offs_bytes: &Bound<'py, PyAny>,
+    ev_data: &Bound<'py, PyAny>,
+    window: Option<usize>,
+) -> PyResult<Bound<'py, PyDict>> {
+    if window == Some(0) {
+        return Err(val_err("window must be >= 1"));
+    }
+    let vo_h = PyBytesHolder::from_any(py, var_offs_bytes)?;
+    let vd_h = PyBytesHolder::from_any(py, var_data)?;
+    let eo_h = PyBytesHolder::from_any(py, ev_offs_bytes)?;
+    let ed_h = PyBytesHolder::from_any(py, ev_data)?;
+    let vo = vo_h.view(py);
+    let vd = vd_h.view(py);
+    let eo = eo_h.view(py);
+    let ed = ed_h.view(py);
+
+    if !vo.len().is_multiple_of(4) || !eo.len().is_multiple_of(4) {
+        return Err(val_err("CSR offsets byte length must be a multiple of 4"));
+    }
+    let n_vo = vo.len() / 4;
+    let n_eo = eo.len() / 4;
+    if n_vo != n_eo {
+        return Err(val_err(format!("var_offs len {n_vo} != ev_offs len {n_eo}")));
+    }
+    let n = n_vo.saturating_sub(1);
+    let mut raw_ev_counts = Vec::<i32>::with_capacity(n);
+    let mut compact_ev_counts = Vec::<i32>::with_capacity(n);
+    let mut cand_widths = Vec::<i32>::with_capacity(n);
+    if n > 0 {
+        let mut v_prev = vo.read_u32_le(0) as usize;
+        let mut e_prev = eo.read_u32_le(0) as usize;
+        if v_prev > vd.len() || e_prev > ed.len() {
+            return Err(val_err("CSR initial offset out of bounds"));
+        }
+        let mut v_scratch = Vec::<u8>::with_capacity(256);
+        let mut e_scratch = Vec::<u8>::with_capacity(512);
+        let mut ev_non_draw = Vec::<u8>::with_capacity(192);
+        for i in 0..n {
+            let v_next = vo.read_u32_le((i + 1) * 4) as usize;
+            let e_next = eo.read_u32_le((i + 1) * 4) as usize;
+            if v_prev > v_next || v_next > vd.len() || e_prev > e_next || e_next > ed.len() {
+                return Err(val_err(format!("invalid CSR offsets at row {i}")));
+            }
+            let vb = vd.slice_into(v_prev, v_next, &mut v_scratch);
+            let eb = ed.slice_into(e_prev, e_next, &mut e_scratch);
+            let (rc, cc, cw) = arena_cache::sanma_bkr_export::scan_raw_v5_sanma_row_counts(
+                vb,
+                eb,
+                window,
+                &mut ev_non_draw,
+            )
+            .map_err(val_err)?;
+            raw_ev_counts.push(rc);
+            compact_ev_counts.push(cc);
+            cand_widths.push(cw);
+            v_prev = v_next;
+            e_prev = e_next;
+        }
+    }
+    let i32_bytes = |vals: &[i32]| -> Vec<u8> {
+        let mut b = Vec::with_capacity(vals.len() * 4);
+        for &x in vals {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        b
+    };
+    let d = PyDict::new(py);
+    d.set_item("n", n)?;
+    d.set_item("raw_ev_counts_bytes", PyByteArray::new(py, &i32_bytes(&raw_ev_counts)))?;
+    d.set_item(
+        "compact_ev_counts_bytes",
+        PyByteArray::new(py, &i32_bytes(&compact_ev_counts)),
+    )?;
+    d.set_item("cand_widths_bytes", PyByteArray::new(py, &i32_bytes(&cand_widths)))?;
+    Ok(d)
+}
+
+#[pyfunction]
+#[pyo3(signature = (var_blobs, ev_blobs, window=None))]
+fn pack_raw_v5_sanma_blobs_native<'py>(
+    py: Python<'py>,
+    var_blobs: Vec<Bound<'py, PyBytes>>,
+    ev_blobs: Vec<Bound<'py, PyBytes>>,
+    window: Option<usize>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let vrefs: Vec<&[u8]> = var_blobs.iter().map(|v| v.as_bytes()).collect();
+    let erefs: Vec<&[u8]> = ev_blobs.iter().map(|v| v.as_bytes()).collect();
+    let packed = arena_cache::sanma_bkr_export::pack_raw_v5_sanma_blobs_native(&vrefs, &erefs, window)
+        .map_err(val_err)?;
+    let i32_bytes = |vals: &[i32]| -> Vec<u8> {
+        let mut b = Vec::with_capacity(vals.len() * 4);
+        for &x in vals {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        b
+    };
+    let d = PyDict::new(py);
+    d.set_item("n", packed.n)?;
+    d.set_item("max_var_len", packed.max_var_len)?;
+    d.set_item("max_ev_len", packed.max_ev_len)?;
+    d.set_item(
+        "var_lens_bytes",
+        PyByteArray::new(py, &i32_bytes(&packed.var_lens)),
+    )?;
+    d.set_item(
+        "ev_lens_bytes",
+        PyByteArray::new(py, &i32_bytes(&packed.ev_lens)),
+    )?;
+    d.set_item(
+        "raw_ev_counts_bytes",
+        PyByteArray::new(py, &i32_bytes(&packed.raw_ev_counts)),
+    )?;
+    d.set_item(
+        "compact_ev_counts_bytes",
+        PyByteArray::new(py, &i32_bytes(&packed.compact_ev_counts)),
+    )?;
+    d.set_item(
+        "cand_widths_bytes",
+        PyByteArray::new(py, &i32_bytes(&packed.cand_widths)),
+    )?;
+    d.set_item("var_mat_bytes", PyByteArray::new(py, &packed.var_mat))?;
+    d.set_item("ev_mat_bytes", PyByteArray::new(py, &packed.ev_mat))?;
+    Ok(d)
+}
+
 // --- Server-less Steam P2P Anti-Cheat & Host-Disconnect Failover ---
 
 #[pyclass(name = "NativeP2pSession", module = "bakkai_arena._native")]
@@ -1514,6 +2310,14 @@ fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Replay, Journal, Cache & BKR functions
     m.add_function(wrap_pyfunction!(validate_mjai_jsonl, m)?)?;
     m.add_function(wrap_pyfunction!(tenhou_xml_to_mjai_jsonl, m)?)?;
+    m.add_function(wrap_pyfunction!(detect_replay_format_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_holojong_players_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(holojong_rec_to_mjai_jsonl, m)?)?;
+    m.add_function(wrap_pyfunction!(holojong_rec_to_bkr_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(riichicity_json_to_mjai_jsonl, m)?)?;
+    m.add_function(wrap_pyfunction!(riichicity_json_to_bkr_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(convert_replay_to_bkr_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(convert_replay_to_mjai_jsonl, m)?)?;
     m.add_function(wrap_pyfunction!(parse_tenhou_archive_json, m)?)?;
     m.add_function(wrap_pyfunction!(mask_mjai_for_seat_jsonl, m)?)?;
     m.add_function(wrap_pyfunction!(deal_fingerprint_jsonl, m)?)?;
@@ -1534,6 +2338,17 @@ fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tenhou_sanma_xml_to_bkr_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(export_bkr_sanma_dtb5, m)?)?;
     m.add_function(wrap_pyfunction!(export_xml_sanma_dtb5, m)?)?;
+    m.add_function(wrap_pyfunction!(export_bkr_sanma_dtb5_with_audit, m)?)?;
+    m.add_function(wrap_pyfunction!(export_xml_sanma_dtb5_with_audit, m)?)?;
+    m.add_function(wrap_pyfunction!(inspect_sanma_bkr, m)?)?;
+    m.add_function(wrap_pyfunction!(inspect_sanma_xml, m)?)?;
+    m.add_function(wrap_pyfunction!(inspect_sanma_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(export_sanma_batch_with_audit, m)?)?;
+    m.add_function(wrap_pyfunction!(scan_sanma_var_coverage, m)?)?;
+    m.add_function(wrap_pyfunction!(scan_sanma_var_coverage_csr, m)?)?;
+    m.add_function(wrap_pyfunction!(pack_raw_v5_sanma_blobs_native, m)?)?;
+    m.add_function(wrap_pyfunction!(pack_raw_v5_sanma_csr_native, m)?)?;
+    m.add_function(wrap_pyfunction!(scan_raw_v5_sanma_csr_counts, m)?)?;
 
     // Native replay analytics & hand-structure operators
     m.add_function(wrap_pyfunction!(py_analytics::count_hand_blocks, m)?)?;

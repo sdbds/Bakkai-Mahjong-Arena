@@ -66,6 +66,8 @@ from .sanma_cuda_decoder import (
 )
 from .sanma_lance_store import (
     CompactLanceV5SanmaStorage,
+    arrow_to_headers_v5_sanma,
+    arrow_to_style_prior_v5_sanma,
     lance_v5_sanma_schema,
     write_dtb5_stream_to_lance,
 )
@@ -153,6 +155,153 @@ def export_xml_sanma_dtb5(
             format_tag=format_tag,
         )
     )
+
+
+def _unpack_sanma_counts(raw_counts: dict | None) -> dict | None:
+    if raw_counts is None:
+        return None
+    import numpy as np
+
+    n = len(raw_counts["decision_id"])
+    completed = np.frombuffer(raw_counts["completed_hands_bytes"], dtype=np.uint8, count=n).copy()
+    live26 = np.frombuffer(raw_counts["live26_bytes"], dtype="<i8", count=n * 2 * 26).reshape(n, 2, 26).copy()
+    prior26 = np.frombuffer(raw_counts["prior26_bytes"], dtype="<i8", count=n * 2 * 26).reshape(n, 2, 26).copy()
+    return {
+        "group": list(raw_counts["group"]),
+        "decision_id": list(raw_counts["decision_id"]),
+        "completed_hands": completed,
+        "live26": live26,
+        "prior26": prior26,
+    }
+
+
+def export_sanma_with_audit(
+    game_id: str,
+    source: str | bytes | bytearray | memoryview,
+    *,
+    split: str = "train",
+    per_kyoku: int | None = None,
+    call_response_per_kyoku: int = 64,
+    window: int = DEFAULT_WINDOW_SANMA,
+    chunk_size: int = 128,
+    seed: int = 42,
+    format_tag: str = "compact-v5-sanma",
+    include_counts: bool = False,
+) -> tuple[bytes, dict, dict | None]:
+    """Export one Sanma XML string or sealed BKR1 buffer into `(dtb5_bytes, stats, optional_counts)`."""
+    kwargs = dict(
+        split=split,
+        per_kyoku=per_kyoku,
+        call_response_per_kyoku=int(call_response_per_kyoku),
+        window=int(window),
+        chunk_size=int(chunk_size),
+        seed=int(seed),
+        format_tag=format_tag,
+        include_counts=bool(include_counts),
+    )
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        raw = bytes(source)
+        buf, stats, raw_counts = _native.export_bkr_sanma_dtb5_with_audit(game_id, raw, **kwargs)
+    elif isinstance(source, str):
+        buf, stats, raw_counts = _native.export_xml_sanma_dtb5_with_audit(game_id, source, **kwargs)
+    else:
+        raise TypeError(f"export_sanma_with_audit expects XML str or BKR1 bytes, got {type(source).__name__}")
+    return bytes(buf), dict(stats), _unpack_sanma_counts(raw_counts)
+
+
+def inspect_sanma_bkr(bkr_bytes: bytes | bytearray | memoryview) -> dict:
+    """Verify a sealed BKR1 buffer and return status, rule match, canonical gameplay hash, and provenance."""
+    return dict(_native.inspect_sanma_bkr(bytes(bkr_bytes)))
+
+
+def inspect_sanma_xml(xml_text: str) -> dict:
+    """Verify a Tenhou Sanma Hanchan Red-Dora XML string with the same canonical gameplay hash as BKR1."""
+    return dict(_native.inspect_sanma_xml(xml_text))
+
+
+def inspect_sanma_batch(items: list[tuple[bool, bytes]]) -> list[tuple[dict | None, str | None]]:
+    """Inspect a batch of `(is_bkr, payload_bytes)` in parallel via Rust Rayon (GIL released)."""
+    return [
+        (dict(info) if info is not None else None, err)
+        for info, err in _native.inspect_sanma_batch(items)
+    ]
+
+
+def export_sanma_batch_with_audit(
+    items: list[tuple[str, bool, bytes]],
+    *,
+    split: str = "train",
+    per_kyoku: int | None = None,
+    call_response_per_kyoku: int = 64,
+    window: int = DEFAULT_WINDOW_SANMA,
+    chunk_size: int = 128,
+    seed: int = 42,
+    format_tag: str = "compact-v5-sanma",
+) -> list[tuple[bytes | None, dict | None, str | None]]:
+    """Export a batch of `(game_id, is_bkr, payload_bytes)` in parallel via Rust Rayon (GIL released)."""
+    raw = _native.export_sanma_batch_with_audit(
+        items,
+        split=split,
+        per_kyoku=per_kyoku,
+        call_response_per_kyoku=int(call_response_per_kyoku),
+        window=int(window),
+        chunk_size=int(chunk_size),
+        seed=int(seed),
+        format_tag=format_tag,
+    )
+    return [
+        (bytes(buf) if buf is not None else None, dict(stats) if stats is not None else None, err)
+        for buf, stats, err in raw
+    ]
+
+
+def scan_sanma_var_coverage(header_bytes: bytes | bytearray | memoryview, var_blobs: list[bytes]) -> dict[str, int]:
+    """Scan Sanma V5 header + var blobs in native Rust and return per-task row coverage."""
+    return {k: int(v) for k, v in _native.scan_sanma_var_coverage(bytes(header_bytes), var_blobs).items()}
+
+
+def scan_sanma_var_coverage_csr(
+    header_bytes: bytes | bytearray | memoryview,
+    var_offs_bytes: bytes | bytearray | memoryview,
+    var_data: bytes | bytearray | memoryview,
+) -> dict[str, int]:
+    """Zero-per-row-allocation CSR scanner over DTB5 `(header_bytes, var_offs_u32, var_data)`."""
+    return {
+        k: int(v)
+        for k, v in _native.scan_sanma_var_coverage_csr(header_bytes, var_offs_bytes, var_data).items()
+    }
+
+
+def pack_raw_v5_sanma_blobs_native(
+    var_blobs: list[bytes],
+    ev_blobs: list[bytes],
+    *,
+    window: int | None = None,
+) -> dict:
+    """Pack variable-length Sanma var/events blobs and count raw/compact events natively in Rust."""
+    return dict(_native.pack_raw_v5_sanma_blobs_native(var_blobs, ev_blobs, window))
+
+
+def pack_raw_v5_sanma_csr_native(
+    var_blobs: list[bytes],
+    ev_blobs: list[bytes],
+    *,
+    window: int | None = None,
+) -> dict:
+    """Pack variable-length Sanma var/events blobs into tight flat CSR buffers natively in Rust."""
+    return dict(_native.pack_raw_v5_sanma_csr_native(var_blobs, ev_blobs, window))
+
+
+def scan_raw_v5_sanma_csr_counts(
+    var_offs_bytes: bytes | bytearray | memoryview,
+    var_data: bytes | bytearray | memoryview,
+    ev_offs_bytes: bytes | bytearray | memoryview,
+    ev_data: bytes | bytearray | memoryview,
+    *,
+    window: int | None = None,
+) -> dict:
+    """Zero-copy native CSR counter for `(raw_ev_counts, compact_ev_counts, cand_widths)`."""
+    return dict(_native.scan_raw_v5_sanma_csr_counts(var_offs_bytes, var_data, ev_offs_bytes, ev_data, window))
 
 
 def export_mjai_game_dtb4(
@@ -256,7 +405,9 @@ __all__ = [
     "CompactV4Codec",
     "CompactV5SanmaCodec",
     "arrow_to_headers_v4",
+    "arrow_to_headers_v5_sanma",
     "arrow_to_style_prior_v4",
+    "arrow_to_style_prior_v5_sanma",
     "coalesce_record_batches",
     "compact_v4_layout",
     "cuda_decode_v4_available",
@@ -267,7 +418,12 @@ __all__ = [
     "export_bkr_sanma_dtb5",
     "export_mjai_game_dtb4",
     "export_records_dtb4",
+    "export_sanma_batch_with_audit",
+    "export_sanma_with_audit",
     "export_xml_sanma_dtb5",
+    "inspect_sanma_batch",
+    "inspect_sanma_bkr",
+    "inspect_sanma_xml",
     "headers_v4_to_arrow",
     "is_legacy_fu_50plus",
     "iter_dtb4_packets",
@@ -277,6 +433,11 @@ __all__ = [
     "open_compact_lance_v4",
     "pack_opp_hist_21",
     "pack_raw_v4_blobs",
+    "pack_raw_v5_sanma_blobs_native",
+    "pack_raw_v5_sanma_csr_native",
+    "scan_raw_v5_sanma_csr_counts",
+    "scan_sanma_var_coverage",
+    "scan_sanma_var_coverage_csr",
     "style_prior_v4_to_arrow",
     "unpack_dtb4_packet_blobs",
     "unpack_dtb5_packet_blobs",

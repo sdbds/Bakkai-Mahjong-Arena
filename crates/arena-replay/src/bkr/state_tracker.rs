@@ -443,7 +443,7 @@ impl BkrTableState {
                 if self.pending_kita_break_ippatsu {
                     self.clear_ippatsu();
                 }
-                self.remove_concealed(actor, tid, true)?;
+                self.remove_concealed(actor, tid, false)?;
                 self.last_drawn_tid[actor] = None;
                 self.kita_copy_masks[actor] |= 1u8 << (tid & 3);
                 self.kita_counts[actor] = self.kita_copy_masks[actor].count_ones() as u8;

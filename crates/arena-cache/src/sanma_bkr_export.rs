@@ -5,7 +5,7 @@
 //! validates 108-tile conservation & recorded Ron eligibility, and packs `DTB5` packets.
 
 use crate::dtb5_sanma::{SanmaTrainingRow, write_compact_v5_sanma_packet};
-use crate::features_v6_sanma::build_v6_sanma_features;
+use crate::features_v6_sanma::{build_v6_sanma_features, build_v6_sanma_header_features};
 use crate::labels::Split;
 use crate::observation::{DecisionPhase, DiscardOrigin, RiichiState};
 use crate::sanma_obs::{
@@ -17,16 +17,22 @@ use crate::sanma_schema::{
     SEAT_COUNT_3P, Tile27, TileFace29,
 };
 use crate::schema::{CacheError, Result};
-use crate::style_tally::StyleTallyTrackerSanma;
+use crate::style_tally::{StyleTallyTrackerSanma, TALLY_SANMA_DIM};
 use arena_lut::bitpack::{MeldKindCompact, MeldPack32};
 use arena_replay::{
-    BkrDocument, BkrKyoku, BkrRecorderConfig, BkrTableState, EventOpcode,
-    xml_to_bkr_sanma_hanchan_aka,
+    BkrDocument, BkrKyoku, BkrRecorderConfig, BkrStatus, BkrTableState, EventOpcode, EventWord32,
+    KyokuSettlement, TenhouGoType, xml_to_bkr_sanma_hanchan_aka,
 };
+use rayon::prelude::*;
+use sha2::{Digest, Sha256};
 use arena_rules::notation::MeldKind as RuleMeldKind;
 use arena_rules::reader_teacher::{
     ReaderInput, ReaderLabelsSanma, ReaderMeld, ReaderRuleProfile, generate_sanma,
 };
+
+pub const SANMA_COVERAGE_KEYS: [&str; 10] = [
+    "ron", "count", "wait", "tenpai", "shanten", "base_win", "yaku", "shape", "han", "fu",
+];
 
 #[derive(Clone, Debug, Default)]
 pub struct SanmaExportStats {
@@ -34,11 +40,84 @@ pub struct SanmaExportStats {
     pub kyokus_processed: u64,
     pub kyokus_rejected: u64,
     pub rows_emitted: u64,
+    pub discard_rows: u64,
     pub call_response_rows: u64,
     pub kita_events: u64,
     pub kita_declared_rows: u64,
+    pub kakan_declared_rows: u64,
     pub call_response_rows_rejected: u64,
     pub audit_ron_not_eligible: u64,
+    pub kyoku_reject_reasons: Vec<String>,
+    /// Per-task row coverage (rows with >=1 valid label), ordered by `SANMA_COVERAGE_KEYS`.
+    pub label_coverage: [u64; 10],
+    /// Per-task valid element counts, ordered by `SANMA_COVERAGE_KEYS`.
+    pub label_counts: [u64; 10],
+    pub ron_eligible_rows: u64,
+    pub ron_positive_labels: u64,
+    pub ipw_min: f64,
+    pub ipw_max: f64,
+    pub ipw_sum: f64,
+}
+
+/// Post-subsampling raw 26-field opponent style counts aligned 1-to-1 with emitted DTB5 rows.
+#[derive(Clone, Debug, Default)]
+pub struct SanmaAuditCounts {
+    pub groups: Vec<String>,
+    pub decision_ids: Vec<String>,
+    pub completed_hands: Vec<u8>,
+    pub live26: Vec<[[i64; TALLY_SANMA_DIM]; OPP_COUNT_3P]>,
+    pub prior26: Vec<[[i64; TALLY_SANMA_DIM]; OPP_COUNT_3P]>,
+}
+
+/// Verified provenance & canonical gameplay hash extracted from a `BKR1` or Tenhou Sanma XML document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SanmaBkrInspection {
+    pub status: String,
+    pub is_target_rules: bool,
+    pub all_kyokus_settled: bool,
+    pub gameplay_hash: String,
+    pub room_tier: Option<String>,
+    pub is_soku: Option<bool>,
+    pub started_at_ms: i64,
+    pub game_id: Option<String>,
+    pub kyoku_count: usize,
+}
+
+/// Native packed buffers for `decode_compact_v5_sanma_cuda` (eliminates Python byte-loop overhead).
+#[derive(Clone, Debug)]
+pub struct RawPackedSanmaV5 {
+    pub n: usize,
+    pub max_var_len: usize,
+    pub max_ev_len: usize,
+    pub var_lens: Vec<i32>,
+    pub ev_lens: Vec<i32>,
+    pub raw_ev_counts: Vec<i32>,
+    pub compact_ev_counts: Vec<i32>,
+    pub cand_widths: Vec<i32>,
+    pub var_mat: Vec<u8>,
+    pub ev_mat: Vec<u8>,
+}
+
+/// Native flat CSR packed buffers for `decode_compact_v5_sanma_cuda` (zero rectangular zero-padding).
+#[derive(Clone, Debug)]
+pub struct RawPackedSanmaV5Csr {
+    pub n: usize,
+    pub var_offs: Vec<u32>,
+    pub ev_offs: Vec<u32>,
+    pub raw_ev_counts: Vec<i32>,
+    pub compact_ev_counts: Vec<i32>,
+    pub cand_widths: Vec<i32>,
+    pub var_data: Vec<u8>,
+    pub ev_data: Vec<u8>,
+}
+
+/// Counts & widths extracted from already-flat CSR `var` and `events` buffers (zero blob copies).
+#[derive(Clone, Debug)]
+pub struct RawSanmaV5CsrCounts {
+    pub n: usize,
+    pub raw_ev_counts: Vec<i32>,
+    pub compact_ev_counts: Vec<i32>,
+    pub cand_widths: Vec<i32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -161,6 +240,7 @@ fn meld_pack_to_reader_meld(mp: MeldPack32) -> Result<ReaderMeld> {
 
 /// Build viewer-perspective `PublicObservationSanma`, concealed count targets, Ron targets, and
 /// `ReaderLabelsSanma` at the exact current `BkrTableState` snapshot.
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "project one seat from borrowed replay and pending-call state without copying the table"
@@ -179,6 +259,44 @@ fn build_decision_row(
     tracker: &StyleTallyTrackerSanma,
     window: usize,
     inverse_probability: f32,
+) -> Result<SanmaTrainingRow> {
+    build_decision_row_with_mode(
+        decision_id,
+        group,
+        split,
+        viewer,
+        phase,
+        st,
+        abs_events,
+        claimed_rivers,
+        double_riichi_abs,
+        pending_decl,
+        tracker,
+        window,
+        inverse_probability,
+        true,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "project one seat from borrowed replay and pending-call state without copying the table"
+)]
+fn build_decision_row_with_mode(
+    decision_id: String,
+    group: String,
+    split: Split,
+    viewer: usize,
+    phase: DecisionPhase,
+    st: &BkrTableState,
+    abs_events: &[AbsPublicEvent],
+    claimed_rivers: &[Vec<bool>; SEAT_COUNT_3P],
+    double_riichi_abs: &[bool; SEAT_COUNT_3P],
+    pending_decl: Option<PendingDecl>,
+    tracker: &StyleTallyTrackerSanma,
+    window: usize,
+    inverse_probability: f32,
+    full_features: bool,
 ) -> Result<SanmaTrainingRow> {
     let mut seats_vec = Vec::with_capacity(SEAT_COUNT_3P);
     for rel in 0..SEAT_COUNT_3P {
@@ -397,7 +515,11 @@ fn build_decision_row(
         completed_hands: tracker.completed_hands(),
     };
 
-    let features = build_v6_sanma_features(&obs, window)?;
+    let features = if full_features {
+        build_v6_sanma_features(&obs, window)?
+    } else {
+        build_v6_sanma_header_features(&obs, window)?
+    };
 
     // Build ground-truth concealed count_target [2, 27] and ReaderLabelsSanma [2]
     let mut count_target = [[0u8; SANMA27_COUNT]; OPP_COUNT_3P];
@@ -598,6 +720,10 @@ fn build_decision_row(
             active_ron_face37
         };
         let opp_is_kita_window = is_kita_window && pending_actor != Some(abs);
+        let pending_kita_add = u8::from(matches!(
+            pending_decl,
+            Some(PendingDecl::KitaDeclared { actor }) if actor == abs
+        ));
         let rl = if concealed_f37.len() + rmelds.len() * 3 == 13 {
             let inp = ReaderInput {
                 rule_profile: ReaderRuleProfile::StandardSanma,
@@ -612,7 +738,7 @@ fn build_decision_row(
                 double_riichi: double_riichi_abs[abs],
                 ron_blocked: Some(is_furiten),
                 active_ron_face: opp_active_ron_face37,
-                kita_count: st.kita_counts[abs],
+                kita_count: st.kita_counts[abs].saturating_add(pending_kita_add),
                 is_kita_ron_window: opp_is_kita_window,
                 viewer_ron_face37_mask,
             };
@@ -773,6 +899,135 @@ impl PendingDecl {
     }
 }
 
+pub fn is_target_sanma_rule(doc: &BkrDocument) -> bool {
+    doc.game_mode == 5
+        && doc.num_players() == 3
+        && !doc.kyokus.is_empty()
+        && doc.rule.aka_man == 0
+        && doc.rule.aka_pin == 1
+        && doc.rule.aka_sou == 1
+        && doc.rule.kuitan_allowed
+        && !doc.rule.kiriage_mangan
+        && doc.rule.honba_unit == 100
+        && (doc.rule.starting_score == 0 || doc.rule.starting_score == 35_000)
+        && (doc.rule.min_win_score == 0 || doc.rule.min_win_score == 40_000)
+}
+
+/// Enforce strict Tenhou Hanchan Red-Dora Sanma completeness & rules before DTB5 export.
+pub fn validate_target_sanma_bkr(doc: &BkrDocument) -> Result<()> {
+    if doc.status != BkrStatus::Completed {
+        return Err(CacheError(format!(
+            "export_bkr_sanma_rows requires completed BKR document, got {:?}",
+            doc.status
+        )));
+    }
+    if doc.num_players() != 3 || doc.game_mode != 5 {
+        return Err(CacheError(format!(
+            "export_bkr_sanma_rows requires 3P Hanchan (game_mode=5), got {}P game_mode={}",
+            doc.num_players(),
+            doc.game_mode
+        )));
+    }
+    if doc.kyokus.is_empty() {
+        return Err(CacheError(
+            "export_bkr_sanma_rows requires at least one kyoku".into(),
+        ));
+    }
+    if !is_target_sanma_rule(doc) {
+        return Err(CacheError(
+            "DTB5 requires Tenhou Sanma Hanchan rules (aka_man=0, aka_pin=1, aka_sou=1, kuitan, no kiriage, honba=100)".into(),
+        ));
+    }
+    for (k_idx, kyoku) in doc.kyokus.iter().enumerate() {
+        if kyoku.settlements.is_empty() {
+            return Err(CacheError(format!(
+                "export_bkr_sanma_rows rejected unsettled kyoku k{k_idx}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn accumulate_row_stats(stats: &mut SanmaExportStats, rows: &[SanmaTrainingRow]) {
+    for row in rows {
+        let ipw = f64::from(row.inverse_probability);
+        if stats.ipw_sum == 0.0 && stats.ipw_max == 0.0 {
+            stats.ipw_min = ipw;
+            stats.ipw_max = ipw;
+        } else {
+            if ipw < stats.ipw_min {
+                stats.ipw_min = ipw;
+            }
+            if ipw > stats.ipw_max {
+                stats.ipw_max = ipw;
+            }
+        }
+        stats.ipw_sum += ipw;
+
+        let ron_present = row.ron_eligible && !row.observation.candidates.is_empty();
+        if ron_present {
+            stats.ron_eligible_rows += 1;
+            stats.label_coverage[0] += 1;
+            stats.label_counts[0] += (row.observation.candidates.len() * OPP_COUNT_3P) as u64;
+            for pair in &row.ron_target {
+                stats.ron_positive_labels += u64::from(pair[0]) + u64::from(pair[1]);
+            }
+        }
+        // count: always valid across [2, 27]
+        stats.label_coverage[1] += 1;
+        stats.label_counts[1] += (OPP_COUNT_3P * SANMA27_COUNT) as u64;
+
+        let mut n_sv = 0u64;
+        let mut n_shape = 0u64;
+        let mut n_win = 0u64;
+        let mut n_fu = 0u64;
+        for rl in &row.reader_labels {
+            if !rl.shanten_valid {
+                continue;
+            }
+            n_sv += 1;
+            for f29 in 0..29 {
+                if rl.shape_valid[f29 * 7] {
+                    n_shape += 1;
+                }
+                for m in 0..2 {
+                    let idx = f29 * 2 + m;
+                    if rl.base_win_target[idx] {
+                        n_win += 1;
+                        if rl.fu_valid[idx] && rl.fu_target[idx] < 7 {
+                            n_fu += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if n_sv > 0 {
+            stats.label_coverage[2] += 1; // wait
+            stats.label_coverage[3] += 1; // tenpai
+            stats.label_coverage[4] += 1; // shanten
+            stats.label_coverage[5] += 1; // base_win
+            stats.label_counts[2] += n_sv * (SANMA27_COUNT as u64);
+            stats.label_counts[3] += n_sv;
+            stats.label_counts[4] += n_sv;
+            stats.label_counts[5] += n_sv * 58;
+        }
+        if n_win > 0 {
+            stats.label_coverage[6] += 1; // yaku
+            stats.label_coverage[8] += 1; // han
+            stats.label_counts[6] += n_win * 35;
+            stats.label_counts[8] += n_win;
+        }
+        if n_shape > 0 {
+            stats.label_coverage[7] += 1; // shape
+            stats.label_counts[7] += n_shape * 7;
+        }
+        if n_fu > 0 {
+            stats.label_coverage[9] += 1; // fu
+            stats.label_counts[9] += n_fu;
+        }
+    }
+}
+
 /// Export all validated decision rows from a single 3P `BkrDocument` (zero JSON / zero MJAI!).
 pub fn export_bkr_sanma_rows(
     game_id: &str,
@@ -780,19 +1035,17 @@ pub fn export_bkr_sanma_rows(
     opts: SanmaExportOptions,
     stats: &mut SanmaExportStats,
 ) -> Result<Vec<SanmaTrainingRow>> {
-    if doc.num_players() != 3 {
-        return Err(CacheError(format!(
-            "export_bkr_sanma_rows requires 3P BKR document, got {}P",
-            doc.num_players()
-        )));
-    }
-    // TileFace29 reserves tids 52 and 88 for red fives, and StandardSanma scores open tanyao.
-    // A generic BKR (unlike the strict XML importer) can carry incompatible rules.
-    if doc.rule.aka_pin != 1 || doc.rule.aka_sou != 1 || !doc.rule.kuitan_allowed {
-        return Err(CacheError(
-            "DTB5 requires one red 5p, one red 5s and open tanyao (kuitan)".into(),
-        ));
-    }
+    export_bkr_sanma_rows_inner(game_id, doc, opts, stats, true)
+}
+
+fn export_bkr_sanma_rows_inner(
+    game_id: &str,
+    doc: &BkrDocument,
+    opts: SanmaExportOptions,
+    stats: &mut SanmaExportStats,
+    full_features: bool,
+) -> Result<Vec<SanmaTrainingRow>> {
+    validate_target_sanma_bkr(doc)?;
     stats.games_processed += 1;
     let mut tracker = StyleTallyTrackerSanma::new();
     let mut all_rows = Vec::new();
@@ -808,6 +1061,7 @@ pub fn export_bkr_sanma_rows(
             &mut kyoku_tracker,
             opts,
             &mut kyoku_stats,
+            full_features,
         );
         stats.call_response_rows_rejected += kyoku_stats.call_response_rows_rejected;
         stats.audit_ron_not_eligible += kyoku_stats.audit_ron_not_eligible;
@@ -816,13 +1070,17 @@ pub fn export_bkr_sanma_rows(
                 tracker = kyoku_tracker;
                 stats.kyokus_processed += 1;
                 stats.rows_emitted += rows.len() as u64;
+                stats.discard_rows += kyoku_stats.discard_rows;
                 stats.call_response_rows += kyoku_stats.call_response_rows;
                 stats.kita_events += kyoku_stats.kita_events;
                 stats.kita_declared_rows += kyoku_stats.kita_declared_rows;
+                stats.kakan_declared_rows += kyoku_stats.kakan_declared_rows;
+                accumulate_row_stats(stats, &rows);
                 all_rows.append(&mut rows);
             }
-            Err(_) => {
+            Err(err) => {
                 stats.kyokus_rejected += 1;
+                stats.kyoku_reject_reasons.push(format!("k{k_idx}: {err}"));
                 tracker.invalidate();
             }
         }
@@ -830,6 +1088,30 @@ pub fn export_bkr_sanma_rows(
     Ok(all_rows)
 }
 
+#[inline]
+fn following_ron_winners(rest: &[EventWord32], actor: usize) -> [Option<usize>; 2] {
+    let mut winners = [None; 2];
+    let mut n = 0usize;
+    for &next_w in rest {
+        match next_w.opcode() {
+            EventOpcode::Dora | EventOpcode::CallPassMeta | EventOpcode::TimeExt => continue,
+            EventOpcode::Hora => {
+                let w = next_w.actor() as usize;
+                if w != actor && w < SEAT_COUNT_3P && n < 2 {
+                    winners[n] = Some(w);
+                    n += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    winners
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "kyoku export passes replay references and feature mode directly"
+)]
 fn export_one_sanma_kyoku(
     game_id: &str,
     k_idx: usize,
@@ -838,10 +1120,43 @@ fn export_one_sanma_kyoku(
     tracker: &mut StyleTallyTrackerSanma,
     opts: SanmaExportOptions,
     stats: &mut SanmaExportStats,
+    full_features: bool,
 ) -> Result<Vec<SanmaTrainingRow>> {
     let kf = kyoku.build_keyframe(3, &doc.rule).map_err(CacheError)?;
     let mut st = BkrTableState::from_keyframe(3, doc.rule, k_idx as u16, &kf);
     tracker.on_kyoku_start(&kyoku.start_scores);
+
+    // P0 optimization: pre-compute exact `per_kyoku` discard selection before invoking the teacher
+    // so ~75% of unsampled discards skip `build_decision_row` while preserving bit-exact DTB5 output.
+    let total_dahai = kyoku
+        .events
+        .iter()
+        .filter(|w| w.opcode() == EventOpcode::Dahai)
+        .count();
+    let (keep_discard, discard_ipw): (Vec<bool>, f32) = if let Some(limit) = opts.per_kyoku
+        && total_dahai > limit
+    {
+        if limit == 0 {
+            (vec![false; total_dahai], 1.0)
+        } else {
+            let mut indices: Vec<usize> = (0..total_dahai).collect();
+            let mut rng = splitmix64(
+                opts.seed ^ hash_game_id(game_id) ^ (k_idx as u64).wrapping_mul(0x9E37_79B9),
+            );
+            for i in 0..limit {
+                rng = splitmix64(rng);
+                let j = i + (rng as usize) % (total_dahai - i);
+                indices.swap(i, j);
+            }
+            let mut mask = vec![false; total_dahai];
+            for &idx in &indices[..limit] {
+                mask[idx] = true;
+            }
+            (mask, (total_dahai as f32) / (limit as f32))
+        }
+    } else {
+        (vec![true; total_dahai], 1.0)
+    };
 
     let mut abs_events: Vec<AbsPublicEvent> = Vec::with_capacity(kyoku.events.len() + 8);
     // Record initial dora indicator(s) from INIT keyframe so DTB5 event replay observes them.
@@ -855,9 +1170,11 @@ fn export_one_sanma_kyoku(
     let mut discard_counts_abs = [0u8; SEAT_COUNT_3P];
     let mut after_call_seat: Option<usize> = None;
 
-    let mut discard_rows: Vec<SanmaTrainingRow> = Vec::new();
+    let mut discard_rows: Vec<SanmaTrainingRow> =
+        Vec::with_capacity(opts.per_kyoku.unwrap_or(total_dahai).min(total_dahai));
     let mut call_rows: Vec<(SanmaTrainingRow, bool)> = Vec::new();
     let group = game_id.to_owned();
+    let mut dahai_idx = 0usize;
 
     for (ev_idx, &word) in kyoku.events.iter().enumerate() {
         let actor = word.actor() as usize;
@@ -871,42 +1188,42 @@ fn export_one_sanma_kyoku(
                     DecisionPhase::AfterDraw
                 };
                 after_call_seat = None;
+                let kept = keep_discard[dahai_idx];
+                dahai_idx += 1;
+                let ron_winners = following_ron_winners(&kyoku.events[ev_idx + 1..], actor);
+                let has_ron = ron_winners[0].is_some();
 
-                let dec_id = format!("{game_id}:k{k_idx}:e{ev_idx}:s{actor}");
-                let row = build_decision_row(
-                    dec_id,
-                    group.clone(),
-                    opts.split,
-                    actor,
-                    phase,
-                    &st,
-                    &abs_events,
-                    &claimed_rivers,
-                    &double_riichi_abs,
-                    None,
-                    tracker,
-                    opts.window,
-                    1.0,
-                )?;
+                if kept || has_ron {
+                    let dec_id = format!("{game_id}:k{k_idx}:e{ev_idx}:s{actor}");
+                    let row = build_decision_row_with_mode(
+                        dec_id,
+                        group.clone(),
+                        opts.split,
+                        actor,
+                        phase,
+                        &st,
+                        &abs_events,
+                        &claimed_rivers,
+                        &double_riichi_abs,
+                        None,
+                        tracker,
+                        opts.window,
+                        discard_ipw,
+                        full_features,
+                    )?;
 
-                // Audit: scan forward past consecutive Hora and Dora events to verify every Ron on this discard.
-                for &next_w in &kyoku.events[ev_idx + 1..] {
-                    match next_w.opcode() {
-                        EventOpcode::Dora => continue,
-                        EventOpcode::Hora => {
-                            let winner_abs = next_w.actor() as usize;
-                            if winner_abs == actor || winner_abs >= SEAT_COUNT_3P {
-                                continue;
-                            }
+                    if has_ron {
+                        let disc_f29 = TileFace29::from_tid(tid)?;
+                        for winner_abs in ron_winners.into_iter().flatten() {
                             let winner_oi =
                                 (winner_abs + SEAT_COUNT_3P - actor) % SEAT_COUNT_3P - 1;
-                            let disc_f29 = TileFace29::from_tid(tid)?;
                             let cand_pos = row
                                 .observation
                                 .candidates
                                 .iter()
                                 .position(|c| {
-                                    c.face == disc_f29 && c.declares_riichi == word.dahai_riichi()
+                                    c.face == disc_f29
+                                        && c.declares_riichi == word.dahai_riichi()
                                 })
                                 .or_else(|| {
                                     row.observation
@@ -925,16 +1242,17 @@ fn export_one_sanma_kyoku(
                                 stats.audit_ron_not_eligible += 1;
                             }
                         }
-                        _ => break,
+                        if stats.audit_ron_not_eligible > 0 {
+                            return Err(CacheError(format!(
+                                "Sanma ron audit failed at {game_id}:k{k_idx}:e{ev_idx}"
+                            )));
+                        }
+                    }
+
+                    if kept {
+                        discard_rows.push(row);
                     }
                 }
-                if stats.audit_ron_not_eligible > 0 {
-                    return Err(CacheError(format!(
-                        "Sanma ron audit failed at {game_id}:k{k_idx}:e{ev_idx}"
-                    )));
-                }
-
-                discard_rows.push(row);
 
                 // Step state forward with this discard
                 if word.dahai_riichi() {
@@ -961,12 +1279,14 @@ fn export_one_sanma_kyoku(
             }
             EventOpcode::Kita => {
                 stats.kita_events += 1;
-                // Optional CallResponse sample on KitaDeclared window (from opponent perspectives!)
+                let ron_winners = following_ron_winners(&kyoku.events[ev_idx + 1..], actor);
+                let mut built_for_viewer: [Option<SanmaTrainingRow>; SEAT_COUNT_3P] =
+                    [None, None, None];
                 if opts.call_response_per_kyoku > 0 {
                     for oi in 0..OPP_COUNT_3P {
                         let viewer = (actor + oi + 1) % SEAT_COUNT_3P;
                         let dec_id = format!("{game_id}:k{k_idx}:e{ev_idx}:kita:s{viewer}");
-                        match build_decision_row(
+                        match build_decision_row_with_mode(
                             dec_id,
                             group.clone(),
                             opts.split,
@@ -980,10 +1300,58 @@ fn export_one_sanma_kyoku(
                             tracker,
                             opts.window,
                             1.0,
+                            full_features,
                         ) {
-                            Ok(crow) => call_rows.push((crow, true)),
+                            Ok(crow) => built_for_viewer[viewer] = Some(crow),
                             Err(_) => stats.call_response_rows_rejected += 1,
                         }
+                    }
+                }
+                // Audit robbed Kita: Tenhou gives NO Chankan yaku on Kita, so static base_win_target[North, Ron] must hold.
+                for winner_abs in ron_winners.into_iter().flatten() {
+                    let other_viewer = SEAT_COUNT_3P - actor - winner_abs;
+                    let winner_oi = (winner_abs + SEAT_COUNT_3P - other_viewer) % SEAT_COUNT_3P - 1;
+                    let check_row = if let Some(ref r) = built_for_viewer[other_viewer] {
+                        Some(r)
+                    } else {
+                        None
+                    };
+                    let owned_audit = if check_row.is_none() {
+                        Some(build_decision_row_with_mode(
+                            format!("{game_id}:k{k_idx}:e{ev_idx}:kita-audit:s{other_viewer}"),
+                            group.clone(),
+                            opts.split,
+                            other_viewer,
+                            DecisionPhase::CallResponse,
+                            &st,
+                            &abs_events,
+                            &claimed_rivers,
+                            &double_riichi_abs,
+                            Some(PendingDecl::KitaDeclared { actor }),
+                            tracker,
+                            opts.window,
+                            1.0,
+                            full_features,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let audit_row = check_row.or(owned_audit.as_ref()).unwrap();
+                    let ron_ok = audit_row.reader_labels[winner_oi].base_win_target
+                        [TileFace29::NORTH.index() * 2];
+                    if !ron_ok {
+                        stats.audit_ron_not_eligible += 1;
+                    }
+                }
+                if stats.audit_ron_not_eligible > 0 {
+                    return Err(CacheError(format!(
+                        "Sanma robbed-Kita ron audit failed at {game_id}:k{k_idx}:e{ev_idx}"
+                    )));
+                }
+                for oi in 0..OPP_COUNT_3P {
+                    let viewer = (actor + oi + 1) % SEAT_COUNT_3P;
+                    if let Some(crow) = built_for_viewer[viewer].take() {
+                        call_rows.push((crow, true));
                     }
                 }
                 abs_events.push(AbsPublicEvent::Kita { actor });
@@ -1010,32 +1378,151 @@ fn export_one_sanma_kyoku(
                 {
                     *last_flag = true;
                 }
-                if kind == MeldKindCompact::Kakan && opts.call_response_per_kyoku > 0 {
+                if kind == MeldKindCompact::Kakan {
                     let added_tid = mp.unpack_tids().2.unwrap_or(tid);
+                    let ron_winners = following_ron_winners(&kyoku.events[ev_idx + 1..], actor);
+                    let mut built_for_viewer: [Option<SanmaTrainingRow>; SEAT_COUNT_3P] =
+                        [None, None, None];
+                    if opts.call_response_per_kyoku > 0 {
+                        for oi in 0..OPP_COUNT_3P {
+                            let viewer = (actor + oi + 1) % SEAT_COUNT_3P;
+                            let dec_id = format!("{game_id}:k{k_idx}:e{ev_idx}:kakan:s{viewer}");
+                            match build_decision_row_with_mode(
+                                dec_id,
+                                group.clone(),
+                                opts.split,
+                                viewer,
+                                DecisionPhase::CallResponse,
+                                &st,
+                                &abs_events,
+                                &claimed_rivers,
+                                &double_riichi_abs,
+                                Some(PendingDecl::KanDeclared {
+                                    actor,
+                                    mp,
+                                    added_tid,
+                                }),
+                                tracker,
+                                opts.window,
+                                1.0,
+                                full_features,
+                            ) {
+                                Ok(crow) => built_for_viewer[viewer] = Some(crow),
+                                Err(_) => stats.call_response_rows_rejected += 1,
+                            }
+                        }
+                    }
+                    // Audit Chankan on Kakan: Chankan grants situational +1 han, so either static base_win_target[added, Ron]
+                    // OR structural wait without furiten (encoded via opp_ctx / waits) must hold.
+                    if ron_winners[0].is_some() {
+                        let added_f29 = TileFace29::from_tid(added_tid)?;
+                        let added_t27 = added_f29.tile_type().index();
+                        for winner_abs in ron_winners.into_iter().flatten() {
+                            let other_viewer = SEAT_COUNT_3P - actor - winner_abs;
+                            let winner_oi =
+                                (winner_abs + SEAT_COUNT_3P - other_viewer) % SEAT_COUNT_3P - 1;
+                            let owned_audit = if built_for_viewer[other_viewer].is_none() {
+                                Some(build_decision_row_with_mode(
+                                    format!("{game_id}:k{k_idx}:e{ev_idx}:kakan-audit:s{other_viewer}"),
+                                    group.clone(),
+                                    opts.split,
+                                    other_viewer,
+                                    DecisionPhase::CallResponse,
+                                    &st,
+                                    &abs_events,
+                                    &claimed_rivers,
+                                    &double_riichi_abs,
+                                    Some(PendingDecl::KanDeclared {
+                                        actor,
+                                        mp,
+                                        added_tid,
+                                    }),
+                                    tracker,
+                                    opts.window,
+                                    1.0,
+                                    full_features,
+                                )?)
+                            } else {
+                                None
+                            };
+                            let audit_row = built_for_viewer[other_viewer]
+                                .as_ref()
+                                .or(owned_audit.as_ref())
+                                .unwrap();
+                            let rl = &audit_row.reader_labels[winner_oi];
+                            let furiten_mask = st.own_river_mask64[winner_abs]
+                                | st.riichi_pass_mask64[winner_abs]
+                                | st.temp_pass_mask64[winner_abs];
+                            let wait_mask = arena_lut::lut::luts().wait_mask_34_3p(
+                                &st.counts34[winner_abs],
+                                &st.hands_base5[winner_abs],
+                                st.meld_counts[winner_abs] as usize,
+                                &st.owned34[winner_abs],
+                            );
+                            let is_furiten = (wait_mask & furiten_mask) != 0;
+                            let ron_ok = rl.base_win_target[added_f29.index() * 2]
+                                || (rl.waits[added_t27] && !is_furiten);
+                            if !ron_ok {
+                                stats.audit_ron_not_eligible += 1;
+                            }
+                        }
+                        if stats.audit_ron_not_eligible > 0 {
+                            return Err(CacheError(format!(
+                                "Sanma Chankan ron audit failed at {game_id}:k{k_idx}:e{ev_idx}"
+                            )));
+                        }
+                    }
                     for oi in 0..OPP_COUNT_3P {
                         let viewer = (actor + oi + 1) % SEAT_COUNT_3P;
-                        let dec_id = format!("{game_id}:k{k_idx}:e{ev_idx}:kakan:s{viewer}");
-                        match build_decision_row(
-                            dec_id,
-                            group.clone(),
-                            opts.split,
-                            viewer,
-                            DecisionPhase::CallResponse,
-                            &st,
-                            &abs_events,
-                            &claimed_rivers,
-                            &double_riichi_abs,
-                            Some(PendingDecl::KanDeclared {
-                                actor,
-                                mp,
-                                added_tid,
-                            }),
-                            tracker,
-                            opts.window,
-                            1.0,
-                        ) {
-                            Ok(crow) => call_rows.push((crow, false)),
-                            Err(_) => stats.call_response_rows_rejected += 1,
+                        if let Some(crow) = built_for_viewer[viewer].take() {
+                            call_rows.push((crow, false));
+                        }
+                    }
+                } else if kind == MeldKindCompact::Ankan {
+                    // Audit Kokushi Chankan on Ankan when a recorded Hora immediately follows Ankan.
+                    let ron_winners = following_ron_winners(&kyoku.events[ev_idx + 1..], actor);
+                    if ron_winners[0].is_some() {
+                        let ankan_tid = mp.unpack_tids().0.first().copied().unwrap_or(tid);
+                        let ankan_f29 = TileFace29::from_tid(ankan_tid)?;
+                        let ankan_t27 = ankan_f29.tile_type().index();
+                        let ankan_t34 = ankan_f29.tile_type().to_tile34() as usize;
+                        for winner_abs in ron_winners.into_iter().flatten() {
+                            let furiten_mask = st.own_river_mask64[winner_abs]
+                                | st.riichi_pass_mask64[winner_abs]
+                                | st.temp_pass_mask64[winner_abs];
+                            let wait_mask = arena_lut::lut::luts().wait_mask_34_3p(
+                                &st.counts34[winner_abs],
+                                &st.hands_base5[winner_abs],
+                                st.meld_counts[winner_abs] as usize,
+                                &st.owned34[winner_abs],
+                            );
+                            let is_furiten = (wait_mask & furiten_mask) != 0;
+                            let waits_on_tile = ((wait_mask >> ankan_t34) & 1) != 0;
+                            let is_yaochu = ankan_t27 >= 18 || matches!(ankan_t27 % 9, 0 | 8);
+                            let c = &st.counts34[winner_abs];
+                            let non_yc_cnt: u8 = (0..34)
+                                .filter(|&t| !matches!(t, 0 | 8 | 9 | 17 | 18 | 26 | 27..=33))
+                                .map(|t| c[t])
+                                .sum();
+                            let yc_distinct = [0usize, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33]
+                                .iter()
+                                .filter(|&&t| c[t] > 0)
+                                .count();
+                            let is_kokushi_hand = non_yc_cnt == 0
+                                && (yc_distinct == 13 || (yc_distinct == 12 && c[ankan_t34] == 0));
+                            let is_kokushi_cand = st.meld_counts[winner_abs] == 0
+                                && is_yaochu
+                                && is_kokushi_hand
+                                && waits_on_tile
+                                && !is_furiten;
+                            if !is_kokushi_cand {
+                                stats.audit_ron_not_eligible += 1;
+                            }
+                        }
+                        if stats.audit_ron_not_eligible > 0 {
+                            return Err(CacheError(format!(
+                                "Sanma Kokushi-Ankan ron audit failed at {game_id}:k{k_idx}:e{ev_idx}"
+                            )));
                         }
                     }
                 }
@@ -1072,36 +1559,8 @@ fn export_one_sanma_kyoku(
     }
     tracker.on_kyoku_end(&st.scores);
 
-    // Deterministic subsampling if `per_kyoku` is specified
-    let mut out = if let Some(limit) = opts.per_kyoku
-        && discard_rows.len() > limit
-    {
-        let n = discard_rows.len();
-        let ipw = (n as f32) / (limit as f32);
-        let mut indices: Vec<usize> = (0..n).collect();
-        let mut rng = splitmix64(
-            opts.seed ^ hash_game_id(game_id) ^ (k_idx as u64).wrapping_mul(0x9E37_79B9),
-        );
-        for i in 0..limit {
-            rng = splitmix64(rng);
-            let j = i + (rng as usize) % (n - i);
-            indices.swap(i, j);
-        }
-        indices.truncate(limit);
-        indices.sort_unstable();
-        let mut keep_pos = 0usize;
-        let mut kept = Vec::with_capacity(limit);
-        for (idx, mut row) in discard_rows.into_iter().enumerate() {
-            if keep_pos < indices.len() && indices[keep_pos] == idx {
-                row.inverse_probability = ipw;
-                kept.push(row);
-                keep_pos += 1;
-            }
-        }
-        kept
-    } else {
-        discard_rows
-    };
+    stats.discard_rows += discard_rows.len() as u64;
+    let mut out = discard_rows;
 
     if opts.call_response_per_kyoku > 0 && !call_rows.is_empty() {
         let total_calls = call_rows.len();
@@ -1129,6 +1588,8 @@ fn export_one_sanma_kyoku(
                     crow.inverse_probability = call_ipw;
                     if is_kita {
                         stats.kita_declared_rows += 1;
+                    } else {
+                        stats.kakan_declared_rows += 1;
                     }
                     out.push(crow);
                     keep_pos += 1;
@@ -1139,12 +1600,684 @@ fn export_one_sanma_kyoku(
                 crow.inverse_probability = 1.0;
                 if is_kita {
                     stats.kita_declared_rows += 1;
+                } else {
+                    stats.kakan_declared_rows += 1;
                 }
                 out.push(crow);
             }
         }
     }
     Ok(out)
+}
+
+fn pack_rows_and_optional_counts(
+    rows: &[SanmaTrainingRow],
+    opts: SanmaExportOptions,
+    format_tag: &str,
+    include_counts: bool,
+) -> Result<(Vec<u8>, Option<SanmaAuditCounts>)> {
+    let mut out = Vec::new();
+    let csz = opts.chunk_size.max(1);
+    for chunk in rows.chunks(csz) {
+        write_compact_v5_sanma_packet(&mut out, chunk, opts.window, opts.split, format_tag)?;
+    }
+    let counts = if include_counts {
+        let n = rows.len();
+        let mut groups = Vec::with_capacity(n);
+        let mut decision_ids = Vec::with_capacity(n);
+        let mut completed_hands = Vec::with_capacity(n);
+        let mut live26 = Vec::with_capacity(n);
+        let mut prior26 = Vec::with_capacity(n);
+        for row in rows {
+            groups.push(row.group.clone());
+            decision_ids.push(row.decision_id.clone());
+            completed_hands.push(row.observation.completed_hands.unwrap_or(255));
+            let live = match row.observation.opp_tallies {
+                Some([a, b]) => [a.to_i64_array(), b.to_i64_array()],
+                None => [[0i64; TALLY_SANMA_DIM]; OPP_COUNT_3P],
+            };
+            let prior = match row.prior_tallies {
+                Some([a, b]) => [a.to_i64_array(), b.to_i64_array()],
+                None => [[0i64; TALLY_SANMA_DIM]; OPP_COUNT_3P],
+            };
+            live26.push(live);
+            prior26.push(prior);
+        }
+        Some(SanmaAuditCounts {
+            groups,
+            decision_ids,
+            completed_hands,
+            live26,
+            prior26,
+        })
+    } else {
+        None
+    };
+    Ok((out, counts))
+}
+
+/// Domain-invariant canonical gameplay hash shared identically by XML and BKR1 ingest.
+/// Excludes `hand_slot`, `dt_10ms`, `CallPassMeta`, `TimeExt`, `sidecar`, `metadata`,
+/// unseen wall tail, and evaluator-derived settlement fields (`han`/`fu`/`yaku_mask`/`decomp`/`pao_seat`).
+pub fn canonical_bkr_gameplay_hash(doc: &BkrDocument) -> Result<String> {
+    let np = usize::from(doc.num_players());
+    let mut hasher = Sha256::new();
+    hasher.update(b"tenhou-sanma-hanchan-aka-kuitan:v2:");
+    hasher.update([doc.game_mode, doc.num_players()]);
+    hasher.update(arena_rules::bitpack::pack_game_rule(&doc.rule));
+    for s in &doc.final_scores[..np] {
+        hasher.update(s.to_le_bytes());
+    }
+    for &r in &doc.final_ranks[..np] {
+        hasher.update([r]);
+    }
+    hasher.update((doc.kyokus.len() as u32).to_le_bytes());
+    for kyoku in &doc.kyokus {
+        let kf = kyoku
+            .build_keyframe(doc.num_players(), &doc.rule)
+            .map_err(CacheError)?;
+        hasher.update([kyoku.round_wind, kyoku.hand_number, kyoku.dealer]);
+        hasher.update(kyoku.honba.to_le_bytes());
+        hasher.update(kyoku.riichi_sticks.to_le_bytes());
+        for s in &kyoku.start_scores[..np] {
+            hasher.update(s.to_le_bytes());
+        }
+        hasher.update((kyoku.init_dora_tids.len() as u32).to_le_bytes());
+        hasher.update(&kyoku.init_dora_tids);
+        for seat in 0..np {
+            for &word in &kf.init_hands_base5[seat] {
+                hasher.update(word.to_le_bytes());
+            }
+        }
+        hasher.update(kf.init_aka_bits.to_le_bytes());
+        let mut ev_count = 0u32;
+        for &word in &kyoku.events {
+            let canonical = match word.opcode() {
+                EventOpcode::CallPassMeta | EventOpcode::TimeExt => continue,
+                EventOpcode::Dahai => EventWord32::dahai(
+                    word.actor(),
+                    word.tid(),
+                    word.dahai_tsumogiri(),
+                    word.dahai_riichi(),
+                    0,
+                    0,
+                    0,
+                ),
+                EventOpcode::Kita => {
+                    EventWord32::kita(word.actor(), word.tid(), (word.payload18() & 1) != 0, 0)
+                }
+                EventOpcode::Ankan => {
+                    let mp = MeldPack32::from_payload18(
+                        MeldKindCompact::Ankan,
+                        word.payload18(),
+                        &doc.rule,
+                        0,
+                    );
+                    EventWord32::meld(word.actor(), word.tid() & !3, mp)
+                }
+                _ => word,
+            };
+            ev_count = ev_count.saturating_add(1);
+            hasher.update(canonical.raw().to_le_bytes());
+        }
+        hasher.update(ev_count.to_le_bytes());
+        hasher.update((kyoku.settlements.len() as u32).to_le_bytes());
+        for settle in &kyoku.settlements {
+            match settle {
+                KyokuSettlement::Win(w) => {
+                    hasher.update([1u8, w.winner, w.target, w.win_tid]);
+                    hasher.update(w.ura_tids);
+                    for d in &w.deltas[..np] {
+                        hasher.update(d.to_le_bytes());
+                    }
+                }
+                KyokuSettlement::Draw(d) => {
+                    hasher.update([2u8, d.reason as u8, d.tenpai_mask, d.nagashi_mask]);
+                    for delta in &d.deltas[..np] {
+                        hasher.update(delta.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+    let digest = hasher.finalize();
+    let mut gameplay_hash = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut gameplay_hash, "{b:02x}");
+    }
+    Ok(gameplay_hash)
+}
+
+pub fn inspect_sanma_bkr_doc(doc: &BkrDocument) -> Result<SanmaBkrInspection> {
+    let status = match doc.status {
+        BkrStatus::Completed => "completed",
+        BkrStatus::Aborted => "aborted",
+        BkrStatus::Recording => "recording",
+    }
+    .to_owned();
+    let all_kyokus_settled =
+        !doc.kyokus.is_empty() && doc.kyokus.iter().all(|k| !k.settlements.is_empty());
+    let is_target_rules = is_target_sanma_rule(doc);
+    let gameplay_hash = canonical_bkr_gameplay_hash(doc)?;
+
+    let mut room_tier: Option<String> = None;
+    let mut is_soku: Option<bool> = None;
+    let mut game_id: Option<String> = None;
+    if let Some(meta) = doc.metadata.as_ref().and_then(|v| v.as_object()) {
+        if let Some(gt_val) = meta.get("go_type") {
+            let gt_raw = gt_val
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| CacheError("invalid BKR metadata go_type".into()))?;
+            let gt = TenhouGoType::decode(gt_raw);
+            room_tier = Some(gt.room_tier.as_str().to_owned());
+            is_soku = Some(gt.is_soku);
+        }
+        if let Some(t_val) = meta.get("room_tier") {
+            if !t_val.is_null() {
+                let t = t_val
+                    .as_str()
+                    .ok_or_else(|| CacheError("invalid BKR metadata room_tier".into()))?;
+                room_tier = Some(t.to_owned());
+            }
+        }
+        if let Some(s_val) = meta.get("is_soku") {
+            if !s_val.is_null() {
+                let s = s_val
+                    .as_bool()
+                    .ok_or_else(|| CacheError("invalid BKR metadata is_soku".into()))?;
+                is_soku = Some(s);
+            }
+        }
+        if let Some(gid_val) = meta.get("game_id") {
+            if !gid_val.is_null() {
+                let gid = gid_val
+                    .as_str()
+                    .ok_or_else(|| CacheError("invalid BKR metadata game_id".into()))?;
+                game_id = Some(gid.to_owned());
+            }
+        }
+    }
+
+    Ok(SanmaBkrInspection {
+        status,
+        is_target_rules,
+        all_kyokus_settled,
+        gameplay_hash,
+        room_tier,
+        is_soku,
+        started_at_ms: doc.started_at_ms,
+        game_id,
+        kyoku_count: doc.kyokus.len(),
+    })
+}
+
+/// Inspect a sealed `BKR1` buffer, validating footer SHA-256, per-kyoku CRC-32, 108-tile
+/// conservation, Tenhou Sanma Hanchan Aka+Kuitan rules, and canonical gameplay hash.
+pub fn inspect_sanma_bkr_bytes(bkr_bytes: &[u8]) -> Result<SanmaBkrInspection> {
+    let doc = BkrDocument::from_bytes(bkr_bytes).map_err(CacheError)?;
+    inspect_sanma_bkr_doc(&doc)
+}
+
+/// Inspect a Tenhou Sanma Hanchan Red-Dora XML string via `xml_to_bkr_sanma_hanchan_aka`
+/// so XML and BKR1 produce bit-identical `gameplay_hash`es and provenance.
+pub fn inspect_sanma_xml_str(xml_text: &str) -> Result<SanmaBkrInspection> {
+    let doc = xml_to_bkr_sanma_hanchan_aka(xml_text, BkrRecorderConfig::compact_selfplay())
+        .map_err(CacheError)?;
+    inspect_sanma_bkr_doc(&doc)
+}
+
+/// Parallel Rayon batch inspection of mixed XML (`is_bkr=false`) and BKR1 (`is_bkr=true`) payloads.
+pub fn inspect_sanma_sources_batch(
+    items: &[(bool, Vec<u8>)],
+) -> Vec<std::result::Result<SanmaBkrInspection, String>> {
+    items
+        .par_iter()
+        .map(|(is_bkr, payload)| {
+            if *is_bkr {
+                inspect_sanma_bkr_bytes(payload).map_err(|e| e.0)
+            } else {
+                let text = std::str::from_utf8(payload)
+                    .map_err(|e| format!("invalid utf-8 XML payload: {e}"))?;
+                inspect_sanma_xml_str(text).map_err(|e| e.0)
+            }
+        })
+        .collect()
+}
+
+/// Parallel Rayon batch export of mixed XML/BKR1 games into DTB5 packets + native stats.
+pub fn export_sanma_batch_with_audit(
+    items: &[(String, bool, Vec<u8>)],
+    opts: SanmaExportOptions,
+    format_tag: &str,
+) -> Vec<std::result::Result<(Vec<u8>, SanmaExportStats), String>> {
+    items
+        .par_iter()
+        .map(|(gid, is_bkr, payload)| {
+            let res = if *is_bkr {
+                export_bkr_sanma_dtb5_with_audit(gid, payload, opts, format_tag, false)
+            } else {
+                let text = std::str::from_utf8(payload)
+                    .map_err(|e| format!("invalid utf-8 XML payload: {e}"))?;
+                export_xml_sanma_dtb5_with_audit(gid, text, opts, format_tag, false)
+            };
+            res.map(|(buf, stats, _)| (buf, stats)).map_err(|e| e.0)
+        })
+        .collect()
+}
+
+#[inline]
+pub fn scan_sanma_var_coverage_row(h: &[u8], vb: &[u8], cov: &mut [u64; 10]) -> Result<()> {
+    if (h[0] & 0x02) != 0 {
+        cov[0] += 1; // ron
+    }
+    // opp_flags[0..2] sit at header bytes 8..10; bit 4 (0x10) is shanten_valid.
+    if ((h[8] | h[9]) & 0x10) != 0 {
+        cov[2] += 1; // wait
+        cov[3] += 1; // tenpai
+        cov[4] += 1; // shanten
+        cov[5] += 1; // base_win
+    }
+    if vb.is_empty() {
+        return Err(CacheError("empty Sanma var_blob".into()));
+    }
+    let k = usize::from(vb[0]);
+    let mut vp = 1 + k;
+    if vp >= vb.len() {
+        return Err(CacheError("truncated Sanma var_blob before ron section".into()));
+    }
+    let nr = usize::from(vb[vp]);
+    vp += 1 + nr;
+    if vp + 7 > vb.len() {
+        return Err(CacheError("truncated Sanma var_blob before count mask".into()));
+    }
+    if (vb[vp + 6] & 0xC0) != 0 {
+        return Err(CacheError("invalid Sanma count mask upper bits".into()));
+    }
+    let mut cmask = [0u8; 8];
+    cmask[..7].copy_from_slice(&vb[vp..vp + 7]);
+    let n_nz = u64::from_le_bytes(cmask).count_ones() as usize;
+    vp += 7 + (n_nz * 2).div_ceil(8);
+    if vp >= vb.len() {
+        return Err(CacheError("truncated Sanma var_blob before wait section".into()));
+    }
+    let nw = usize::from(vb[vp]);
+    vp += 1 + nw;
+    if vp >= vb.len() {
+        return Err(CacheError("truncated Sanma var_blob before shape section".into()));
+    }
+    let ns = usize::from(vb[vp]);
+    vp += 1;
+    if vp + 2 * ns > vb.len() {
+        return Err(CacheError("truncated Sanma var_blob inside shape section".into()));
+    }
+    if ns > 0 {
+        cov[7] += 1; // shape
+    }
+    vp += 2 * ns;
+    if vp >= vb.len() {
+        return Err(CacheError("truncated Sanma var_blob before win section".into()));
+    }
+    let nwin = usize::from(vb[vp]);
+    vp += 1;
+    let end = vp + 7 * nwin;
+    if end != vb.len() {
+        return Err(CacheError("truncated or trailing bytes in Sanma var_blob win section".into()));
+    }
+    if nwin > 0 {
+        cov[6] += 1; // yaku
+        cov[8] += 1; // han
+        let mut any_fu = false;
+        for wi in 0..nwin {
+            if ((vb[vp + wi * 7 + 6] >> 5) & 7) < 7 {
+                any_fu = true;
+                break;
+            }
+        }
+        if any_fu {
+            cov[9] += 1; // fu
+        }
+    }
+    Ok(())
+}
+
+/// Fast native scanner matching `_scan_arena_lance_metadata` label coverage counts bit-for-bit.
+pub fn scan_sanma_var_coverage(header_bytes: &[u8], var_blobs: &[&[u8]]) -> Result<[u64; 10]> {
+    const HDR_BYTES: usize = crate::sanma_schema::HEADER_V5_SANMA_BYTES;
+    let n = var_blobs.len();
+    if header_bytes.len() != n * HDR_BYTES {
+        return Err(CacheError(format!(
+            "header_bytes length {} != {} * {HDR_BYTES}",
+            header_bytes.len(),
+            n
+        )));
+    }
+    let mut cov = [0u64; 10];
+    cov[1] = n as u64; // count always valid
+    for (i, &vb) in var_blobs.iter().enumerate() {
+        let h = &header_bytes[i * HDR_BYTES..(i + 1) * HDR_BYTES];
+        scan_sanma_var_coverage_row(h, vb, &mut cov)?;
+    }
+    Ok(cov)
+}
+
+/// Zero-per-row-allocation CSR scanner operating directly on flat DTB5 `(header_bytes, var_offs, var_data)`.
+pub fn scan_sanma_var_coverage_csr(
+    header_bytes: &[u8],
+    var_offs: &[u32],
+    var_data: &[u8],
+) -> Result<[u64; 10]> {
+    const HDR_BYTES: usize = crate::sanma_schema::HEADER_V5_SANMA_BYTES;
+    if var_offs.is_empty() {
+        if !header_bytes.is_empty() {
+            return Err(CacheError("empty var_offs with non-empty header_bytes".into()));
+        }
+        return Ok([0u64; 10]);
+    }
+    let n = var_offs.len() - 1;
+    if (var_offs[0] as usize) > var_data.len() {
+        return Err(CacheError(format!(
+            "invalid CSR var_offs[0]={} for var_data len {}",
+            var_offs[0],
+            var_data.len()
+        )));
+    }
+    if header_bytes.len() != n * HDR_BYTES {
+        return Err(CacheError(format!(
+            "header_bytes length {} != {} * {HDR_BYTES}",
+            header_bytes.len(),
+            n
+        )));
+    }
+    let mut cov = [0u64; 10];
+    cov[1] = n as u64;
+    for i in 0..n {
+        let s = var_offs[i] as usize;
+        let e = var_offs[i + 1] as usize;
+        if s > e || e > var_data.len() {
+            return Err(CacheError(format!(
+                "invalid CSR var_offs[{i}]={s}..{e} for var_data len {}",
+                var_data.len()
+            )));
+        }
+        let h = &header_bytes[i * HDR_BYTES..(i + 1) * HDR_BYTES];
+        scan_sanma_var_coverage_row(h, &var_data[s..e], &mut cov)?;
+    }
+    Ok(cov)
+}
+
+/// Zero-allocation streaming CSR scanner over little-endian `u32` offset bytes (avoids `Vec<u32>` alloc).
+pub fn scan_sanma_var_coverage_csr_le(
+    header_bytes: &[u8],
+    var_offs_le: &[u8],
+    var_data: &[u8],
+) -> Result<[u64; 10]> {
+    const HDR_BYTES: usize = crate::sanma_schema::HEADER_V5_SANMA_BYTES;
+    if !var_offs_le.len().is_multiple_of(4) {
+        return Err(CacheError("var_offs_le length must be a multiple of 4".into()));
+    }
+    let n_offs = var_offs_le.len() / 4;
+    if n_offs == 0 {
+        if !header_bytes.is_empty() {
+            return Err(CacheError("empty var_offs with non-empty header_bytes".into()));
+        }
+        return Ok([0u64; 10]);
+    }
+    let n = n_offs - 1;
+    let first = u32::from_le_bytes(var_offs_le[0..4].try_into().unwrap()) as usize;
+    if first > var_data.len() {
+        return Err(CacheError(format!(
+            "invalid CSR var_offs[0]={first} for var_data len {}",
+            var_data.len()
+        )));
+    }
+    if header_bytes.len() != n * HDR_BYTES {
+        return Err(CacheError(format!(
+            "header_bytes length {} != {} * {HDR_BYTES}",
+            header_bytes.len(),
+            n
+        )));
+    }
+    let mut cov = [0u64; 10];
+    cov[1] = n as u64;
+    let mut prev = first;
+    for i in 0..n {
+        let base = (i + 1) * 4;
+        let next = u32::from_le_bytes(var_offs_le[base..base + 4].try_into().unwrap()) as usize;
+        if prev > next || next > var_data.len() {
+            return Err(CacheError(format!(
+                "invalid CSR var_offs[{i}]={prev}..{next} for var_data len {}",
+                var_data.len()
+            )));
+        }
+        let h = &header_bytes[i * HDR_BYTES..(i + 1) * HDR_BYTES];
+        scan_sanma_var_coverage_row(h, &var_data[prev..next], &mut cov)?;
+        prev = next;
+    }
+    Ok(cov)
+}
+
+/// Pack variable-length `var` and `events` blobs into dense padded matrices and compute
+/// exact `raw_ev_counts`, `compact_ev_counts` (non-Draw within optional `window`), and `cand_widths`.
+pub fn pack_raw_v5_sanma_blobs_native(
+    var_blobs: &[&[u8]],
+    ev_blobs: &[&[u8]],
+    window: Option<usize>,
+) -> Result<RawPackedSanmaV5> {
+    if window == Some(0) {
+        return Err(CacheError("window must be >= 1".into()));
+    }
+    let n = var_blobs.len();
+    if ev_blobs.len() != n {
+        return Err(CacheError("var_blobs and ev_blobs length mismatch".into()));
+    }
+    let max_var_len = var_blobs.iter().map(|b| b.len()).max().unwrap_or(0).max(1);
+    let max_ev_len = ev_blobs.iter().map(|b| b.len()).max().unwrap_or(0).max(1);
+    let mut var_lens = Vec::with_capacity(n);
+    let mut ev_lens = Vec::with_capacity(n);
+    let mut raw_ev_counts = Vec::with_capacity(n);
+    let mut compact_ev_counts = Vec::with_capacity(n);
+    let mut cand_widths = Vec::with_capacity(n);
+    let mut var_mat = vec![0u8; n * max_var_len];
+    let mut ev_mat = vec![0u8; n * max_ev_len];
+    let mut ev_non_draw = Vec::with_capacity(192);
+
+    for i in 0..n {
+        let vb = var_blobs[i];
+        let eb = ev_blobs[i];
+        let vl = vb.len();
+        let el = eb.len();
+        var_lens.push(vl as i32);
+        ev_lens.push(el as i32);
+        if vl > 0 {
+            var_mat[i * max_var_len..i * max_var_len + vl].copy_from_slice(vb);
+            cand_widths.push(i32::from(vb[0]));
+        } else {
+            cand_widths.push(0);
+        }
+        if el > 0 {
+            ev_mat[i * max_ev_len..i * max_ev_len + el].copy_from_slice(eb);
+        }
+        let mut pos = 0usize;
+        ev_non_draw.clear();
+        while pos < el {
+            let b0 = eb[pos];
+            if b0 < 0x80 {
+                if b0 == 3 {
+                    return Err(CacheError("invalid 3P draw actor opcode 0x03 in Sanma events blob".into()));
+                }
+                ev_non_draw.push(u8::from(b0 >= 3));
+                pos += 1;
+            } else if b0 < 0xC0 {
+                ev_non_draw.push(1);
+                pos += 2;
+            } else {
+                ev_non_draw.push(1);
+                if pos + 1 >= el {
+                    return Err(CacheError("truncated meld opcode in Sanma events blob".into()));
+                }
+                let nt = usize::from(eb[pos + 1] & 0x0F);
+                pos += 2 + nt;
+            }
+        }
+        if pos != el {
+            return Err(CacheError("truncated Sanma events blob".into()));
+        }
+        let total_ev = ev_non_draw.len();
+        let keep_from = window.map_or(0, |w| total_ev.saturating_sub(w));
+        let kept_raw = total_ev - keep_from;
+        let kept_non_draw: i32 = ev_non_draw[keep_from..].iter().map(|&b| i32::from(b)).sum();
+        raw_ev_counts.push(kept_raw as i32);
+        compact_ev_counts.push(kept_non_draw);
+    }
+
+    Ok(RawPackedSanmaV5 {
+        n,
+        max_var_len,
+        max_ev_len,
+        var_lens,
+        ev_lens,
+        raw_ev_counts,
+        compact_ev_counts,
+        cand_widths,
+        var_mat,
+        ev_mat,
+    })
+}
+
+/// Scan one `(var_blob, ev_blob)` row, returning `(raw_ev_count, compact_ev_count, cand_width)`.
+pub fn scan_raw_v5_sanma_row_counts(
+    vb: &[u8],
+    eb: &[u8],
+    window: Option<usize>,
+    ev_non_draw: &mut Vec<u8>,
+) -> Result<(i32, i32, i32)> {
+    let cand_w = if vb.is_empty() { 0 } else { i32::from(vb[0]) };
+    let el = eb.len();
+    let mut pos = 0usize;
+    ev_non_draw.clear();
+    while pos < el {
+        let b0 = eb[pos];
+        if b0 < 0x80 {
+            if b0 == 3 {
+                return Err(CacheError(
+                    "invalid 3P draw actor opcode 0x03 in Sanma events blob".into(),
+                ));
+            }
+            ev_non_draw.push(u8::from(b0 >= 3));
+            pos += 1;
+        } else if b0 < 0xC0 {
+            ev_non_draw.push(1);
+            pos += 2;
+        } else {
+            ev_non_draw.push(1);
+            if pos + 1 >= el {
+                return Err(CacheError("truncated meld opcode in Sanma events blob".into()));
+            }
+            let nt = usize::from(eb[pos + 1] & 0x0F);
+            pos += 2 + nt;
+        }
+    }
+    if pos != el {
+        return Err(CacheError("truncated Sanma events blob".into()));
+    }
+    let total_ev = ev_non_draw.len();
+    let keep_from = window.map_or(0, |w| total_ev.saturating_sub(w));
+    let kept_raw = (total_ev - keep_from) as i32;
+    let kept_non_draw: i32 = ev_non_draw[keep_from..].iter().map(|&b| i32::from(b)).sum();
+    Ok((kept_raw, kept_non_draw, cand_w))
+}
+
+/// Pack variable-length `var` and `events` blobs into tight flat CSR buffers (zero rectangular padding)
+/// and compute exact `raw_ev_counts`, `compact_ev_counts`, and `cand_widths`.
+pub fn pack_raw_v5_sanma_csr_native(
+    var_blobs: &[&[u8]],
+    ev_blobs: &[&[u8]],
+    window: Option<usize>,
+) -> Result<RawPackedSanmaV5Csr> {
+    if window == Some(0) {
+        return Err(CacheError("window must be >= 1".into()));
+    }
+    let n = var_blobs.len();
+    if ev_blobs.len() != n {
+        return Err(CacheError("var_blobs and ev_blobs length mismatch".into()));
+    }
+    let total_var: usize = var_blobs.iter().map(|b| b.len()).sum();
+    let total_ev: usize = ev_blobs.iter().map(|b| b.len()).sum();
+    if total_var > u32::MAX as usize || total_ev > u32::MAX as usize {
+        return Err(CacheError("Sanma CSR batch exceeds u32 byte offset limit".into()));
+    }
+    let mut var_offs = Vec::with_capacity(n + 1);
+    let mut ev_offs = Vec::with_capacity(n + 1);
+    var_offs.push(0u32);
+    ev_offs.push(0u32);
+    let mut var_data = Vec::with_capacity(total_var.max(1));
+    let mut ev_data = Vec::with_capacity(total_ev.max(1));
+    let mut raw_ev_counts = Vec::with_capacity(n);
+    let mut compact_ev_counts = Vec::with_capacity(n);
+    let mut cand_widths = Vec::with_capacity(n);
+    let mut ev_non_draw = Vec::with_capacity(192);
+
+    for i in 0..n {
+        let vb = var_blobs[i];
+        let eb = ev_blobs[i];
+        let (rc, cc, cw) = scan_raw_v5_sanma_row_counts(vb, eb, window, &mut ev_non_draw)?;
+        var_data.extend_from_slice(vb);
+        ev_data.extend_from_slice(eb);
+        var_offs.push(var_data.len() as u32);
+        ev_offs.push(ev_data.len() as u32);
+        raw_ev_counts.push(rc);
+        compact_ev_counts.push(cc);
+        cand_widths.push(cw);
+    }
+    if var_data.is_empty() {
+        var_data.push(0);
+    }
+    if ev_data.is_empty() {
+        ev_data.push(0);
+    }
+    Ok(RawPackedSanmaV5Csr {
+        n,
+        var_offs,
+        ev_offs,
+        raw_ev_counts,
+        compact_ev_counts,
+        cand_widths,
+        var_data,
+        ev_data,
+    })
+}
+
+/// Export a 3P `BKR1` byte buffer into `DTB5` (`CompactV5-Sanma`) bytes, per-game stats, and optional raw counts.
+pub fn export_bkr_sanma_dtb5_with_audit(
+    game_id: &str,
+    bkr_bytes: &[u8],
+    opts: SanmaExportOptions,
+    format_tag: &str,
+    include_counts: bool,
+) -> Result<(Vec<u8>, SanmaExportStats, Option<SanmaAuditCounts>)> {
+    let doc = BkrDocument::from_bytes(bkr_bytes).map_err(CacheError)?;
+    let mut stats = SanmaExportStats::default();
+    let rows = export_bkr_sanma_rows_inner(game_id, &doc, opts, &mut stats, false)?;
+    let (out, counts) = pack_rows_and_optional_counts(&rows, opts, format_tag, include_counts)?;
+    Ok((out, stats, counts))
+}
+
+/// Export a raw standard Hanchan Red-Dora Sanma replay XML string into `DTB5` bytes, per-game stats, and optional raw counts.
+pub fn export_xml_sanma_dtb5_with_audit(
+    game_id: &str,
+    xml_text: &str,
+    opts: SanmaExportOptions,
+    format_tag: &str,
+    include_counts: bool,
+) -> Result<(Vec<u8>, SanmaExportStats, Option<SanmaAuditCounts>)> {
+    let doc = xml_to_bkr_sanma_hanchan_aka(xml_text, BkrRecorderConfig::compact_selfplay())
+        .map_err(CacheError)?;
+    let mut stats = SanmaExportStats::default();
+    let rows = export_bkr_sanma_rows_inner(game_id, &doc, opts, &mut stats, false)?;
+    let (out, counts) = pack_rows_and_optional_counts(&rows, opts, format_tag, include_counts)?;
+    Ok((out, stats, counts))
 }
 
 /// Export a 3P `BKR1` byte buffer directly into `DTB5` (`CompactV5-Sanma`) bytes with zero JSON roundtrip.
@@ -1154,14 +2287,8 @@ pub fn export_bkr_sanma_dtb5_bytes(
     opts: SanmaExportOptions,
     format_tag: &str,
 ) -> Result<(Vec<u8>, SanmaExportStats)> {
-    let doc = BkrDocument::from_bytes(bkr_bytes).map_err(CacheError)?;
-    let mut stats = SanmaExportStats::default();
-    let rows = export_bkr_sanma_rows(game_id, &doc, opts, &mut stats)?;
-    let mut out = Vec::new();
-    let csz = opts.chunk_size.max(1);
-    for chunk in rows.chunks(csz) {
-        write_compact_v5_sanma_packet(&mut out, chunk, opts.window, opts.split, format_tag)?;
-    }
+    let (out, stats, _) =
+        export_bkr_sanma_dtb5_with_audit(game_id, bkr_bytes, opts, format_tag, false)?;
     Ok((out, stats))
 }
 
@@ -1173,15 +2300,8 @@ pub fn export_xml_sanma_dtb5_bytes(
     opts: SanmaExportOptions,
     format_tag: &str,
 ) -> Result<(Vec<u8>, SanmaExportStats)> {
-    let doc = xml_to_bkr_sanma_hanchan_aka(xml_text, BkrRecorderConfig::compact_selfplay())
-        .map_err(CacheError)?;
-    let mut stats = SanmaExportStats::default();
-    let rows = export_bkr_sanma_rows(game_id, &doc, opts, &mut stats)?;
-    let mut out = Vec::new();
-    let csz = opts.chunk_size.max(1);
-    for chunk in rows.chunks(csz) {
-        write_compact_v5_sanma_packet(&mut out, chunk, opts.window, opts.split, format_tag)?;
-    }
+    let (out, stats, _) =
+        export_xml_sanma_dtb5_with_audit(game_id, xml_text, opts, format_tag, false)?;
     Ok((out, stats))
 }
 
@@ -1852,5 +2972,278 @@ mod tests {
             row.reader_labels[0].han_target[tsu_idx], 7.0,
             "Ankan teacher han_target must include MenzenTsumo+Tanyao+5 dora"
         );
+    }
+
+    #[test]
+    fn sanma_xml_and_bkr_canonical_gameplay_hash_match_and_ignore_hand_slot_and_evaluator_fields() {
+        let xml = sample_sanma_xml();
+        let xml_info = inspect_sanma_xml_str(xml).unwrap();
+        assert_eq!(xml_info.status, "completed");
+        assert!(xml_info.is_target_rules);
+        assert!(xml_info.all_kyokus_settled);
+
+        let mut doc =
+            xml_to_bkr_sanma_hanchan_aka(xml, BkrRecorderConfig::compact_selfplay()).unwrap();
+        let bkr_bytes = doc.to_bytes().unwrap();
+        let bkr_info = inspect_sanma_bkr_bytes(&bkr_bytes).unwrap();
+        assert_eq!(xml_info.gameplay_hash, bkr_info.gameplay_hash);
+
+        // Mutating hand_slot on Dahai, appending TimeExt/CallPassMeta, and mutating evaluator han/fu
+        // must NOT change canonical gameplay_hash!
+        for w in &mut doc.kyokus[0].events {
+            if w.opcode() == EventOpcode::Dahai {
+                *w = EventWord32::dahai(
+                    w.actor(),
+                    w.tid(),
+                    w.dahai_tsumogiri(),
+                    w.dahai_riichi(),
+                    13,
+                    2,
+                    99,
+                );
+            }
+        }
+        doc.kyokus[0].events.push(EventWord32::time_ext(0, 50));
+        if let Some(KyokuSettlement::Win(w)) = doc.kyokus[0].settlements.get_mut(0) {
+            w.han = w.han.wrapping_add(1);
+            w.fu = 70;
+        }
+        let mutated_info = inspect_sanma_bkr_bytes(&doc.to_bytes().unwrap()).unwrap();
+        assert_eq!(xml_info.gameplay_hash, mutated_info.gameplay_hash);
+    }
+
+    #[test]
+    fn sanma_export_rejects_aborted_tonpuusen_and_unsettled_kyokus() {
+        let mut doc =
+            xml_to_bkr_sanma_hanchan_aka(sample_sanma_xml(), BkrRecorderConfig::compact_selfplay())
+                .unwrap();
+        let opts = SanmaExportOptions::default();
+
+        let mut aborted = doc.clone();
+        aborted.status = BkrStatus::Aborted;
+        let mut s = SanmaExportStats::default();
+        assert!(export_bkr_sanma_rows("g", &aborted, opts, &mut s).is_err());
+
+        let mut east = doc.clone();
+        east.game_mode = 4;
+        assert!(export_bkr_sanma_rows("g", &east, opts, &mut s).is_err());
+
+        doc.kyokus[0].settlements.clear();
+        assert!(export_bkr_sanma_rows("g", &doc, opts, &mut s).is_err());
+        let info = inspect_sanma_bkr_doc(&doc).unwrap();
+        assert!(!info.all_kyokus_settled);
+    }
+
+    #[test]
+    fn sanma_pre_subsampling_matches_full_export_rows_and_native_coverage_matches_var_scanner() {
+        let opts_sub = SanmaExportOptions {
+            split: Split::Train,
+            window: 160,
+            chunk_size: 32,
+            per_kyoku: Some(2),
+            call_response_per_kyoku: 2,
+            seed: 42,
+        };
+        let doc =
+            xml_to_bkr_sanma_hanchan_aka(sample_sanma_xml(), BkrRecorderConfig::compact_selfplay())
+                .unwrap();
+        let mut stats = SanmaExportStats::default();
+        let rows = export_bkr_sanma_rows("sub-1", &doc, opts_sub, &mut stats).unwrap();
+        assert_eq!(stats.discard_rows, 2);
+        assert_eq!(stats.call_response_rows, 2);
+        assert_eq!(stats.rows_emitted, 4);
+        assert_eq!(stats.label_coverage[0], 2); // 2 discard rows have ron_present
+        assert_eq!(stats.label_coverage[1], 4); // count always valid
+
+        // Verify scan_sanma_var_coverage on encoded header/var blobs matches stats.label_coverage bit-for-bit!
+        let mut hdr_bytes = Vec::new();
+        let mut var_vecs = Vec::new();
+        let mut ev_vecs = Vec::new();
+        for r in &rows {
+            hdr_bytes.extend_from_slice(&crate::dtb5_sanma::encode_header_v5_sanma(r).unwrap());
+            let mut vb = Vec::new();
+            crate::dtb5_sanma::encode_var_blob_sanma(r, &mut vb).unwrap();
+            var_vecs.push(vb);
+            let mut eb = Vec::new();
+            for e in &r.observation.events {
+                crate::dtb5_sanma::encode_event_v5_sanma(e, &mut eb).unwrap();
+            }
+            ev_vecs.push(eb);
+        }
+        let var_refs: Vec<&[u8]> = var_vecs.iter().map(|v| v.as_slice()).collect();
+        let ev_refs: Vec<&[u8]> = ev_vecs.iter().map(|v| v.as_slice()).collect();
+        let scanned = scan_sanma_var_coverage(&hdr_bytes, &var_refs).unwrap();
+        assert_eq!(scanned, stats.label_coverage);
+
+        let packed = pack_raw_v5_sanma_blobs_native(&var_refs, &ev_refs, None).unwrap();
+        assert_eq!(packed.n, rows.len());
+        assert_eq!(packed.cand_widths[0], rows[0].observation.candidates.len() as i32);
+
+        // Verify window truncation on pack_raw_v5_sanma_blobs_native matches suffix counts.
+        let packed_w2 = pack_raw_v5_sanma_blobs_native(&var_refs, &ev_refs, Some(2)).unwrap();
+        for i in 0..rows.len() {
+            assert!(packed_w2.raw_ev_counts[i] <= 2);
+            assert!(packed_w2.compact_ev_counts[i] <= packed_w2.raw_ev_counts[i]);
+        }
+
+        // Verify scan_sanma_var_coverage_csr matches scan_sanma_var_coverage bit-for-bit and rejects truncation.
+        let mut var_offs = Vec::with_capacity(var_vecs.len() + 1);
+        let mut var_data = Vec::new();
+        var_offs.push(0u32);
+        for v in &var_vecs {
+            var_data.extend_from_slice(v);
+            var_offs.push(var_data.len() as u32);
+        }
+        let scanned_csr = scan_sanma_var_coverage_csr(&hdr_bytes, &var_offs, &var_data).unwrap();
+        assert_eq!(scanned_csr, scanned);
+        let trunc = vec![1u8, 0u8]; // truncated var_blob
+        assert!(scan_sanma_var_coverage(&hdr_bytes[..crate::sanma_schema::HEADER_V5_SANMA_BYTES], &[trunc.as_slice()]).is_err());
+
+        // Verify following_ron_winners skips CallPassMeta & TimeExt before Hora.
+        let evs = [
+            EventWord32::pack(EventOpcode::CallPassMeta, 1, 0, 0),
+            EventWord32::pack(EventOpcode::TimeExt, 2, 0, 0),
+            EventWord32::pack(EventOpcode::Dora, 0, 4, 0),
+            EventWord32::pack(EventOpcode::Hora, 2, 0, 0),
+        ];
+        assert_eq!(following_ron_winners(&evs, 0), [Some(2), None]);
+
+        // Verify canonical_bkr_gameplay_hash canonicalizes Ankan tid copy bits (tid & !3).
+        let mut doc_a = doc.clone();
+        let mut doc_b = doc.clone();
+        let mp_an = MeldPack32::pack_physical(
+            MeldKindCompact::Ankan,
+            0,
+            3,
+            None,
+            None,
+            &[36, 37, 38, 39],
+            &doc.rule,
+            0,
+        )
+        .unwrap();
+        doc_a.kyokus[0].events.push(EventWord32::meld(0, 36, mp_an));
+        doc_b.kyokus[0].events.push(EventWord32::meld(0, 39, mp_an));
+        assert_eq!(
+            canonical_bkr_gameplay_hash(&doc_a).unwrap(),
+            canonical_bkr_gameplay_hash(&doc_b).unwrap(),
+        );
+    }
+
+    #[test]
+    fn sanma_pending_kita_declared_includes_plus_one_kita_in_declarer_han_target() {
+        let doc =
+            xml_to_bkr_sanma_hanchan_aka(sample_sanma_xml(), BkrRecorderConfig::compact_selfplay())
+                .unwrap();
+        let kf = doc.kyokus[0].build_keyframe(3, &doc.rule).unwrap();
+        let mut st = BkrTableState::from_keyframe(3, doc.rule, 0, &kf);
+
+        // Seat 1 (opp 0 for viewer 0) holds 14 tiles: 13-tile Tanyao tenpai waiting on 3s + 1 North (tid 120).
+        // Dora indicator = 1m (tid 3 -> 9m dora, NOT North), so declaring Kita gives +1 han (from 2 han -> 3 han on Tsumo)!
+        st.live_wall_remaining = 54;
+        st.dora_count = 1;
+        st.dora_indicators[0] = 3;
+        st.riichi_state = [0; 4];
+        st.kita_counts = [0; 4];
+        st.rivers = Default::default();
+        st.own_river_mask64 = [0; 4];
+        st.riichi_pass_mask64 = [0; 4];
+        st.temp_pass_mask64 = [0; 4];
+        st.meld_counts = [0; 4];
+
+        st.concealed_tids[0] = vec![0, 1, 2, 32, 33, 34, 36, 37, 38, 39, 41, 42, 43];
+        st.concealed_tids[1] = vec![120, 40, 44, 48, 53, 56, 60, 64, 76, 84, 92, 96, 100, 72];
+        // Wait: 2p3p4p(40,44,48) + 5p6p7p(53,56,60) + 2s4s(76,84, wait 3s) + 6s7s8s(92,96,100) + 5s5s(89,90) + North(120)
+        st.concealed_tids[1] = vec![120, 40, 44, 48, 53, 56, 60, 76, 84, 92, 96, 100, 89, 90];
+        st.concealed_tids[2] = vec![64, 65, 66, 68, 69, 70, 71, 72, 73, 74, 108, 109, 112];
+        for s in 0..3 {
+            st.counts34[s] = [0; 34];
+            st.owned34[s] = [0; 34];
+            for &tid in &st.concealed_tids[s] {
+                let t34 = usize::from(tid / 4);
+                st.counts34[s][t34] += 1;
+                st.owned34[s][t34] += 1;
+            }
+            st.hands_base5[s] = arena_lut::lut::encode34(&st.counts34[s]);
+        }
+
+        let abs_events = vec![AbsPublicEvent::Dora {
+            face: TileFace29::from_tid(3).unwrap(),
+        }];
+        let row = build_decision_row(
+            "pend-kita:0".into(),
+            "pend-kita".into(),
+            Split::Train,
+            0,
+            DecisionPhase::CallResponse,
+            &st,
+            &abs_events,
+            &Default::default(),
+            &[false; 3],
+            Some(PendingDecl::KitaDeclared { actor: 1 }),
+            &StyleTallyTrackerSanma::new(),
+            160,
+            1.0,
+        )
+        .unwrap();
+
+        let f_3s = TileFace29::from_tid(80).unwrap();
+        let tsu_idx = f_3s.index() * 2 + 1;
+        assert!(row.reader_labels[0].base_win_target[tsu_idx]);
+        // Menzen Tsumo(1) + Tanyao(1) + pending Kita(1) = 3 han (previously 2 han!).
+        assert_eq!(
+            row.reader_labels[0].han_target[tsu_idx], 3.0,
+            "pending KitaDeclared teacher han_target must include +1 Kita"
+        );
+    }
+
+    #[test]
+    fn round5_header_only_dtb5_bit_exact_csr_pack_and_per_kyoku_zero() {
+        let doc = xml_to_bkr_sanma_hanchan_aka(
+            sample_sanma_xml(),
+            BkrRecorderConfig::compact_selfplay(),
+        )
+        .unwrap();
+        let opts = SanmaExportOptions {
+            split: Split::Train,
+            window: 160,
+            chunk_size: 32,
+            per_kyoku: None,
+            call_response_per_kyoku: 2,
+            seed: 42,
+        };
+        let mut s_full = SanmaExportStats::default();
+        let rows_full = export_bkr_sanma_rows_inner("g-r5", &doc, opts, &mut s_full, true).unwrap();
+        let mut s_hdr = SanmaExportStats::default();
+        let rows_hdr = export_bkr_sanma_rows_inner("g-r5", &doc, opts, &mut s_hdr, false).unwrap();
+        assert_eq!(rows_full.len(), rows_hdr.len());
+        assert!(rows_hdr.iter().all(|r| r.features.tiles.is_empty() && r.features.events.is_empty()));
+
+        let (dtb_full, _) = pack_rows_and_optional_counts(&rows_full, opts, "compact-v5-sanma", false).unwrap();
+        let (dtb_hdr, _) = pack_rows_and_optional_counts(&rows_hdr, opts, "compact-v5-sanma", false).unwrap();
+        assert_eq!(dtb_full, dtb_hdr, "P0 #1 header-only export MUST be byte-for-byte identical to full export");
+
+        // L8: per_kyoku == Some(0) emits 0 discard rows without f32::INFINITY ipw
+        let opts_z = SanmaExportOptions {
+            per_kyoku: Some(0),
+            ..opts
+        };
+        let mut s_z = SanmaExportStats::default();
+        let rows_z = export_bkr_sanma_rows_inner("g-r5-z", &doc, opts_z, &mut s_z, false).unwrap();
+        assert_eq!(s_z.discard_rows, 0);
+        assert!(rows_z.iter().all(|r| r.inverse_probability.is_finite()));
+
+        // P0 #3: CSR packer matches dense packer counts & widths exactly
+        let v0 = vec![2u8, 10, 20, 0, 0, 0, 0, 0, 0, 0];
+        let v1 = vec![0u8, 0, 0, 0, 0, 0, 0, 0, 0];
+        let e0 = vec![0x00u8, 0x80, 5, 0x0C];
+        let e1 = vec![0x01u8, 0x88, 12];
+        let dense = pack_raw_v5_sanma_blobs_native(&[&v0, &v1], &[&e0, &e1], Some(2)).unwrap();
+        let csr = pack_raw_v5_sanma_csr_native(&[&v0, &v1], &[&e0, &e1], Some(2)).unwrap();
+        assert_eq!(csr.raw_ev_counts, dense.raw_ev_counts);
+        assert_eq!(csr.compact_ev_counts, dense.compact_ev_counts);
+        assert_eq!(csr.cand_widths, dense.cand_widths);
+        assert_eq!(csr.var_offs, vec![0u32, v0.len() as u32, (v0.len() + v1.len()) as u32]);
+        assert_eq!(csr.ev_offs, vec![0u32, e0.len() as u32, (e0.len() + e1.len()) as u32]);
     }
 }

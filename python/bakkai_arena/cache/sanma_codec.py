@@ -176,8 +176,13 @@ def _read_exact_or_raise(stream: BinaryIO, nbytes: int, label: str) -> bytes:
     return data
 
 
-def iter_dtb5_packets(stream_or_bytes: bytes | bytearray | memoryview | BinaryIO) -> Iterator[dict[str, Any]]:
-    """Yield decoded raw `DTB5` (`CompactV5-Sanma`) packets from a byte buffer or binary stream."""
+def iter_dtb5_packets(stream_or_bytes: bytes | bytearray | memoryview | BinaryIO | Iterator[bytes]) -> Iterator[dict[str, Any]]:
+    """Yield decoded raw `DTB5` (`CompactV5-Sanma`) packets from bytes, a binary stream, or an iterable of DTB5 buffers."""
+    if not isinstance(stream_or_bytes, (bytes, bytearray, memoryview)) and not hasattr(stream_or_bytes, "read"):
+        for chunk in stream_or_bytes:
+            if chunk:
+                yield from iter_dtb5_packets(chunk)
+        return
     if isinstance(stream_or_bytes, (bytes, bytearray, memoryview)):
         mv = memoryview(stream_or_bytes).cast("B")
         pos = 0
@@ -472,10 +477,14 @@ class CompactV5SanmaCodec:
             # Style history
             if style_mode == "zero":
                 pass
-            elif style_mode == "prior" and style_prior is not None:
+            elif style_mode == "prior":
+                if style_prior is None:
+                    raise ValueError("style_mode='prior' requires style_prior")
                 opp_hist[row_i] = unpack_opp_hist_sanma_25(style_prior[row_i]["opp_hist_packed"])
-            else:
+            elif style_mode == "live":
                 opp_hist[row_i] = unpack_opp_hist_sanma_25(hdr["opp_hist_packed"])
+            else:
+                raise ValueError(f"unsupported Sanma style_mode: {style_mode!r}")
 
             # Replay events to reconstruct exact public tile facts & event features
             evs = parsed_evs[row_i]

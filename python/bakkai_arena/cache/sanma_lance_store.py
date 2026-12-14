@@ -127,6 +127,8 @@ def _arrow_binary_views(col) -> list[memoryview]:
     chunks = col.chunks if hasattr(col, "chunks") else [col]
     views: list[memoryview] = []
     for chunk in chunks:
+        if len(chunk) == 0:
+            continue
         bufs = chunk.buffers()
         off_dtype = np.int64 if "large" in str(chunk.type) else np.int32
         item_sz = 8 if off_dtype is np.int64 else 4
@@ -136,6 +138,58 @@ def _arrow_binary_views(col) -> list[memoryview]:
             s, e = int(offsets[k]), int(offsets[k + 1])
             views.append(mv[s:e])
     return views
+
+
+def _arrow_binary_to_csr(col, inverse: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Convert an Arrow binary column directly into writable flat CSR `(offs_u32, data_u8)` without per-row Python `bytes`."""
+    chunks = [c for c in (col.chunks if hasattr(col, "chunks") else [col]) if len(c) > 0]
+    if inverse is None and len(chunks) == 1:
+        chunk = chunks[0]
+        bufs = chunk.buffers()
+        off_dtype = np.int64 if "large" in str(chunk.type) else np.int32
+        item_sz = 8 if off_dtype is np.int64 else 4
+        offsets = np.frombuffer(bufs[1], dtype=off_dtype, count=len(chunk) + 1, offset=chunk.offset * item_sz)
+        base = int(offsets[0])
+        end = int(offsets[-1])
+        total = end - base
+        if total > 0xFFFF_FFFF:
+            raise ValueError(f"CSR binary payload exceeds uint32 limit ({total} bytes)")
+        offs_u32 = np.ascontiguousarray(offsets - base, dtype=np.uint32)
+        if total == 0 or bufs[2] is None:
+            data_u8 = np.zeros((1,), dtype=np.uint8)
+        else:
+            data_u8 = np.array(
+                np.frombuffer(bufs[2], dtype=np.uint8, count=total, offset=base),
+                dtype=np.uint8,
+                copy=True,
+            )
+        return offs_u32, data_u8
+
+    views = _arrow_binary_views(col)
+    if inverse is not None:
+        ordered = [views[j] for j in inverse.tolist()]
+    else:
+        ordered = views
+    n = len(ordered)
+    offs_u32 = np.empty(n + 1, dtype=np.uint32)
+    offs_u32[0] = 0
+    if n > 0:
+        lens = np.fromiter((len(v) for v in ordered), dtype=np.uint64, count=n)
+        total = int(lens.sum())
+        if total > 0xFFFF_FFFF:
+            raise ValueError(f"CSR binary payload exceeds uint32 limit ({total} bytes)")
+        np.cumsum(lens.astype(np.uint32, copy=False), out=offs_u32[1:])
+        buf = bytearray(total)
+        pos = 0
+        for v in ordered:
+            lv = len(v)
+            if lv:
+                buf[pos : pos + lv] = v
+                pos += lv
+        data_u8 = np.frombuffer(buf if total > 0 else bytearray(1), dtype=np.uint8)
+    else:
+        data_u8 = np.zeros((1,), dtype=np.uint8)
+    return offs_u32, data_u8
 
 
 def _coalesce_record_batches(pa, batch_iter: Iterable[Any], target_rows: int):
@@ -172,6 +226,7 @@ def write_dtb5_stream_to_lance(
     rows_per_batch: int = 8192,
     max_rows_per_file: int = 1_048_576,
     max_bytes_per_file: int = 4 << 30,
+    compute_coverage: bool = True,
 ) -> dict[str, Any]:
     """Stream `DTB5` packets directly into a bounded Lance 2.2 dataset directory + manifest.json."""
     if rows_per_batch < 1:
@@ -197,7 +252,19 @@ def write_dtb5_stream_to_lance(
     seen_groups: set[str] = set()
     prev_group: str | None = None
     current_game_decisions: set[str] = set()
+    label_coverage: dict[str, int] = {
+        k: 0 for k in ("ron", "count", "wait", "tenpai", "shanten", "base_win", "yaku", "shape", "han", "fu")
+    }
     consistency_keys = ("split", "window", "feature_schema", "label_schema", "mode", "packet_schema")
+
+    def _accumulate_packet_coverage(headers_arr: np.ndarray, var_offs: np.ndarray, var_data: bytes) -> None:
+        from .. import _native as native
+
+        hdr_mv = memoryview(np.ascontiguousarray(headers_arr)).cast("B")
+        offs_mv = memoryview(np.ascontiguousarray(var_offs, dtype="<u4")).cast("B")
+        cov = native.scan_sanma_var_coverage_csr(hdr_mv, offs_mv, var_data)
+        for k, v in cov.items():
+            label_coverage[k] += int(v)
 
     def batches():
         nonlocal last_meta, total_rows, prev_group
@@ -238,6 +305,8 @@ def write_dtb5_stream_to_lance(
                 current_game_decisions.add(d)
 
             total_rows += n
+            if compute_coverage:
+                _accumulate_packet_coverage(headers, pkt["var_offs"], pkt["var_data"])
             hdr_arrow = _fixed_size_binary_from_ndarray(pa, headers, HEADER_V5_SANMA_BYTES, "header")
             var_arrow = _binary_array_from_offsets(pa, n, pkt["var_offs"], pkt["var_data"], "var")
             ev_arrow = _binary_array_from_offsets(pa, n, pkt["ev_offs"], pkt["ev_data"], "events")
@@ -303,6 +372,7 @@ def write_dtb5_stream_to_lance(
             "mode": "sanma",
             "rows": total_rows,
             "groups": sorted(seen_groups),
+            **({"label_coverage": dict(label_coverage)} if compute_coverage else {}),
             "split": last_meta.get("split", "train"),
             "window": last_meta.get("window", DEFAULT_WINDOW_SANMA),
             "feature_schema": last_meta.get("feature_schema", "defense-sanma-v6"),
@@ -347,13 +417,21 @@ def write_dtb5_stream_to_lance(
 class CompactLanceV5SanmaStorage:
     """Random-access reader over a `CompactV5-Sanma` Lance 2.2 directory."""
 
-    def __init__(self, path: str | Path, *, style_mode: str = "live") -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        style_mode: str = "live",
+        manifest: dict[str, Any] | None = None,
+    ) -> None:
         if style_mode not in STYLE_MODES:
             raise ValueError(f"style_mode must be in {STYLE_MODES}")
         self.root = Path(path)
         self.style_mode = style_mode
-        manifest = json.loads((self.root / "manifest.json").read_text(encoding="utf-8"))
-        if not isinstance(manifest, dict) or manifest.get("schema") != COMPACT_LANCE_V5_SANMA_SCHEMA:
+        if manifest is None:
+            manifest = json.loads((self.root / "manifest.json").read_text(encoding="utf-8"))
+        valid_schemas = (COMPACT_LANCE_V5_SANMA_SCHEMA, "defense-compact-lance-v5-sanma")
+        if not isinstance(manifest, dict) or manifest.get("schema") not in valid_schemas:
             raise ValueError(
                 f"invalid CompactV5-Sanma Lance manifest schema: "
                 f"{manifest.get('schema') if isinstance(manifest, dict) else type(manifest).__name__!r}"
@@ -371,11 +449,19 @@ class CompactLanceV5SanmaStorage:
     def _open_dataset(self):
         _, lance, _, _ = _require_lance()
         ds_str = str(self.root / "data.lance")
-        return lance.dataset(ds_str, version=self.version) if self.version is not None else lance.dataset(ds_str)
+        session = lance.Session(index_cache_size_bytes=32 << 20, metadata_cache_size_bytes=32 << 20)
+        return (
+            lance.dataset(ds_str, version=self.version, session=session)
+            if self.version is not None
+            else lance.dataset(ds_str, session=session)
+        )
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
         state["dataset"] = None
+        if isinstance(state.get("manifest"), dict) and "groups" in state["manifest"]:
+            # Avoid pickling a 250k-string groups list into every Windows DataLoader worker.
+            state["manifest"] = {k: v for k, v in state["manifest"].items() if k != "groups"}
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -393,7 +479,13 @@ class CompactLanceV5SanmaStorage:
     def __len__(self) -> int:
         return int(self._require_dataset().count_rows())
 
-    def raw_batch(self, indices: list[int] | np.ndarray) -> tuple[np.ndarray, list[bytes], list[bytes], np.ndarray]:
+    def raw_batch(
+        self,
+        indices: list[int] | np.ndarray,
+        *,
+        include_style_prior: bool = True,
+        include_meta: bool = False,
+    ) -> tuple:
         idx_arr = np.asarray(indices)
         n_rows_total = self.rows if self.rows is not None else len(self)
         if (
@@ -410,27 +502,115 @@ class CompactLanceV5SanmaStorage:
         need_gather = not (len(unique) == len(idx_i64) and np.array_equal(unique, idx_i64))
         take_list = unique.tolist() if need_gather else idx_i64.tolist()
 
-        tbl = self._require_dataset().take(take_list, columns=["header", "var", "events", "style_prior"])
+        cols = ["header", "var", "events"]
+        if include_style_prior:
+            cols.append("style_prior")
+        if include_meta:
+            cols.extend(("group", "decision_id"))
+        tbl = self._require_dataset().take(take_list, columns=cols)
         hdr_view = arrow_to_headers_v5_sanma(tbl["header"])
-        sp_view = arrow_to_style_prior_v5_sanma(tbl["style_prior"])
+        sp_view = arrow_to_style_prior_v5_sanma(tbl["style_prior"]) if include_style_prior else None
         var_views = _arrow_binary_views(tbl["var"])
         ev_views = _arrow_binary_views(tbl["events"])
 
         if need_gather:
             inv_list = inverse.tolist()
             headers = np.array(hdr_view[inverse], dtype=HEADER_V5_SANMA_DTYPE, copy=True)
-            style_prior = np.array(sp_view[inverse], dtype=STYLE_PRIOR_SANMA_DTYPE, copy=True)
+            style_prior = (
+                np.array(sp_view[inverse], dtype=STYLE_PRIOR_SANMA_DTYPE, copy=True)
+                if sp_view is not None
+                else None
+            )
             var_blobs = [bytes(var_views[j]) for j in inv_list]
             ev_blobs = [bytes(ev_views[j]) for j in inv_list]
+            if include_meta:
+                g_raw = tbl["group"].to_pylist()
+                d_raw = tbl["decision_id"].to_pylist()
+                groups = [g_raw[j] for j in inv_list]
+                decision_ids = [d_raw[j] for j in inv_list]
         else:
             headers = np.array(hdr_view, dtype=HEADER_V5_SANMA_DTYPE, copy=True)
-            style_prior = np.array(sp_view, dtype=STYLE_PRIOR_SANMA_DTYPE, copy=True)
+            style_prior = (
+                np.array(sp_view, dtype=STYLE_PRIOR_SANMA_DTYPE, copy=True)
+                if sp_view is not None
+                else None
+            )
             var_blobs = [bytes(v) for v in var_views]
             ev_blobs = [bytes(v) for v in ev_views]
+            if include_meta:
+                groups = tbl["group"].to_pylist()
+                decision_ids = tbl["decision_id"].to_pylist()
+        if include_meta:
+            return headers, var_blobs, ev_blobs, style_prior, groups, decision_ids
         return headers, var_blobs, ev_blobs, style_prior
 
+    def raw_batch_csr(
+        self,
+        indices: list[int] | np.ndarray,
+        *,
+        include_style_prior: bool = True,
+        include_meta: bool = False,
+    ) -> tuple:
+        """Fetch raw batch directly as flat CSR `(var_offs, var_data, ev_offs, ev_data)` with 0 per-row Python `bytes`."""
+        idx_arr = np.asarray(indices)
+        n_rows_total = self.rows if self.rows is not None else len(self)
+        if (
+            idx_arr.ndim != 1
+            or len(idx_arr) == 0
+            or idx_arr.dtype.kind not in "iu"
+            or bool((idx_arr < 0).any())
+            or bool((idx_arr >= n_rows_total).any())
+        ):
+            raise IndexError("CompactV5-Sanma Lance batch indices outside dataset")
+
+        idx_i64 = idx_arr.astype(np.int64, copy=False)
+        unique, inverse = np.unique(idx_i64, return_inverse=True)
+        need_gather = not (len(unique) == len(idx_i64) and np.array_equal(unique, idx_i64))
+        take_list = unique.tolist() if need_gather else idx_i64.tolist()
+
+        cols = ["header", "var", "events"]
+        if include_style_prior:
+            cols.append("style_prior")
+        if include_meta:
+            cols.extend(("group", "decision_id"))
+        tbl = self._require_dataset().take(take_list, columns=cols)
+        hdr_view = arrow_to_headers_v5_sanma(tbl["header"])
+        sp_view = arrow_to_style_prior_v5_sanma(tbl["style_prior"]) if include_style_prior else None
+        inv_arg = inverse if need_gather else None
+        var_offs, var_data = _arrow_binary_to_csr(tbl["var"], inverse=inv_arg)
+        ev_offs, ev_data = _arrow_binary_to_csr(tbl["events"], inverse=inv_arg)
+
+        if need_gather:
+            headers = np.array(hdr_view[inverse], dtype=HEADER_V5_SANMA_DTYPE, copy=True)
+            style_prior = (
+                np.array(sp_view[inverse], dtype=STYLE_PRIOR_SANMA_DTYPE, copy=True)
+                if sp_view is not None
+                else None
+            )
+            if include_meta:
+                inv_list = inverse.tolist()
+                g_raw = tbl["group"].to_pylist()
+                d_raw = tbl["decision_id"].to_pylist()
+                groups = [g_raw[j] for j in inv_list]
+                decision_ids = [d_raw[j] for j in inv_list]
+        else:
+            headers = np.array(hdr_view, dtype=HEADER_V5_SANMA_DTYPE, copy=True)
+            style_prior = (
+                np.array(sp_view, dtype=STYLE_PRIOR_SANMA_DTYPE, copy=True)
+                if sp_view is not None
+                else None
+            )
+            if include_meta:
+                groups = tbl["group"].to_pylist()
+                decision_ids = tbl["decision_id"].to_pylist()
+        if include_meta:
+            return headers, var_offs, var_data, ev_offs, ev_data, style_prior, groups, decision_ids
+        return headers, var_offs, var_data, ev_offs, ev_data, style_prior
+
     def decode_batch(self, indices: list[int] | np.ndarray, *, as_torch: bool = True) -> dict[str, Any]:
-        headers, var_blobs, ev_blobs, style_prior = self.raw_batch(indices)
+        headers, var_blobs, ev_blobs, style_prior = self.raw_batch(
+            indices, include_style_prior=(self.style_mode == "prior"),
+        )
         return self.codec.decode(
             headers,
             var_blobs,
