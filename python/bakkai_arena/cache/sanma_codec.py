@@ -17,19 +17,24 @@ from .codec import _read_exact
 from .sanma_schema import (
     CAND_SANMA_DIM,
     COMPACT_V5_SANMA_PACKET_SCHEMA,
+    COMPACT_V5_SANMA_PACKET_SCHEMA_V3,
     DEFAULT_WINDOW_SANMA,
     EVENT_ENCODING_SANMA_V3,
     EVENT_SANMA_DIM,
     FEATURE_SCHEMA_SANMA_V6,
+    FEATURE_SCHEMA_SANMA_V62,
     FU_CLASSES,
     GLOBAL_CTX_SANMA_DIM,
+    GLOBAL_CTX_SANMA_V62_DIM,
     HEADER_V5_SANMA_BYTES,
     HEADER_V5_SANMA_DTYPE,
     LABEL_SCHEMA_SANMA_V1,
     OPP_COUNT_3P,
     OPP_CTX_SANMA_DIM,
+    OPP_CTX_SANMA_V62_DIM,
     OPP_HIST_DIM,
     OPP_HIST_SANMA_ACTIVE_COLS,
+    OPP_HIST_SANMA_ACTIVE_DIM,
     PREFIX_SANMA_DIM,
     SANMA27_COUNT,
     SANMA27_NORTH,
@@ -38,6 +43,8 @@ from .sanma_schema import (
     SEAT_COUNT_3P,
     STYLE_PRIOR_SANMA_BYTES,
     STYLE_PRIOR_SANMA_DTYPE,
+    STYLE_SCHEMA_SANMA_V2,
+    STYLE_SCHEMA_SANMA_V3,
     TILE_SANMA_DIM,
     WAIT_SHAPES,
     YAKU,
@@ -69,14 +76,22 @@ def _near_27(t: int, d: int) -> int | None:
     return None
 
 
-def unpack_opp_hist_sanma_25(packed: np.ndarray) -> np.ndarray:
-    """Expand `[..., 2, 25]` fp16 active cols -> `[..., 2, 32]` fp32 (`ch 27 == ch 0`)."""
+def unpack_opp_hist_sanma_32(packed: np.ndarray) -> np.ndarray:
+    """Expand `[..., 2, 32]` fp16 raw Sanma V2 style cols -> `[..., 2, 32]` fp32."""
     p = np.asarray(packed, dtype=np.float32)
-    out = np.zeros((*p.shape[:-1], OPP_HIST_DIM), dtype=np.float32)
-    for k, col in enumerate(OPP_HIST_SANMA_ACTIVE_COLS):
-        out[..., col] = p[..., k]
-    out[..., 27] = out[..., 0]
-    return out
+    if p.shape[-1] != OPP_HIST_DIM:
+        raise ValueError(f"expected trailing opp_hist dim {OPP_HIST_DIM}, got {p.shape}")
+    return np.ascontiguousarray(p, dtype=np.float32)
+
+
+def unpack_opp_hist_sanma_25(packed: np.ndarray) -> np.ndarray:
+    """Compatibility helper; dispatches `[..., 32]` raw32 directly or rejects stale 25-col payloads."""
+    p = np.asarray(packed, dtype=np.float32)
+    if p.shape[-1] == OPP_HIST_DIM:
+        return unpack_opp_hist_sanma_32(p)
+    raise ValueError(
+        f"Sanma V2 requires 32 packed opp_hist columns ({STYLE_SCHEMA_SANMA_V2}), got shape {p.shape}"
+    )
 
 
 _MAX_DTB5_META_BYTES = 64 << 20
@@ -88,12 +103,21 @@ def _is_strict_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+def _seat_draws_left_sanma(live_wall: int, actor_rel: int, seat: int) -> int:
+    next_draw = (actor_rel % 3 + 1) % 3
+    offset = (seat % 3 + 3 - next_draw) % 3
+    return ((live_wall - 1 - offset) // 3 + 1) if live_wall > offset else 0
+
+
 def _validate_dtb5_meta(meta: Any) -> tuple[int, int, int]:
     if not isinstance(meta, dict):
         raise ValueError("DTB5 packet metadata must be a JSON object")
+    pkt_schema = meta.get("packet_schema")
+    feat_schema = meta.get("feature_schema")
+    is_v2 = pkt_schema == COMPACT_V5_SANMA_PACKET_SCHEMA and feat_schema == FEATURE_SCHEMA_SANMA_V6
+    is_v3 = pkt_schema == COMPACT_V5_SANMA_PACKET_SCHEMA_V3 and feat_schema == FEATURE_SCHEMA_SANMA_V62
     if (
-        meta.get("packet_schema") != COMPACT_V5_SANMA_PACKET_SCHEMA
-        or meta.get("feature_schema") != FEATURE_SCHEMA_SANMA_V6
+        not (is_v2 or is_v3)
         or meta.get("event_encoding") != EVENT_ENCODING_SANMA_V3
         or meta.get("label_schema") != LABEL_SCHEMA_SANMA_V1
         or meta.get("mode") != "sanma"
@@ -111,10 +135,14 @@ def _validate_dtb5_meta(meta: Any) -> tuple[int, int, int]:
         ("opp_count", OPP_COUNT_3P),
         ("header_bytes", HEADER_V5_SANMA_BYTES),
         ("style_prior_bytes", STYLE_PRIOR_SANMA_BYTES),
+        ("opp_hist_active_dim", OPP_HIST_SANMA_ACTIVE_DIM),
     )
     for key, expected in expected_dims:
         if key in meta and (not _is_strict_int(meta[key]) or meta[key] != expected):
             raise ValueError(f"invalid {key} in compact v5 Sanma packet: {meta[key]!r}")
+    expected_style = STYLE_SCHEMA_SANMA_V3 if is_v3 else STYLE_SCHEMA_SANMA_V2
+    if "style_schema" in meta and meta["style_schema"] != expected_style:
+        raise ValueError(f"unsupported style_schema in compact v5 Sanma packet: {meta['style_schema']!r}")
     axes = meta.get("reader_axes")
     if (
         not isinstance(axes, dict)
@@ -365,6 +393,7 @@ class CompactV5SanmaCodec:
         style_prior: np.ndarray | None = None,
         style_mode: str = "live",
         window: int = DEFAULT_WINDOW_SANMA,
+        schema_version: int | None = None,
         as_torch: bool = False,
     ) -> dict[str, Any]:
         win = DEFAULT_WINDOW_SANMA if window is None else int(window)
@@ -377,6 +406,23 @@ class CompactV5SanmaCodec:
             )
         if style_prior is not None and len(style_prior) != n:
             raise ValueError(f"Sanma style_prior length mismatch: expected {n}, got {len(style_prior)}")
+
+        if schema_version is None:
+            if n > 0:
+                v62_flags = (headers["pad"][:, 6] & 0x08) != 0
+                v62 = bool(v62_flags[0])
+                if bool((v62_flags != v62).any()):
+                    raise ValueError("mixed V6.1 and V6.2 rows in single Sanma decode batch")
+            else:
+                v62 = False
+        else:
+            v62 = int(schema_version) >= 3
+            if v62 and n > 0:
+                if not bool(((headers["pad"][:, 6] & 0x0C) == 0x0C).all()):
+                    raise ValueError("schema_version=3 requested on headers missing V6.2 score/schema bits")
+
+        g_dim = GLOBAL_CTX_SANMA_V62_DIM if v62 else GLOBAL_CTX_SANMA_DIM
+        oc_dim = OPP_CTX_SANMA_V62_DIM if v62 else OPP_CTX_SANMA_DIM
         parsed_evs = [_decode_event_stream(b) for b in ev_blobs]
         max_l = max((min(len(e), win) for e in parsed_evs), default=1)
         max_l = max(1, max_l)
@@ -388,11 +434,11 @@ class CompactV5SanmaCodec:
                 max_k = max(max_k, vb[0])
 
         tiles = np.zeros((n, OPP_COUNT_3P, SANMA27_COUNT, TILE_SANMA_DIM), dtype=np.float32)
-        global_ctx = np.zeros((n, GLOBAL_CTX_SANMA_DIM), dtype=np.float32)
-        opp_ctx = np.zeros((n, OPP_COUNT_3P, OPP_CTX_SANMA_DIM), dtype=np.float32)
+        global_ctx = np.zeros((n, g_dim), dtype=np.float32)
+        opp_ctx = np.zeros((n, OPP_COUNT_3P, oc_dim), dtype=np.float32)
         events = np.zeros((n, max_l, EVENT_SANMA_DIM), dtype=np.float32)
         event_valid = np.zeros((n, max_l), dtype=np.float32)
-        prefix = np.zeros((n, PREFIX_SANMA_DIM), dtype=np.float32)
+        prefix = None if v62 else np.zeros((n, PREFIX_SANMA_DIM), dtype=np.float32)
         candidates = np.zeros((n, max_k, CAND_SANMA_DIM), dtype=np.float32)
         cand_valid = np.zeros((n, max_k), dtype=np.bool_)
         opp_hist = np.zeros((n, OPP_COUNT_3P, OPP_HIST_DIM), dtype=np.float32)
@@ -480,9 +526,9 @@ class CompactV5SanmaCodec:
             elif style_mode == "prior":
                 if style_prior is None:
                     raise ValueError("style_mode='prior' requires style_prior")
-                opp_hist[row_i] = unpack_opp_hist_sanma_25(style_prior[row_i]["opp_hist_packed"])
+                opp_hist[row_i] = unpack_opp_hist_sanma_32(style_prior[row_i]["opp_hist_packed"])
             elif style_mode == "live":
-                opp_hist[row_i] = unpack_opp_hist_sanma_25(hdr["opp_hist_packed"])
+                opp_hist[row_i] = unpack_opp_hist_sanma_32(hdr["opp_hist_packed"])
             else:
                 raise ValueError(f"unsupported Sanma style_mode: {style_mode!r}")
 
@@ -527,6 +573,8 @@ class CompactV5SanmaCodec:
             has_kita = [False, False, False]
             post_kita_pend = [False, False, False]
             open_meld_pend_disc = [False, False, False]
+            pending_pon_kuikae = [-1, -1, -1]
+            pending_kita_actor = -1
 
             dora_ind = np.zeros(SANMA27_COUNT, dtype=np.int32)
             dora_cnt = np.zeros(SANMA27_COUNT, dtype=np.int32)
@@ -557,7 +605,7 @@ class CompactV5SanmaCodec:
             total_ev = len(evs)
             keep_from = max(0, total_ev - win)
             meld_cnt_prefix = [0, 0, 0]
-            pref = prefix[row_i]
+            pref = None if prefix is None else prefix[row_i]
             last_turn_ev_idx: int | None = None
             for scan_i in range(total_ev - 1, -1, -1):
                 if evs[scan_i][0] not in ("dora", "rdecl", "rest"):
@@ -618,6 +666,7 @@ class CompactV5SanmaCodec:
                     if open_meld_pend_disc[s]:
                         last_meld_d[s] = t
                         open_meld_pend_disc[s] = False
+                    pending_pon_kuikae[s] = -1
                     if earliest_p[s, t] < 0:
                         earliest_p[s, t] = pt
                     latest_p[s, t] = pt
@@ -662,7 +711,7 @@ class CompactV5SanmaCodec:
                             passed_hchg[o, t] = True
                             if riichi_at[o] >= 0:
                                 passed_after_r[o, t] = True
-                    if in_prefix:
+                    if in_prefix and pref is not None:
                         base = s * 98
                         pref[base + f29] += 0.25
                         if origin == 0:
@@ -714,6 +763,10 @@ class CompactV5SanmaCodec:
                                     unclaimed_river_red5[ds][0 if df29 == 27 else 1] = False
                         if mk in (0, 1, 2):
                             open_meld_pend_disc[s] = True
+                        if mk == 0 and mtiles:
+                            pending_pon_kuikae[s] = int(_FACE29_TO_TYPE27[mtiles[0]])
+                        else:
+                            pending_pon_kuikae[s] = -1
                         if mk == 2:
                             if mtiles:
                                 added_t = int(_FACE29_TO_TYPE27[mtiles[-1]])
@@ -734,7 +787,7 @@ class CompactV5SanmaCodec:
                             meld_cnts[s] += 1
                             if mk != 3:
                                 open_melds[s] += 1
-                        if in_prefix:
+                        if in_prefix and pref is not None:
                             base = s * 98
                             for f29 in mtiles:
                                 pref[base + 58 + f29] += 0.25
@@ -758,7 +811,17 @@ class CompactV5SanmaCodec:
                     disc_since_k[s] = 0
                     after_lk[s, :] = False
                     post_kita_pend[s] = True
-                    if in_prefix:
+                    if v62:
+                        passed_hchg[s, :] = False
+                        if rule_kita_ron:
+                            for o in range(3):
+                                if o == s:
+                                    continue
+                                since_last[o, SANMA27_NORTH] = True
+                                passed_hchg[o, SANMA27_NORTH] = True
+                                if riichi_at[o] >= 0:
+                                    passed_after_r[o, SANMA27_NORTH] = True
+                    if in_prefix and pref is not None:
                         pref[s * 98 + 91] += 0.25
                 elif et == "kitadecl":
                     s = ev[1]
@@ -769,12 +832,13 @@ class CompactV5SanmaCodec:
                         erow[80] = 1.0
                     if phase == 2 and e_i == last_turn_ev_idx:
                         pending_kita_cnt = 1
+                        pending_kita_actor = s
                 elif et == "rdecl":
                     s = ev[1]
                     if erow is not None:
                         erow[s] = 1.0
                         erow[7] = 1.0
-                    if in_prefix:
+                    if in_prefix and pref is not None:
                         base = s * 98
                         pref[base + 92] = 0.0
                         pref[base + 93] = 1.0
@@ -784,7 +848,7 @@ class CompactV5SanmaCodec:
                     if erow is not None:
                         erow[s] = 1.0
                         erow[8] = 1.0
-                    if in_prefix:
+                    if in_prefix and pref is not None:
                         base = s * 98
                         pref[base + 92] = 0.0
                         pref[base + 93] = 0.0
@@ -800,10 +864,10 @@ class CompactV5SanmaCodec:
                     n_dora_ind += 1
                     if f29 in (27, 28):
                         ind_red5[0 if f29 == 27 else 1] = True
-                    if in_prefix:
+                    if in_prefix and pref is not None:
                         pref[294 + f29] += 0.25
 
-            if keep_from > 0:
+            if keep_from > 0 and pref is not None:
                 for s in range(SEAT_COUNT_3P):
                     base = s * 98
                     if pref[base + 93] == 0.0 and pref[base + 94] == 0.0:
@@ -836,8 +900,10 @@ class CompactV5SanmaCodec:
                             marked = True
                         else:
                             consumed_in_meld[s, t] += 1
-                    if mi + 1 == len(m_list) and mk == 0 and pf is not None:
+                    if (not v62) and mi + 1 == len(m_list) and mk == 0 and pf is not None:
                         kuikae_blk[s, int(_FACE29_TO_TYPE27[pf])] = True
+                if v62 and pending_pon_kuikae[s] >= 0:
+                    kuikae_blk[s, pending_pon_kuikae[s]] = True
 
             # Include pending CallResponse KanDeclared (AddedKan / ClosedKan) in visible melds, dora, and red-5
             pend_ckan_seat = -1
@@ -863,10 +929,10 @@ class CompactV5SanmaCodec:
             vis[SANMA27_NORTH] += table_kita
             unknown = np.clip(4 - vis, 0, 4)
 
-            if hist_incomplete:
-                prefix[row_i, 324] = 1.0
+            if hist_incomplete and pref is not None:
+                pref[324] = 1.0
 
-            # Populate global_ctx [40]
+            # Populate global_ctx [40] (or [48] in V6.2)
             g = global_ctx[row_i]
             g[rw] = 1.0
             g[3 + kyoku_0] = 1.0
@@ -905,6 +971,24 @@ class CompactV5SanmaCodec:
             g[37] = (int(meld_red5[0][0]) + int(meld_red5[0][1])) / 2.0
             g[38] = float(is_kita_win)
             g[39] = float(is_kan_win)
+            v62_scores = [0, 0, 0]
+            v62_actor_rel = 0
+            if v62:
+                pad_b = hdr["pad"]
+                sc100 = np.frombuffer(pad_b[:6].tobytes(), dtype="<i2")
+                v62_scores = [int(sc100[0]) * 100, int(sc100[1]) * 100, int(sc100[2]) * 100]
+                v62_actor_rel = int(pad_b[6]) & 3
+                unseen_dora = int(np.dot(unknown, dora_cnt)) + int(unk_red[0]) + int(unk_red[1])
+                own_hand_dora = int(np.dot(own_cnt, dora_cnt)) + int(own_r5[0]) + int(own_r5[1])
+                own_kita_dora = kita_cnt[0] * (1 + int(dora_cnt[SANMA27_NORTH]))
+                g[40] = min(unseen_dora / 12.0, 2.0)
+                g[41] = unknown[SANMA27_NORTH] / 4.0
+                g[42] = dora_cnt[SANMA27_NORTH] / 4.0
+                g[43] = min((own_hand_dora + meld_vis_dora[0] + own_kita_dora) / 12.0, 2.0)
+                g[44] = max(0.0, min((12000 - v62_scores[0]) / 12000.0, 1.5))
+                g[45] = max(-2.0, min((40000 - v62_scores[0]) / 20000.0, 2.5))
+                g[46] = _seat_draws_left_sanma(live_wall, v62_actor_rel, 0) / 19.0
+                g[47] = float(river_cnt[1, SANMA27_NORTH] > 0 or river_cnt[2, SANMA27_NORTH] > 0)
 
             opp_riichis = [int(hdr["opp_meta"][oi]) & 3 for oi in range(2)]
             all_riichi_on = [self_riichi != 0, opp_riichis[0] != 0, opp_riichis[1] != 0]
@@ -961,6 +1045,16 @@ class CompactV5SanmaCodec:
                 oc[37] = min(first_kita_g[s] / 55.0, 2.0)
                 oc[38] = min(last_kita_g[s] / 55.0, 2.0)
                 oc[39] = min(disc_since_k[s] / 20.0, 2.0)
+                if v62:
+                    other_opp = 3 - s
+                    oc[40] = max(0.0, min((12000 - v62_scores[s]) / 12000.0, 1.5))
+                    oc[41] = max(-2.0, min((40000 - v62_scores[s]) / 20000.0, 2.5))
+                    oc[42] = float(river_cnt[s, SANMA27_NORTH] > 0)
+                    oc[43] = float(after_own_r[s, SANMA27_NORTH])
+                    oc[44] = min(streak[s] / 18.0, 1.5)
+                    oc[45] = _seat_draws_left_sanma(live_wall, v62_actor_rel, s) / 19.0
+                    oc[46] = max(-2.0, min((v62_scores[s] - v62_scores[other_opp]) / 25000.0, 2.0))
+                    oc[47] = float(pending_kita_actor == s)
 
                 seat_wind = (s + 3 - dealer) % 3
                 m_sum = max(1.0, float(meld_suits[s].sum()))
@@ -1218,7 +1312,7 @@ class CompactV5SanmaCodec:
             "opp_ctx": opp_ctx,
             "events": events,
             "event_valid": event_valid,
-            "prefix": prefix,
+            **({} if prefix is None else {"prefix": prefix}),
             "candidates": candidates,
             "candidate_valid": cand_valid,
             "opp_hist": opp_hist,

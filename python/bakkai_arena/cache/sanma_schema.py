@@ -6,10 +6,15 @@ import numpy as np
 
 from .schema import FU_CLASSES, ROW_ENCODINGS, STYLE_MODES, WAIT_SHAPES, YAKU
 
-CODEC_V5_SANMA_VERSION = "compact-v5-sanma.1"
-COMPACT_LANCE_V5_SANMA_SCHEMA = "defense-compact-lance-v5-sanma-v1"
-COMPACT_V5_SANMA_PACKET_SCHEMA = "defense-compact-v5-sanma-packet-v1"
+CODEC_V5_SANMA_VERSION = "compact-v5-sanma.2"
+COMPACT_LANCE_V5_SANMA_SCHEMA = "defense-compact-lance-v5-sanma-v2"
+COMPACT_LANCE_V5_SANMA_SCHEMA_V3 = "defense-compact-lance-v5-sanma-v3"
+COMPACT_V5_SANMA_PACKET_SCHEMA = "defense-compact-v5-sanma-packet-v2"
+COMPACT_V5_SANMA_PACKET_SCHEMA_V3 = "defense-compact-v5-sanma-packet-v3"
+STYLE_SCHEMA_SANMA_V2 = "sanma-style32-v2"
+STYLE_SCHEMA_SANMA_V3 = "sanma-style32-v3"
 FEATURE_SCHEMA_SANMA_V6 = "defense-sanma-v6"
+FEATURE_SCHEMA_SANMA_V62 = "defense-sanma-v6.2"
 EVENT_ENCODING_SANMA_V3 = "defense-public-events-v3-sanma"
 LABEL_SCHEMA_SANMA_V1 = "defense-reader-sanma-label-v1"
 
@@ -22,19 +27,19 @@ DEFAULT_WINDOW_SANMA = 160
 
 TILE_SANMA_DIM = 96
 GLOBAL_CTX_SANMA_DIM = 40
+GLOBAL_CTX_SANMA_V62_DIM = 48
 OPP_CTX_SANMA_DIM = 40
+OPP_CTX_SANMA_V62_DIM = 48
 EVENT_SANMA_DIM = 84
 PREFIX_SANMA_DIM = 326
 CAND_SANMA_DIM = 29
 
-HEADER_V5_SANMA_BYTES = 180
-STYLE_PRIOR_SANMA_BYTES = 100
+HEADER_V5_SANMA_BYTES = 208
+STYLE_PRIOR_SANMA_BYTES = 128
 
 OPP_HIST_DIM = 32
-OPP_HIST_SANMA_ACTIVE_DIM = 25
-OPP_HIST_SANMA_ACTIVE_COLS = (
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 26, 28, 29,
-)
+OPP_HIST_SANMA_ACTIVE_DIM = 32
+OPP_HIST_SANMA_ACTIVE_COLS = tuple(range(OPP_HIST_DIM))
 
 # Canonical native Sanma27 <-> Tile34 and Face29 <-> Face37 bijections
 SANMA27_TO_TILE34 = (
@@ -62,15 +67,15 @@ HEADER_V5_SANMA_DTYPE = np.dtype(
         ("opp_score_block", "<f2", (2, 9)),# @29..65 (cols 15,16,17,21,22,23,24,25,26)
         ("completed_hands", "u1"),         # @65
         ("reserved", "u1", (4,)),          # @66..70
-        ("opp_hist_packed", "<f2", (2, 25)), # @70..170
-        ("pad", "u1", (10,)),              # @170..180
+        ("opp_hist_packed", "<f2", (2, 32)), # @70..198
+        ("pad", "u1", (10,)),              # @198..208
     ],
     align=False,
 )
 assert HEADER_V5_SANMA_DTYPE.itemsize == HEADER_V5_SANMA_BYTES
 
 STYLE_PRIOR_SANMA_DTYPE = np.dtype(
-    [("opp_hist_packed", "<f2", (2, 25))],
+    [("opp_hist_packed", "<f2", (2, 32))],
     align=False,
 )
 assert STYLE_PRIOR_SANMA_DTYPE.itemsize == STYLE_PRIOR_SANMA_BYTES
@@ -79,18 +84,23 @@ __all__ = [
     "CAND_SANMA_DIM",
     "CODEC_V5_SANMA_VERSION",
     "COMPACT_LANCE_V5_SANMA_SCHEMA",
+    "COMPACT_LANCE_V5_SANMA_SCHEMA_V3",
     "COMPACT_V5_SANMA_PACKET_SCHEMA",
+    "COMPACT_V5_SANMA_PACKET_SCHEMA_V3",
     "DEFAULT_WINDOW_SANMA",
     "EVENT_ENCODING_SANMA_V3",
     "EVENT_SANMA_DIM",
     "FEATURE_SCHEMA_SANMA_V6",
+    "FEATURE_SCHEMA_SANMA_V62",
     "FU_CLASSES",
     "GLOBAL_CTX_SANMA_DIM",
+    "GLOBAL_CTX_SANMA_V62_DIM",
     "HEADER_V5_SANMA_BYTES",
     "HEADER_V5_SANMA_DTYPE",
     "LABEL_SCHEMA_SANMA_V1",
     "OPP_COUNT_3P",
     "OPP_CTX_SANMA_DIM",
+    "OPP_CTX_SANMA_V62_DIM",
     "OPP_HIST_DIM",
     "OPP_HIST_SANMA_ACTIVE_COLS",
     "OPP_HIST_SANMA_ACTIVE_DIM",
@@ -105,6 +115,8 @@ __all__ = [
     "STYLE_MODES",
     "STYLE_PRIOR_SANMA_BYTES",
     "STYLE_PRIOR_SANMA_DTYPE",
+    "STYLE_SCHEMA_SANMA_V2",
+    "STYLE_SCHEMA_SANMA_V3",
     "TILE_SANMA_DIM",
     "WAIT_SHAPES",
     "YAKU",

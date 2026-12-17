@@ -9,9 +9,10 @@ use crate::sanma_obs::{
     InventorySanma, MeldKindSanma, PublicEventSanma, PublicMeldSanma, PublicObservationSanma,
 };
 use crate::sanma_schema::{
-    CandidateKeySanma, EVENT_SANMA_DIM, GLOBAL_CTX_SANMA_DIM, OPP_COUNT_3P, OPP_CTX_SANMA_DIM,
-    PREFIX_SANMA_DIM, SANMA27_COUNT, SANMA27_NORTH, SEAT_COUNT_3P, TILE_SANMA_DIM, TileFace29,
-    dora_next_sanma27, suit_bucket_sanma27,
+    CandidateKeySanma, EVENT_SANMA_DIM, GLOBAL_CTX_SANMA_DIM, GLOBAL_CTX_SANMA_V62_DIM,
+    OPP_COUNT_3P, OPP_CTX_SANMA_DIM, OPP_CTX_SANMA_V62_DIM, PREFIX_SANMA_DIM, SANMA27_COUNT,
+    SANMA27_NORTH, SEAT_COUNT_3P, TILE_SANMA_DIM, TileFace29, dora_next_sanma27,
+    suit_bucket_sanma27,
 };
 use crate::schema::Result;
 use crate::style_tally::{OPP_HIST_DIM, StyleTallySanma};
@@ -28,6 +29,34 @@ pub struct DefenseFeaturesV6Sanma {
     pub opp_hist: [[f32; OPP_HIST_DIM]; OPP_COUNT_3P],
     pub candidates: Vec<CandidateKeySanma>,
     pub window: usize,
+}
+
+/// Native V6.2 6-input Sanma features (`global_ctx[48]`, `opp_ctx[2, 48]`, no `prefix_summary`,
+/// `sanma-style32-v3`, Kita passed-furiten on North, and non-latching `kuikae_blocked`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DefenseFeaturesV62Sanma {
+    /// Flattened `[2, 27, 96]` (`2 * 27 * 96 = 5,184` floats).
+    pub tiles: Vec<f32>,
+    pub global_ctx: [f32; GLOBAL_CTX_SANMA_V62_DIM],
+    pub opp_ctx: [[f32; OPP_CTX_SANMA_V62_DIM]; OPP_COUNT_3P],
+    pub events: Vec<[f32; EVENT_SANMA_DIM]>,
+    pub unknown_red: [bool; 2],
+    pub opp_hist: [[f32; OPP_HIST_DIM]; OPP_COUNT_3P],
+    pub candidates: Vec<CandidateKeySanma>,
+    pub window: usize,
+}
+
+/// Exact remaining draws for viewer-relative `seat` (`0..3`) given `live_wall` tiles left
+/// and current acting seat `actor_rel` (`0..3`), matching Python CPU and CUDA decoders bit-for-bit.
+#[inline]
+pub fn seat_draws_left_sanma(live_wall: u8, actor_rel: u8, seat: u8) -> u8 {
+    let next_draw = (actor_rel % 3 + 1) % 3;
+    let offset = (seat % 3 + 3 - next_draw) % 3;
+    if live_wall > offset {
+        (live_wall - 1 - offset) / 3 + 1
+    } else {
+        0
+    }
 }
 
 /// 3-player rank order (`0 = 1st`, `1 = 2nd`, `2 = 3rd`) breaking ties by starting-dealer (chicha) priority.
@@ -175,6 +204,44 @@ pub fn build_v6_sanma_features(
     obs: &PublicObservationSanma,
     window: usize,
 ) -> Result<DefenseFeaturesV6Sanma> {
+    let (base, _, _) = build_v6_sanma_core(obs, window, false)?;
+    Ok(base)
+}
+
+pub fn build_v62_sanma_features(
+    obs: &PublicObservationSanma,
+    window: usize,
+) -> Result<DefenseFeaturesV62Sanma> {
+    let (base, g_ext, oc_ext) = build_v6_sanma_core(obs, window, true)?;
+    let mut global_ctx = [0.0f32; GLOBAL_CTX_SANMA_V62_DIM];
+    global_ctx[..GLOBAL_CTX_SANMA_DIM].copy_from_slice(&base.global_ctx);
+    global_ctx[GLOBAL_CTX_SANMA_DIM..].copy_from_slice(&g_ext);
+    let mut opp_ctx = [[0.0f32; OPP_CTX_SANMA_V62_DIM]; OPP_COUNT_3P];
+    for oi in 0..OPP_COUNT_3P {
+        opp_ctx[oi][..OPP_CTX_SANMA_DIM].copy_from_slice(&base.opp_ctx[oi]);
+        opp_ctx[oi][OPP_CTX_SANMA_DIM..].copy_from_slice(&oc_ext[oi]);
+    }
+    Ok(DefenseFeaturesV62Sanma {
+        tiles: base.tiles,
+        global_ctx,
+        opp_ctx,
+        events: base.events,
+        unknown_red: base.unknown_red,
+        opp_hist: base.opp_hist,
+        candidates: base.candidates,
+        window: base.window,
+    })
+}
+
+fn build_v6_sanma_core(
+    obs: &PublicObservationSanma,
+    window: usize,
+    v62: bool,
+) -> Result<(
+    DefenseFeaturesV6Sanma,
+    [f32; 8],
+    [[f32; 8]; OPP_COUNT_3P],
+)> {
     let inv: InventorySanma = obs.validate()?;
 
     let mut own_hand_cnt = [0u8; SANMA27_COUNT];
@@ -238,6 +305,7 @@ pub fn build_v6_sanma_features(
     let mut has_kita = [false; SEAT_COUNT_3P];
     let mut post_kita_pending = [false; SEAT_COUNT_3P];
     let mut last_meld_was_open_pending_discard = [false; SEAT_COUNT_3P];
+    let mut pending_pon_kuikae = [None::<usize>; SEAT_COUNT_3P];
 
     let mut river_red5 = [[false; 2]; SEAT_COUNT_3P];
     let mut river_red5_hand = [[false; 2]; SEAT_COUNT_3P];
@@ -294,6 +362,7 @@ pub fn build_v6_sanma_features(
                     last_meld_discard[s] = Some(t);
                     last_meld_was_open_pending_discard[s] = false;
                 }
+                pending_pon_kuikae[s] = None;
 
                 if earliest_p[s][t].is_none() {
                     earliest_p[s][t] = Some(p_turn);
@@ -393,6 +462,12 @@ pub fn build_v6_sanma_features(
                 if meld.kind.is_open() {
                     last_meld_was_open_pending_discard[s] = true;
                 }
+                if meld.kind == MeldKindSanma::Pon {
+                    pending_pon_kuikae[s] =
+                        meld_primary_face_sanma(meld).map(|f| f.tile_type().index());
+                } else {
+                    pending_pon_kuikae[s] = None;
+                }
                 if idx < keep_from {
                     let base = s * 98;
                     for &f in &meld.tiles {
@@ -416,6 +491,21 @@ pub fn build_v6_sanma_features(
                 disc_since_kita[s] = 0;
                 after_last_kita[s].fill(false);
                 post_kita_pending[s] = true;
+                if v62 {
+                    passed_hand_chg[s].fill(false);
+                    if obs.rule_kita_ron_allowed {
+                        let nt = usize::from(SANMA27_NORTH);
+                        for o in 0..SEAT_COUNT_3P {
+                            if o != s {
+                                if riichi_at[o].is_some() {
+                                    passed_after_riichi[o][nt] = true;
+                                }
+                                since_last[o][nt] = true;
+                                passed_hand_chg[o][nt] = true;
+                            }
+                        }
+                    }
+                }
                 if idx < keep_from {
                     let base = s * 98;
                     prefix[base + 91] += 0.25;
@@ -516,12 +606,16 @@ pub fn build_v6_sanma_features(
                     consumed_in_meld[s][t] += 1;
                 }
             }
-            if mi + 1 == seat.melds.len()
+            if !v62
+                && mi + 1 == seat.melds.len()
                 && m.kind == MeldKindSanma::Pon
                 && let Some(pf) = primary
             {
                 kuikae_blocked[s][pf.tile_type().index()] = true;
             }
+        }
+        if v62 && let Some(kt) = pending_pon_kuikae[s] {
+            kuikae_blocked[s][kt] = true;
         }
     }
     if inv.pending_kan_present
@@ -835,21 +929,77 @@ pub fn build_v6_sanma_features(
     }
 
     let opp_hist = match obs.opp_tallies {
+        Some(t) if v62 => {
+            let ch = u32::from(obs.completed_hands.unwrap_or(0));
+            [t[0].to_opp_hist_row_v3(ch), t[1].to_opp_hist_row_v3(ch)]
+        }
         Some(t) => [t[0].to_opp_hist_row(), t[1].to_opp_hist_row()],
         None => [[0.0f32; OPP_HIST_DIM]; OPP_COUNT_3P],
     };
 
-    Ok(DefenseFeaturesV6Sanma {
-        tiles,
-        global_ctx: g,
-        opp_ctx,
-        events: ev_rows,
-        prefix_summary: prefix,
-        unknown_red: inv.unknown_red,
-        opp_hist,
-        candidates: obs.candidates.clone(),
-        window,
-    })
+    let mut g_ext = [0.0f32; 8];
+    let mut oc_ext = [[0.0f32; 8]; OPP_COUNT_3P];
+    if v62 {
+        let mut unseen_dora = u16::from(inv.unknown_red[0]) + u16::from(inv.unknown_red[1]);
+        let mut own_hand_dora = u16::from(own_hand_red5[0]) + u16::from(own_hand_red5[1]);
+        for t in 0..SANMA27_COUNT {
+            unseen_dora += u16::from(inv.unknown[t]) * u16::from(dora_cnt[t]);
+            own_hand_dora += u16::from(own_hand_cnt[t]) * u16::from(dora_cnt[t]);
+        }
+        let nt = usize::from(SANMA27_NORTH);
+        let own_kita_dora = u16::from(obs.seats[0].kita_count)
+            * u16::from(1u8.saturating_add(dora_cnt[nt]));
+        let actor_rel = obs.actor.raw();
+        g_ext[0] = (f32::from(unseen_dora) / 12.0).min(2.0);
+        g_ext[1] = f32::from(inv.unknown[nt]) / 4.0;
+        g_ext[2] = f32::from(dora_cnt[nt]) / 4.0;
+        g_ext[3] =
+            (f32::from(own_hand_dora + u16::from(meld_vis_dora[0]) + own_kita_dora) / 12.0)
+                .min(2.0);
+        g_ext[4] = ((12_000 - scores[0]) as f32 / 12_000.0).clamp(0.0, 1.5);
+        g_ext[5] = ((40_000 - scores[0]) as f32 / 20_000.0).clamp(-2.0, 2.5);
+        g_ext[6] = f32::from(seat_draws_left_sanma(obs.live_wall_remaining, actor_rel, 0)) / 19.0;
+        g_ext[7] = f32::from(river_cnt[1][nt] > 0 || river_cnt[2][nt] > 0);
+
+        let pending_kita_actor: Option<usize> = if obs.phase == DecisionPhase::CallResponse
+            && let Some(PublicEventSanma::KitaDeclared { actor }) =
+                last_turn_ev_idx.and_then(|i| obs.events.get(i))
+        {
+            Some(actor.index())
+        } else {
+            None
+        };
+        for oi in 0..OPP_COUNT_3P {
+            let s = oi + 1;
+            let other_opp = 3 - s;
+            oc_ext[oi][0] = ((12_000 - scores[s]) as f32 / 12_000.0).clamp(0.0, 1.5);
+            oc_ext[oi][1] = ((40_000 - scores[s]) as f32 / 20_000.0).clamp(-2.0, 2.5);
+            oc_ext[oi][2] = f32::from(river_cnt[s][nt] > 0);
+            oc_ext[oi][3] = f32::from(after_own_riichi[s][nt]);
+            oc_ext[oi][4] = (f32::from(streak[s]) / 18.0).min(1.5);
+            oc_ext[oi][5] =
+                f32::from(seat_draws_left_sanma(obs.live_wall_remaining, actor_rel, s as u8))
+                    / 19.0;
+            oc_ext[oi][6] = ((scores[s] - scores[other_opp]) as f32 / 25_000.0).clamp(-2.0, 2.0);
+            oc_ext[oi][7] = f32::from(pending_kita_actor == Some(s));
+        }
+    }
+
+    Ok((
+        DefenseFeaturesV6Sanma {
+            tiles,
+            global_ctx: g,
+            opp_ctx,
+            events: ev_rows,
+            prefix_summary: prefix,
+            unknown_red: inv.unknown_red,
+            opp_hist,
+            candidates: obs.candidates.clone(),
+            window,
+        },
+        g_ext,
+        oc_ext,
+    ))
 }
 
 /// Lightweight scalar-only feature builder for `DTB5S` export (`encode_header_v5_sanma`).
@@ -860,6 +1010,21 @@ pub fn build_v6_sanma_features(
 pub fn build_v6_sanma_header_features(
     obs: &PublicObservationSanma,
     window: usize,
+) -> Result<DefenseFeaturesV6Sanma> {
+    build_v6_sanma_header_features_versioned(obs, window, false)
+}
+
+pub fn build_v62_sanma_header_features(
+    obs: &PublicObservationSanma,
+    window: usize,
+) -> Result<DefenseFeaturesV6Sanma> {
+    build_v6_sanma_header_features_versioned(obs, window, true)
+}
+
+fn build_v6_sanma_header_features_versioned(
+    obs: &PublicObservationSanma,
+    window: usize,
+    v62: bool,
 ) -> Result<DefenseFeaturesV6Sanma> {
     let inv: InventorySanma = obs.validate()?;
 
@@ -910,6 +1075,10 @@ pub fn build_v6_sanma_header_features(
     }
 
     let opp_hist = match obs.opp_tallies {
+        Some(t) if v62 => {
+            let ch = u32::from(obs.completed_hands.unwrap_or(0));
+            [t[0].to_opp_hist_row_v3(ch), t[1].to_opp_hist_row_v3(ch)]
+        }
         Some(t) => [t[0].to_opp_hist_row(), t[1].to_opp_hist_row()],
         None => [[0.0f32; OPP_HIST_DIM]; OPP_COUNT_3P],
     };

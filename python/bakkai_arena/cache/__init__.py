@@ -58,6 +58,7 @@ from .sanma_codec import (
     iter_dtb5_packets,
     unpack_dtb5_packet_blobs,
     unpack_opp_hist_sanma_25,
+    unpack_opp_hist_sanma_32,
 )
 from .sanma_cuda_decoder import (
     cuda_decode_v5_sanma_available,
@@ -75,17 +76,22 @@ from .sanma_schema import (
     CAND_SANMA_DIM,
     CODEC_V5_SANMA_VERSION,
     COMPACT_LANCE_V5_SANMA_SCHEMA,
+    COMPACT_LANCE_V5_SANMA_SCHEMA_V3,
     COMPACT_V5_SANMA_PACKET_SCHEMA,
+    COMPACT_V5_SANMA_PACKET_SCHEMA_V3,
     DEFAULT_WINDOW_SANMA,
     EVENT_ENCODING_SANMA_V3,
     EVENT_SANMA_DIM,
     FEATURE_SCHEMA_SANMA_V6,
+    FEATURE_SCHEMA_SANMA_V62,
     GLOBAL_CTX_SANMA_DIM,
+    GLOBAL_CTX_SANMA_V62_DIM,
     HEADER_V5_SANMA_BYTES,
     HEADER_V5_SANMA_DTYPE,
     LABEL_SCHEMA_SANMA_V1,
     OPP_COUNT_3P,
     OPP_CTX_SANMA_DIM,
+    OPP_CTX_SANMA_V62_DIM,
     OPP_HIST_SANMA_ACTIVE_COLS,
     OPP_HIST_SANMA_ACTIVE_DIM,
     PREFIX_SANMA_DIM,
@@ -97,6 +103,8 @@ from .sanma_schema import (
     SEAT_COUNT_3P,
     STYLE_PRIOR_SANMA_BYTES,
     STYLE_PRIOR_SANMA_DTYPE,
+    STYLE_SCHEMA_SANMA_V2,
+    STYLE_SCHEMA_SANMA_V3,
     TILE_SANMA_DIM,
 )
 
@@ -108,10 +116,13 @@ def export_bkr_sanma_dtb5(
     split: str = "train",
     per_kyoku: int | None = None,
     call_response_per_kyoku: int = 2,
+    discard_call_response_per_kyoku: int = 0,
     window: int = DEFAULT_WINDOW_SANMA,
     chunk_size: int = 128,
     seed: int = 42,
     format_tag: str = "compact-v5-sanma",
+    schema_version: int = 2,
+    importance_sample: bool = False,
 ) -> bytes:
     """Export one 3P `BKR1` replay buffer directly into `DTB5` (`CompactV5-Sanma`) bytes with zero JSON."""
     return bytes(
@@ -121,10 +132,13 @@ def export_bkr_sanma_dtb5(
             split=split,
             per_kyoku=per_kyoku,
             call_response_per_kyoku=int(call_response_per_kyoku),
+            discard_call_response_per_kyoku=int(discard_call_response_per_kyoku),
             window=int(window),
             chunk_size=int(chunk_size),
             seed=int(seed),
             format_tag=format_tag,
+            schema_version=int(schema_version),
+            importance_sample=bool(importance_sample),
         )
     )
 
@@ -136,10 +150,13 @@ def export_xml_sanma_dtb5(
     split: str = "train",
     per_kyoku: int | None = None,
     call_response_per_kyoku: int = 2,
+    discard_call_response_per_kyoku: int = 0,
     window: int = DEFAULT_WINDOW_SANMA,
     chunk_size: int = 128,
     seed: int = 42,
     format_tag: str = "compact-v5-sanma",
+    schema_version: int = 2,
+    importance_sample: bool = False,
 ) -> bytes:
     """Export one standard Hanchan Red-Dora Sanma replay XML directly into `DTB5` bytes (zero JSON/MJAI)."""
     return bytes(
@@ -149,10 +166,13 @@ def export_xml_sanma_dtb5(
             split=split,
             per_kyoku=per_kyoku,
             call_response_per_kyoku=int(call_response_per_kyoku),
+            discard_call_response_per_kyoku=int(discard_call_response_per_kyoku),
             window=int(window),
             chunk_size=int(chunk_size),
             seed=int(seed),
             format_tag=format_tag,
+            schema_version=int(schema_version),
+            importance_sample=bool(importance_sample),
         )
     )
 
@@ -164,15 +184,19 @@ def _unpack_sanma_counts(raw_counts: dict | None) -> dict | None:
 
     n = len(raw_counts["decision_id"])
     completed = np.frombuffer(raw_counts["completed_hands_bytes"], dtype=np.uint8, count=n).copy()
-    live26 = np.frombuffer(raw_counts["live26_bytes"], dtype="<i8", count=n * 2 * 26).reshape(n, 2, 26).copy()
-    prior26 = np.frombuffer(raw_counts["prior26_bytes"], dtype="<i8", count=n * 2 * 26).reshape(n, 2, 26).copy()
-    return {
+    out: dict = {
         "group": list(raw_counts["group"]),
         "decision_id": list(raw_counts["decision_id"]),
         "completed_hands": completed,
-        "live26": live26,
-        "prior26": prior26,
+        "tally_dim": int(raw_counts.get("tally_dim", 29 if "live29_bytes" in raw_counts else 26)),
     }
+    if "live29_bytes" in raw_counts:
+        out["live29"] = np.frombuffer(raw_counts["live29_bytes"], dtype="<i8", count=n * 2 * 29).reshape(n, 2, 29).copy()
+        out["prior29"] = np.frombuffer(raw_counts["prior29_bytes"], dtype="<i8", count=n * 2 * 29).reshape(n, 2, 29).copy()
+    else:
+        out["live26"] = np.frombuffer(raw_counts["live26_bytes"], dtype="<i8", count=n * 2 * 26).reshape(n, 2, 26).copy()
+        out["prior26"] = np.frombuffer(raw_counts["prior26_bytes"], dtype="<i8", count=n * 2 * 26).reshape(n, 2, 26).copy()
+    return out
 
 
 def export_sanma_with_audit(
@@ -182,22 +206,28 @@ def export_sanma_with_audit(
     split: str = "train",
     per_kyoku: int | None = None,
     call_response_per_kyoku: int = 64,
+    discard_call_response_per_kyoku: int = 0,
     window: int = DEFAULT_WINDOW_SANMA,
     chunk_size: int = 128,
     seed: int = 42,
     format_tag: str = "compact-v5-sanma",
     include_counts: bool = False,
+    schema_version: int = 2,
+    importance_sample: bool = False,
 ) -> tuple[bytes, dict, dict | None]:
     """Export one Sanma XML string or sealed BKR1 buffer into `(dtb5_bytes, stats, optional_counts)`."""
     kwargs = dict(
         split=split,
         per_kyoku=per_kyoku,
         call_response_per_kyoku=int(call_response_per_kyoku),
+        discard_call_response_per_kyoku=int(discard_call_response_per_kyoku),
         window=int(window),
         chunk_size=int(chunk_size),
         seed=int(seed),
         format_tag=format_tag,
         include_counts=bool(include_counts),
+        schema_version=int(schema_version),
+        importance_sample=bool(importance_sample),
     )
     if isinstance(source, (bytes, bytearray, memoryview)):
         raw = bytes(source)
@@ -233,10 +263,13 @@ def export_sanma_batch_with_audit(
     split: str = "train",
     per_kyoku: int | None = None,
     call_response_per_kyoku: int = 64,
+    discard_call_response_per_kyoku: int = 0,
     window: int = DEFAULT_WINDOW_SANMA,
     chunk_size: int = 128,
     seed: int = 42,
     format_tag: str = "compact-v5-sanma",
+    schema_version: int = 2,
+    importance_sample: bool = False,
 ) -> list[tuple[bytes | None, dict | None, str | None]]:
     """Export a batch of `(game_id, is_bkr, payload_bytes)` in parallel via Rust Rayon (GIL released)."""
     raw = _native.export_sanma_batch_with_audit(
@@ -244,10 +277,13 @@ def export_sanma_batch_with_audit(
         split=split,
         per_kyoku=per_kyoku,
         call_response_per_kyoku=int(call_response_per_kyoku),
+        discard_call_response_per_kyoku=int(discard_call_response_per_kyoku),
         window=int(window),
         chunk_size=int(chunk_size),
         seed=int(seed),
         format_tag=format_tag,
+        schema_version=int(schema_version),
+        importance_sample=bool(importance_sample),
     )
     return [
         (bytes(buf) if buf is not None else None, dict(stats) if stats is not None else None, err)
@@ -359,17 +395,21 @@ __all__ = [
     "CODEC_V5_SANMA_VERSION",
     "COMPACT_LANCE_V4_SCHEMA",
     "COMPACT_LANCE_V5_SANMA_SCHEMA",
+    "COMPACT_LANCE_V5_SANMA_SCHEMA_V3",
     "COMPACT_V4_PACKET_SCHEMA",
     "COMPACT_V5_SANMA_PACKET_SCHEMA",
+    "COMPACT_V5_SANMA_PACKET_SCHEMA_V3",
     "DEFAULT_WINDOW_SANMA",
     "EVENT_ENCODING_SANMA_V3",
     "EVENT_ENCODING_V2",
     "EVENT_SANMA_DIM",
     "FEATURE_SCHEMA_SANMA_V6",
+    "FEATURE_SCHEMA_SANMA_V62",
     "FEATURE_SCHEMA_V6",
     "FU_CLASSES",
     "FU_CLASSES_LEGACY_5",
     "GLOBAL_CTX_SANMA_DIM",
+    "GLOBAL_CTX_SANMA_V62_DIM",
     "HEADER_V4_BYTES",
     "HEADER_V4_DTYPE",
     "HEADER_V5_SANMA_BYTES",
@@ -379,6 +419,7 @@ __all__ = [
     "METADATA_COLUMNS",
     "OPP_COUNT_3P",
     "OPP_CTX_SANMA_DIM",
+    "OPP_CTX_SANMA_V62_DIM",
     "OPP_HIST_ACTIVE_COLS",
     "OPP_HIST_RESERVED_COLS",
     "OPP_HIST_SANMA_ACTIVE_COLS",
@@ -396,6 +437,8 @@ __all__ = [
     "STYLE_PRIOR_DTYPE",
     "STYLE_PRIOR_SANMA_BYTES",
     "STYLE_PRIOR_SANMA_DTYPE",
+    "STYLE_SCHEMA_SANMA_V2",
+    "STYLE_SCHEMA_SANMA_V3",
     "TILE_SANMA_DIM",
     "VARIABLE_COLUMNS",
     "WAIT_SHAPES",
@@ -443,6 +486,7 @@ __all__ = [
     "unpack_dtb5_packet_blobs",
     "unpack_opp_hist_21",
     "unpack_opp_hist_sanma_25",
+    "unpack_opp_hist_sanma_32",
     "verify_cuda_decode_v4_parity",
     "verify_cuda_decode_v5_sanma_parity",
     "write_dtb4_stream_to_lance",

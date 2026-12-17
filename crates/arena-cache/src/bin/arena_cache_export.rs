@@ -388,7 +388,9 @@ fn run_sanma_export(args: &Args) -> Result<()> {
         chunk_size: args.chunk,
         per_kyoku: args.per_kyoku,
         call_response_per_kyoku: args.call_response_per_kyoku,
+        discard_call_response_per_kyoku: 0,
         seed: args.stage_seed,
+        ..Default::default()
     };
 
     let selected: Vec<(String, PathBuf)> = files
@@ -480,6 +482,8 @@ fn run_sanma_export(args: &Args) -> Result<()> {
                         agg.rows_emitted += rows.len() as u64;
                         agg.call_response_rows += st.call_response_rows;
                         agg.kita_declared_rows += st.kita_declared_rows;
+                        agg.kakan_declared_rows += st.kakan_declared_rows;
+                        agg.discard_call_rows += st.discard_call_rows;
                     } else {
                         agg.rows_emitted += remaining as u64;
                         agg.call_response_rows += rows[..remaining]
@@ -546,6 +550,8 @@ fn run_sanma_export(args: &Args) -> Result<()> {
             "call_response_rows": agg.call_response_rows,
             "kita_events": agg.kita_events,
             "kita_declared_rows": agg.kita_declared_rows,
+            "kakan_declared_rows": agg.kakan_declared_rows,
+            "discard_call_rows": agg.discard_call_rows,
             "call_response_rows_rejected": agg.call_response_rows_rejected,
             "audit_ron_not_eligible": agg.audit_ron_not_eligible,
         });

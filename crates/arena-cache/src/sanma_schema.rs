@@ -8,8 +8,12 @@ pub use arena_lut::bitpack::{
 use serde::{Deserialize, Serialize};
 
 pub const FEATURE_SCHEMA_SANMA_V6: &str = "defense-sanma-v6";
+pub const FEATURE_SCHEMA_SANMA_V62: &str = "defense-sanma-v6.2";
 pub const EVENT_SCHEMA_SANMA_V3: &str = "defense-public-events-v3-sanma";
-pub const COMPACT_V5_SANMA_PACKET_SCHEMA: &str = "defense-compact-v5-sanma-packet-v1";
+pub const COMPACT_V5_SANMA_PACKET_SCHEMA: &str = "defense-compact-v5-sanma-packet-v2";
+pub const COMPACT_V5_SANMA_PACKET_SCHEMA_V3: &str = "defense-compact-v5-sanma-packet-v3";
+pub const STYLE_SCHEMA_SANMA_V2: &str = "sanma-style32-v2";
+pub const STYLE_SCHEMA_SANMA_V3: &str = "sanma-style32-v3";
 pub const DEFAULT_SANMA_FORMAT_TAG: &str = "compact-v5-sanma";
 
 pub const SEAT_COUNT_3P: usize = 3;
@@ -18,17 +22,20 @@ pub const DEFAULT_WINDOW_SANMA: usize = 160;
 
 pub const TILE_SANMA_DIM: usize = 96;
 pub const GLOBAL_CTX_SANMA_DIM: usize = 40;
+pub const GLOBAL_CTX_SANMA_V62_DIM: usize = 48;
 pub const OPP_CTX_SANMA_DIM: usize = 40;
+pub const OPP_CTX_SANMA_V62_DIM: usize = 48;
 pub const EVENT_SANMA_DIM: usize = 84;
 pub const PREFIX_SANMA_DIM: usize = 326;
 pub const CAND_SANMA_DIM: usize = 29;
 
-pub const HEADER_V5_SANMA_BYTES: usize = 180;
-pub const STYLE_PRIOR_SANMA_BYTES: usize = 100;
+pub const HEADER_V5_SANMA_BYTES: usize = 208;
+pub const STYLE_PRIOR_SANMA_BYTES: usize = 128;
 
-pub const OPP_HIST_SANMA_ACTIVE_DIM: usize = 25;
+pub const OPP_HIST_SANMA_ACTIVE_DIM: usize = 32;
 pub const OPP_HIST_SANMA_ACTIVE_COLS: [usize; OPP_HIST_SANMA_ACTIVE_DIM] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 26, 28, 29,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 30, 31,
 ];
 
 /// Bounded native Sanma tile type (`0..27`):

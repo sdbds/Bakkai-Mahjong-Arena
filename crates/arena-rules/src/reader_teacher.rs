@@ -16,6 +16,7 @@ pub const LABEL_SCHEMA_SANMA_V1: &str = "defense-reader-sanma-label-v1";
 pub const TEACHER_VERSION: &str = "native-reader-v2.4";
 pub const TEACHER_VERSION_V3: &str = "native-reader-v3.1";
 pub const TEACHER_VERSION_SANMA: &str = "native-reader-sanma-v1.1";
+pub const TEACHER_VERSION_SANMA_V12: &str = "native-reader-sanma-v1.2";
 /// Seven fu buckets for `han <= 4` wins: 20, 25, 30, 40, 50, 60, 70+
 /// (fits in the existing 3-bit `fu_code` with `7` reserved for invalid / `han >= 5`).
 pub const FU_BUCKETS: [u8; 7] = [20, 25, 30, 40, 50, 60, 70];
@@ -143,6 +144,9 @@ pub struct ReaderInput {
     /// True when `CallResponse` is a `KitaDeclared` window (Ron on North allowed, NO Chankan yaku).
     #[serde(default)]
     pub is_kita_ron_window: bool,
+    /// True when `CallResponse` is a `ClosedKan` (`Ankan`) window (Ron permitted strictly for Kokushi Musou).
+    #[serde(default)]
+    pub is_ankan_ron_window: bool,
     /// Bitmask of `Face37` (`0..37`) held in the viewer's own hand that the viewer can discard
     /// on this decision (keeps Tsumo gated by unseen pool while allowing 4th-copy Ron).
     #[serde(default)]
@@ -697,8 +701,15 @@ pub fn generate_sanma(input: &ReaderInput) -> Result<ReaderLabelsSanma, &'static
         labels.shape_valid[start..start + 7].fill(true);
 
         let win_is_red = matches!(face37, 35 | 36);
+        let ankan_only_ron = input.is_ankan_ron_window
+            && !can_draw_face
+            && !viewer_holds_face
+            && input.active_ron_face == Some(face37);
         for method in 0..2 {
             if (method == 0 && !can_ron_face) || (method == 1 && !can_draw_face) {
+                continue;
+            }
+            if method == 0 && ankan_only_ron && !(shape[5] || shape[6]) {
                 continue;
             }
             let index = f29 * 2 + method;
@@ -781,6 +792,7 @@ mod sanma_tests {
             active_ron_face: None,
             kita_count: 0,
             is_kita_ron_window: false,
+            is_ankan_ron_window: false,
             viewer_ron_face37_mask: 0,
         }
     }
@@ -907,5 +919,49 @@ mod sanma_tests {
         assert!(out.waits[5]); // 6p in Sanma27 (0..9 = 1p..9p, so 6p = 5)
         assert!(out.base_win_target[5 * 2]); // Ron on 6p MUST be legal
         assert!(!out.base_win_target[5 * 2 + 1]); // Tsumo on 6p MUST remain illegal (0 unseen copies)
+    }
+
+    #[test]
+    fn reader_teacher_sanma_ankan_ron_allows_kokushi_and_blocks_normal_hand() {
+        // 1. Normal hand waiting on 6p (face37=14) when all 4 copies of 6p are in opponent's pending Ankan:
+        // `is_ankan_ron_window = true` MUST block Ron on 6p!
+        let mut inp = base_sanma_input();
+        inp.concealed = vec![10, 11, 12, 12, 13, 24, 25, 26, 19, 19];
+        inp.melds = vec![ReaderMeld {
+            kind: MeldKind::Pon,
+            faces: vec![31, 31, 31],
+        }];
+        inp.unavailable = vec![14, 14, 14, 14];
+        inp.active_ron_face = Some(14);
+        inp.is_ankan_ron_window = true;
+
+        let out_norm = generate_sanma(&inp).unwrap();
+        assert!(out_norm.waits[5]);
+        assert!(
+            !out_norm.base_win_target[5 * 2],
+            "non-Kokushi hand must NOT rob Ankan"
+        );
+
+        // 2. Kokushi Musou single wait on 1m (face37=0 -> Sanma27=18) when all 4 copies of 1m are in pending Ankan:
+        // `is_ankan_ron_window = true` MUST allow Ron on 1m (shape[5] = kokushi)!
+        let mut kok = base_sanma_input();
+        // 13 concealed: 9m(8), 1p(9), 9p(17), 1s(18), 9s(26), E(27), S(28), W(29), N(30), P(31), F(32), C(33), C(33)
+        kok.concealed = vec![8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33, 33];
+        kok.indicators = vec![10]; // 2p (disjoint from 1m)
+        kok.unavailable = vec![0, 0, 0, 0]; // all 4 copies of 1m in pending Ankan
+        kok.active_ron_face = Some(0);
+        kok.is_ankan_ron_window = true;
+
+        let out_kok = generate_sanma(&kok).unwrap();
+        assert!(out_kok.waits[18]); // 1m in Sanma27
+        assert!(out_kok.shape_target[18 * 7 + 5]); // kokushi single wait
+        assert!(
+            out_kok.base_win_target[18 * 2],
+            "Kokushi Musou MUST be allowed to rob Ankan"
+        );
+        assert!(
+            !out_kok.base_win_target[18 * 2 + 1],
+            "Tsumo with 0 unseen copies must stay false"
+        );
     }
 }

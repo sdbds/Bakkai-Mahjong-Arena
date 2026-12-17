@@ -50,12 +50,22 @@ __device__ __constant__ uint8_t C_SUIT_BUCKET_27[27] = {
 
 __device__ __constant__ uint8_t C_SCORE_COLS[9] = {15,16,17,21,22,23,24,25,26};
 
-__device__ __constant__ uint8_t C_HIST_ACTIVE_25[25] = {
-    0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,26,28,29
-};
-
 __device__ __forceinline__ uint16_t load_u16_le(const uint8_t* p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+__device__ __forceinline__ int16_t load_i16_le(const uint8_t* p) {
+    return (int16_t)load_u16_le(p);
+}
+
+__device__ __forceinline__ int seat_draws_left(int live_wall, int actor_rel, int seat) {
+    int next_draw = (actor_rel % 3 + 1) % 3;
+    int offset = (seat % 3 + 3 - next_draw) % 3;
+    return (live_wall > offset) ? ((live_wall - 1 - offset) / 3 + 1) : 0;
+}
+
+__device__ __forceinline__ float clampf(float x, float lo, float hi) {
+    return fmaxf(lo, fminf(hi, x));
 }
 
 __device__ __forceinline__ float load_f32_le(const uint8_t* p) {
@@ -106,7 +116,7 @@ struct SanmaOutTraits<true> {
     static __device__ __forceinline__ uint8_t zero_flag() { return 0u; }
 };
 
-template <bool COMPACT>
+template <bool COMPACT, bool V62>
 __device__ __forceinline__ void decode_compact_v5_sanma_impl(
     const uint8_t* __restrict__ headers,
     const uint8_t* __restrict__ style_priors,
@@ -160,7 +170,7 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
     const int row = blockIdx.x;
     if (row >= N) return;
     const int tid = threadIdx.x;
-    const uint8_t* hdr = headers + (size_t)row * 180;
+    const uint8_t* hdr = headers + (size_t)row * 208;
 
     // Compact shared memory replay state (~1.68 KiB) with 15 boolean [3][27] maps bit-packed into uint32_t.
     __shared__ uint8_t sh_own_cnt[27];
@@ -291,8 +301,10 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
         sh_sv[1] = 0;
         sh_pref_active = 0;
     }
-    for (int i = tid; i < 326; i += 64) {
-        s_stage.pref[i] = 0.0f;
+    if (!V62) {
+        for (int i = tid; i < 326; i += 64) {
+            s_stage.pref[i] = 0.0f;
+        }
     }
     for (int i = tid; i < 270; i += 64) {
         s_cs_buf[i] = 0;
@@ -335,7 +347,7 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
         out_inv_prob[row] = load_f32_le(hdr + 12);
 
         float* pref = s_stage.pref;
-        if (hist_inc) {
+        if (!V62 && hist_inc) {
             pref[324] = 1.0f;
             sh_pref_active = 1;
         }
@@ -349,6 +361,8 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
         uint16_t fm_g[3] = {0,0,0}, lm_g[3] = {0,0,0}, fk_g[3] = {0,0,0}, lk_g[3] = {0,0,0};
         uint8_t dsm[3] = {0,0,0}, dsk[3] = {0,0,0};
         uint8_t has_m[3] = {0,0,0}, has_k[3] = {0,0,0}, pk_pend[3] = {0,0,0}, om_pend[3] = {0,0,0};
+        int8_t pend_pon_kuikae[3] = {-1, -1, -1};
+        int pend_kita_actor = -1;
         uint8_t unclaimed_rc[27];
         #pragma unroll
         for (int t = 0; t < 27; ++t) unclaimed_rc[t] = 0;
@@ -368,8 +382,11 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
         const uint8_t* ebuf;
         uint32_t elen;
         if (ev_offs != nullptr) {
+            uint32_t ev_cap = (uint32_t)ev_stride;
             uint32_t e_start = ev_offs[row];
             uint32_t e_end = ev_offs[row + 1];
+            if (e_start > ev_cap) e_start = ev_cap;
+            if (e_end > ev_cap) e_end = ev_cap;
             ebuf = ev_data + e_start;
             elen = (e_end >= e_start) ? (e_end - e_start) : 0u;
         } else {
@@ -409,7 +426,7 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
         }
         int eff_window = (window > 0) ? window : total_ev;
         int keep_from = (total_ev > eff_window) ? (total_ev - eff_window) : 0;
-        if (keep_from > 0) sh_pref_active = 1;
+        if (!V62 && keep_from > 0) sh_pref_active = 1;
 
         const FeatT F_ONE = Tr::one_feat();
         const FlagT FL_ONE = Tr::one_flag();
@@ -433,7 +450,7 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
                 int s = b0 & 3;
                 if (s < 3) {
                     if (erow != nullptr) { erow[s] = F_ONE; erow[7] = F_ONE; }
-                    if (in_prefix) {
+                    if (!V62 && in_prefix) {
                         int base = s * 98;
                         pref[base + 92] = 0.0f;
                         pref[base + 93] = 1.0f;
@@ -444,7 +461,7 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
                 int s = b0 & 3;
                 if (s < 3) {
                     if (erow != nullptr) { erow[s] = F_ONE; erow[8] = F_ONE; }
-                    if (in_prefix) {
+                    if (!V62 && in_prefix) {
                         int base = s * 98;
                         pref[base + 92] = 0.0f;
                         pref[base + 93] = 0.0f;
@@ -461,12 +478,25 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
                     dsk[s] = 0;
                     sh_after_lk[s] = 0u;
                     pk_pend[s] = 1;
-                    if (in_prefix) pref[s * 98 + 91] += 0.25f;
+                    if (V62) {
+                        sh_passed_hchg[s] = 0u;
+                        if (rule_kr) {
+                            uint32_t nbit = 1u << 23;
+                            for (int o = 0; o < 3; ++o) {
+                                if (o == s) continue;
+                                sh_since_last[o] |= nbit;
+                                sh_passed_hchg[o] |= nbit;
+                                if (sh_riichi_at[o] >= 0) sh_passed_after_r[o] |= nbit;
+                            }
+                        }
+                    } else if (in_prefix) {
+                        pref[s * 98 + 91] += 0.25f;
+                    }
                 }
             } else if (b0 < 0x14) {
                 int s = b0 & 3;
                 if (s < 3 && erow != nullptr) { erow[s] = F_ONE; erow[6] = F_ONE; erow[10 + 23] = F_ONE; erow[80] = F_ONE; }
-                if (phase == 2 && e_idx == last_turn_ev_idx) pending_k_cnt = 1;
+                if (phase == 2 && e_idx == last_turn_ev_idx) { pending_k_cnt = 1; pend_kita_actor = s; }
             } else if (b0 >= 0x40 && b0 < 0x80) {
                 uint8_t f29 = b0 & 0x3F;
                 if (f29 < 29) {
@@ -479,7 +509,7 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
                     n_dora_ind++;
                     if (f29 == 27) sh_ind_r5[0] = 1;
                     if (f29 == 28) sh_ind_r5[1] = 1;
-                    if (in_prefix) pref[294 + f29] += 0.25f;
+                    if (!V62 && in_prefix) pref[294 + f29] += 0.25f;
                 }
             } else if (b0 >= 0x80 && b0 < 0xC0) {
                 if (e_cur >= elen) {
@@ -523,6 +553,7 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
                             sh_passed_hchg[s] = 0u;
                         }
                         if (om_pend[s]) { sh_last_meld_d[s] = (int8_t)t; om_pend[s] = 0; }
+                        pend_pon_kuikae[s] = -1;
                         if (sh_ep[s][t] < 0) sh_ep[s][t] = (int16_t)pt;
                         sh_lp[s][t] = (int16_t)pt;
                         if (sh_eg[s][t] < 0) sh_eg[s][t] = (int16_t)global_disc;
@@ -561,7 +592,7 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
                                 if (sh_riichi_at[o] >= 0) sh_passed_after_r[o] |= tbit;
                             }
                         }
-                        if (in_prefix) {
+                        if (!V62 && in_prefix) {
                             int base = s * 98;
                             pref[base + f29] += 0.25f;
                             if (origin == 0) pref[base + 29 + f29] += 0.25f;
@@ -590,7 +621,7 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
                     uint8_t f29 = ebuf[e_cur++];
                     if (nl < 4) mt[nl++] = f29;
                     if (f29 < 29) {
-                        if (in_prefix && !is_kd && s < 3 && mk < 4) pref[s * 98 + 58 + f29] += 0.25f;
+                        if (!V62 && in_prefix && !is_kd && s < 3 && mk < 4) pref[s * 98 + 58 + f29] += 0.25f;
                         if (f29 == 27 || f29 == 28) has_r = 1;
                         if (erow != nullptr) {
                             int found = -1;
@@ -636,6 +667,11 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
                         if (mk == 0 || mk == 1 || mk == 2) {
                             om_pend[s] = 1;
                         }
+                        if (mk == 0 && nl > 0 && mt[0] < 29) {
+                            pend_pon_kuikae[s] = (int8_t)C_FACE29_TO_T27[mt[0]];
+                        } else {
+                            pend_pon_kuikae[s] = -1;
+                        }
                         if (mk == 2) {
                             if (nl > 0 && mt[nl - 1] < 29) {
                                 uint8_t added_t = C_FACE29_TO_T27[mt[nl - 1]];
@@ -667,7 +703,7 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
                             for (int j = 0; j < 4; ++j) cm_faces[s][mi][j] = mt[j];
                             if (mk != 3) open_melds[s]++;
                         }
-                        if (in_prefix) {
+                        if (!V62 && in_prefix) {
                             int base = s * 98;
                             pref[base + 87 + mk] += 0.25f;
                             pref[base + 96] += 0.25f;
@@ -684,7 +720,7 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
             e_idx++;
         }
 
-        if (keep_from > 0) {
+        if (!V62 && keep_from > 0) {
             for (int s = 0; s < 3; ++s) {
                 int base = s * 98;
                 if (pref[base + 93] == 0.0f && pref[base + 94] == 0.0f) {
@@ -725,10 +761,13 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
                     if (!marked && f29 == pf) { sh_called_in_meld[s][t]++; marked = 1; }
                     else { sh_consumed_in_meld[s][t]++; }
                 }
-                if (mi + 1 == mc && mk == 0 && pf >= 0 && pf < 29) {
+                if (!V62 && mi + 1 == mc && mk == 0 && pf >= 0 && pf < 29) {
                     uint8_t pt = C_FACE29_TO_T27[pf];
                     if (pt < 27) sh_kuikae_blk[s] |= (1u << pt);
                 }
+            }
+            if (V62 && pend_pon_kuikae[s] >= 0 && pend_pon_kuikae[s] < 27) {
+                sh_kuikae_blk[s] = (1u << pend_pon_kuikae[s]);
             }
         }
 
@@ -775,8 +814,10 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
             sh_unknown[t] = (uint8_t)(u < 0 ? 0 : (u > 4 ? 4 : u));
         }
 
-        // Write global_ctx [40]
-        FeatT* g = out_global_ctx + (size_t)row * 40;
+        // Write global_ctx [40] (or [48] in V6.2)
+        const int G_DIM = V62 ? 48 : 40;
+        const int OC_DIM = V62 ? 48 : 40;
+        FeatT* g = out_global_ctx + (size_t)row * G_DIM;
         if (rw < 3) g[rw] = F_ONE;
         if (kyoku0 < 3) g[3 + kyoku0] = F_ONE;
         g[6] = Tr::from_f32(((float)rw * 3.0f + (float)kyoku0) / 5.0f);
@@ -815,6 +856,30 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
         if (is_kw) g[38] = F_ONE;
         if (is_kanw) g[39] = F_ONE;
 
+        int32_t v62_scores[3] = {0, 0, 0};
+        int v62_actor_rel = 0;
+        if (V62) {
+            for (int s = 0; s < 3; ++s) {
+                v62_scores[s] = (int32_t)load_i16_le(hdr + 198 + s * 2) * 100;
+            }
+            v62_actor_rel = (int)(hdr[204] & 3u);
+            int unseen_dora = (int)sh_unk_red[0] + (int)sh_unk_red[1];
+            int own_hand_dora = (int)sh_own_r5[0] + (int)sh_own_r5[1];
+            for (int t = 0; t < 27; ++t) {
+                unseen_dora += (int)sh_unknown[t] * (int)sh_dora_cnt[t];
+                own_hand_dora += (int)sh_own_cnt[t] * (int)sh_dora_cnt[t];
+            }
+            int own_kita_dora = (int)sh_kita_cnt[0] * (1 + (int)sh_dora_cnt[23]);
+            g[40] = Tr::from_f32(fminf((float)unseen_dora / 12.0f, 2.0f));
+            g[41] = Tr::from_f32((float)sh_unknown[23] / 4.0f);
+            g[42] = Tr::from_f32((float)sh_dora_cnt[23] / 4.0f);
+            g[43] = Tr::from_f32(fminf((float)(own_hand_dora + (int)meld_vis_dora[0] + own_kita_dora) / 12.0f, 2.0f));
+            g[44] = Tr::from_f32(clampf((float)(12000 - v62_scores[0]) / 12000.0f, 0.0f, 1.5f));
+            g[45] = Tr::from_f32(clampf((float)(40000 - v62_scores[0]) / 20000.0f, -2.0f, 2.5f));
+            g[46] = Tr::from_f32((float)seat_draws_left((int)live_wall, v62_actor_rel, 0) / 19.0f);
+            if (sh_river_cnt[1][23] > 0 || sh_river_cnt[2][23] > 0) g[47] = F_ONE;
+        }
+
         uint8_t opp_r[2] = { (uint8_t)(hdr[8] & 3), (uint8_t)(hdr[9] & 3) };
         int all_r[3] = { self_r != 0, opp_r[0] != 0, opp_r[1] != 0 };
 
@@ -827,7 +892,7 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
             out_shanten_valid[(size_t)row * 2 + oi] = sv;
             if ((om >> 5) & 1) out_tenpai_target[(size_t)row * 2 + oi] = FL_ONE;
             out_shanten_target[(size_t)row * 2 + oi] = (IdxT)hdr[10 + oi];
-            FeatT* oc = out_opp_ctx + ((size_t)row * 2 + oi) * 40;
+            FeatT* oc = out_opp_ctx + ((size_t)row * 2 + oi) * OC_DIM;
             if (opp_r[oi] < 3) oc[opp_r[oi]] = F_ONE;
             oc[3] = Tr::from_f32((float)cm_cnt[s] / 4.0f);
             oc[4] = Tr::from_f32((float)open_melds[s] / 4.0f);
@@ -869,6 +934,17 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
             oc[37] = Tr::from_f32(fminf((float)fk_g[s] / 55.0f, 2.0f));
             oc[38] = Tr::from_f32(fminf((float)lk_g[s] / 55.0f, 2.0f));
             oc[39] = Tr::from_f32(fminf((float)dsk[s] / 20.0f, 2.0f));
+            if (V62) {
+                int other_opp = 3 - s;
+                oc[40] = Tr::from_f32(clampf((float)(12000 - v62_scores[s]) / 12000.0f, 0.0f, 1.5f));
+                oc[41] = Tr::from_f32(clampf((float)(40000 - v62_scores[s]) / 20000.0f, -2.0f, 2.5f));
+                if (sh_river_cnt[s][23] > 0) oc[42] = F_ONE;
+                if (sh_after_own_r[s] & (1u << 23)) oc[43] = F_ONE;
+                oc[44] = Tr::from_f32(fminf((float)streak[s] / 18.0f, 1.5f));
+                oc[45] = Tr::from_f32((float)seat_draws_left((int)live_wall, v62_actor_rel, s) / 19.0f);
+                oc[46] = Tr::from_f32(clampf((float)(v62_scores[s] - v62_scores[other_opp]) / 25000.0f, -2.0f, 2.0f));
+                if (pend_kita_actor == s) oc[47] = F_ONE;
+            }
         }
     }
 
@@ -882,8 +958,11 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
         const uint8_t* vb;
         uint32_t v_end;
         if (var_offs != nullptr) {
+            uint32_t var_cap = (uint32_t)var_stride;
             uint32_t v_start = var_offs[row];
             uint32_t v_end_abs = var_offs[row + 1];
+            if (v_start > var_cap) v_start = var_cap;
+            if (v_end_abs > var_cap) v_end_abs = var_cap;
             vb = var_data + v_start;
             v_end = (v_end_abs >= v_start) ? (v_end_abs - v_start) : 0u;
         } else {
@@ -1025,21 +1104,17 @@ __device__ __forceinline__ void decode_compact_v5_sanma_impl(
     __syncthreads();
 
     // Phase 2: Coalesced parallel flush of prefix, opp_hist, and base_win_valid (before reusing s_stage for tiles)
-    if (sh_pref_active) {
+    if (!V62 && out_prefix != nullptr && sh_pref_active) {
         FeatT* pref_dst = out_prefix + (size_t)row * 326;
         for (int i = tid; i < 326; i += 64) {
             pref_dst[i] = Tr::from_f32(s_stage.pref[i]);
         }
     }
-    if (style_mode != 2 && tid < 50) {
+    if (style_mode != 2) {
         const uint8_t* hsrc = (style_mode == 1 && style_priors != nullptr)
-            ? (style_priors + (size_t)row * 100) : (hdr + 70);
-        int oi = tid / 25;
-        int k = tid % 25;
+            ? (style_priors + (size_t)row * 128) : (hdr + 70);
         FeatT val = Tr::from_f16_bits(load_u16_le(hsrc + tid * 2));
-        FeatT* oh = out_opp_hist + ((size_t)row * 2 + oi) * 32;
-        oh[C_HIST_ACTIVE_25[k]] = val;
-        if (k == 0) oh[27] = val;
+        out_opp_hist[(size_t)row * 64 + tid] = val;
     }
     if (tid < 58) {
         if (sh_sv[0]) out_base_win_valid[((size_t)row * 2 + 0) * 58 + tid] = 1;
@@ -1234,7 +1309,7 @@ extern "C" __global__ __launch_bounds__(64) void decode_compact_v5_sanma_fp32_ke
     uint8_t* __restrict__ out_fu_valid,
     float* __restrict__ out_inv_prob
 ) {
-    decode_compact_v5_sanma_impl<false>(
+    decode_compact_v5_sanma_impl<false, false>(
         headers, style_priors, ev_data, ev_offs, ev_lens, ev_stride,
         var_data, var_offs, var_lens, var_stride,
         N, max_l, max_k, style_mode, window,
@@ -1289,7 +1364,117 @@ extern "C" __global__ __launch_bounds__(64) void decode_compact_v5_sanma_compact
     uint8_t* __restrict__ out_fu_valid,
     float* __restrict__ out_inv_prob
 ) {
-    decode_compact_v5_sanma_impl<true>(
+    decode_compact_v5_sanma_impl<true, false>(
+        headers, style_priors, ev_data, ev_offs, ev_lens, ev_stride,
+        var_data, var_offs, var_lens, var_stride,
+        N, max_l, max_k, style_mode, window,
+        out_tiles, out_global_ctx, out_opp_ctx, out_events, out_event_valid,
+        out_prefix, out_candidates, out_cand_valid, out_opp_hist,
+        out_count_target, out_count_support, out_wait_target, out_tenpai_target,
+        out_shanten_target, out_shanten_valid, out_ron_target, out_ron_valid,
+        out_shape_target, out_shape_valid, out_base_win_target, out_base_win_valid,
+        out_yaku_target, out_yaku_valid, out_han_target, out_han_valid,
+        out_fu_target, out_fu_valid, out_inv_prob
+    );
+}
+
+extern "C" __global__ __launch_bounds__(64) void decode_compact_v5_sanma_v62_fp32_kernel(
+    const uint8_t* __restrict__ headers,
+    const uint8_t* __restrict__ style_priors,
+    const uint8_t* __restrict__ ev_data,
+    const uint32_t* __restrict__ ev_offs,
+    const int32_t* __restrict__ ev_lens,
+    int ev_stride,
+    const uint8_t* __restrict__ var_data,
+    const uint32_t* __restrict__ var_offs,
+    const int32_t* __restrict__ var_lens,
+    int var_stride,
+    int N, int max_l, int max_k, int style_mode, int window,
+    float* __restrict__ out_tiles,
+    float* __restrict__ out_global_ctx,
+    float* __restrict__ out_opp_ctx,
+    float* __restrict__ out_events,
+    float* __restrict__ out_event_valid,
+    float* __restrict__ out_prefix,
+    float* __restrict__ out_candidates,
+    uint8_t* __restrict__ out_cand_valid,
+    float* __restrict__ out_opp_hist,
+    int64_t* __restrict__ out_count_target,
+    uint8_t* __restrict__ out_count_support,
+    float* __restrict__ out_wait_target,
+    float* __restrict__ out_tenpai_target,
+    int64_t* __restrict__ out_shanten_target,
+    uint8_t* __restrict__ out_shanten_valid,
+    float* __restrict__ out_ron_target,
+    uint8_t* __restrict__ out_ron_valid,
+    float* __restrict__ out_shape_target,
+    uint8_t* __restrict__ out_shape_valid,
+    float* __restrict__ out_base_win_target,
+    uint8_t* __restrict__ out_base_win_valid,
+    float* __restrict__ out_yaku_target,
+    uint8_t* __restrict__ out_yaku_valid,
+    int64_t* __restrict__ out_han_target,
+    uint8_t* __restrict__ out_han_valid,
+    int64_t* __restrict__ out_fu_target,
+    uint8_t* __restrict__ out_fu_valid,
+    float* __restrict__ out_inv_prob
+) {
+    decode_compact_v5_sanma_impl<false, true>(
+        headers, style_priors, ev_data, ev_offs, ev_lens, ev_stride,
+        var_data, var_offs, var_lens, var_stride,
+        N, max_l, max_k, style_mode, window,
+        out_tiles, out_global_ctx, out_opp_ctx, out_events, out_event_valid,
+        out_prefix, out_candidates, out_cand_valid, out_opp_hist,
+        out_count_target, out_count_support, out_wait_target, out_tenpai_target,
+        out_shanten_target, out_shanten_valid, out_ron_target, out_ron_valid,
+        out_shape_target, out_shape_valid, out_base_win_target, out_base_win_valid,
+        out_yaku_target, out_yaku_valid, out_han_target, out_han_valid,
+        out_fu_target, out_fu_valid, out_inv_prob
+    );
+}
+
+extern "C" __global__ __launch_bounds__(64) void decode_compact_v5_sanma_v62_compact_kernel(
+    const uint8_t* __restrict__ headers,
+    const uint8_t* __restrict__ style_priors,
+    const uint8_t* __restrict__ ev_data,
+    const uint32_t* __restrict__ ev_offs,
+    const int32_t* __restrict__ ev_lens,
+    int ev_stride,
+    const uint8_t* __restrict__ var_data,
+    const uint32_t* __restrict__ var_offs,
+    const int32_t* __restrict__ var_lens,
+    int var_stride,
+    int N, int max_l, int max_k, int style_mode, int window,
+    uint16_t* __restrict__ out_tiles,
+    uint16_t* __restrict__ out_global_ctx,
+    uint16_t* __restrict__ out_opp_ctx,
+    uint16_t* __restrict__ out_events,
+    uint8_t* __restrict__ out_event_valid,
+    uint16_t* __restrict__ out_prefix,
+    uint16_t* __restrict__ out_candidates,
+    uint8_t* __restrict__ out_cand_valid,
+    uint16_t* __restrict__ out_opp_hist,
+    uint8_t* __restrict__ out_count_target,
+    uint8_t* __restrict__ out_count_support,
+    uint8_t* __restrict__ out_wait_target,
+    uint8_t* __restrict__ out_tenpai_target,
+    uint8_t* __restrict__ out_shanten_target,
+    uint8_t* __restrict__ out_shanten_valid,
+    uint8_t* __restrict__ out_ron_target,
+    uint8_t* __restrict__ out_ron_valid,
+    uint8_t* __restrict__ out_shape_target,
+    uint8_t* __restrict__ out_shape_valid,
+    uint8_t* __restrict__ out_base_win_target,
+    uint8_t* __restrict__ out_base_win_valid,
+    uint8_t* __restrict__ out_yaku_target,
+    uint8_t* __restrict__ out_yaku_valid,
+    uint8_t* __restrict__ out_han_target,
+    uint8_t* __restrict__ out_han_valid,
+    uint8_t* __restrict__ out_fu_target,
+    uint8_t* __restrict__ out_fu_valid,
+    float* __restrict__ out_inv_prob
+) {
+    decode_compact_v5_sanma_impl<true, true>(
         headers, style_priors, ev_data, ev_offs, ev_lens, ev_stride,
         var_data, var_offs, var_lens, var_stride,
         N, max_l, max_k, style_mode, window,

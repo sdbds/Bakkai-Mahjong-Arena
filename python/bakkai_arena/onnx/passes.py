@@ -396,12 +396,14 @@ def compress_weights_to_fp16_with_stats(
     min_elements: int = 256,
     max_abs: float = 65000.0,
     min_ndim: int = 2,
+    exclude_names: set[str] | frozenset[str] | Sequence[str] | None = None,
 ) -> tuple[onnx.ModelProto, dict[str, int]]:
     """Store large FP32 static weight initializers as FP16 + leading `Cast(FLOAT16 -> FLOAT)`."""
     assert_no_control_flow_subgraphs(model_proto, pass_name="compress_weights_to_fp16")
     graph = model_proto.graph
     graph_inputs = {vi.name for vi in graph.input if vi.name}
     graph_outputs = {vo.name for vo in graph.output if vo.name}
+    excluded = set(exclude_names) if exclude_names is not None else set()
     used_names = _collect_used_names(graph)
     used_node_names = _collect_used_node_names(graph)
 
@@ -413,7 +415,12 @@ def compress_weights_to_fp16_with_stats(
     for init in graph.initializer:
         if init.data_type != TensorProto.FLOAT:
             continue
-        if init.name in graph_inputs or init.name in graph_outputs or len(init.dims) < int(min_ndim):
+        if (
+            init.name in graph_inputs
+            or init.name in graph_outputs
+            or init.name in excluded
+            or len(init.dims) < int(min_ndim)
+        ):
             kept_fp32 += 1
             continue
         arr = numpy_helper.to_array(init)
@@ -451,10 +458,15 @@ def compress_weights_to_fp16(
     min_elements: int = 256,
     max_abs: float = 65000.0,
     min_ndim: int = 2,
+    exclude_names: set[str] | frozenset[str] | Sequence[str] | None = None,
 ) -> tuple[onnx.ModelProto, int]:
     """Store large FP32 static weight initializers as FP16 + leading `Cast(FLOAT16 -> FLOAT)`."""
     mp, stats = compress_weights_to_fp16_with_stats(
-        model_proto, min_elements=min_elements, max_abs=max_abs, min_ndim=min_ndim
+        model_proto,
+        min_elements=min_elements,
+        max_abs=max_abs,
+        min_ndim=min_ndim,
+        exclude_names=exclude_names,
     )
     return mp, stats["converted_fp16"]
 

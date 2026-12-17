@@ -1,6 +1,6 @@
 //! Bit-exact `CompactV5-Sanma` (`DTB5S` wire format) binary encoder & in-memory exporters.
 //!
-//! Packs `HEADER_V5_SANMA` (`180 B`) + `STYLE_PRIOR_SANMA` (`100 B`) + `events-v3-sanma` opcodes
+//! Packs `HEADER_V5_SANMA` (`208 B`) + `STYLE_PRIOR_SANMA` (`128 B`) + `events-v3-sanma` opcodes
 //! (`0x0C..=0x0E` Kita, `0x10..=0x12` KitaDeclared) + sparse `var_blob` (`7 B` cmask, `58` shape slots,
 //! `116` win slots) directly from validated `PublicObservationSanma` + `ReaderLabelsSanma`.
 
@@ -10,15 +10,16 @@ use crate::labels::Split;
 use crate::observation::{DecisionPhase, RiichiState};
 use crate::sanma_obs::{MeldKindSanma, PublicEventSanma, PublicObservationSanma};
 use crate::sanma_schema::{
-    COMPACT_V5_SANMA_PACKET_SCHEMA, DEFAULT_SANMA_FORMAT_TAG, EVENT_SCHEMA_SANMA_V3,
-    FEATURE_SCHEMA_SANMA_V6, HEADER_V5_SANMA_BYTES, OPP_COUNT_3P, SANMA27_COUNT, SANMA29_COUNT,
-    STYLE_PRIOR_SANMA_BYTES,
+    COMPACT_V5_SANMA_PACKET_SCHEMA, COMPACT_V5_SANMA_PACKET_SCHEMA_V3, DEFAULT_SANMA_FORMAT_TAG,
+    EVENT_SCHEMA_SANMA_V3, FEATURE_SCHEMA_SANMA_V6, FEATURE_SCHEMA_SANMA_V62,
+    HEADER_V5_SANMA_BYTES, OPP_COUNT_3P, SANMA27_COUNT, SANMA29_COUNT, STYLE_PRIOR_SANMA_BYTES,
+    STYLE_SCHEMA_SANMA_V2, STYLE_SCHEMA_SANMA_V3,
 };
 use crate::schema::{CacheError, Result};
-use crate::style_tally::{OPP_HIST_SANMA_ACTIVE_DIM, StyleTallySanma, pack_opp_hist_active25};
+use crate::style_tally::{OPP_HIST_SANMA_ACTIVE_DIM, StyleTallySanma, pack_opp_hist_sanma32};
 use arena_rules::reader_teacher::{
     FU_BUCKETS, LABEL_SCHEMA_SANMA_V1, ReaderLabelsSanma, SHAPE_NAMES, TEACHER_VERSION_SANMA,
-    YAKU_NAMES,
+    TEACHER_VERSION_SANMA_V12, YAKU_NAMES,
 };
 use serde_json::json;
 use std::io::Write;
@@ -34,6 +35,8 @@ pub struct SanmaTrainingRow {
     pub ron_eligible: bool,
     pub observation: PublicObservationSanma,
     pub features: crate::features_v6_sanma::DefenseFeaturesV6Sanma,
+    /// Optional V6.2 full 6-input features (`global_ctx[48]`, `opp_ctx[2,48]`, no `prefix`).
+    pub features_v62: Option<crate::features_v6_sanma::DefenseFeaturesV62Sanma>,
     /// Ground-truth concealed counts `[2, 27]` (`0..=4`).
     pub count_target: [[u8; SANMA27_COUNT]; OPP_COUNT_3P],
     /// Ground-truth legal ron per candidate × opponent (`[K][2]`).
@@ -112,6 +115,13 @@ pub fn encode_event_v5_sanma(event: &PublicEventSanma, out: &mut Vec<u8>) -> Res
 }
 
 pub fn encode_header_v5_sanma(row: &SanmaTrainingRow) -> Result<[u8; HEADER_V5_SANMA_BYTES]> {
+    encode_header_v5_sanma_versioned(row, false)
+}
+
+pub fn encode_header_v5_sanma_versioned(
+    row: &SanmaTrainingRow,
+    v62: bool,
+) -> Result<[u8; HEADER_V5_SANMA_BYTES]> {
     let obs = &row.observation;
     let feat = &row.features;
     let g = &feat.global_ctx;
@@ -218,22 +228,40 @@ pub fn encode_header_v5_sanma(row: &SanmaTrainingRow) -> Result<[u8; HEADER_V5_S
     h[65] = obs.completed_hands.unwrap_or(255);
     // @66..70 reserved zero
 
-    // Pack opp_hist_packed [2, 25] fp16 -> 100 bytes at @70..170
+    // Pack opp_hist_packed [2, 32] fp16 -> 128 bytes at @70..198
     let mut hoff = 70usize;
     for oi in 0..OPP_COUNT_3P {
-        let active25 = pack_opp_hist_active25(&feat.opp_hist[oi]);
-        for &val in &active25 {
+        let active32 = pack_opp_hist_sanma32(&feat.opp_hist[oi]);
+        for &val in &active32 {
             h[hoff..hoff + 2].copy_from_slice(&f32_to_f16_bits(val).to_le_bytes());
             hoff += 2;
         }
     }
-    debug_assert_eq!(hoff, 170);
-    // @170..180 pad zero
+    debug_assert_eq!(hoff, 198);
+    if v62 {
+        // @198..204: viewer-relative exact scores / 100 as 3 × i16 LE
+        for s in 0..3 {
+            let sc = (obs.seats[s].score / 100).clamp(i32::from(i16::MIN), i32::from(i16::MAX))
+                as i16;
+            h[198 + s * 2..200 + s * 2].copy_from_slice(&sc.to_le_bytes());
+        }
+        // @204: (actor_rel & 0x3) | (1 << 2: has_v62_scores) | (1 << 3: is_v62_schema)
+        h[204] = (obs.actor.raw() & 0x3) | (1 << 2) | (1 << 3);
+        // @205..208 remain zero
+    }
     Ok(h)
 }
 
 pub fn encode_style_prior_sanma(
     prior: Option<&[StyleTallySanma; OPP_COUNT_3P]>,
+) -> [u8; STYLE_PRIOR_SANMA_BYTES] {
+    encode_style_prior_sanma_versioned(prior, false, 0)
+}
+
+pub fn encode_style_prior_sanma_versioned(
+    prior: Option<&[StyleTallySanma; OPP_COUNT_3P]>,
+    v62: bool,
+    completed_hands: u32,
 ) -> [u8; STYLE_PRIOR_SANMA_BYTES] {
     let mut out = [0u8; STYLE_PRIOR_SANMA_BYTES];
     let Some(tallies) = prior else {
@@ -241,9 +269,13 @@ pub fn encode_style_prior_sanma(
     };
     let mut off = 0usize;
     for t in tallies {
-        let row = t.to_opp_hist_row();
-        let active25 = pack_opp_hist_active25(&row);
-        for &v in &active25 {
+        let row = if v62 {
+            t.to_opp_hist_row_v3(completed_hands)
+        } else {
+            t.to_opp_hist_row()
+        };
+        let active32 = pack_opp_hist_sanma32(&row);
+        for &v in &active32 {
             out[off..off + 2].copy_from_slice(&f32_to_f16_bits(v).to_le_bytes());
             off += 2;
         }
@@ -383,7 +415,7 @@ pub fn encode_var_blob_sanma(row: &SanmaTrainingRow, out: &mut Vec<u8>) -> Resul
     Ok(())
 }
 
-/// Write a `DTB5` (`CompactV5-Sanma`) streaming packet directly to `writer`.
+/// Write a `DTB5` (`CompactV5-Sanma`) streaming packet directly to `writer` (V6.1 `schema_version=2`).
 pub fn write_compact_v5_sanma_packet<W: Write>(
     writer: &mut W,
     rows: &[SanmaTrainingRow],
@@ -391,9 +423,22 @@ pub fn write_compact_v5_sanma_packet<W: Write>(
     split: Split,
     format_tag: &str,
 ) -> Result<()> {
+    write_compact_v5_sanma_packet_versioned(writer, rows, window, split, format_tag, 2)
+}
+
+/// Write a `DTB5` (`CompactV5-Sanma`) streaming packet for `schema_version=2` (V6.1) or `3` (V6.2).
+pub fn write_compact_v5_sanma_packet_versioned<W: Write>(
+    writer: &mut W,
+    rows: &[SanmaTrainingRow],
+    window: usize,
+    split: Split,
+    format_tag: &str,
+    schema_version: u8,
+) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
+    let v62 = schema_version >= 3;
     let n = rows.len();
     let mut headers_raw = Vec::with_capacity(n * HEADER_V5_SANMA_BYTES);
     let mut prior_raw = Vec::with_capacity(n * STYLE_PRIOR_SANMA_BYTES);
@@ -410,9 +455,10 @@ pub fn write_compact_v5_sanma_packet<W: Write>(
     ev_offs.push(0u32);
 
     for row in rows {
-        let h = encode_header_v5_sanma(row)?;
+        let h = encode_header_v5_sanma_versioned(row, v62)?;
         headers_raw.extend_from_slice(&h);
-        let sp = encode_style_prior_sanma(row.prior_tallies.as_ref());
+        let ch = u32::from(row.observation.completed_hands.unwrap_or(0));
+        let sp = encode_style_prior_sanma_versioned(row.prior_tallies.as_ref(), v62, ch);
         prior_raw.extend_from_slice(&sp);
 
         encode_var_blob_sanma(row, &mut var_data)?;
@@ -432,13 +478,34 @@ pub fn write_compact_v5_sanma_packet<W: Write>(
         ron_flags.push(row.ron_eligible);
     }
 
+    let packet_schema = if v62 {
+        COMPACT_V5_SANMA_PACKET_SCHEMA_V3
+    } else {
+        COMPACT_V5_SANMA_PACKET_SCHEMA
+    };
+    let feature_schema = if v62 {
+        FEATURE_SCHEMA_SANMA_V62
+    } else {
+        FEATURE_SCHEMA_SANMA_V6
+    };
+    let teacher_version = if v62 {
+        TEACHER_VERSION_SANMA_V12
+    } else {
+        TEACHER_VERSION_SANMA
+    };
+    let style_schema = if v62 {
+        STYLE_SCHEMA_SANMA_V3
+    } else {
+        STYLE_SCHEMA_SANMA_V2
+    };
+
     let meta = json!({
-        "packet_schema": COMPACT_V5_SANMA_PACKET_SCHEMA,
+        "packet_schema": packet_schema,
         "format_tag": if format_tag.is_empty() { DEFAULT_SANMA_FORMAT_TAG } else { format_tag },
-        "feature_schema": FEATURE_SCHEMA_SANMA_V6,
+        "feature_schema": feature_schema,
         "event_encoding": EVENT_SCHEMA_SANMA_V3,
         "label_schema": LABEL_SCHEMA_SANMA_V1,
-        "teacher_version": TEACHER_VERSION_SANMA,
+        "teacher_version": teacher_version,
         "mode": "sanma",
         "split": split,
         "rows": n,
@@ -449,6 +516,7 @@ pub fn write_compact_v5_sanma_packet<W: Write>(
         "header_bytes": HEADER_V5_SANMA_BYTES,
         "style_prior_bytes": STYLE_PRIOR_SANMA_BYTES,
         "opp_hist_active_dim": OPP_HIST_SANMA_ACTIVE_DIM,
+        "style_schema": style_schema,
         "reader_axes": {
             "yaku": YAKU_NAMES.as_slice(),
             "shape": SHAPE_NAMES.as_slice(),

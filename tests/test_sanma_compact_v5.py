@@ -444,7 +444,7 @@ def test_sanma_compact_v5_cuda_packed_dict_prior_and_ev_lens_validation():
     # Populate distinct non-zero float16 values in style_prior so style_mode="prior" differs from "live".
     prior = pkt["style_prior"].copy()
     rng = np.random.default_rng(2026)
-    prior["opp_hist_packed"] = rng.uniform(0.1, 0.9, size=(n, 2, 25)).astype(np.float16)
+    prior["opp_hist_packed"] = rng.uniform(0.1, 0.9, size=(n, 2, 32)).astype(np.float16)
 
     ev_lens = np.fromiter((len(b) for b in ev_blobs), dtype=np.int32, count=n)
     var_lens = np.fromiter((len(b) for b in var_blobs), dtype=np.int32, count=n)
@@ -629,7 +629,7 @@ def test_sanma_lance_store_integrity_rollback_and_zero_copy_unit(tmp_path, monke
         Session=_FakeSession,
         LanceDataset=_FakeDataset,
         LanceOperation=types.SimpleNamespace(Overwrite=_FakeOverwrite),
-        dataset=lambda path, version=None: _FakeDataset(path, stored_tables[str(path)], version=version or 1),
+        dataset=lambda path, version=None, session=None: _FakeDataset(path, stored_tables[str(path)], version=version or 1),
     )
     monkeypatch.setattr(sls, "_require_lance", lambda: (pa, fake_lance, _FakeFrag, _fake_write_fragments))
 
@@ -685,3 +685,192 @@ def test_sanma_lance_store_integrity_rollback_and_zero_copy_unit(tmp_path, monke
         storage.raw_batch([0, n])
     with pytest.raises(IndexError):
         storage.raw_batch([-1])
+
+
+def test_sanma_ordinary_discard_call_response_export_decode_and_stats():
+    from bakkai_arena.cache import export_sanma_with_audit
+
+    buf, stats, counts = export_sanma_with_audit(
+        "sanma-dc-001",
+        SAMPLE_SANMA_KAKAN_XML,
+        split="dev",
+        call_response_per_kyoku=64,
+        discard_call_response_per_kyoku=64,
+        include_counts=True,
+    )
+    assert stats["kyokus_rejected"] == 0
+    assert stats["call_response_rows_rejected"] == 0
+    assert stats["discard_call_rows"] == 1
+    assert stats["kakan_declared_rows"] == 2
+    assert stats["call_response_rows"] == 3
+    assert stats["rows_emitted"] == 7
+    assert counts is not None and len(counts["decision_id"]) == 7
+
+    pkt = next(iter_dtb5_packets(buf))
+    headers, var_blobs, ev_blobs = unpack_dtb5_packet_blobs(pkt)
+    batch = CompactV5SanmaCodec().decode(
+        headers, var_blobs, ev_blobs, style_prior=pkt["style_prior"], style_mode="live", as_torch=False
+    )
+    dc_rows = np.where(
+        (batch["global_ctx"][:, 23] > 0.5)
+        & (batch["global_ctx"][:, 38] < 0.5)
+        & (batch["global_ctx"][:, 39] < 0.5)
+    )[0]
+    assert len(dc_rows) == 1
+    r = int(dc_rows[0])
+    assert ":call:s1" in pkt["meta"]["decision_ids"][r]
+    assert not bool(batch["candidate_valid"][r].any())
+    assert not bool(batch["ron_valid"][r].any())
+    assert bool(batch["wait_valid"][r].all())
+    ev_v = batch["event_valid"][r] > 0.5
+    last_ev = batch["events"][r, np.where(ev_v)[0][-1]]
+    assert last_ev[4] > 0.5  # Discard event at tail
+    assert last_ev[2] > 0.5  # Seat 0 relative to viewer Seat 1 is rel seat 2 (kamicha)
+    # 5p (t27=4) must NOT be marked passed for Seat 2 (opp 0 for viewer 1) during live CallResponse
+    assert batch["tiles"][r, 0, 4, 37] == 0.0
+    assert batch["tiles"][r, 0, 4, 38] == 0.0
+
+    # BKR1 path produces byte-for-byte identical DTB5 packet
+    bkr = BkrReplay.from_tenhou_sanma_xml(SAMPLE_SANMA_KAKAN_XML)
+    buf_bkr = bkr.export_sanma_dtb5(
+        "sanma-dc-001", split="dev", call_response_per_kyoku=64, discard_call_response_per_kyoku=64
+    )
+    assert buf_bkr == buf
+
+
+@pytest.mark.cuda
+def test_sanma_ordinary_discard_call_response_cuda_parity():
+    if not cuda_decode_v5_sanma_available():
+        pytest.skip("CUDA/CuPy unavailable")
+    dtb5 = export_xml_sanma_dtb5(
+        "sanma-dc-cuda-001",
+        SAMPLE_SANMA_KAKAN_XML,
+        split="dev",
+        call_response_per_kyoku=64,
+        discard_call_response_per_kyoku=64,
+    )
+    pkt = next(iter_dtb5_packets(dtb5))
+    headers, var_blobs, ev_blobs = unpack_dtb5_packet_blobs(pkt)
+    for sm in ("live", "prior", "zero"):
+        diffs = verify_cuda_decode_v5_sanma_parity(
+            headers, var_blobs, ev_blobs, style_prior=pkt["style_prior"], style_mode=sm, atol=1e-5
+        )
+        assert max(diffs.values()) <= 1e-5
+
+
+def test_sanma_v62_schema_v3_codec_lance_kita_passed_and_non_latching_kuikae(tmp_path):
+    from bakkai_arena.cache import (
+        COMPACT_LANCE_V5_SANMA_SCHEMA_V3,
+        COMPACT_V5_SANMA_PACKET_SCHEMA_V3,
+        FEATURE_SCHEMA_SANMA_V62,
+        STYLE_SCHEMA_SANMA_V3,
+        export_sanma_with_audit,
+    )
+
+    buf, stats, counts = export_sanma_with_audit(
+        "sanma-v62-001",
+        SAMPLE_SANMA_XML,
+        split="train",
+        per_kyoku=None,
+        call_response_per_kyoku=4,
+        discard_call_response_per_kyoku=4,
+        include_counts=True,
+        schema_version=3,
+        importance_sample=False,
+    )
+    assert stats["kyokus_rejected"] == 0
+    assert counts is not None and counts["tally_dim"] == 29
+    assert counts["live29"].shape == (stats["rows_emitted"], 2, 29)
+    assert counts["prior29"].shape == (stats["rows_emitted"], 2, 29)
+
+    pkt = next(iter_dtb5_packets(buf))
+    assert pkt["meta"]["packet_schema"] == COMPACT_V5_SANMA_PACKET_SCHEMA_V3
+    assert pkt["meta"]["feature_schema"] == FEATURE_SCHEMA_SANMA_V62
+    assert pkt["meta"]["style_schema"] == STYLE_SCHEMA_SANMA_V3
+    assert pkt["meta"]["teacher_version"] == "native-reader-sanma-v1.2"
+
+    headers, var_blobs, ev_blobs = unpack_dtb5_packet_blobs(pkt)
+    batch = CompactV5SanmaCodec().decode(
+        headers, var_blobs, ev_blobs, style_prior=pkt["style_prior"], style_mode="live", as_torch=False
+    )
+    n = len(headers)
+    assert "prefix" not in batch, "V6.2 6-input protocol must omit dead prefix"
+    assert batch["global_ctx"].shape == (n, 48)
+    assert batch["opp_ctx"].shape == (n, 2, 48)
+    assert batch["tiles"].shape == (n, 2, 27, 96)
+
+    # Post-Kita discard row for seat 0: seat 1 (opp 0) is in Riichi and passed seat 2's committed Kita -> North (23) passed_after_riichi=1!
+    post_kita_rows = [
+        i for i, d in enumerate(pkt["meta"]["decision_ids"])
+        if d.endswith(":s0") and ":kita:" not in d and ":call:" not in d
+    ]
+    assert len(post_kita_rows) >= 2
+    r_pk = post_kita_rows[-1]
+    assert batch["tiles"][r_pk, 0, 23, 36] == 1.0
+    assert batch["tiles"][r_pk, 0, 23, 37] == 1.0
+    assert batch["tiles"][r_pk, 0, 23, 38] == 1.0
+    # Viewer exact tobi proximity (35k -> 0.0) & 40k gap ((40k-35k)/20k = 0.25)
+    assert np.isclose(batch["global_ctx"][r_pk, 44], 0.0, atol=1e-6)
+    assert np.isclose(batch["global_ctx"][r_pk, 45], 0.25, atol=1e-6)
+    # Opp 0 (seat 1, 34k) vs Opp 1 (seat 2, 35k): score diff = -1000 / 25000 = -0.04
+    assert np.isclose(batch["opp_ctx"][r_pk, 0, 46], -1000.0 / 25000.0, atol=1e-6)
+    assert np.isclose(batch["opp_ctx"][r_pk, 1, 46], 1000.0 / 25000.0, atol=1e-6)
+
+    # Pending KitaDeclared CallResponse row for viewer 0: opp 1 (seat 2) has opp_ctx[:, 47] == 1.0!
+    kita_rows = [i for i, d in enumerate(pkt["meta"]["decision_ids"]) if ":kita:s0" in d]
+    assert len(kita_rows) == 1
+    assert batch["opp_ctx"][kita_rows[0], 0, 47] == 0.0
+    assert batch["opp_ctx"][kita_rows[0], 1, 47] == 1.0
+
+    # Non-latching kuikae_blocked on SAMPLE_SANMA_KAKAN_XML (after Seat 1's Pon of 5p + post-Pon discard E124,
+    # subsequent rows for viewer 0/2 MUST have kuikae_blocked[5p]=0.0, unlike V6.1 which latched it to 1.0!)
+    buf_k = export_xml_sanma_dtb5("sanma-v62-kakan", SAMPLE_SANMA_KAKAN_XML, call_response_per_kyoku=4, schema_version=3)
+    pkt_k = next(iter_dtb5_packets(buf_k))
+    hk, vk, ek = unpack_dtb5_packet_blobs(pkt_k)
+    bk = CompactV5SanmaCodec().decode(hk, vk, ek, style_prior=pkt_k["style_prior"], style_mode="live", as_torch=False)
+    assert np.all(bk["tiles"][:, :, :, 84] == 0.0), "V6.2 kuikae_blocked must clear after post-Pon discard"
+
+    # Lance v3 roundtrip
+    pytest.importorskip("lance")
+    manifest = write_dtb5_stream_to_lance(buf, tmp_path, rows_per_batch=4)
+    assert manifest["schema"] == COMPACT_LANCE_V5_SANMA_SCHEMA_V3
+    assert manifest["feature_schema"] == FEATURE_SCHEMA_SANMA_V62
+    assert manifest["style_schema"] == STYLE_SCHEMA_SANMA_V3
+    assert manifest["schema_version"] == 3
+    storage = CompactLanceV5SanmaStorage(tmp_path)
+    assert storage.schema_version == 3
+    dec = storage.decode_batch(list(range(n)), as_torch=False)
+    assert "prefix" not in dec
+    assert dec["global_ctx"].shape == (n, 48)
+    assert np.allclose(dec["global_ctx"], batch["global_ctx"], atol=1e-6)
+    assert np.allclose(dec["opp_ctx"], batch["opp_ctx"], atol=1e-6)
+
+
+@pytest.mark.cuda
+def test_sanma_v62_cuda_decode_parity_fp32_and_compact():
+    if not cuda_decode_v5_sanma_available():
+        pytest.skip("CUDA/CuPy unavailable")
+    for name, xml in (("kita", SAMPLE_SANMA_XML), ("kakan", SAMPLE_SANMA_KAKAN_XML)):
+        dtb5 = export_xml_sanma_dtb5(
+            f"sanma-v62-cuda-{name}",
+            xml,
+            split="dev",
+            call_response_per_kyoku=64,
+            discard_call_response_per_kyoku=64,
+            schema_version=3,
+        )
+        pkt = next(iter_dtb5_packets(dtb5))
+        headers, var_blobs, ev_blobs = unpack_dtb5_packet_blobs(pkt)
+        for compact in (False, True):
+            for sm in ("live", "prior", "zero"):
+                diffs = verify_cuda_decode_v5_sanma_parity(
+                    headers,
+                    var_blobs,
+                    ev_blobs,
+                    style_prior=pkt["style_prior"],
+                    style_mode=sm,
+                    schema_version=3,
+                    compact=compact,
+                    atol=1e-3 if compact else 1e-5,
+                )
+                assert max(diffs.values()) <= (1e-3 if compact else 1e-5)

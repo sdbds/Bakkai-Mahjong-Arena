@@ -409,10 +409,13 @@ class BkrReplay:
         split: str = "train",
         per_kyoku: int | None = None,
         call_response_per_kyoku: int = 2,
+        discard_call_response_per_kyoku: int = 0,
         window: int = 160,
         chunk_size: int = 128,
         seed: int = 42,
         format_tag: str = "compact-v5-sanma",
+        schema_version: int = 2,
+        importance_sample: bool = False,
     ) -> bytes:
         """Export to DTB5, which requires open tanyao and one red five each in pinzu and souzu."""
         return bytes(
@@ -422,10 +425,13 @@ class BkrReplay:
                 split=split,
                 per_kyoku=per_kyoku,
                 call_response_per_kyoku=int(call_response_per_kyoku),
+                discard_call_response_per_kyoku=int(discard_call_response_per_kyoku),
                 window=int(window),
                 chunk_size=int(chunk_size),
                 seed=int(seed),
                 format_tag=format_tag,
+                schema_version=int(schema_version),
+                importance_sample=bool(importance_sample),
             )
         )
 

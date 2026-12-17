@@ -4,8 +4,11 @@
 //! computes ground-truth labels via `arena_rules::reader_teacher::generate_sanma`,
 //! validates 108-tile conservation & recorded Ron eligibility, and packs `DTB5` packets.
 
-use crate::dtb5_sanma::{SanmaTrainingRow, write_compact_v5_sanma_packet};
-use crate::features_v6_sanma::{build_v6_sanma_features, build_v6_sanma_header_features};
+use crate::dtb5_sanma::{SanmaTrainingRow, write_compact_v5_sanma_packet_versioned};
+use crate::features_v6_sanma::{
+    DefenseFeaturesV6Sanma, build_v6_sanma_features, build_v6_sanma_header_features,
+    build_v62_sanma_features, build_v62_sanma_header_features,
+};
 use crate::labels::Split;
 use crate::observation::{DecisionPhase, DiscardOrigin, RiichiState};
 use crate::sanma_obs::{
@@ -13,11 +16,12 @@ use crate::sanma_obs::{
     PublicSeatSanma,
 };
 use crate::sanma_schema::{
-    CandidateKeySanma, DEFAULT_WINDOW_SANMA, OPP_COUNT_3P, RelativeSeat3, SANMA27_COUNT,
-    SEAT_COUNT_3P, Tile27, TileFace29,
+    CandidateKeySanma, DEFAULT_WINDOW_SANMA, GLOBAL_CTX_SANMA_DIM, OPP_COUNT_3P,
+    OPP_CTX_SANMA_DIM, PREFIX_SANMA_DIM, RelativeSeat3, SANMA27_COUNT, SEAT_COUNT_3P, Tile27,
+    TileFace29,
 };
 use crate::schema::{CacheError, Result};
-use crate::style_tally::{StyleTallyTrackerSanma, TALLY_SANMA_DIM};
+use crate::style_tally::{StyleTallyTrackerSanma, TALLY_SANMA_DIM, TALLY_SANMA_V3_DIM};
 use arena_lut::bitpack::{MeldKindCompact, MeldPack32};
 use arena_replay::{
     BkrDocument, BkrKyoku, BkrRecorderConfig, BkrStatus, BkrTableState, EventOpcode, EventWord32,
@@ -45,6 +49,7 @@ pub struct SanmaExportStats {
     pub kita_events: u64,
     pub kita_declared_rows: u64,
     pub kakan_declared_rows: u64,
+    pub discard_call_rows: u64,
     pub call_response_rows_rejected: u64,
     pub audit_ron_not_eligible: u64,
     pub kyoku_reject_reasons: Vec<String>,
@@ -59,7 +64,8 @@ pub struct SanmaExportStats {
     pub ipw_sum: f64,
 }
 
-/// Post-subsampling raw 26-field opponent style counts aligned 1-to-1 with emitted DTB5 rows.
+/// Post-subsampling raw opponent style counts aligned 1-to-1 with emitted DTB5 rows
+/// (`26` fields for V6.1 `schema_version=2`; `29` fields for V6.2 `schema_version=3`).
 #[derive(Clone, Debug, Default)]
 pub struct SanmaAuditCounts {
     pub groups: Vec<String>,
@@ -67,6 +73,9 @@ pub struct SanmaAuditCounts {
     pub completed_hands: Vec<u8>,
     pub live26: Vec<[[i64; TALLY_SANMA_DIM]; OPP_COUNT_3P]>,
     pub prior26: Vec<[[i64; TALLY_SANMA_DIM]; OPP_COUNT_3P]>,
+    pub live29: Vec<[[i64; TALLY_SANMA_V3_DIM]; OPP_COUNT_3P]>,
+    pub prior29: Vec<[[i64; TALLY_SANMA_V3_DIM]; OPP_COUNT_3P]>,
+    pub tally_dim: usize,
 }
 
 /// Verified provenance & canonical gameplay hash extracted from a `BKR1` or Tenhou Sanma XML document.
@@ -127,9 +136,24 @@ pub struct SanmaExportOptions {
     pub chunk_size: usize,
     /// If `Some(k)`, uniformly subsample up to `k` discard decisions per kyoku (`None` = keep all).
     pub per_kyoku: Option<usize>,
-    /// Number of `CallResponse` samples (Ron / KitaDeclared / Kakan windows) per kyoku.
+    /// Number of `CallResponse` samples (KitaDeclared / Kakan windows) per kyoku.
     pub call_response_per_kyoku: usize,
+    /// Number of ordinary opponent-discard `CallResponse` samples (legal Pon / Daiminkan / Ron
+    /// windows right after `Dahai`, `g[23]=1, g[38]=0, g[39]=0`) per kyoku (`0` = disabled).
+    pub discard_call_response_per_kyoku: usize,
     pub seed: u64,
+    /// Schema version: `2` = V6.1 (`defense-sanma-v6` / `sanma-style32-v2`),
+    /// `3` = V6.2 (`defense-sanma-v6.2` / `sanma-style32-v3`).
+    pub schema_version: u8,
+    /// Enable causal exact-IPW systematic PPS importance sampling over discards when `per_kyoku` is set.
+    pub importance_sample: bool,
+}
+
+impl SanmaExportOptions {
+    #[inline]
+    pub const fn is_v62(self) -> bool {
+        self.schema_version >= 3
+    }
 }
 
 impl Default for SanmaExportOptions {
@@ -140,9 +164,93 @@ impl Default for SanmaExportOptions {
             chunk_size: 128,
             per_kyoku: None,
             call_response_per_kyoku: 2,
+            discard_call_response_per_kyoku: 0,
             seed: 42,
+            schema_version: 2,
+            importance_sample: false,
         }
     }
+}
+
+/// Solve exact PPS inclusion probabilities `p_i = min(1.0, alpha * w_i)` with `sum_i p_i == limit`.
+pub fn solve_pps_probabilities(weights: &[f64], limit: usize) -> Vec<f64> {
+    let n = weights.len();
+    if n == 0 || limit == 0 {
+        return vec![0.0; n];
+    }
+    if n <= limit {
+        return vec![1.0; n];
+    }
+    let target = limit as f64;
+    let mut capped = vec![false; n];
+    let mut p = vec![0.0f64; n];
+    loop {
+        let mut n_capped = 0usize;
+        let mut sum_uncapped = 0.0f64;
+        for i in 0..n {
+            if capped[i] {
+                n_capped += 1;
+            } else {
+                sum_uncapped += weights[i];
+            }
+        }
+        let rem = target - (n_capped as f64);
+        if rem <= 0.0 || sum_uncapped <= 0.0 {
+            for i in 0..n {
+                p[i] = if capped[i] { 1.0 } else { 0.0 };
+            }
+            break;
+        }
+        let alpha = rem / sum_uncapped;
+        let mut newly_capped = false;
+        for i in 0..n {
+            if !capped[i] && alpha * weights[i] >= 1.0 {
+                capped[i] = true;
+                newly_capped = true;
+            }
+        }
+        if !newly_capped {
+            for i in 0..n {
+                p[i] = if capped[i] {
+                    1.0
+                } else {
+                    (alpha * weights[i]).min(1.0)
+                };
+            }
+            break;
+        }
+    }
+    p
+}
+
+/// Deterministic chronological systematic PPS sample of exact size `limit` with exact `ipw = 1/p_i`.
+pub fn sample_systematic_pps(weights: &[f64], limit: usize, seed_key: u64) -> (Vec<bool>, Vec<f32>) {
+    let n = weights.len();
+    if limit == 0 {
+        return (vec![false; n], vec![1.0; n]);
+    }
+    if n <= limit {
+        return (vec![true; n], vec![1.0; n]);
+    }
+    let probs = solve_pps_probabilities(weights, limit);
+    let u = ((splitmix64(seed_key) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+    let mut keep = vec![false; n];
+    let mut ipws = vec![1.0f32; n];
+    let mut cum = 0.0f64;
+    let mut next_k = 0usize;
+    for i in 0..n {
+        let pi = probs[i];
+        ipws[i] = if pi > 0.0 { (1.0 / pi) as f32 } else { 1.0 };
+        cum += pi;
+        if next_k < limit {
+            let thresh = u + (next_k as f64);
+            if cum > thresh || (i + 1 == n && next_k < limit) {
+                keep[i] = true;
+                next_k += 1;
+            }
+        }
+    }
+    (keep, ipws)
 }
 
 fn splitmix64(mut x: u64) -> u64 {
@@ -275,6 +383,7 @@ fn build_decision_row(
         window,
         inverse_probability,
         true,
+        false,
     )
 }
 
@@ -297,6 +406,7 @@ fn build_decision_row_with_mode(
     window: usize,
     inverse_probability: f32,
     full_features: bool,
+    v62: bool,
 ) -> Result<SanmaTrainingRow> {
     let mut seats_vec = Vec::with_capacity(SEAT_COUNT_3P);
     for rel in 0..SEAT_COUNT_3P {
@@ -362,9 +472,13 @@ fn build_decision_row_with_mode(
     for &tid in &st.concealed_tids[viewer] {
         own_hand.push(TileFace29::from_tid(tid)?);
     }
-    let current_draw = st.last_drawn_tid[viewer]
-        .map(TileFace29::from_tid)
-        .transpose()?;
+    let current_draw = if phase == DecisionPhase::AfterDraw {
+        st.last_drawn_tid[viewer]
+            .map(TileFace29::from_tid)
+            .transpose()?
+    } else {
+        None
+    };
 
     let mut dora_indicators = Vec::with_capacity(st.dora_count as usize);
     for i in 0..(st.dora_count as usize) {
@@ -487,6 +601,21 @@ fn build_decision_row_with_mode(
     let opp_tallies = tracker.opp_tallies(viewer);
     let opp_prior_tallies = tracker.opp_prior_tallies(viewer);
 
+    let pending_actor = match pending_decl {
+        Some(PendingDecl::KitaDeclared { actor })
+        | Some(PendingDecl::KanDeclared { actor, .. }) => Some(actor),
+        None if phase == DecisionPhase::CallResponse => {
+            st.last_discard.map(|(a, _)| usize::from(a))
+        }
+        None => None,
+    };
+    let actor_rel = match phase {
+        DecisionPhase::AfterDraw | DecisionPhase::AfterCall => rel_seat(viewer, viewer),
+        DecisionPhase::CallResponse => pending_actor
+            .map(|a| rel_seat(a, viewer))
+            .unwrap_or_else(|| rel_seat(usize::from(st.last_actor), viewer)),
+    };
+
     let obs = PublicObservationSanma {
         seats,
         own_hand,
@@ -494,7 +623,7 @@ fn build_decision_row_with_mode(
         round_wind: st.round_wind.min(2),
         kyoku: (st.hand_number + 1).clamp(1, 3),
         dealer: rel_seat(usize::from(st.dealer), viewer),
-        actor: rel_seat(usize::from(st.last_actor), viewer),
+        actor: actor_rel,
         phase,
         honba: st.honba.min(255) as u8,
         riichi_sticks: st.riichi_sticks.min(255) as u8,
@@ -515,10 +644,34 @@ fn build_decision_row_with_mode(
         completed_hands: tracker.completed_hands(),
     };
 
-    let features = if full_features {
-        build_v6_sanma_features(&obs, window)?
+    let (features, features_v62) = if v62 {
+        if full_features {
+            let f62 = build_v62_sanma_features(&obs, window)?;
+            let mut g40 = [0.0f32; GLOBAL_CTX_SANMA_DIM];
+            g40.copy_from_slice(&f62.global_ctx[..GLOBAL_CTX_SANMA_DIM]);
+            let mut oc40 = [[0.0f32; OPP_CTX_SANMA_DIM]; OPP_COUNT_3P];
+            for oi in 0..OPP_COUNT_3P {
+                oc40[oi].copy_from_slice(&f62.opp_ctx[oi][..OPP_CTX_SANMA_DIM]);
+            }
+            let f_compat = DefenseFeaturesV6Sanma {
+                tiles: f62.tiles.clone(),
+                global_ctx: g40,
+                opp_ctx: oc40,
+                events: f62.events.clone(),
+                prefix_summary: [0.0f32; PREFIX_SANMA_DIM],
+                unknown_red: f62.unknown_red,
+                opp_hist: f62.opp_hist,
+                candidates: f62.candidates.clone(),
+                window: f62.window,
+            };
+            (f_compat, Some(f62))
+        } else {
+            (build_v62_sanma_header_features(&obs, window)?, None)
+        }
+    } else if full_features {
+        (build_v6_sanma_features(&obs, window)?, None)
     } else {
-        build_v6_sanma_header_features(&obs, window)?
+        (build_v6_sanma_header_features(&obs, window)?, None)
     };
 
     // Build ground-truth concealed count_target [2, 27] and ReaderLabelsSanma [2]
@@ -537,14 +690,10 @@ fn build_decision_row_with_mode(
             .transpose()?,
         None => None,
     };
-    let pending_actor = match pending_decl {
-        Some(PendingDecl::KitaDeclared { actor })
-        | Some(PendingDecl::KanDeclared { actor, .. }) => Some(actor),
-        None if phase == DecisionPhase::CallResponse => {
-            st.last_discard.map(|(a, _)| usize::from(a))
-        }
-        None => None,
-    };
+    let is_ankan_window = matches!(
+        pending_decl,
+        Some(PendingDecl::KanDeclared { mp, .. }) if mp.kind() == MeldKindCompact::Ankan
+    );
     let viewer_ron_face37_mask: u64 =
         if matches!(phase, DecisionPhase::AfterDraw | DecisionPhase::AfterCall) {
             let mut mask = 0u64;
@@ -720,6 +869,7 @@ fn build_decision_row_with_mode(
             active_ron_face37
         };
         let opp_is_kita_window = is_kita_window && pending_actor != Some(abs);
+        let opp_is_ankan_window = v62 && is_ankan_window && pending_actor != Some(abs);
         let pending_kita_add = u8::from(matches!(
             pending_decl,
             Some(PendingDecl::KitaDeclared { actor }) if actor == abs
@@ -740,6 +890,7 @@ fn build_decision_row_with_mode(
                 active_ron_face: opp_active_ron_face37,
                 kita_count: st.kita_counts[abs].saturating_add(pending_kita_add),
                 is_kita_ron_window: opp_is_kita_window,
+                is_ankan_ron_window: opp_is_ankan_window,
                 viewer_ron_face37_mask,
             };
             generate_sanma(&inp).map_err(|e| CacheError(e.to_owned()))?
@@ -781,6 +932,7 @@ fn build_decision_row_with_mode(
         ron_eligible,
         observation: obs,
         features,
+        features_v62,
         count_target,
         ron_target,
         reader_labels,
@@ -1047,7 +1199,7 @@ fn export_bkr_sanma_rows_inner(
 ) -> Result<Vec<SanmaTrainingRow>> {
     validate_target_sanma_bkr(doc)?;
     stats.games_processed += 1;
-    let mut tracker = StyleTallyTrackerSanma::new();
+    let mut tracker = StyleTallyTrackerSanma::with_v3_mode(opts.is_v62());
     let mut all_rows = Vec::new();
 
     for (k_idx, kyoku) in doc.kyokus.iter().enumerate() {
@@ -1075,6 +1227,7 @@ fn export_bkr_sanma_rows_inner(
                 stats.kita_events += kyoku_stats.kita_events;
                 stats.kita_declared_rows += kyoku_stats.kita_declared_rows;
                 stats.kakan_declared_rows += kyoku_stats.kakan_declared_rows;
+                stats.discard_call_rows += kyoku_stats.discard_call_rows;
                 accumulate_row_stats(stats, &rows);
                 all_rows.append(&mut rows);
             }
@@ -1127,17 +1280,63 @@ fn export_one_sanma_kyoku(
     tracker.on_kyoku_start(&kyoku.start_scores);
 
     // P0 optimization: pre-compute exact `per_kyoku` discard selection before invoking the teacher
-    // so ~75% of unsampled discards skip `build_decision_row` while preserving bit-exact DTB5 output.
+    // so unsampled discards skip `build_decision_row` while preserving bit-exact DTB5 output.
+    let v62 = opts.is_v62();
     let total_dahai = kyoku
         .events
         .iter()
         .filter(|w| w.opcode() == EventOpcode::Dahai)
         .count();
-    let (keep_discard, discard_ipw): (Vec<bool>, f32) = if let Some(limit) = opts.per_kyoku
+    let (keep_discard, discard_ipws): (Vec<bool>, Vec<f32>) = if let Some(limit) = opts.per_kyoku
         && total_dahai > limit
     {
         if limit == 0 {
-            (vec![false; total_dahai], 1.0)
+            (vec![false; total_dahai], vec![1.0; total_dahai])
+        } else if opts.importance_sample {
+            // Causal pre-discard public weight scan (zero future leakage, O(E) scan):
+            let mut lw = st.live_wall_remaining;
+            let mut r_active = [false; SEAT_COUNT_3P];
+            let mut k_cnt = [0u8; SEAT_COUNT_3P];
+            let mut open_m = [false; SEAT_COUNT_3P];
+            let mut d_cnt = [0u8; SEAT_COUNT_3P];
+            let mut weights = Vec::with_capacity(total_dahai);
+            for &w in &kyoku.events {
+                let a = w.actor() as usize;
+                match w.opcode() {
+                    EventOpcode::Tsumo | EventOpcode::RinshanTsumo => {
+                        lw = lw.saturating_sub(1);
+                    }
+                    EventOpcode::Dahai if a < SEAT_COUNT_3P => {
+                        let any_opp_r = (0..SEAT_COUNT_3P).any(|o| o != a && r_active[o]);
+                        let any_opp_k2 = (0..SEAT_COUNT_3P).any(|o| o != a && k_cnt[o] >= 2);
+                        let any_opp_open = (0..SEAT_COUNT_3P).any(|o| o != a && open_m[o]);
+                        let wt = if any_opp_r || any_opp_k2 || lw <= 12 {
+                            4.0
+                        } else if d_cnt[a] >= 6 || any_opp_open {
+                            2.0
+                        } else {
+                            1.0
+                        };
+                        weights.push(wt);
+                        d_cnt[a] = d_cnt[a].saturating_add(1);
+                    }
+                    EventOpcode::RiichiAccepted if a < SEAT_COUNT_3P => {
+                        r_active[a] = true;
+                    }
+                    EventOpcode::Kita if a < SEAT_COUNT_3P => {
+                        k_cnt[a] = k_cnt[a].saturating_add(1);
+                    }
+                    EventOpcode::Pon | EventOpcode::Daiminkan if a < SEAT_COUNT_3P => {
+                        open_m[a] = true;
+                    }
+                    _ => {}
+                }
+            }
+            let seed_key = opts.seed
+                ^ hash_game_id(game_id)
+                ^ (k_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ 0x5A11_9955;
+            sample_systematic_pps(&weights, limit, seed_key)
         } else {
             let mut indices: Vec<usize> = (0..total_dahai).collect();
             let mut rng = splitmix64(
@@ -1152,10 +1351,10 @@ fn export_one_sanma_kyoku(
             for &idx in &indices[..limit] {
                 mask[idx] = true;
             }
-            (mask, (total_dahai as f32) / (limit as f32))
+            (mask, vec![(total_dahai as f32) / (limit as f32); total_dahai])
         }
     } else {
-        (vec![true; total_dahai], 1.0)
+        (vec![true; total_dahai], vec![1.0; total_dahai])
     };
 
     let mut abs_events: Vec<AbsPublicEvent> = Vec::with_capacity(kyoku.events.len() + 8);
@@ -1173,6 +1372,8 @@ fn export_one_sanma_kyoku(
     let mut discard_rows: Vec<SanmaTrainingRow> =
         Vec::with_capacity(opts.per_kyoku.unwrap_or(total_dahai).min(total_dahai));
     let mut call_rows: Vec<(SanmaTrainingRow, bool)> = Vec::new();
+    let mut priority_discard_call_rows: Vec<SanmaTrainingRow> = Vec::new();
+    let mut normal_discard_call_rows: Vec<SanmaTrainingRow> = Vec::new();
     let group = game_id.to_owned();
     let mut dahai_idx = 0usize;
 
@@ -1189,6 +1390,7 @@ fn export_one_sanma_kyoku(
                 };
                 after_call_seat = None;
                 let kept = keep_discard[dahai_idx];
+                let discard_ipw = discard_ipws[dahai_idx];
                 dahai_idx += 1;
                 let ron_winners = following_ron_winners(&kyoku.events[ev_idx + 1..], actor);
                 let has_ron = ron_winners[0].is_some();
@@ -1210,6 +1412,7 @@ fn export_one_sanma_kyoku(
                         opts.window,
                         discard_ipw,
                         full_features,
+                        v62,
                     )?;
 
                     if has_ron {
@@ -1275,6 +1478,68 @@ fn export_one_sanma_kyoku(
                 discard_counts_abs[actor] = discard_counts_abs[actor].saturating_add(1);
                 st.step_word(word, &kyoku.settlements).map_err(CacheError)?;
                 tracker.observe_word(word, &kyoku.settlements, &st);
+
+                // Emit ordinary opponent-discard CallResponse windows (Pon / Daiminkan / Ron)
+                // right after `actor` discards (`phase=CallResponse`, `g[23]=1, g[38]=0, g[39]=0`).
+                if opts.discard_call_response_per_kyoku > 0 {
+                    let t34 = usize::from(tid >> 2);
+                    let lut = arena_lut::lut::luts();
+                    for oi in 0..OPP_COUNT_3P {
+                        let viewer = (actor + oi + 1) % SEAT_COUNT_3P;
+                        let can_pon_or_kan = st.riichi_state[viewer] == 0
+                            && st.live_wall_remaining > 0
+                            && t34 < 34
+                            && st.counts34[viewer][t34] >= 2;
+                        let is_recorded_ron = ron_winners.iter().flatten().any(|&w| w == viewer);
+                        let can_ron_window = is_recorded_ron
+                            || ((st.riichi_state[viewer] >= 1 || st.live_wall_remaining == 0)
+                                && t34 < 34
+                                && st.concealed_tids[viewer].len()
+                                    + (st.meld_counts[viewer] as usize) * 3
+                                    == 13
+                                && {
+                                    let wait_mask = lut.wait_mask_34_3p(
+                                        &st.counts34[viewer],
+                                        &st.hands_base5[viewer],
+                                        st.meld_counts[viewer] as usize,
+                                        &st.owned34[viewer],
+                                    );
+                                    let furiten_mask = st.own_river_mask64[viewer]
+                                        | st.riichi_pass_mask64[viewer]
+                                        | st.temp_pass_mask64[viewer];
+                                    ((wait_mask >> t34) & 1) != 0 && (wait_mask & furiten_mask) == 0
+                                });
+                        if can_pon_or_kan || can_ron_window {
+                            let dec_id = format!("{game_id}:k{k_idx}:e{ev_idx}:call:s{viewer}");
+                            match build_decision_row_with_mode(
+                                dec_id,
+                                group.clone(),
+                                opts.split,
+                                viewer,
+                                DecisionPhase::CallResponse,
+                                &st,
+                                &abs_events,
+                                &claimed_rivers,
+                                &double_riichi_abs,
+                                None,
+                                tracker,
+                                opts.window,
+                                1.0,
+                                full_features,
+                                v62,
+                            ) {
+                                Ok(crow) => {
+                                    if word.dahai_riichi() || is_recorded_ron {
+                                        priority_discard_call_rows.push(crow);
+                                    } else {
+                                        normal_discard_call_rows.push(crow);
+                                    }
+                                }
+                                Err(_) => stats.call_response_rows_rejected += 1,
+                            }
+                        }
+                    }
+                }
             }
             EventOpcode::Kita => {
                 stats.kita_events += 1;
@@ -1300,6 +1565,7 @@ fn export_one_sanma_kyoku(
                             opts.window,
                             1.0,
                             full_features,
+                            v62,
                         ) {
                             Ok(crow) => built_for_viewer[viewer] = Some(crow),
                             Err(_) => stats.call_response_rows_rejected += 1,
@@ -1331,6 +1597,7 @@ fn export_one_sanma_kyoku(
                             opts.window,
                             1.0,
                             full_features,
+                            v62,
                         )?)
                     } else {
                         None
@@ -1407,6 +1674,7 @@ fn export_one_sanma_kyoku(
                                 opts.window,
                                 1.0,
                                 full_features,
+                                v62,
                             ) {
                                 Ok(crow) => built_for_viewer[viewer] = Some(crow),
                                 Err(_) => stats.call_response_rows_rejected += 1,
@@ -1444,6 +1712,7 @@ fn export_one_sanma_kyoku(
                                     opts.window,
                                     1.0,
                                     full_features,
+                                    v62,
                                 )?)
                             } else {
                                 None
@@ -1613,6 +1882,58 @@ fn export_one_sanma_kyoku(
             }
         }
     }
+
+    if opts.discard_call_response_per_kyoku > 0 {
+        let mut push_stratum = |rows: Vec<SanmaTrainingRow>, budget: usize, salt: u64| -> usize {
+            let total = rows.len();
+            let keep = budget.min(total);
+            if keep == 0 {
+                return 0;
+            }
+            let ipw = (total as f32) / (keep as f32);
+            stats.discard_call_rows += keep as u64;
+            stats.call_response_rows += keep as u64;
+            if total > keep {
+                let mut indices: Vec<usize> = (0..total).collect();
+                let mut rng = splitmix64(
+                    opts.seed
+                        ^ hash_game_id(game_id)
+                        ^ (k_idx as u64).wrapping_mul(0xD1B5_4A32_D192_ED03)
+                        ^ salt,
+                );
+                for i in 0..keep {
+                    rng = splitmix64(rng);
+                    let j = i + (rng as usize) % (total - i);
+                    indices.swap(i, j);
+                }
+                indices.truncate(keep);
+                indices.sort_unstable();
+                let mut keep_pos = 0usize;
+                for (idx, mut crow) in rows.into_iter().enumerate() {
+                    if keep_pos < indices.len() && indices[keep_pos] == idx {
+                        crow.inverse_probability = ipw;
+                        out.push(crow);
+                        keep_pos += 1;
+                    }
+                }
+            } else {
+                for mut crow in rows {
+                    crow.inverse_probability = 1.0;
+                    out.push(crow);
+                }
+            }
+            keep
+        };
+        let used = push_stratum(
+            priority_discard_call_rows,
+            opts.discard_call_response_per_kyoku,
+            0xD15C_A110_0001,
+        );
+        let rem = opts.discard_call_response_per_kyoku.saturating_sub(used);
+        if rem > 0 {
+            push_stratum(normal_discard_call_rows, rem, 0xD15C_A110_0002);
+        }
+    }
     Ok(out)
 }
 
@@ -1625,37 +1946,77 @@ fn pack_rows_and_optional_counts(
     let mut out = Vec::new();
     let csz = opts.chunk_size.max(1);
     for chunk in rows.chunks(csz) {
-        write_compact_v5_sanma_packet(&mut out, chunk, opts.window, opts.split, format_tag)?;
+        write_compact_v5_sanma_packet_versioned(
+            &mut out,
+            chunk,
+            opts.window,
+            opts.split,
+            format_tag,
+            opts.schema_version,
+        )?;
     }
     let counts = if include_counts {
         let n = rows.len();
         let mut groups = Vec::with_capacity(n);
         let mut decision_ids = Vec::with_capacity(n);
         let mut completed_hands = Vec::with_capacity(n);
-        let mut live26 = Vec::with_capacity(n);
-        let mut prior26 = Vec::with_capacity(n);
-        for row in rows {
-            groups.push(row.group.clone());
-            decision_ids.push(row.decision_id.clone());
-            completed_hands.push(row.observation.completed_hands.unwrap_or(255));
-            let live = match row.observation.opp_tallies {
-                Some([a, b]) => [a.to_i64_array(), b.to_i64_array()],
-                None => [[0i64; TALLY_SANMA_DIM]; OPP_COUNT_3P],
-            };
-            let prior = match row.prior_tallies {
-                Some([a, b]) => [a.to_i64_array(), b.to_i64_array()],
-                None => [[0i64; TALLY_SANMA_DIM]; OPP_COUNT_3P],
-            };
-            live26.push(live);
-            prior26.push(prior);
+        if opts.is_v62() {
+            let mut live29 = Vec::with_capacity(n);
+            let mut prior29 = Vec::with_capacity(n);
+            for row in rows {
+                groups.push(row.group.clone());
+                decision_ids.push(row.decision_id.clone());
+                completed_hands.push(row.observation.completed_hands.unwrap_or(255));
+                let live = match row.observation.opp_tallies {
+                    Some([a, b]) => [a.to_i64_array_v3(), b.to_i64_array_v3()],
+                    None => [[0i64; TALLY_SANMA_V3_DIM]; OPP_COUNT_3P],
+                };
+                let prior = match row.prior_tallies {
+                    Some([a, b]) => [a.to_i64_array_v3(), b.to_i64_array_v3()],
+                    None => [[0i64; TALLY_SANMA_V3_DIM]; OPP_COUNT_3P],
+                };
+                live29.push(live);
+                prior29.push(prior);
+            }
+            Some(SanmaAuditCounts {
+                groups,
+                decision_ids,
+                completed_hands,
+                live26: Vec::new(),
+                prior26: Vec::new(),
+                live29,
+                prior29,
+                tally_dim: TALLY_SANMA_V3_DIM,
+            })
+        } else {
+            let mut live26 = Vec::with_capacity(n);
+            let mut prior26 = Vec::with_capacity(n);
+            for row in rows {
+                groups.push(row.group.clone());
+                decision_ids.push(row.decision_id.clone());
+                completed_hands.push(row.observation.completed_hands.unwrap_or(255));
+                let live = match row.observation.opp_tallies {
+                    Some([a, b]) => [a.to_i64_array(), b.to_i64_array()],
+                    None => [[0i64; TALLY_SANMA_DIM]; OPP_COUNT_3P],
+                };
+                let prior = match row.prior_tallies {
+                    Some([a, b]) => [a.to_i64_array(), b.to_i64_array()],
+                    None => [[0i64; TALLY_SANMA_DIM]; OPP_COUNT_3P],
+                };
+                live26.push(live);
+                prior26.push(prior);
+            }
+            Some(SanmaAuditCounts {
+                groups,
+                decision_ids,
+                completed_hands,
+                live26,
+                prior26,
+                live29: Vec::new(),
+                prior29: Vec::new(),
+                tally_dim: TALLY_SANMA_DIM,
+            })
         }
-        Some(SanmaAuditCounts {
-            groups,
-            decision_ids,
-            completed_hands,
-            live26,
-            prior26,
-        })
     } else {
         None
     };
@@ -2374,7 +2735,9 @@ mod tests {
             chunk_size: 32,
             per_kyoku: None,
             call_response_per_kyoku: 2,
+            discard_call_response_per_kyoku: 0,
             seed: 42,
+            ..Default::default()
         };
         let doc =
             xml_to_bkr_sanma_hanchan_aka(sample_sanma_xml(), BkrRecorderConfig::compact_selfplay())
@@ -3086,7 +3449,9 @@ mod tests {
             chunk_size: 32,
             per_kyoku: Some(2),
             call_response_per_kyoku: 2,
+            discard_call_response_per_kyoku: 0,
             seed: 42,
+            ..Default::default()
         };
         let doc =
             xml_to_bkr_sanma_hanchan_aka(sample_sanma_xml(), BkrRecorderConfig::compact_selfplay())
@@ -3261,7 +3626,9 @@ mod tests {
             chunk_size: 32,
             per_kyoku: None,
             call_response_per_kyoku: 2,
+            discard_call_response_per_kyoku: 0,
             seed: 42,
+            ..Default::default()
         };
         let mut s_full = SanmaExportStats::default();
         let rows_full = export_bkr_sanma_rows_inner("g-r5", &doc, opts, &mut s_full, true).unwrap();
@@ -3311,5 +3678,255 @@ mod tests {
             csr.ev_offs,
             vec![0u32, e0.len() as u32, (e0.len() + e1.len()) as u32]
         );
+    }
+
+    #[test]
+    fn sanma_ordinary_discard_call_response_pon_riichi_ron_and_stratum_ipw() {
+        // Synthetic Sanma kyoku containing:
+        //   - D72 (1s) -> seat 2 has pair 73,74 (normal Pon window #1)
+        //   - E34 (9m, Riichi decl by seat 1) -> seat 0 has pair 32,33 (priority Riichi-decl Pon window #1)
+        //   - F38 (1p) -> seat 0 has pair 36,37 (normal Pon window #2)
+        //   - D109 (East) -> seat 1 in Riichi Rons (priority recorded-Ron window #2)
+        let xml = r#"<mjloggm ver="2.3">
+<GO type="184" lobby="0"/>
+<INIT seed="0,0,0,1,2,2" ten="350,350,350,0" oya="0" hai0="0,1,32,33,36,37,40,44,52,56,60,72,120" hai1="41,45,48,53,57,61,76,80,84,88,92,96,108" hai2="38,39,68,69,73,74,104,105,112,113,116,117,124"/>
+<T3/><D72/>
+<U34/><REACH who="1" step="1"/><E34/><REACH who="1" step="2"/>
+<V125/><F38/>
+<T109/><D109/>
+<AGARI ba="0,1" hai="41,45,48,53,57,61,76,80,84,88,92,96,108,109" machi="109" ten="30,5200,0" yaku="1,1,2,1,54,1" doraHai="2" doraHaiUra="118" who="1" fromWho="0" sc="350,-52,340,62,350,0,0,0" owari="298,-20.2,402,30.2,350,-10.0"/>
+</mjloggm>"#;
+        let doc =
+            xml_to_bkr_sanma_hanchan_aka(xml, BkrRecorderConfig::compact_selfplay()).unwrap();
+
+        // 1. Default discard_call_response_per_kyoku = 0 emits 0 discard call rows.
+        let opts_off = SanmaExportOptions {
+            split: Split::Train,
+            window: 160,
+            chunk_size: 32,
+            per_kyoku: None,
+            call_response_per_kyoku: 64,
+            discard_call_response_per_kyoku: 0,
+            seed: 42,
+            ..Default::default()
+        };
+        let mut stats_off = SanmaExportStats::default();
+        let rows_off = export_bkr_sanma_rows("dc-off", &doc, opts_off, &mut stats_off).unwrap();
+        assert_eq!(stats_off.discard_call_rows, 0);
+        assert_eq!(stats_off.call_response_rows, 0);
+        assert_eq!(rows_off.len(), 4);
+
+        // 2. Full retention (discard_call_response_per_kyoku = 64) emits all 4 windows with IPW = 1.0.
+        let opts_full = SanmaExportOptions {
+            discard_call_response_per_kyoku: 64,
+            ..opts_off
+        };
+        let mut stats_full = SanmaExportStats::default();
+        let rows_full =
+            export_bkr_sanma_rows_inner("dc-full", &doc, opts_full, &mut stats_full, true).unwrap();
+        assert_eq!(stats_full.kyokus_rejected, 0);
+        assert_eq!(stats_full.call_response_rows_rejected, 0);
+        assert_eq!(stats_full.audit_ron_not_eligible, 0);
+        assert_eq!(stats_full.discard_rows, 4);
+        assert_eq!(stats_full.discard_call_rows, 4);
+        assert_eq!(stats_full.call_response_rows, 4);
+        assert_eq!(stats_full.rows_emitted, 8);
+
+        let call_rows: Vec<&SanmaTrainingRow> = rows_full
+            .iter()
+            .filter(|r| r.decision_id.contains(":call:"))
+            .collect();
+        assert_eq!(call_rows.len(), 4);
+        for cr in &call_rows {
+            assert_eq!(cr.observation.phase, DecisionPhase::CallResponse);
+            assert!(cr.observation.candidates.is_empty());
+            assert!(cr.observation.current_draw.is_none());
+            assert!(!cr.ron_eligible);
+            assert_eq!(cr.inverse_probability, 1.0);
+            assert_eq!(cr.features.global_ctx[23], 1.0);
+            assert_eq!(cr.features.global_ctx[38], 0.0);
+            assert_eq!(cr.features.global_ctx[39], 0.0);
+            assert!(matches!(
+                cr.observation.events.last(),
+                Some(PublicEventSanma::Discard { .. })
+            ));
+        }
+
+        // Verify the Riichi-decl Pon window (viewer=0 right after seat 1's E34 Riichi discard):
+        // seat 1 is opp 0 (Pending Riichi), 9m (t27=19) is NOT marked passed for opp 1 (seat 2).
+        let riichi_call = call_rows
+            .iter()
+            .find(|r| {
+                matches!(
+                    r.observation.events.last(),
+                    Some(PublicEventSanma::Discard {
+                        declares_riichi: true,
+                        ..
+                    })
+                )
+            })
+            .expect("missing Riichi-decl discard CallResponse row");
+        assert!(riichi_call.decision_id.ends_with(":call:s0"));
+        assert_eq!(riichi_call.features.opp_ctx[0][1], 1.0); // RiichiState::Pending for seat 1
+        assert_eq!(riichi_call.features.tiles[(27 + 19) * 96 + 37], 0.0); // since_last[opp1, 9m] == 0
+        assert_eq!(riichi_call.features.tiles[(27 + 19) * 96 + 38], 0.0); // passed_hand_chg[opp1, 9m] == 0
+        // Seat 1 (opp 0) is already tenpai waiting on East (t27=20) with Riichi yaku.
+        assert!(riichi_call.reader_labels[0].waits[20]);
+        assert!(riichi_call.reader_labels[0].base_win_target[20 * 2]);
+
+        // Verify header-only fast path produces byte-for-byte identical DTB5 packets as full export!
+        let mut stats_hdr = SanmaExportStats::default();
+        let rows_hdr =
+            export_bkr_sanma_rows_inner("dc-full", &doc, opts_full, &mut stats_hdr, false).unwrap();
+        let (dtb_full, _) =
+            pack_rows_and_optional_counts(&rows_full, opts_full, "compact-v5-sanma", false)
+                .unwrap();
+        let (dtb_hdr, _) =
+            pack_rows_and_optional_counts(&rows_hdr, opts_full, "compact-v5-sanma", false).unwrap();
+        assert_eq!(dtb_full, dtb_hdr);
+
+        // 3. Budget = 3 -> keeps both priority rows (IPW=1.0) + 1 of 2 normal rows (IPW=2.0).
+        let opts_b3 = SanmaExportOptions {
+            discard_call_response_per_kyoku: 3,
+            ..opts_off
+        };
+        let mut stats_b3 = SanmaExportStats::default();
+        let rows_b3 = export_bkr_sanma_rows("dc-b3", &doc, opts_b3, &mut stats_b3).unwrap();
+        assert_eq!(stats_b3.discard_call_rows, 3);
+        let b3_calls: Vec<&SanmaTrainingRow> = rows_b3
+            .iter()
+            .filter(|r| r.decision_id.contains(":call:"))
+            .collect();
+        assert_eq!(b3_calls.len(), 3);
+        let mut ipws: Vec<f32> = b3_calls.iter().map(|r| r.inverse_probability).collect();
+        ipws.sort_by(|a, b| a.total_cmp(b));
+        assert_eq!(ipws, vec![1.0, 1.0, 2.0]);
+
+        // 4. Budget = 1 -> keeps 1 of 2 priority rows with IPW=2.0 (zero normal rows).
+        let opts_b1 = SanmaExportOptions {
+            discard_call_response_per_kyoku: 1,
+            ..opts_off
+        };
+        let mut stats_b1 = SanmaExportStats::default();
+        let rows_b1 = export_bkr_sanma_rows("dc-b1", &doc, opts_b1, &mut stats_b1).unwrap();
+        assert_eq!(stats_b1.discard_call_rows, 1);
+        let b1_call = rows_b1
+            .iter()
+            .find(|r| r.decision_id.contains(":call:"))
+            .unwrap();
+        assert_eq!(b1_call.inverse_probability, 2.0);
+    }
+
+    #[test]
+    fn sanma_v62_features_header_wire_kita_passed_and_unbiased_pps() {
+        // 1. Verify V6.2 schema_version=3 export, header @198..205, Kita passed-furiten, and full-vs-header parity!
+        let doc =
+            xml_to_bkr_sanma_hanchan_aka(sample_sanma_xml(), BkrRecorderConfig::compact_selfplay())
+                .unwrap();
+        let opts_v62 = SanmaExportOptions {
+            split: Split::Train,
+            window: 160,
+            chunk_size: 32,
+            per_kyoku: None,
+            call_response_per_kyoku: 2,
+            discard_call_response_per_kyoku: 0,
+            seed: 42,
+            schema_version: 3,
+            importance_sample: false,
+        };
+        let mut s_full = SanmaExportStats::default();
+        let rows_full =
+            export_bkr_sanma_rows_inner("v62-1", &doc, opts_v62, &mut s_full, true).unwrap();
+        let mut s_hdr = SanmaExportStats::default();
+        let rows_hdr =
+            export_bkr_sanma_rows_inner("v62-1", &doc, opts_v62, &mut s_hdr, false).unwrap();
+        assert_eq!(rows_full.len(), rows_hdr.len());
+
+        let (dtb_full, cnt_full) =
+            pack_rows_and_optional_counts(&rows_full, opts_v62, "compact-v5-sanma-v3", true)
+                .unwrap();
+        let (dtb_hdr, _) =
+            pack_rows_and_optional_counts(&rows_hdr, opts_v62, "compact-v5-sanma-v3", false)
+                .unwrap();
+        assert_eq!(
+            dtb_full, dtb_hdr,
+            "V6.2 header-only DTB5 must match full export byte-for-byte"
+        );
+        let cnt = cnt_full.expect("audit counts expected");
+        assert_eq!(cnt.tally_dim, TALLY_SANMA_V3_DIM);
+        assert_eq!(cnt.live29.len(), rows_full.len());
+
+        // Check packet metadata declares V6.2 schemas
+        let meta_len = u32::from_le_bytes([dtb_full[4], dtb_full[5], dtb_full[6], dtb_full[7]]) as usize;
+        let meta: serde_json::Value =
+            serde_json::from_slice(&dtb_full[8..8 + meta_len]).unwrap();
+        assert_eq!(meta["feature_schema"], "defense-sanma-v6.2");
+        assert_eq!(meta["style_schema"], "sanma-style32-v3");
+        assert_eq!(meta["teacher_version"], "native-reader-sanma-v1.2");
+        assert_eq!(meta["packet_schema"], "defense-compact-v5-sanma-packet-v3");
+
+        // In sample_sanma_xml():
+        // Seat 1 declares Riichi (<E110/>), then Seat 2 extracts Kita (<N who="2" m="31008"/>), then Seat 0 draws <T3/> -> discard <D0/>.
+        // On Seat 0's second discard (`e*:s0` after Kita): Seat 1 (opp 0) is in Riichi and PASSED Seat 2's committed Kita!
+        let post_kita_s0 = rows_full
+            .iter()
+            .filter(|r| r.decision_id.ends_with(":s0") && !r.decision_id.contains(":kita:"))
+            .last()
+            .expect("missing post-Kita discard row for seat 0");
+        let f62 = post_kita_s0
+            .features_v62
+            .as_ref()
+            .expect("full V6.2 features expected");
+        // Opp 0 (seat 1) passed_after_riichi[North=23] (row[36]), since_last (row[37]), passed_hand_chg (row[38]) == 1.0!
+        let n_off = 23 * 96;
+        assert_eq!(f62.tiles[n_off + 36], 1.0, "V6.2 Kita must mark passed_after_riichi[North]");
+        assert_eq!(f62.tiles[n_off + 37], 1.0, "V6.2 Kita must mark since_last[North]");
+        assert_eq!(f62.tiles[n_off + 38], 1.0, "V6.2 Kita must mark passed_hand_chg[North]");
+        // Exact header @198..205 encoding
+        let hdr = crate::dtb5_sanma::encode_header_v5_sanma_versioned(post_kita_s0, true).unwrap();
+        let sc0 = i16::from_le_bytes([hdr[198], hdr[199]]);
+        let sc1 = i16::from_le_bytes([hdr[200], hdr[201]]);
+        let sc2 = i16::from_le_bytes([hdr[202], hdr[203]]);
+        assert_eq!([sc0, sc1, sc2], [350, 340, 350]);
+        assert_eq!(hdr[204], 0 | (1 << 2) | (1 << 3)); // actor_rel=0, has_v62_scores, is_v62_schema
+
+        // Pending KitaDeclared CallResponse row: opp_ctx[oi][47] == 1.0 strictly for the declarer!
+        let kita_row = rows_full
+            .iter()
+            .find(|r| r.decision_id.contains(":kita:s0"))
+            .expect("missing KitaDeclared row for viewer 0");
+        let kf62 = kita_row.features_v62.as_ref().unwrap();
+        // Declarer is Seat 2 = opp 1 (oi=1) relative to viewer 0!
+        assert_eq!(kf62.opp_ctx[0][47], 0.0);
+        assert_eq!(kf62.opp_ctx[1][47], 1.0);
+        let khdr = crate::dtb5_sanma::encode_header_v5_sanma_versioned(kita_row, true).unwrap();
+        assert_eq!(khdr[204] & 0x3, 2, "actor_rel for Seat 2 relative to viewer 0 must be 2");
+
+        // 2. Verify systematic PPS importance sampling exact inclusion probabilities & Horvitz-Thompson unbiasedness!
+        let weights = vec![1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 4.0, 4.0, 4.0, 4.0];
+        let limit = 4usize;
+        let probs = solve_pps_probabilities(&weights, limit);
+        let sum_p: f64 = probs.iter().sum();
+        assert!((sum_p - limit as f64).abs() < 1e-12);
+        assert!(probs.iter().all(|&p| p > 0.0 && p <= 1.0));
+        let trials = 20_000usize;
+        let mut ht_sum = vec![0.0f64; weights.len()];
+        for t in 0..trials {
+            let (keep, ipws) = sample_systematic_pps(&weights, limit, (t as u64).wrapping_mul(1337) ^ 0xCAFE);
+            let n_kept = keep.iter().filter(|&&b| b).count();
+            assert_eq!(n_kept, limit, "systematic PPS must keep exact limit");
+            for i in 0..weights.len() {
+                if keep[i] {
+                    ht_sum[i] += f64::from(ipws[i]);
+                }
+            }
+        }
+        for (i, &h) in ht_sum.iter().enumerate() {
+            let mean_ht = h / (trials as f64);
+            assert!(
+                (mean_ht - 1.0).abs() < 0.04,
+                "Horvitz-Thompson mean for item {i} drifted: {mean_ht}"
+            );
+        }
     }
 }

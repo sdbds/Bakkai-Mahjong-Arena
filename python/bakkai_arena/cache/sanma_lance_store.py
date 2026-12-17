@@ -16,13 +16,17 @@ import numpy as np
 from .sanma_codec import CompactV5SanmaCodec, iter_dtb5_packets
 from .sanma_schema import (
     COMPACT_LANCE_V5_SANMA_SCHEMA,
+    COMPACT_LANCE_V5_SANMA_SCHEMA_V3,
     DEFAULT_WINDOW_SANMA,
+    FEATURE_SCHEMA_SANMA_V62,
     HEADER_V5_SANMA_BYTES,
     HEADER_V5_SANMA_DTYPE,
+    OPP_HIST_SANMA_ACTIVE_DIM,
     ROW_ENCODINGS,
     STYLE_MODES,
     STYLE_PRIOR_SANMA_BYTES,
     STYLE_PRIOR_SANMA_DTYPE,
+    STYLE_SCHEMA_SANMA_V2,
 )
 
 
@@ -143,6 +147,9 @@ def _arrow_binary_views(col) -> list[memoryview]:
 def _arrow_binary_to_csr(col, inverse: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Convert an Arrow binary column directly into writable flat CSR `(offs_u32, data_u8)` without per-row Python `bytes`."""
     chunks = [c for c in (col.chunks if hasattr(col, "chunks") else [col]) if len(c) > 0]
+    for c in chunks:
+        if getattr(c, "null_count", 0):
+            raise ValueError(f"Arrow binary column contains {c.null_count} NULL entries")
     if inverse is None and len(chunks) == 1:
         chunk = chunks[0]
         bufs = chunk.buffers()
@@ -152,12 +159,14 @@ def _arrow_binary_to_csr(col, inverse: np.ndarray | None = None) -> tuple[np.nda
         base = int(offsets[0])
         end = int(offsets[-1])
         total = end - base
-        if total > 0xFFFF_FFFF:
-            raise ValueError(f"CSR binary payload exceeds uint32 limit ({total} bytes)")
+        if total < 0 or total > 0xFFFF_FFFF:
+            raise ValueError(f"CSR binary payload out of uint32 range ({total} bytes)")
         offs_u32 = np.ascontiguousarray(offsets - base, dtype=np.uint32)
-        if total == 0 or bufs[2] is None:
+        if total == 0:
             data_u8 = np.zeros((1,), dtype=np.uint8)
         else:
+            if bufs[2] is None:
+                raise ValueError(f"Arrow binary chunk has {total}-byte payload but missing data buffer")
             data_u8 = np.array(
                 np.frombuffer(bufs[2], dtype=np.uint8, count=total, offset=base),
                 dtype=np.uint8,
@@ -165,30 +174,75 @@ def _arrow_binary_to_csr(col, inverse: np.ndarray | None = None) -> tuple[np.nda
             )
         return offs_u32, data_u8
 
-    views = _arrow_binary_views(col)
-    if inverse is not None:
-        ordered = [views[j] for j in inverse.tolist()]
-    else:
-        ordered = views
-    n = len(ordered)
+    if inverse is None and len(chunks) > 1:
+        # Multi-chunk contiguous bulk memcpy (zero per-row Python loops).
+        chunk_specs: list[tuple[np.ndarray, int, int, Any]] = []
+        total_rows = 0
+        total_bytes = 0
+        for chunk in chunks:
+            bufs = chunk.buffers()
+            off_dtype = np.int64 if "large" in str(chunk.type) else np.int32
+            item_sz = 8 if off_dtype is np.int64 else 4
+            offsets = np.frombuffer(bufs[1], dtype=off_dtype, count=len(chunk) + 1, offset=chunk.offset * item_sz)
+            base = int(offsets[0])
+            end = int(offsets[-1])
+            span = end - base
+            if span < 0:
+                raise ValueError(f"Arrow binary chunk has negative span ({span})")
+            if span > 0 and bufs[2] is None:
+                raise ValueError(f"Arrow binary chunk has {span}-byte payload but missing data buffer")
+            chunk_specs.append((offsets, base, span, bufs[2]))
+            total_rows += len(chunk)
+            total_bytes += span
+        if total_bytes > 0xFFFF_FFFF:
+            raise ValueError(f"CSR binary payload exceeds uint32 limit ({total_bytes} bytes)")
+        offs_u32 = np.empty(total_rows + 1, dtype=np.uint32)
+        offs_u32[0] = 0
+        data_u8 = np.empty(max(1, total_bytes), dtype=np.uint8)
+        if total_bytes == 0:
+            data_u8[0] = 0
+        row_pos = 0
+        byte_pos = 0
+        for offsets, base, span, data_buf in chunk_specs:
+            n_c = len(offsets) - 1
+            offs_u32[row_pos + 1 : row_pos + 1 + n_c] = (
+                (offsets[1:].astype(np.int64, copy=False) - base) + byte_pos
+            ).astype(np.uint32, copy=False)
+            if span > 0:
+                data_u8[byte_pos : byte_pos + span] = np.frombuffer(
+                    data_buf, dtype=np.uint8, count=span, offset=base
+                )
+            row_pos += n_c
+            byte_pos += span
+        return offs_u32, data_u8
+
+    # P0 #1: Build unique contiguous CSR via the zero-loop bulk path first (avoiding per-row Arrow
+    # memoryview allocations and validating NULLs/buffers uniformly), then gather spans by `inverse`.
+    u_offs, u_data = _arrow_binary_to_csr(col, inverse=None)
+    inv = np.asarray(inverse, dtype=np.int64)
+    n = len(inv)
     offs_u32 = np.empty(n + 1, dtype=np.uint32)
     offs_u32[0] = 0
-    if n > 0:
-        lens = np.fromiter((len(v) for v in ordered), dtype=np.uint64, count=n)
-        total = int(lens.sum())
-        if total > 0xFFFF_FFFF:
-            raise ValueError(f"CSR binary payload exceeds uint32 limit ({total} bytes)")
-        np.cumsum(lens.astype(np.uint32, copy=False), out=offs_u32[1:])
-        buf = bytearray(total)
-        pos = 0
-        for v in ordered:
-            lv = len(v)
-            if lv:
-                buf[pos : pos + lv] = v
-                pos += lv
-        data_u8 = np.frombuffer(buf if total > 0 else bytearray(1), dtype=np.uint8)
-    else:
-        data_u8 = np.zeros((1,), dtype=np.uint8)
+    if n == 0:
+        return offs_u32, np.zeros((1,), dtype=np.uint8)
+    u_starts = u_offs[inv]
+    u_ends = u_offs[inv + 1]
+    lens64 = (u_ends - u_starts).astype(np.uint64, copy=False)
+    total = int(lens64.sum())
+    if total > 0xFFFF_FFFF:
+        raise ValueError(f"CSR binary payload exceeds uint32 limit ({total} bytes)")
+    np.cumsum(lens64.astype(np.uint32, copy=False), out=offs_u32[1:])
+    if total == 0:
+        return offs_u32, np.zeros((1,), dtype=np.uint8)
+    data_u8 = np.empty(total, dtype=np.uint8)
+    mv_dst = memoryview(data_u8)
+    mv_src = memoryview(u_data)
+    pos = 0
+    for s, e in zip(u_starts.tolist(), u_ends.tolist()):
+        lv = e - s
+        if lv:
+            mv_dst[pos : pos + lv] = mv_src[s:e]
+            pos += lv
     return offs_u32, data_u8
 
 
@@ -255,7 +309,7 @@ def write_dtb5_stream_to_lance(
     label_coverage: dict[str, int] = {
         k: 0 for k in ("ron", "count", "wait", "tenpai", "shanten", "base_win", "yaku", "shape", "han", "fu")
     }
-    consistency_keys = ("split", "window", "feature_schema", "label_schema", "mode", "packet_schema")
+    consistency_keys = ("split", "window", "feature_schema", "label_schema", "mode", "packet_schema", "style_schema")
 
     def _accumulate_packet_coverage(headers_arr: np.ndarray, var_offs: np.ndarray, var_data: bytes) -> None:
         from .. import _native as native
@@ -367,8 +421,9 @@ def write_dtb5_stream_to_lance(
         if written_rows != total_rows:
             raise ValueError(f"committed Lance row count mismatch: {written_rows} != {total_rows}")
 
+        is_v62 = last_meta.get("feature_schema") == FEATURE_SCHEMA_SANMA_V62
         manifest = {
-            "schema": COMPACT_LANCE_V5_SANMA_SCHEMA,
+            "schema": COMPACT_LANCE_V5_SANMA_SCHEMA_V3 if is_v62 else COMPACT_LANCE_V5_SANMA_SCHEMA,
             "mode": "sanma",
             "rows": total_rows,
             "groups": sorted(seen_groups),
@@ -378,9 +433,12 @@ def write_dtb5_stream_to_lance(
             "feature_schema": last_meta.get("feature_schema", "defense-sanma-v6"),
             "label_schema": last_meta.get("label_schema", "defense-reader-sanma-label-v1"),
             "packet_schema": last_meta.get("packet_schema"),
+            "style_schema": last_meta.get("style_schema", STYLE_SCHEMA_SANMA_V2),
+            "opp_hist_active_dim": int(last_meta.get("opp_hist_active_dim", OPP_HIST_SANMA_ACTIVE_DIM)),
             "teacher_version": last_meta.get("teacher_version", legacy_teacher),
             "dataset_version": ds_version,
             "row_encoding": row_encoding,
+            **({"schema_version": 3} if is_v62 else {}),
         }
         payload = json.dumps(manifest, indent=2).encode("utf-8")
         with open(tmp_manifest, "wb") as fh:
@@ -430,7 +488,7 @@ class CompactLanceV5SanmaStorage:
         self.style_mode = style_mode
         if manifest is None:
             manifest = json.loads((self.root / "manifest.json").read_text(encoding="utf-8"))
-        valid_schemas = (COMPACT_LANCE_V5_SANMA_SCHEMA, "defense-compact-lance-v5-sanma")
+        valid_schemas = (COMPACT_LANCE_V5_SANMA_SCHEMA, COMPACT_LANCE_V5_SANMA_SCHEMA_V3)
         if not isinstance(manifest, dict) or manifest.get("schema") not in valid_schemas:
             raise ValueError(
                 f"invalid CompactV5-Sanma Lance manifest schema: "
@@ -440,6 +498,14 @@ class CompactLanceV5SanmaStorage:
         if ds_ver is not None and (not isinstance(ds_ver, int) or isinstance(ds_ver, bool) or ds_ver < 1):
             raise ValueError(f"invalid CompactV5-Sanma dataset_version: {ds_ver!r}")
         self.manifest = manifest
+        self.schema_version = (
+            3
+            if (
+                manifest.get("schema") == COMPACT_LANCE_V5_SANMA_SCHEMA_V3
+                or manifest.get("feature_schema") == FEATURE_SCHEMA_SANMA_V62
+            )
+            else 2
+        )
         self.rows: int | None = int(manifest["rows"]) if "rows" in manifest else None
         self.version: int | None = ds_ver
         self.window = int(manifest.get("window", DEFAULT_WINDOW_SANMA))
@@ -618,5 +684,6 @@ class CompactLanceV5SanmaStorage:
             style_prior=style_prior,
             style_mode=self.style_mode,
             window=self.window,
+            schema_version=self.schema_version,
             as_torch=as_torch,
         )

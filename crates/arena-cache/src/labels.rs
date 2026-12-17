@@ -547,6 +547,7 @@ pub fn generate_opponents(context: &ReaderContext, row: &TrainingRow) -> Result<
             active_ron_face,
             kita_count: 0,
             is_kita_ron_window: false,
+            is_ankan_ron_window: false,
             viewer_ron_face37_mask: 0,
         };
         let labels = generate(&input).map_err(error)?;

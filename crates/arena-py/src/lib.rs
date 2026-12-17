@@ -1297,10 +1297,13 @@ fn tenhou_sanma_xml_to_bkr_bytes<'py>(
     split="train",
     per_kyoku=None,
     call_response_per_kyoku=2,
+    discard_call_response_per_kyoku=0,
     window=160,
     chunk_size=128,
     seed=42,
-    format_tag="compact-v5-sanma"
+    format_tag="compact-v5-sanma",
+    schema_version=2,
+    importance_sample=false
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -1313,10 +1316,13 @@ fn export_bkr_sanma_dtb5<'py>(
     split: &str,
     per_kyoku: Option<usize>,
     call_response_per_kyoku: usize,
+    discard_call_response_per_kyoku: usize,
     window: usize,
     chunk_size: usize,
     seed: u64,
     format_tag: &str,
+    schema_version: u8,
+    importance_sample: bool,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let sp = parse_split_str(split)?;
     let gid = game_id.to_owned();
@@ -1328,7 +1334,10 @@ fn export_bkr_sanma_dtb5<'py>(
         chunk_size,
         per_kyoku,
         call_response_per_kyoku,
+        discard_call_response_per_kyoku,
         seed,
+        schema_version,
+        importance_sample,
     };
     let (buf, _) = py
         .detach(move || {
@@ -1345,10 +1354,13 @@ fn export_bkr_sanma_dtb5<'py>(
     split="train",
     per_kyoku=None,
     call_response_per_kyoku=2,
+    discard_call_response_per_kyoku=0,
     window=160,
     chunk_size=128,
     seed=42,
-    format_tag="compact-v5-sanma"
+    format_tag="compact-v5-sanma",
+    schema_version=2,
+    importance_sample=false
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -1361,10 +1373,13 @@ fn export_xml_sanma_dtb5<'py>(
     split: &str,
     per_kyoku: Option<usize>,
     call_response_per_kyoku: usize,
+    discard_call_response_per_kyoku: usize,
     window: usize,
     chunk_size: usize,
     seed: u64,
     format_tag: &str,
+    schema_version: u8,
+    importance_sample: bool,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let sp = parse_split_str(split)?;
     let gid = game_id.to_owned();
@@ -1376,7 +1391,10 @@ fn export_xml_sanma_dtb5<'py>(
         chunk_size,
         per_kyoku,
         call_response_per_kyoku,
+        discard_call_response_per_kyoku,
         seed,
+        schema_version,
+        importance_sample,
     };
     let (buf, _) = py
         .detach(move || {
@@ -1400,6 +1418,7 @@ fn sanma_stats_to_pydict<'py>(
     d.set_item("kita_events", stats.kita_events)?;
     d.set_item("kita_declared_rows", stats.kita_declared_rows)?;
     d.set_item("kakan_declared_rows", stats.kakan_declared_rows)?;
+    d.set_item("discard_call_rows", stats.discard_call_rows)?;
     d.set_item(
         "call_response_rows_rejected",
         stats.call_response_rows_rejected,
@@ -1431,30 +1450,52 @@ fn sanma_counts_to_pydict<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     let n = counts.completed_hands.len();
-    let mut live_bytes = Vec::with_capacity(n * 2 * 26 * 8);
-    let mut prior_bytes = Vec::with_capacity(n * 2 * 26 * 8);
-    for row in &counts.live26 {
-        for opp in row {
-            for &v in opp {
-                live_bytes.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-    }
-    for row in &counts.prior26 {
-        for opp in row {
-            for &v in opp {
-                prior_bytes.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-    }
     d.set_item("group", &counts.groups)?;
     d.set_item("decision_id", &counts.decision_ids)?;
+    d.set_item("tally_dim", counts.tally_dim)?;
     d.set_item(
         "completed_hands_bytes",
         PyBytes::new(py, &counts.completed_hands),
     )?;
-    d.set_item("live26_bytes", PyBytes::new(py, &live_bytes))?;
-    d.set_item("prior26_bytes", PyBytes::new(py, &prior_bytes))?;
+    if !counts.live29.is_empty() {
+        let mut live29_bytes = Vec::with_capacity(n * 2 * 29 * 8);
+        let mut prior29_bytes = Vec::with_capacity(n * 2 * 29 * 8);
+        for row in &counts.live29 {
+            for opp in row {
+                for &v in opp {
+                    live29_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        for row in &counts.prior29 {
+            for opp in row {
+                for &v in opp {
+                    prior29_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        d.set_item("live29_bytes", PyBytes::new(py, &live29_bytes))?;
+        d.set_item("prior29_bytes", PyBytes::new(py, &prior29_bytes))?;
+    } else {
+        let mut live_bytes = Vec::with_capacity(n * 2 * 26 * 8);
+        let mut prior_bytes = Vec::with_capacity(n * 2 * 26 * 8);
+        for row in &counts.live26 {
+            for opp in row {
+                for &v in opp {
+                    live_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        for row in &counts.prior26 {
+            for opp in row {
+                for &v in opp {
+                    prior_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        d.set_item("live26_bytes", PyBytes::new(py, &live_bytes))?;
+        d.set_item("prior26_bytes", PyBytes::new(py, &prior_bytes))?;
+    }
     Ok(d)
 }
 
@@ -1477,11 +1518,14 @@ type SanmaExportBatchItem<'py> = (
     split="train",
     per_kyoku=None,
     call_response_per_kyoku=64,
+    discard_call_response_per_kyoku=0,
     window=160,
     chunk_size=128,
     seed=42,
     format_tag="compact-v5-sanma",
-    include_counts=false
+    include_counts=false,
+    schema_version=2,
+    importance_sample=false
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -1494,11 +1538,14 @@ fn export_bkr_sanma_dtb5_with_audit<'py>(
     split: &str,
     per_kyoku: Option<usize>,
     call_response_per_kyoku: usize,
+    discard_call_response_per_kyoku: usize,
     window: usize,
     chunk_size: usize,
     seed: u64,
     format_tag: &str,
     include_counts: bool,
+    schema_version: u8,
+    importance_sample: bool,
 ) -> PyResult<SanmaDtb5AuditReturn<'py>> {
     let sp = parse_split_str(split)?;
     let gid = game_id.to_owned();
@@ -1510,7 +1557,10 @@ fn export_bkr_sanma_dtb5_with_audit<'py>(
         chunk_size,
         per_kyoku,
         call_response_per_kyoku,
+        discard_call_response_per_kyoku,
         seed,
+        schema_version,
+        importance_sample,
     };
     let (buf, stats, counts) = py
         .detach(move || {
@@ -1538,11 +1588,14 @@ fn export_bkr_sanma_dtb5_with_audit<'py>(
     split="train",
     per_kyoku=None,
     call_response_per_kyoku=64,
+    discard_call_response_per_kyoku=0,
     window=160,
     chunk_size=128,
     seed=42,
     format_tag="compact-v5-sanma",
-    include_counts=false
+    include_counts=false,
+    schema_version=2,
+    importance_sample=false
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -1555,11 +1608,14 @@ fn export_xml_sanma_dtb5_with_audit<'py>(
     split: &str,
     per_kyoku: Option<usize>,
     call_response_per_kyoku: usize,
+    discard_call_response_per_kyoku: usize,
     window: usize,
     chunk_size: usize,
     seed: u64,
     format_tag: &str,
     include_counts: bool,
+    schema_version: u8,
+    importance_sample: bool,
 ) -> PyResult<SanmaDtb5AuditReturn<'py>> {
     let sp = parse_split_str(split)?;
     let gid = game_id.to_owned();
@@ -1571,7 +1627,10 @@ fn export_xml_sanma_dtb5_with_audit<'py>(
         chunk_size,
         per_kyoku,
         call_response_per_kyoku,
+        discard_call_response_per_kyoku,
         seed,
+        schema_version,
+        importance_sample,
     };
     let (buf, stats, counts) = py
         .detach(move || {
@@ -1650,10 +1709,13 @@ fn inspect_sanma_batch<'py>(
     split="train",
     per_kyoku=None,
     call_response_per_kyoku=64,
+    discard_call_response_per_kyoku=0,
     window=160,
     chunk_size=128,
     seed=42,
-    format_tag="compact-v5-sanma"
+    format_tag="compact-v5-sanma",
+    schema_version=2,
+    importance_sample=false
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -1665,10 +1727,13 @@ fn export_sanma_batch_with_audit<'py>(
     split: &str,
     per_kyoku: Option<usize>,
     call_response_per_kyoku: usize,
+    discard_call_response_per_kyoku: usize,
     window: usize,
     chunk_size: usize,
     seed: u64,
     format_tag: &str,
+    schema_version: u8,
+    importance_sample: bool,
 ) -> PyResult<Vec<SanmaExportBatchItem<'py>>> {
     let sp = parse_split_str(split)?;
     let tag = format_tag.to_owned();
@@ -1678,7 +1743,10 @@ fn export_sanma_batch_with_audit<'py>(
         chunk_size,
         per_kyoku,
         call_response_per_kyoku,
+        discard_call_response_per_kyoku,
         seed,
+        schema_version,
+        importance_sample,
     };
     let results = py.detach(move || {
         arena_cache::sanma_bkr_export::export_sanma_batch_with_audit(&items, opts, &tag)

@@ -14,9 +14,11 @@ from .sanma_schema import (
     DEFAULT_WINDOW_SANMA,
     EVENT_SANMA_DIM,
     GLOBAL_CTX_SANMA_DIM,
+    GLOBAL_CTX_SANMA_V62_DIM,
     HEADER_V5_SANMA_BYTES,
     OPP_COUNT_3P,
     OPP_CTX_SANMA_DIM,
+    OPP_CTX_SANMA_V62_DIM,
     OPP_HIST_DIM,
     PREFIX_SANMA_DIM,
     SANMA27_COUNT,
@@ -52,13 +54,15 @@ def cuda_decode_v5_sanma_available() -> bool:
 
 
 @lru_cache(maxsize=1)
-def _get_sanma_kernels() -> tuple[Any, Any]:
+def _get_sanma_kernels() -> tuple[Any, Any, Any, Any]:
     if not (_HAS_TORCH and _HAS_CUPY):
         raise ImportError("CUDA CompactV5-Sanma decoding requires `torch` and `cupy`.")
     mod = cp.RawModule(code=_ksrc.CUDA_KERNEL_V5_SANMA_SRC, options=("--std=c++14",))
     return (
         mod.get_function("decode_compact_v5_sanma_fp32_kernel"),
         mod.get_function("decode_compact_v5_sanma_compact_kernel"),
+        mod.get_function("decode_compact_v5_sanma_v62_fp32_kernel"),
+        mod.get_function("decode_compact_v5_sanma_v62_compact_kernel"),
     )
 
 
@@ -175,6 +179,54 @@ _COMPACT_U8_KEYS = (
 )
 
 
+def _as_u8_tensor(val: Any) -> Any:
+    if isinstance(val, torch.Tensor):
+        return val.to(dtype=torch.uint8) if val.dtype != torch.uint8 else val
+    arr = np.asarray(val, dtype=np.uint8)
+    if not arr.flags.writeable:
+        arr = arr.copy()
+    return torch.from_numpy(np.ascontiguousarray(arr))
+
+
+def _as_i32_tensor(val: Any) -> Any:
+    if isinstance(val, torch.Tensor):
+        return val.to(dtype=torch.int32) if val.dtype != torch.int32 else val
+    arr = np.asarray(val, dtype=np.int32)
+    if not arr.flags.writeable:
+        arr = arr.copy()
+    return torch.from_numpy(np.ascontiguousarray(arr))
+
+
+def _as_u32_as_i32_tensor(val: Any) -> Any:
+    if isinstance(val, torch.Tensor):
+        if val.dtype == torch.bool or val.is_floating_point() or val.is_complex():
+            raise ValueError(f"CSR offset tensor must have integer dtype, got {val.dtype}")
+        if val.dtype == torch.int32:
+            return val
+        if val.dtype == torch.uint32:
+            return val.contiguous().view(torch.int32)
+        if val.dtype in (torch.int64, torch.uint64):
+            v_cpu = val.detach().cpu().numpy()
+            if v_cpu.size > 0 and (int(v_cpu.min()) < 0 or int(v_cpu.max()) > 0xFFFF_FFFF):
+                raise ValueError("CSR offset tensor values out of uint32 range [0, 2^32 - 1]")
+            arr_u32 = np.ascontiguousarray(v_cpu, dtype=np.uint32)
+            return torch.from_numpy(arr_u32.view(np.int32)).to(device=val.device)
+        if val.dtype in (torch.int8, torch.int16) and val.numel() > 0:
+            if int(val.detach().amin().item()) < 0:
+                raise ValueError("CSR offset tensor values out of uint32 range [0, 2^32 - 1]")
+        return val.to(dtype=torch.int32)
+    arr_raw = np.asarray(val)
+    if arr_raw.dtype == np.bool_ or not np.issubdtype(arr_raw.dtype, np.integer):
+        raise ValueError(f"CSR offset array must have integer dtype, got {arr_raw.dtype}")
+    if arr_raw.size > 0 and arr_raw.dtype != np.uint32:
+        if int(arr_raw.min()) < 0 or int(arr_raw.max()) > 0xFFFF_FFFF:
+            raise ValueError("CSR offset array values out of uint32 range [0, 2^32 - 1]")
+    arr = np.asarray(arr_raw, dtype=np.uint32)
+    if not arr.flags.writeable:
+        arr = arr.copy()
+    return torch.from_numpy(np.ascontiguousarray(arr).view(np.int32))
+
+
 def decode_compact_v5_sanma_cuda(
     headers: np.ndarray | dict[str, Any],
     var_blobs: list[bytes] | str | Any = None,
@@ -183,6 +235,7 @@ def decode_compact_v5_sanma_cuda(
     style_prior: np.ndarray | None = None,
     style_mode: str = "live",
     window: int | None = None,
+    schema_version: int | None = None,
     device: str | Any = "cuda",
     compact: bool = False,
     compact_width_pad: int | None = None,
@@ -221,7 +274,7 @@ def decode_compact_v5_sanma_cuda(
 
         if is_packed_dict:
             raw = headers
-            packed_win = int(raw["window"]) if "window" in raw else None
+            packed_win = int(raw["window"]) if raw.get("window") is not None else None
             win = (
                 packed_win
                 if (window is None and packed_win is not None)
@@ -234,34 +287,6 @@ def decode_compact_v5_sanma_cuda(
             # raw_max_l > win does not trust untruncated counts.
             trust_raw_ev_counts = packed_win is None or win <= packed_win
             trust_compact_ev_counts = False
-
-            def _as_u8_tensor(val: Any) -> torch.Tensor:
-                if isinstance(val, torch.Tensor):
-                    return val.to(dtype=torch.uint8) if val.dtype != torch.uint8 else val
-                arr = np.asarray(val, dtype=np.uint8)
-                if not arr.flags.writeable:
-                    arr = arr.copy()
-                return torch.from_numpy(np.ascontiguousarray(arr))
-
-            def _as_i32_tensor(val: Any) -> torch.Tensor:
-                if isinstance(val, torch.Tensor):
-                    return val.to(dtype=torch.int32) if val.dtype != torch.int32 else val
-                arr = np.asarray(val, dtype=np.int32)
-                if not arr.flags.writeable:
-                    arr = arr.copy()
-                return torch.from_numpy(np.ascontiguousarray(arr))
-
-            def _as_u32_as_i32_tensor(val: Any) -> torch.Tensor:
-                if isinstance(val, torch.Tensor):
-                    if val.dtype == torch.int32:
-                        return val
-                    if val.dtype == torch.uint32:
-                        return val.view(torch.int32)
-                    return val.to(dtype=torch.int32)
-                arr = np.asarray(val, dtype=np.uint32)
-                if not arr.flags.writeable:
-                    arr = arr.copy()
-                return torch.from_numpy(np.ascontiguousarray(arr).view(np.int32))
 
             hdr_t = _as_u8_tensor(raw["header_bytes"])
             if hdr_t.ndim != 2 or int(hdr_t.shape[1]) != HEADER_V5_SANMA_BYTES:
@@ -284,8 +309,14 @@ def decode_compact_v5_sanma_cuda(
                     raise ValueError(f"CSR ev_offs must have shape [{n + 1}], got {tuple(ev_o_t.shape)}")
                 if var_o_t.ndim != 1 or int(var_o_t.shape[0]) != n + 1:
                     raise ValueError(f"CSR var_offs must have shape [{n + 1}], got {tuple(var_o_t.shape)}")
-                ev_stride = 0
-                var_stride = 0
+                if int(ev_t.numel()) > 0xFFFF_FFFF:
+                    raise ValueError(f"CSR ev_bytes exceeds uint32 limit ({int(ev_t.numel())} bytes)")
+                if int(var_t.numel()) > 0xFFFF_FFFF:
+                    raise ValueError(f"CSR var_bytes exceeds uint32 limit ({int(var_t.numel())} bytes)")
+                # H2: Pass CSR byte capacities via `ev_stride`/`var_stride` (reinterpreted as uint32_t in CUDA)
+                # so pre-transferred GPU-resident CSR tensors are always bounds-clamped inside the kernel.
+                ev_stride = int(ev_t.numel())
+                var_stride = int(var_t.numel())
                 if n > 0:
                     if ev_o_t.device.type == "cpu":
                         eo_np = ev_o_t.numpy().view(np.uint32)
@@ -325,6 +356,8 @@ def decode_compact_v5_sanma_cuda(
                     else:
                         vo_np = var_o_t.detach().cpu().numpy().view(np.uint32)
                         var_np = var_t.detach().cpu().numpy()
+                        if int(vo_np[-1]) > int(var_np.size) or bool((vo_np[1:] < vo_np[:-1]).any()):
+                            raise ValueError("CSR var_offs out of range or non-monotonic")
                         nz = vo_np[1:] > vo_np[:-1]
                         max_k = max(1, int(var_np[vo_np[:-1][nz]].max())) if bool(nz.any()) else 1
                 else:
@@ -430,6 +463,23 @@ def decode_compact_v5_sanma_cuda(
                 d_sp = None
 
             d_h = hdr_t.to(device=dev, non_blocking=True).contiguous()
+            if schema_version is not None:
+                v62 = int(schema_version) >= 3
+            elif raw.get("schema_version") is not None:
+                v62 = int(raw["schema_version"]) >= 3
+            elif n > 0:
+                if hdr_t.device.type == "cpu":
+                    v62_flags = (hdr_t[:, 204] & 0x08) != 0
+                    v62 = bool(v62_flags[0].item())
+                    if bool((v62_flags != v62).any().item()):
+                        raise ValueError("mixed V6.1 and V6.2 rows in single Sanma CUDA decode batch")
+                else:
+                    v62 = bool((int(hdr_t[0, 204].item()) & 0x08) != 0)
+            else:
+                v62 = False
+            if v62 and n > 0 and hdr_t.device.type == "cpu":
+                if not bool(((hdr_t[:, 204] & 0x0C) == 0x0C).all().item()):
+                    raise ValueError("schema_version=3 requested on headers missing V6.2 score/schema bits")
         else:
             if var_blobs is None or ev_blobs is None:
                 raise ValueError("var_blobs and ev_blobs are required when headers is not a packed dict")
@@ -447,6 +497,18 @@ def decode_compact_v5_sanma_cuda(
             h_arr = np.ascontiguousarray(headers).view(np.uint8).reshape(n, HEADER_V5_SANMA_BYTES)
             if not h_arr.flags.writeable:
                 h_arr = h_arr.copy()
+            if schema_version is not None:
+                v62 = int(schema_version) >= 3
+            elif n > 0:
+                v62_flags = (h_arr[:, 204] & 0x08) != 0
+                v62 = bool(v62_flags[0])
+                if bool((v62_flags != v62).any()):
+                    raise ValueError("mixed V6.1 and V6.2 rows in single Sanma CUDA decode batch")
+            else:
+                v62 = False
+            if v62 and n > 0:
+                if not bool(((h_arr[:, 204] & 0x0C) == 0x0C).all()):
+                    raise ValueError("schema_version=3 requested on headers missing V6.2 score/schema bits")
             d_h = torch.from_numpy(h_arr).to(device=dev, non_blocking=True)
 
             if style_mode == "prior":
@@ -464,11 +526,19 @@ def decode_compact_v5_sanma_cuda(
             ev_offs[0] = 0
             var_offs[0] = 0
             if n > 0:
-                np.cumsum(np.fromiter((len(b) for b in ev_blobs), dtype=np.uint32, count=n), out=ev_offs[1:])
-                np.cumsum(np.fromiter((len(b) for b in var_blobs), dtype=np.uint32, count=n), out=var_offs[1:])
+                ev_lens64 = np.fromiter((len(b) for b in ev_blobs), dtype=np.uint64, count=n)
+                var_lens64 = np.fromiter((len(b) for b in var_blobs), dtype=np.uint64, count=n)
+                if int(ev_lens64.sum()) > 0xFFFF_FFFF:
+                    raise ValueError(f"CSR ev_blobs payload exceeds uint32 limit ({int(ev_lens64.sum())} bytes)")
+                if int(var_lens64.sum()) > 0xFFFF_FFFF:
+                    raise ValueError(f"CSR var_blobs payload exceeds uint32 limit ({int(var_lens64.sum())} bytes)")
+                np.cumsum(ev_lens64.astype(np.uint32, copy=False), out=ev_offs[1:])
+                np.cumsum(var_lens64.astype(np.uint32, copy=False), out=var_offs[1:])
             # Writable bytearray join avoids PyTorch non-writable buffer warning and extra copy.
             ev_buf = bytearray().join(ev_blobs)
             var_buf = bytearray().join(var_blobs)
+            ev_stride = len(ev_buf)
+            var_stride = len(var_buf)
             ev_cat = np.frombuffer(ev_buf if ev_buf else bytearray(1), dtype=np.uint8)
             var_cat = np.frombuffer(var_buf if var_buf else bytearray(1), dtype=np.uint8)
 
@@ -495,18 +565,21 @@ def decode_compact_v5_sanma_cuda(
         # L5 + P0 #3: Allocate raw `events`/`event_valid` OUTSIDE the monolithic `arena` whenever
         # `drop_raw_events=True`: if `not return_predecoded_events`, omit allocation entirely (nullptr);
         # if `return_predecoded_events`, use a dedicated temporary buffer freed immediately after compaction.
+        g_dim = GLOBAL_CTX_SANMA_V62_DIM if v62 else GLOBAL_CTX_SANMA_DIM
+        oc_dim = OPP_CTX_SANMA_V62_DIM if v62 else OPP_CTX_SANMA_DIM
         separate_ev_buf = bool(drop_raw_events and return_predecoded_events and n > 0)
         omit_ev_buf = bool(drop_raw_events and (not return_predecoded_events))
         ev_spec_shp = None if (omit_ev_buf or separate_ev_buf) else (n, max_l, EVENT_SANMA_DIM)
         evv_spec_shp = None if (omit_ev_buf or separate_ev_buf) else (n, max_l)
+        pref_spec_shp = None if v62 else (n, PREFIX_SANMA_DIM)
 
         specs: tuple[tuple[str, tuple[int, ...] | None, Any, int], ...] = (
             ("tiles", (n, OPP_COUNT_3P, SANMA27_COUNT, TILE_SANMA_DIM), feat_dt, feat_sz),
-            ("global_ctx", (n, GLOBAL_CTX_SANMA_DIM), feat_dt, feat_sz),
-            ("opp_ctx", (n, OPP_COUNT_3P, OPP_CTX_SANMA_DIM), feat_dt, feat_sz),
+            ("global_ctx", (n, g_dim), feat_dt, feat_sz),
+            ("opp_ctx", (n, OPP_COUNT_3P, oc_dim), feat_dt, feat_sz),
             ("events", ev_spec_shp, feat_dt, feat_sz),
             ("event_valid", evv_spec_shp, flag_dt, flag_sz),
-            ("prefix", (n, PREFIX_SANMA_DIM), feat_dt, feat_sz),
+            ("prefix", pref_spec_shp, feat_dt, feat_sz),
             ("candidates", (n, max_k, CAND_SANMA_DIM), feat_dt, feat_sz),
             ("candidate_valid", (n, max_k), torch.bool, 1),
             ("opp_hist", (n, OPP_COUNT_3P, OPP_HIST_DIM), feat_dt, feat_sz),
@@ -565,9 +638,14 @@ def decode_compact_v5_sanma_cuda(
             out_ptrs.append(arena_base_ptr + off)
 
         if n > 0:
-            k_fp32, k_compact = _get_sanma_kernels()
-            kernel = k_compact if compact else k_fp32
+            k_fp32, k_compact, k_v62_fp32, k_v62_compact = _get_sanma_kernels()
+            if v62:
+                kernel = k_v62_compact if compact else k_v62_fp32
+            else:
+                kernel = k_compact if compact else k_fp32
             pt_stream = torch.cuda.current_stream(dev)
+            ev_stride_arg = np.int32(ev_stride if ev_stride < 0x8000_0000 else ev_stride - 0x1_0000_0000)
+            var_stride_arg = np.int32(var_stride if var_stride < 0x8000_0000 else var_stride - 0x1_0000_0000)
             with cp.cuda.Device(dev_idx), _get_ext_stream(dev_idx, pt_stream):
                 args = (
                     int(d_h.data_ptr()),
@@ -575,11 +653,11 @@ def decode_compact_v5_sanma_cuda(
                     int(d_ev.data_ptr()),
                     0 if d_evo is None else int(d_evo.data_ptr()),
                     0 if d_evl is None else int(d_evl.data_ptr()),
-                    np.int32(ev_stride),
+                    ev_stride_arg,
                     int(d_var.data_ptr()),
                     0 if d_varo is None else int(d_varo.data_ptr()),
                     0 if d_varl is None else int(d_varl.data_ptr()),
-                    np.int32(var_stride),
+                    var_stride_arg,
                     np.int32(n),
                     np.int32(max_l),
                     np.int32(max_k),
@@ -642,8 +720,20 @@ def decode_compact_v5_sanma_cuda(
                     ev_f, ev_v, eff_w
                 )
                 del ev_f, ev_src, ev_tmp_events, ev_tmp_valid
-                es_sanma = event_state_v6_sanma(
-                    ev_c, out["prefix"].float(), ev_v_c, after_call=after_call, after_kita=after_kita
+                es_sanma = (
+                    event_state_v6_sanma(
+                        ev_c,
+                        None,
+                        ev_v_c,
+                        after_call=after_call,
+                        after_kita=after_kita,
+                        kita_kakan_passed=True,
+                        rule_kita_ron=(out["global_ctx"][:, 21] > 0.5),
+                    )
+                    if v62
+                    else event_state_v6_sanma(
+                        ev_c, out["prefix"].float(), ev_v_c, after_call=after_call, after_kita=after_kita
+                    )
                 )
                 predecoded = dict(
                     ev_c=ev_c,
@@ -672,16 +762,25 @@ def verify_cuda_decode_v5_sanma_parity(
     style_prior: np.ndarray | None = None,
     style_mode: str = "live",
     window: int = DEFAULT_WINDOW_SANMA,
+    schema_version: int | None = None,
     compact: bool = False,
     atol: float = 1e-5,
 ) -> dict[str, float]:
     """Verify CuPy CUDA decoded tensors match pure-NumPy `CompactV5SanmaCodec` on every key."""
     cpu = CompactV5SanmaCodec().decode(
-        headers, var_blobs, ev_blobs, style_prior=style_prior, style_mode=style_mode, window=window, as_torch=False
+        headers,
+        var_blobs,
+        ev_blobs,
+        style_prior=style_prior,
+        style_mode=style_mode,
+        window=window,
+        schema_version=schema_version,
+        as_torch=False,
     )
     if compact:
         for k in _COMPACT_F16_KEYS:
-            cpu[k] = cpu[k].astype(np.float16)
+            if k in cpu:
+                cpu[k] = cpu[k].astype(np.float16)
         for k in _COMPACT_BOOL_KEYS:
             cpu[k] = cpu[k].astype(np.bool_)
         for k in _COMPACT_U8_KEYS:
@@ -693,8 +792,13 @@ def verify_cuda_decode_v5_sanma_parity(
         style_prior=style_prior,
         style_mode=style_mode,
         window=window,
+        schema_version=schema_version,
         compact=compact,
     )
+    if set(cpu.keys()) != set(gpu.keys()):
+        raise AssertionError(
+            f"CUDA V5-Sanma key mismatch: cpu={sorted(cpu.keys())} vs gpu={sorted(gpu.keys())}"
+        )
     diffs: dict[str, float] = {}
     for k, ref in cpu.items():
         got = gpu[k].detach().cpu().numpy()

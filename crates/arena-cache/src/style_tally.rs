@@ -12,6 +12,10 @@ pub const OPP_HIST_ACTIVE_COLS: [usize; OPP_HIST_ACTIVE_DIM] = [
 ];
 
 const LN_201: f32 = 5.303_304_5; // ln(1 + 200)
+const LN_17: f32 = 2.833_213_3; // ln(1 + 16)
+const LN_33: f32 = 3.496_507_6; // ln(1 + 32)
+const LN_65: f32 = 4.174_387_5; // ln(1 + 64)
+const LN_129: f32 = 4.859_812_3; // ln(1 + 128)
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "[i64; TALLY_DIM]", into = "[i64; TALLY_DIM]")]
@@ -599,8 +603,9 @@ pub fn parse_mjai_face(pai: &str) -> Result<TileFace> {
 pub use crate::sanma_schema::{OPP_HIST_SANMA_ACTIVE_COLS, OPP_HIST_SANMA_ACTIVE_DIM};
 
 pub const TALLY_SANMA_DIM: usize = TALLY_DIM + 5;
+pub const TALLY_SANMA_V3_DIM: usize = TALLY_SANMA_DIM + 3;
 
-/// Causal 3-player Sanma opponent behaviour tally (`StyleTally` + 4 Kita/high-threat behavioral fields).
+/// Causal 3-player Sanma opponent behaviour tally (`StyleTally` + Kita/high-threat + V3 win-class fields).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StyleTallySanma {
     pub base: StyleTally,
@@ -609,6 +614,12 @@ pub struct StyleTallySanma {
     pub late_kitas: u32,
     pub facing_high_kita_discards: u32,
     pub facing_high_kita_pushes: u32,
+    #[serde(default)]
+    pub dama_wins: u32,
+    #[serde(default)]
+    pub open_wins: u32,
+    #[serde(default)]
+    pub mangan_plus_wins: u32,
 }
 
 impl StyleTallySanma {
@@ -625,25 +636,70 @@ impl StyleTallySanma {
         out
     }
 
+    #[inline]
+    pub fn to_i64_array_v3(self) -> [i64; TALLY_SANMA_V3_DIM] {
+        let v2 = self.to_i64_array();
+        let mut out = [0i64; TALLY_SANMA_V3_DIM];
+        out[..TALLY_SANMA_DIM].copy_from_slice(&v2);
+        out[TALLY_SANMA_DIM] = i64::from(self.dama_wins);
+        out[TALLY_SANMA_DIM + 1] = i64::from(self.open_wins);
+        out[TALLY_SANMA_DIM + 2] = i64::from(self.mangan_plus_wins);
+        out
+    }
+
     pub fn to_opp_hist_row(&self) -> [f32; OPP_HIST_DIM] {
         let mut row = opp_hist_row(&self.base);
         let hands = u64::from(self.base.hands).max(1);
+        let wins = u64::from(self.base.ron_wins) + u64::from(self.base.tsumo_wins);
+        let deal_ins = u64::from(self.base.deal_ins);
+        let melds = u64::from(self.base.melds);
+        let riichi = u64::from(self.base.riichi);
+        let facing = u64::from(self.base.pushes) + u64::from(self.base.folds);
         let kitas = u64::from(self.kitas);
         let north_vis = kitas.saturating_add(u64::from(self.north_discards));
-        // Populate 4 previously reserved zero channels (`8, 18, 20, 21`):
+        let pressure = u64::from(self.facing_high_kita_discards);
+        // Sanma Kita behavioral channels (`8, 18, 20, 21`):
         row[8] = (kitas as f64 / (hands as f64 * 2.0)).clamp(0.0, 1.0) as f32; // kita_per_hand
         row[18] = rate(u64::from(self.north_discards), north_vis); // north_discard_ratio
         row[20] = rate(u64::from(self.late_kitas), kitas); // late_kita_ratio (turn >= 6)
-        row[21] = rate(
-            u64::from(self.facing_high_kita_pushes),
-            u64::from(self.facing_high_kita_discards),
-        ); // high_kita_push_rate
+        row[21] = rate(u64::from(self.facing_high_kita_pushes), pressure); // high_kita_push_rate
+        // Sanma unclipped point scale (`/ 16000.0`; V1 recovers `/ 8000` via `(x * 2).clamp(0, 1)`):
+        row[9] =
+            (self.base.win_pt_sum.max(0) as f64 / (wins.max(1) as f64 * 16000.0)).clamp(0.0, 1.0)
+                as f32;
+        row[10] = (self.base.deal_in_pt_sum.max(0) as f64 / (deal_ins.max(1) as f64 * 16000.0))
+            .clamp(0.0, 1.0) as f32;
+        // Sanma V2 exact log-denominator channels (`22, 23, 24, 25, 27, 30, 31`):
+        row[22] = ((1.0 + facing as f64).ln() as f32 / LN_65).clamp(0.0, 1.0);
+        row[23] = ((1.0 + wins as f64).ln() as f32 / LN_17).clamp(0.0, 1.0);
+        row[24] = ((1.0 + deal_ins as f64).ln() as f32 / LN_17).clamp(0.0, 1.0);
+        row[25] = ((1.0 + melds as f64).ln() as f32 / LN_33).clamp(0.0, 1.0);
+        row[27] = ((1.0 + riichi as f64).ln() as f32 / LN_17).clamp(0.0, 1.0);
+        row[30] = ((1.0 + pressure as f64).ln() as f32 / LN_129).clamp(0.0, 1.0);
+        row[31] = ((1.0 + north_vis as f64).ln() as f32 / LN_33).clamp(0.0, 1.0);
+        row
+    }
+
+    /// Encode `sanma-style32-v3`: replaces 4 collinear/saturated channels (`ch 5, 7, 15, 29`)
+    /// with `dama_win_rate`, `open_win_rate`, `mangan_plus_win_rate`, `hands_log = ln(1+h)/ln(33)`,
+    /// and rescales `ch 28` (`score_delta`) to `/ (completed_hands.max(1) * 16000.0)`.
+    pub fn to_opp_hist_row_v3(&self, completed_hands: u32) -> [f32; OPP_HIST_DIM] {
+        let mut row = self.to_opp_hist_row();
+        let wins = u64::from(self.base.ron_wins) + u64::from(self.base.tsumo_wins);
+        let hands = u64::from(self.base.hands);
+        row[5] = rate(u64::from(self.dama_wins), wins);
+        row[7] = rate(u64::from(self.open_wins), wins);
+        row[15] = rate(u64::from(self.mangan_plus_wins), wins);
+        row[28] = (self.base.score_delta_sum as f64
+            / (u64::from(completed_hands).max(1) as f64 * 16000.0))
+            .clamp(-1.0, 1.0) as f32;
+        row[29] = ((1.0 + hands as f64).ln() as f32 / LN_33).clamp(0.0, 1.0);
         row
     }
 }
 
 #[inline]
-pub fn pack_opp_hist_active25(row: &[f32; OPP_HIST_DIM]) -> [f32; OPP_HIST_SANMA_ACTIVE_DIM] {
+pub fn pack_opp_hist_sanma32(row: &[f32; OPP_HIST_DIM]) -> [f32; OPP_HIST_SANMA_ACTIVE_DIM] {
     std::array::from_fn(|k| row[OPP_HIST_SANMA_ACTIVE_COLS[k]])
 }
 
@@ -663,6 +719,8 @@ pub struct StyleTallyTrackerSanma {
     river_sets: [[bool; 34]; 3],
     passed_after_r: [[bool; 34]; 3],
     kita_counts: [u8; 3],
+    open_melds_in_kyoku: [u8; 3],
+    v3_mode: bool,
 }
 
 impl Default for StyleTallyTrackerSanma {
@@ -673,6 +731,14 @@ impl Default for StyleTallyTrackerSanma {
 
 impl StyleTallyTrackerSanma {
     pub fn new() -> Self {
+        Self::with_v3_mode(false)
+    }
+
+    pub fn new_v3() -> Self {
+        Self::with_v3_mode(true)
+    }
+
+    pub fn with_v3_mode(v3_mode: bool) -> Self {
         Self {
             started: false,
             complete: false,
@@ -687,7 +753,14 @@ impl StyleTallyTrackerSanma {
             river_sets: [[false; 34]; 3],
             passed_after_r: [[false; 34]; 3],
             kita_counts: [0; 3],
+            open_melds_in_kyoku: [0; 3],
+            v3_mode,
         }
+    }
+
+    #[inline]
+    pub fn is_v3_mode(&self) -> bool {
+        self.v3_mode
     }
 
     pub fn invalidate(&mut self) {
@@ -742,6 +815,7 @@ impl StyleTallyTrackerSanma {
         self.river_sets = [[false; 34]; 3];
         self.passed_after_r = [[false; 34]; 3];
         self.kita_counts = [0; 3];
+        self.open_melds_in_kyoku = [0; 3];
     }
 
     pub fn observe_word(
@@ -792,10 +866,31 @@ impl StyleTallyTrackerSanma {
                     if any_opp_high_kita {
                         tb.facing_high_kita_discards =
                             tb.facing_high_kita_discards.saturating_add(1);
-                        if word.dahai_riichi()
-                            || !safe_vs_all_r
-                            || (!any_opp_riichi && !word.dahai_tsumogiri())
-                        {
+                        let is_hk_push = if self.v3_mode {
+                            let is_hk_opp = |o: usize| {
+                                o != actor
+                                    && (self.kita_counts[o] >= 2
+                                        || (self.riichi_active[o] && self.kita_counts[o] >= 1))
+                            };
+                            let pushed_any_hk = (0..3).any(|o| {
+                                if !is_hk_opp(o) {
+                                    return false;
+                                }
+                                let safe_vs_o =
+                                    self.river_sets[o][t34] || self.passed_after_r[o][t34];
+                                if safe_vs_o {
+                                    return false;
+                                }
+                                self.riichi_active[o]
+                                    || (self.river_len[actor] >= 6 && !word.dahai_tsumogiri())
+                            });
+                            word.dahai_riichi() || pushed_any_hk
+                        } else {
+                            word.dahai_riichi()
+                                || !safe_vs_all_r
+                                || (!any_opp_riichi && !word.dahai_tsumogiri())
+                        };
+                        if is_hk_push {
                             tb.facing_high_kita_pushes =
                                 tb.facing_high_kita_pushes.saturating_add(1);
                         }
@@ -833,10 +928,21 @@ impl StyleTallyTrackerSanma {
                 if matches!(word.opcode(), EventOpcode::Daiminkan | EventOpcode::Ankan) {
                     tb.kans = tb.kans.saturating_add(1);
                 }
+                if matches!(word.opcode(), EventOpcode::Pon | EventOpcode::Daiminkan) {
+                    self.open_melds_in_kyoku[actor] =
+                        self.open_melds_in_kyoku[actor].saturating_add(1);
+                }
             }
             EventOpcode::Kakan if actor < 3 => {
                 let tb = &mut self.tallies[actor].base;
                 tb.kans = tb.kans.saturating_add(1);
+                if self.v3_mode && t34 < 34 {
+                    for o in 0..3 {
+                        if o != actor && self.riichi_active[o] {
+                            self.passed_after_r[o][t34] = true;
+                        }
+                    }
+                }
             }
             EventOpcode::Kita if actor < 3 => {
                 let tb = &mut self.tallies[actor];
@@ -845,6 +951,13 @@ impl StyleTallyTrackerSanma {
                     tb.late_kitas = tb.late_kitas.saturating_add(1);
                 }
                 self.kita_counts[actor] = self.kita_counts[actor].saturating_add(1);
+                if self.v3_mode {
+                    for o in 0..3 {
+                        if o != actor && self.riichi_active[o] {
+                            self.passed_after_r[o][30] = true;
+                        }
+                    }
+                }
             }
             EventOpcode::Hora => {
                 let idx = (word.payload18() & 0xFF) as usize;
@@ -852,7 +965,20 @@ impl StyleTallyTrackerSanma {
                     let w = sw.winner as usize;
                     let t = sw.target as usize;
                     if w < 3 {
-                        let wb = &mut self.tallies[w].base;
+                        let ws = &mut self.tallies[w];
+                        if !self.riichi_active[w] && self.open_melds_in_kyoku[w] == 0 {
+                            ws.dama_wins = ws.dama_wins.saturating_add(1);
+                        } else if self.open_melds_in_kyoku[w] > 0 {
+                            ws.open_wins = ws.open_wins.saturating_add(1);
+                        }
+                        if sw.yakuman_mult > 0
+                            || sw.han >= 5
+                            || (sw.han == 4 && sw.fu >= 40)
+                            || (sw.han == 3 && sw.fu >= 70)
+                        {
+                            ws.mangan_plus_wins = ws.mangan_plus_wins.saturating_add(1);
+                        }
+                        let wb = &mut ws.base;
                         if w == t {
                             wb.tsumo_wins = wb.tsumo_wins.saturating_add(1);
                         } else {
@@ -946,5 +1072,90 @@ mod tests {
             !tr.is_complete(),
             "invalidate() must stay latched across future kyokus"
         );
+    }
+
+    #[test]
+    fn sanma_style_v3_tracks_dama_open_mangan_and_kita_kakan_passed() {
+        use arena_replay::{KyokuSettlement, SettlementWin};
+
+        let mut tr = StyleTallyTrackerSanma::new_v3();
+        assert!(tr.is_v3_mode());
+        let scores = [35000, 35000, 35000, 0];
+        let st = dummy_sanma_table_state();
+
+        // Hand 1: Seat 0 wins Dama Mangan (4 han 40 fu, no riichi, no open melds).
+        tr.on_kyoku_start(&scores);
+        let sw_dama = KyokuSettlement::Win(SettlementWin {
+            winner: 0,
+            target: 1,
+            pao_seat: 0xFF,
+            han: 4,
+            fu: 40,
+            yakuman_mult: 0,
+            dora_count: 0,
+            aka_count: 0,
+            ura_count: 0,
+            kita_count: 0,
+            win_tid: 36,
+            ura_tids: [0xFF; 5],
+            yaku_mask: arena_rules::bitpack::YakuMask64(0),
+            decomp: [arena_lut::bitpack::DecompPack32(0); 4],
+            deltas: [8000, -8000, 0, 0],
+        });
+        tr.observe_word(EventWord32::pack(arena_replay::EventOpcode::Hora, 0, 0, 0), &[sw_dama], &st);
+        tr.on_kyoku_end(&[43000, 27000, 35000, 0]);
+
+        // Hand 2: Seat 1 declares Riichi; Seat 2 extracts Kita (North tid=120 -> t34=30);
+        // then Seat 0 discards North (121) -> MUST be safe vs Seat 1's Riichi (fold, not push!).
+        tr.on_kyoku_start(&[43000, 27000, 35000, 0]);
+        tr.observe_word(EventWord32::dahai(1, 0, false, true, 0, 0, 0), &[], &st);
+        tr.observe_word(EventWord32::riichi_accepted(1), &[], &st);
+        tr.observe_word(EventWord32::kita(2, 120, false, 0), &[], &st);
+        tr.observe_word(EventWord32::dahai(0, 121, false, false, 0, 0, 0), &[], &st);
+        assert_eq!(tr.tallies[0].base.pushes, 0, "discarding North after opponent Kita vs Riichi must be safe fold in v3");
+        assert_eq!(tr.tallies[0].base.folds, 1);
+
+        // Seat 2 calls Pon, then wins 3 han 60 fu (NOT Mangan -> mangan_plus_wins stays 0, open_wins = 1).
+        tr.observe_word(EventWord32::pack(arena_replay::EventOpcode::Pon, 2, 0, 0), &[], &st);
+        let sw_open = KyokuSettlement::Win(SettlementWin {
+            winner: 2,
+            target: 0,
+            pao_seat: 0xFF,
+            han: 3,
+            fu: 60,
+            yakuman_mult: 0,
+            dora_count: 0,
+            aka_count: 0,
+            ura_count: 0,
+            kita_count: 0,
+            win_tid: 40,
+            ura_tids: [0xFF; 5],
+            yaku_mask: arena_rules::bitpack::YakuMask64(0),
+            decomp: [arena_lut::bitpack::DecompPack32(0); 4],
+            deltas: [-3900, 0, 3900, 0],
+        });
+        tr.observe_word(EventWord32::pack(arena_replay::EventOpcode::Hora, 2, 0, 0), &[sw_open], &st);
+
+        let t0 = tr.tallies[0];
+        assert_eq!(t0.dama_wins, 1);
+        assert_eq!(t0.open_wins, 0);
+        assert_eq!(t0.mangan_plus_wins, 1);
+        let arr0 = t0.to_i64_array_v3();
+        assert_eq!(arr0.len(), TALLY_SANMA_V3_DIM);
+        assert_eq!(arr0[26], 1);
+        assert_eq!(arr0[27], 0);
+        assert_eq!(arr0[28], 1);
+
+        let row0 = t0.to_opp_hist_row_v3(1);
+        assert!((row0[5] - 1.0).abs() < 1e-6); // dama_win_rate = 1/1
+        assert!((row0[7] - 0.0).abs() < 1e-6); // open_win_rate = 0/1
+        assert!((row0[15] - 1.0).abs() < 1e-6); // mangan_plus_win_rate = 1/1
+        assert!((row0[28] - 0.5).abs() < 1e-6); // +8000 / (1 * 16000) = 0.5
+        assert!((row0[29] - (3.0f32.ln() / 33.0f32.ln())).abs() < 1e-6); // hands=2 -> ln(3)/ln(33)
+
+        let t2 = tr.tallies[2];
+        assert_eq!(t2.dama_wins, 0);
+        assert_eq!(t2.open_wins, 1);
+        assert_eq!(t2.mangan_plus_wins, 0);
     }
 }
