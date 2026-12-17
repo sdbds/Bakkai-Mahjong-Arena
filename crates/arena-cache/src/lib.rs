@@ -21,3 +21,4 @@ pub mod sanma_obs;
 pub mod sanma_schema;
 pub mod schema;
 pub mod style_tally;
+pub mod tracker_sanma;

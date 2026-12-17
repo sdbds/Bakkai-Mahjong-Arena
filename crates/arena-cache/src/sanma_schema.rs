@@ -38,6 +38,40 @@ pub const OPP_HIST_SANMA_ACTIVE_COLS: [usize; OPP_HIST_SANMA_ACTIVE_DIM] = [
     26, 27, 28, 29, 30, 31,
 ];
 
+/// Native V6 Sanma Policy discrete action space (`36` actions, no Chi, native Kita):
+/// `0..27` ordinary discards (`Tile27`), `27 = 0p`, `28 = 0s`,
+/// `29 = Riichi`, `30 = Pon`, `31 = Kan`, `32 = Kita`, `33 = Win`, `34 = Kyushu`, `35 = Pass`.
+pub const ACTION_SPACE_SANMA_V6: usize = 36;
+pub const ACT_SANMA_DISCARD_ORD_END: usize = 27;
+pub const ACT_SANMA_DISCARD_RED_0P: usize = 27;
+pub const ACT_SANMA_DISCARD_RED_0S: usize = 28;
+pub const ACT_SANMA_RIICHI: usize = 29;
+pub const ACT_SANMA_PON: usize = 30;
+pub const ACT_SANMA_KAN: usize = 31;
+pub const ACT_SANMA_KITA: usize = 32;
+pub const ACT_SANMA_WIN: usize = 33;
+pub const ACT_SANMA_KYUSHU: usize = 34;
+pub const ACT_SANMA_PASS: usize = 35;
+pub const ACT_SANMA_NON_DISCARD_COUNT: usize = ACTION_SPACE_SANMA_V6 - SANMA29_COUNT;
+
+/// Bridge between native `Tile27` (`1p..9p, 1s..9s, 1m, 9m, ESWN, PFC`) and
+/// `arena-lut` engine `COMPACT27` (`1m, 9m, 1p..9p, 1s..9s, ESWN, PFC`).
+pub const SANMA27_TO_COMPACT27: [u8; SANMA27_COUNT] = [
+    2, 3, 4, 5, 6, 7, 8, 9, 10, // 0..9:  1p..9p
+    11, 12, 13, 14, 15, 16, 17, 18, 19, // 9..18: 1s..9s
+    0, 1, // 18..20: 1m, 9m
+    20, 21, 22, 23, // 20..24: E, S, W, N
+    24, 25, 26, // 24..27: P, F, C
+];
+
+pub const COMPACT27_TO_SANMA27: [u8; SANMA27_COUNT] = [
+    18, 19, // 0..2:  1m, 9m
+    0, 1, 2, 3, 4, 5, 6, 7, 8, // 2..11: 1p..9p
+    9, 10, 11, 12, 13, 14, 15, 16, 17, // 11..20: 1s..9s
+    20, 21, 22, 23, // 20..24: E, S, W, N
+    24, 25, 26, // 24..27: P, F, C
+];
+
 /// Bounded native Sanma tile type (`0..27`):
 /// `0..9=1p..9p`, `9..18=1s..9s`, `18=1m`, `19=9m`, `20..24=E,S,W,N`, `24..27=P,F,C`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -147,6 +181,10 @@ impl TileFace29 {
 pub struct RelativeSeat3(u8);
 
 impl RelativeSeat3 {
+    pub const SELF: Self = Self(0);
+    pub const SHIMOCHA: Self = Self(1);
+    pub const KAMICHA: Self = Self(2);
+
     pub fn new(raw: u8) -> Result<Self> {
         if usize::from(raw) >= SEAT_COUNT_3P {
             return Err(CacheError(format!("RelativeSeat3 out of range: {raw}")));

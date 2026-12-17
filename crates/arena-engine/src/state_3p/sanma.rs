@@ -60,6 +60,9 @@ impl GameState3P {
                 self.current_claims.entry(i).or_default().push(ron);
             } else if missed_shape {
                 self.players[i as usize].missed_agari_doujun = true;
+                if self.players[i as usize].riichi_declared {
+                    self.players[i as usize].missed_agari_riichi = true;
+                }
             }
         }
 

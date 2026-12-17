@@ -306,6 +306,92 @@ pub fn exact_ukeire_4p_owned(
     (uk, 0)
 }
 
+/// Exact unseen 3-player Sanma ukeire (and tenpai wait bitmask if `cur_sh <= 0`), excluding `2m..8m`
+/// and treating `1m`/`9m` as isolated terminals.
+pub fn exact_ukeire_3p(
+    counts34: &[u8; 34],
+    codes: &[u32; 4],
+    n_meld: usize,
+    cur_sh: i8,
+    unseen34: &[u8; 34],
+) -> (u32, u64) {
+    exact_ukeire_3p_owned(counts34, codes, n_meld, cur_sh, counts34, unseen34)
+}
+
+/// Exact unseen 3-player Sanma ukeire using full `owned34` (concealed + melds) so 5th-copy pseudo-waits
+/// are excluded, accelerated by [`crate::lut::SingleSuitShantenCache3P`].
+pub fn exact_ukeire_3p_owned(
+    counts34: &[u8; 34],
+    codes: &[u32; 4],
+    n_meld: usize,
+    cur_sh: i8,
+    owned34: &[u8; 34],
+    unseen34: &[u8; 34],
+) -> (u32, u64) {
+    let lut = luts();
+    if cur_sh <= 0 {
+        let wmask = lut.wait_mask_34_3p(counts34, codes, n_meld, owned34);
+        let mut uk = 0u32;
+        let mut rem = wmask;
+        while rem != 0 {
+            let w = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            uk += u32::from(unseen34[w]);
+        }
+        return (uk, wmask);
+    }
+
+    let mut cand_mask = 0u64;
+    let mut yaochuu_kinds = 0u8;
+    let mut has_yaochuu_pair = false;
+    for (t, &cnt) in counts34.iter().enumerate() {
+        if cnt == 0 || (1..=7).contains(&t) {
+            continue;
+        }
+        if (9..27).contains(&t) {
+            let r = t % 9;
+            let b = t - r;
+            let lo = r.saturating_sub(2);
+            let hi = (r + 2).min(8);
+            for nr in lo..=hi {
+                cand_mask |= 1u64 << (b + nr);
+            }
+        } else {
+            // `1m` (0), `9m` (8), and honors (`27..34`) only improve via identical copies.
+            cand_mask |= 1u64 << t;
+        }
+        if (YAOCHU_MASK_34 & (1u64 << t)) != 0 {
+            yaochuu_kinds += 1;
+            if cnt >= 2 {
+                has_yaochuu_pair = true;
+            }
+        }
+    }
+    if n_meld == 0 {
+        let kokushi_sh = 13i8 - (yaochuu_kinds as i8) - i8::from(has_yaochuu_pair);
+        if kokushi_sh <= cur_sh {
+            cand_mask |= YAOCHU_MASK_34;
+        }
+    }
+    cand_mask &= !crate::bitpack::SANMA_ABSENT_MASK34;
+
+    let cache = lut.shanten_cache_3p(counts34, codes, n_meld);
+    let mut uk = 0u32;
+    let mut rem_mask = cand_mask;
+    while rem_mask != 0 {
+        let dt = rem_mask.trailing_zeros() as usize;
+        rem_mask &= rem_mask - 1;
+        let rem = unseen34[dt];
+        if rem == 0 || counts34[dt] >= 4 || owned34[dt] >= 4 {
+            continue;
+        }
+        if cache.shanten_after_add(lut, counts34, codes, dt) < cur_sh {
+            uk += u32::from(rem);
+        }
+    }
+    (uk, 0)
+}
+
 /// Batch 4P shanten across `B` hands (`counts_b34` flat `[B * 34]`, optional `n_melds [B]`).
 pub fn batch_shanten_4p(counts_b34: &[u8], n_melds: Option<&[u8]>) -> Vec<i8> {
     let b = counts_b34.len() / 34;
@@ -382,6 +468,60 @@ pub fn batch_ukeire_4p(
             });
         let sh = lut.shanten(&c, &codes, nm);
         let (uk, _) = exact_ukeire_4p(&c, &codes, nm, sh, &u);
+        (sh, uk.min(u32::from(u16::MAX)) as u16)
+    };
+    #[cfg(feature = "parallel")]
+    let pairs: Vec<(i8, u16)> = if b >= 16 {
+        (0..b).into_par_iter().map(compute).collect()
+    } else {
+        (0..b).map(compute).collect()
+    };
+    #[cfg(not(feature = "parallel"))]
+    let pairs: Vec<(i8, u16)> = (0..b).map(compute).collect();
+
+    let mut shs = Vec::with_capacity(b);
+    let mut uks = Vec::with_capacity(b);
+    for (s, u) in pairs {
+        shs.push(s);
+        uks.push(u);
+    }
+    (shs, uks)
+}
+
+/// Batch 3-player Sanma ukeire for ALL shanten levels (`shanten >= 0`) over `B` standing hands (`3k+1` tiles).
+pub fn batch_ukeire_3p(
+    counts_b34: &[u8],
+    unseen_b34: &[u8],
+    n_melds: Option<&[u8]>,
+) -> (Vec<i8>, Vec<u16>) {
+    let b = (counts_b34.len() / 34).min(unseen_b34.len() / 34);
+    let lut = luts();
+    let compute = |i: usize| -> (i8, u16) {
+        let mut c = [0u8; 34];
+        for (k, (dst, &src)) in c
+            .iter_mut()
+            .zip(&counts_b34[i * 34..(i + 1) * 34])
+            .enumerate()
+        {
+            *dst = if (1..=7).contains(&k) { 0 } else { src.min(4) };
+        }
+        let mut u = [0u8; 34];
+        for (k, (dst, &src)) in u
+            .iter_mut()
+            .zip(&unseen_b34[i * 34..(i + 1) * 34])
+            .enumerate()
+        {
+            *dst = if (1..=7).contains(&k) { 0 } else { src.min(4) };
+        }
+        let codes = encode34(&c);
+        let nm = n_melds
+            .and_then(|m| m.get(i).copied())
+            .map(|v| usize::from(v.min(4)))
+            .unwrap_or_else(|| {
+                4usize.saturating_sub(c.iter().map(|&x| usize::from(x)).sum::<usize>() / 3)
+            });
+        let sh = lut.shanten_3p(&c, &codes, nm);
+        let (uk, _) = exact_ukeire_3p(&c, &codes, nm, sh, &u);
         (sh, uk.min(u32::from(u16::MAX)) as u16)
     };
     #[cfg(feature = "parallel")]
@@ -1637,5 +1777,44 @@ mod tests {
         }
         let (uk, _) = exact_ukeire_4p(&counts, &codes, 0, cur_sh, &unseen);
         assert_eq!(uk, brute_uk);
+    }
+
+    #[test]
+    fn exact_ukeire_3p_excludes_absent_manzu_and_matches_bruteforce() {
+        // Hand with 1m, 9m, pinzu, souzu, honors (no 2m..8m) at shanten >= 1.
+        let mut counts = [0u8; 34];
+        for k in [0, 8, 9, 10, 12, 13, 18, 19, 21, 22, 27, 28, 30] {
+            counts[k] = 1;
+        }
+        let codes = encode34(&counts);
+        let lut = luts();
+        let cur_sh = lut.shanten_3p(&counts, &codes, 0);
+        assert!(cur_sh >= 1);
+        let mut unseen = [0u8; 34];
+        for i in 0..34 {
+            unseen[i] = if (1..=7).contains(&i) {
+                0
+            } else {
+                4 - counts[i]
+            };
+        }
+        let mut brute_uk = 0u32;
+        for dt in 0..34 {
+            if (1..=7).contains(&dt) || unseen[dt] == 0 {
+                continue;
+            }
+            let mut c2 = counts;
+            let mut codes2 = codes;
+            c2[dt] += 1;
+            codes2[(dt / 9).min(3)] += POW34[dt];
+            if lut.shanten_3p(&c2, &codes2, 0) < cur_sh {
+                brute_uk += u32::from(unseen[dt]);
+            }
+        }
+        let (uk, _) = exact_ukeire_3p(&counts, &codes, 0, cur_sh, &unseen);
+        assert_eq!(uk, brute_uk);
+        let (shs, uks) = batch_ukeire_3p(&counts, &unseen, Some(&[0]));
+        assert_eq!(shs, vec![cur_sh]);
+        assert_eq!(uks, vec![brute_uk as u16]);
     }
 }

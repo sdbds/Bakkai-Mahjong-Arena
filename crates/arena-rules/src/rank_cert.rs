@@ -4,7 +4,7 @@
 //! every feasible ura-dora outcome under public information, and provides exact
 //! logit-margin enforcement and Euclidean star-isotonic projection helpers.
 
-use arena_lut::lut::dora_next_kind;
+use arena_lut::lut::{dora_next_kind, dora_next_kind_sanma};
 use arena_lut::score::{Score, calculate_score_with_options};
 
 /// Number of distinct tile kinds in standard Riichi Mahjong (9m, 9p, 9s, 7z).
@@ -13,8 +13,15 @@ pub const TILE_KINDS: usize = 34;
 /// Maximum number of dora / ura-dora indicator pairs in a four-player hand.
 pub const MAX_INDICATOR_PAIRS: usize = 5;
 
+/// Number of seats in three-player Sanma.
+pub const SANMA_NUM_SEATS: usize = 3;
+/// Target return / endgame score line in standard Tenhou three-player Sanma.
+pub const SANMA_TARGET_RETURN_POINTS: i32 = 40_000;
+
 const NUM_SEATS: usize = 4;
 const NUM_PLAYERS_U8: u8 = 4;
+const SANMA_NUM_PLAYERS_U8: u8 = 3;
+const SANMA_NORTH_KIND: usize = 30;
 const HONBA_UNIT: u32 = 100;
 const RIICHI_DEPOSIT_POINTS: i32 = 1_000;
 const TARGET_RETURN_POINTS: i32 = 30_000;
@@ -502,6 +509,386 @@ pub fn evaluate_win_dominance(query: &WinQuery, policy: &MatchPolicy) -> RankCer
 
     RankCertificate {
         dominance: classify_dominance(min_place, max_place, query.self_draw, policy),
+        min_place,
+        max_place,
+        self_draw: query.self_draw,
+    }
+}
+
+/// Public state and winning-hand parameters required to evaluate terminal dominance in 3-player Sanma.
+#[derive(Clone, Copy, Debug)]
+pub struct WinQuerySanma {
+    pub round_wind: u8,
+    pub hand_number: u8,
+    pub dealer_seat: usize,
+    pub repeat_counter: u32,
+    pub deposit_sticks: u32,
+    pub seat_points: [i32; SANMA_NUM_SEATS],
+    pub winning_seat: usize,
+    pub discard_seat: usize,
+    pub self_draw: bool,
+    pub base_han: u8,
+    pub base_fu: u8,
+    pub yakuman: bool,
+    pub yakuman_factor: u8,
+    pub has_ura: bool,
+    pub indicator_count: usize,
+    /// Number of extracted Kitas belonging to `winning_seat` (`0..=4`).
+    /// When West (`29`) is drawn as an ura-dora indicator, North (`30`) becomes ura-dora and
+    /// each extracted Kita adds `+1` ura-dora han alongside any Norths in `winner_kinds[30]`.
+    pub winner_kita_count: u8,
+    /// Unseen tile counts in 34-tile indexing (`1..=7` are ignored for Sanma).
+    pub unseen_kinds: [u8; TILE_KINDS],
+    /// Winner hand + meld tile counts in 34-tile indexing (excluding extracted Kitas).
+    pub winner_kinds: [u8; TILE_KINDS],
+}
+
+#[inline]
+const fn effective_hand_number_sanma(dealer_seat: usize, hand_number: u8) -> u8 {
+    if hand_number == 0 {
+        ((dealer_seat % SANMA_NUM_SEATS) as u8) + 1
+    } else {
+        hand_number
+    }
+}
+
+/// Recovers the seat index (`0..=2`) that started the Sanma match as initial East.
+pub fn starting_east_seat_sanma(dealer_seat: usize, hand_number: u8) -> usize {
+    let dealer = dealer_seat % SANMA_NUM_SEATS;
+    let eff_hand = usize::from(effective_hand_number_sanma(dealer, hand_number));
+    (dealer + SANMA_NUM_SEATS - ((eff_hand - 1) % SANMA_NUM_SEATS)) % SANMA_NUM_SEATS
+}
+
+/// Returns the `0..=2` placement (`0` = 1st) of `seat` in 3-player Sanma, breaking equal-score
+/// ties by clockwise distance from `starting_east`.
+pub fn seat_place_tiebreak_sanma(
+    seat_points: &[i32; SANMA_NUM_SEATS],
+    seat: usize,
+    starting_east: usize,
+) -> usize {
+    let target = seat % SANMA_NUM_SEATS;
+    let origin = starting_east % SANMA_NUM_SEATS;
+    let target_score = seat_points[target];
+    let target_order = (target + SANMA_NUM_SEATS - origin) % SANMA_NUM_SEATS;
+
+    let mut better = 0usize;
+    for (other, &other_score) in seat_points.iter().enumerate() {
+        if other == target {
+            continue;
+        }
+        let other_order = (other + SANMA_NUM_SEATS - origin) % SANMA_NUM_SEATS;
+        if other_score > target_score || (other_score == target_score && other_order < target_order)
+        {
+            better += 1;
+        }
+    }
+    better
+}
+
+/// Computes an exact `u32` bitmask of feasible total ura-dora hit counts (`0..=20`) in 3-player Sanma:
+/// - excludes absent Manzu `2m..8m` (`1..=7`),
+/// - wraps `1m -> 9m` and `9m -> 1m` via [`dora_next_kind_sanma`],
+/// - counts `winner_kinds[30] + winner_kita_count` (capped at 4) whenever West (`29`) flips North (`30`).
+pub fn feasible_ura_bitset_sanma(
+    unseen_kinds: &[u8; TILE_KINDS],
+    winner_kinds: &[u8; TILE_KINDS],
+    winner_kita_count: u8,
+    indicator_count: usize,
+) -> u32 {
+    if indicator_count == 0 {
+        return 1;
+    }
+
+    let draws = indicator_count.min(MAX_INDICATOR_PAIRS);
+    let mut value_counts = [0usize; 5];
+    let mut total_unseen = 0usize;
+
+    for (kind, &copies) in unseen_kinds.iter().enumerate() {
+        if copies == 0 || (1..=7).contains(&kind) {
+            continue;
+        }
+        let count = usize::from(copies);
+        total_unseen = total_unseen.saturating_add(count);
+        let dora_kind = dora_next_kind_sanma(kind as u8);
+        let raw_hits = if dora_kind == SANMA_NORTH_KIND {
+            winner_kinds[SANMA_NORTH_KIND].saturating_add(winner_kita_count)
+        } else {
+            winner_kinds[dora_kind]
+        };
+        let value = usize::from(raw_hits.min(MAX_COPIES_PER_KIND));
+        value_counts[value] = value_counts[value].saturating_add(count);
+    }
+
+    if total_unseen < draws {
+        return 0;
+    }
+
+    let mut dp = [0u32; MAX_INDICATOR_PAIRS + 1];
+    dp[0] = 1;
+    for (value, &available) in value_counts.iter().enumerate() {
+        let usable = available.min(draws);
+        for _ in 0..usable {
+            for d in (1..=draws).rev() {
+                dp[d] |= dp[d - 1] << value;
+            }
+        }
+    }
+    dp[draws]
+}
+
+/// Applies standard three-player Sanma (tsumo-loss + 200-pt honba) single-winner settlement.
+pub fn apply_single_win_sanma(
+    query: &WinQuerySanma,
+    han: u8,
+    fu: u8,
+    yakuman: bool,
+    yakuman_factor: u8,
+    policy: &MatchPolicy,
+) -> [i32; SANMA_NUM_SEATS] {
+    let mut points = query.seat_points;
+    let winner = query.winning_seat % SANMA_NUM_SEATS;
+    let dealer = query.dealer_seat % SANMA_NUM_SEATS;
+    let discarder = query.discard_seat % SANMA_NUM_SEATS;
+    let is_dealer = winner == dealer;
+
+    let (pay_ron, pay_tsumo_oya, pay_tsumo_ko) = if yakuman {
+        let mult = i32::from(yakuman_factor.max(1));
+        let repeat = u32_to_i32_sat(query.repeat_counter);
+        let honba_each = repeat.saturating_mul(100);
+        let honba_ron = repeat.saturating_mul(200);
+        if is_dealer {
+            let ko = 16_000_i32.saturating_mul(mult).saturating_add(honba_each);
+            let ron = 48_000_i32.saturating_mul(mult).saturating_add(honba_ron);
+            (ron, 0, ko)
+        } else {
+            let oya = 16_000_i32.saturating_mul(mult).saturating_add(honba_each);
+            let ko = 8_000_i32.saturating_mul(mult).saturating_add(honba_each);
+            let ron = 32_000_i32.saturating_mul(mult).saturating_add(honba_ron);
+            (ron, oya, ko)
+        }
+    } else {
+        let capped_han = han.min(max_non_yakuman_han(policy));
+        let score: Score = calculate_score_with_options(
+            capped_han,
+            fu,
+            is_dealer,
+            query.self_draw,
+            query.repeat_counter,
+            SANMA_NUM_PLAYERS_U8,
+            policy.round_up_mangan,
+            HONBA_UNIT,
+        );
+        (
+            u32_to_i32_sat(score.pay_ron),
+            u32_to_i32_sat(score.pay_tsumo_oya),
+            u32_to_i32_sat(score.pay_tsumo_ko),
+        )
+    };
+
+    if query.self_draw {
+        let mut gained = 0_i32;
+        for (seat, pts) in points.iter_mut().enumerate() {
+            if seat == winner {
+                continue;
+            }
+            let payment = if is_dealer || seat != dealer {
+                pay_tsumo_ko
+            } else {
+                pay_tsumo_oya
+            };
+            *pts = pts.saturating_sub(payment);
+            gained = gained.saturating_add(payment);
+        }
+        points[winner] = points[winner].saturating_add(gained);
+    } else {
+        points[discarder] = points[discarder].saturating_sub(pay_ron);
+        points[winner] = points[winner].saturating_add(pay_ron);
+    }
+
+    let deposit_bonus = u32_to_i32_sat(query.deposit_sticks).saturating_mul(RIICHI_DEPOSIT_POINTS);
+    points[winner] = points[winner].saturating_add(deposit_bonus);
+    points
+}
+
+/// Determines whether a three-player Sanma hanchan immediately concludes after settling a win
+/// (`S3` All-Last, `40,000` return line, West sudden death, bust-out, dealer top-stop).
+pub fn match_ends_on_win_sanma(
+    round_wind: u8,
+    hand_number: u8,
+    dealer_seat: usize,
+    dealer_won: bool,
+    updated_points: &[i32; SANMA_NUM_SEATS],
+    policy: &MatchPolicy,
+) -> bool {
+    if policy.bust_ends_match && updated_points.iter().any(|&pts| pts < 0) {
+        return true;
+    }
+
+    let dealer = dealer_seat % SANMA_NUM_SEATS;
+    let eff_hand = effective_hand_number_sanma(dealer, hand_number);
+    let is_south3 = round_wind == 1 && eff_hand >= 3;
+
+    if policy.uses_shared_ties() {
+        return is_south3 && !dealer_won;
+    }
+
+    if dealer_won {
+        if !(round_wind > 1 || is_south3) || !policy.dealer_top_stop {
+            return false;
+        }
+        let start_east = starting_east_seat_sanma(dealer, eff_hand);
+        updated_points[dealer] >= SANMA_TARGET_RETURN_POINTS
+            && seat_place_tiebreak_sanma(updated_points, dealer, start_east) == 0
+    } else {
+        let next_wind = if eff_hand >= 3 {
+            round_wind.saturating_add(1)
+        } else {
+            round_wind
+        };
+        let max_score = updated_points.iter().copied().max().unwrap_or(i32::MIN);
+        next_wind >= 2 && (max_score >= SANMA_TARGET_RETURN_POINTS || next_wind > 2)
+    }
+}
+
+fn rank_interval_sanma(
+    seat_points: &[i32; SANMA_NUM_SEATS],
+    seat: usize,
+    starting_east: usize,
+    policy: &MatchPolicy,
+) -> (i8, i8) {
+    let target = seat % SANMA_NUM_SEATS;
+    if policy.uses_shared_ties() {
+        let mine = seat_points[target];
+        let mut strictly_above = 0_i8;
+        let mut at_least = 0_i8;
+        for (other, &score) in seat_points.iter().enumerate() {
+            if other == target {
+                continue;
+            }
+            if score > mine {
+                strictly_above += 1;
+                at_least += 1;
+            } else if score == mine {
+                at_least += 1;
+            }
+        }
+        (strictly_above, at_least)
+    } else {
+        let place = seat_place_tiebreak_sanma(seat_points, target, starting_east) as i8;
+        (place, place)
+    }
+}
+
+#[inline]
+fn classify_dominance_sanma(
+    min_place: i8,
+    max_place: i8,
+    self_draw: bool,
+    policy: &MatchPolicy,
+) -> TerminalDominance {
+    if !self_draw {
+        return TerminalDominance::TerminalUndominated;
+    }
+    if min_place == 0 && max_place == 0 {
+        TerminalDominance::GuaranteedFirst
+    } else if policy.ordinal_weight >= 1.0 - ORDINAL_PURE_EPS && min_place == 2 && max_place == 2 {
+        TerminalDominance::GuaranteedLast
+    } else {
+        TerminalDominance::TerminalUndominated
+    }
+}
+
+/// Evaluates terminal placement dominance across all feasible Sanma ura-dora outcomes
+/// (including `1m <-> 9m` wrapping and `West -> North` Kita ura-dora amplification).
+pub fn evaluate_win_dominance_sanma(
+    query: &WinQuerySanma,
+    policy: &MatchPolicy,
+) -> RankCertificate {
+    let winner = query.winning_seat % SANMA_NUM_SEATS;
+    let dealer = query.dealer_seat % SANMA_NUM_SEATS;
+    let dealer_won = winner == dealer;
+    let start_east = starting_east_seat_sanma(dealer, query.hand_number);
+    let max_han = max_non_yakuman_han(policy);
+
+    let evaluate_single = |han: u8, yakuman: bool| -> Option<(i8, i8)> {
+        let updated = apply_single_win_sanma(
+            query,
+            han,
+            query.base_fu,
+            yakuman,
+            query.yakuman_factor,
+            policy,
+        );
+        if !match_ends_on_win_sanma(
+            query.round_wind,
+            query.hand_number,
+            dealer,
+            dealer_won,
+            &updated,
+            policy,
+        ) {
+            return None;
+        }
+        Some(rank_interval_sanma(&updated, winner, start_east, policy))
+    };
+
+    if !query.has_ura || query.yakuman || query.indicator_count == 0 || query.base_han >= max_han {
+        let Some((min_place, max_place)) = evaluate_single(query.base_han, query.yakuman) else {
+            return RankCertificate::UNCERTIFIED;
+        };
+        return RankCertificate {
+            dominance: classify_dominance_sanma(min_place, max_place, query.self_draw, policy),
+            min_place,
+            max_place,
+            self_draw: query.self_draw,
+        };
+    }
+
+    if query.self_draw && evaluate_single(query.base_han, false) == Some((0, 0)) {
+        return RankCertificate {
+            dominance: TerminalDominance::GuaranteedFirst,
+            min_place: 0,
+            max_place: 0,
+            self_draw: true,
+        };
+    }
+
+    let total_unseen: usize = query
+        .unseen_kinds
+        .iter()
+        .enumerate()
+        .filter(|(k, _)| !(1..=7).contains(k))
+        .map(|(_, &c)| usize::from(c))
+        .sum();
+    if total_unseen < query.indicator_count {
+        return RankCertificate::UNCERTIFIED;
+    }
+
+    let mut ura_mask = feasible_ura_bitset_sanma(
+        &query.unseen_kinds,
+        &query.winner_kinds,
+        query.winner_kita_count,
+        query.indicator_count,
+    );
+    if ura_mask == 0 {
+        return RankCertificate::UNCERTIFIED;
+    }
+
+    let mut min_place = i8::MAX;
+    let mut max_place = i8::MIN;
+    while ura_mask != 0 {
+        let ura_hits = ura_mask.trailing_zeros() as u8;
+        ura_mask &= ura_mask - 1;
+        let total_han = query.base_han.saturating_add(ura_hits).min(max_han);
+        let Some((lo, hi)) = evaluate_single(total_han, false) else {
+            return RankCertificate::UNCERTIFIED;
+        };
+        min_place = min_place.min(lo);
+        max_place = max_place.max(hi);
+    }
+
+    RankCertificate {
+        dominance: classify_dominance_sanma(min_place, max_place, query.self_draw, policy),
         min_place,
         max_place,
         self_draw: query.self_draw,
@@ -1544,5 +1931,109 @@ mod tests {
                 assert!(base_dist <= sq_dist_finite(&orig, &inner) + eps);
             }
         }
+    }
+
+    #[test]
+    fn feasible_ura_bitset_sanma_wraps_1m_9m_and_counts_kita_on_west() {
+        // Case 1: Only unseen tiles are 1m (kind 0, 2 copies) and 2p (kind 10, 1 copy).
+        // Winner holds 3 copies of 9m (kind 8). In Sanma, 1m wraps to 9m (+3 hits per 1m indicator!).
+        let mut unseen = [0u8; TILE_KINDS];
+        let mut winner = [0u8; TILE_KINDS];
+        unseen[0] = 2; // 1m -> dora 9m
+        unseen[10] = 1; // 2p -> dora 3p (0 hits)
+        unseen[2] = 4; // absent 3m must be ignored even if passed non-zero
+        winner[8] = 3; // 9m
+        winner[3] = 4; // absent 4m must not match absent 3m
+        // Drawing 1 indicator: either 2p (0 hits) or 1m (3 hits).
+        assert_eq!(
+            feasible_ura_bitset_sanma(&unseen, &winner, 0, 1),
+            (1 << 0) | (1 << 3)
+        );
+        // Drawing 2 indicators: (1m, 2p) -> 3 hits or (1m, 1m) -> 6 hits.
+        assert_eq!(
+            feasible_ura_bitset_sanma(&unseen, &winner, 0, 2),
+            (1 << 3) | (1 << 6)
+        );
+
+        // Case 2: West indicator (kind 29) flips North (kind 30); winner has 1 North in hand + 2 extracted Kitas = 3 hits!
+        let mut unseen2 = [0u8; TILE_KINDS];
+        let mut winner2 = [0u8; TILE_KINDS];
+        unseen2[29] = 2; // West -> North
+        unseen2[31] = 1; // Haku -> Hatsu (0 hits)
+        winner2[30] = 1; // 1 concealed North
+        // 2 extracted Kitas -> total 3 hits per West indicator.
+        assert_eq!(
+            feasible_ura_bitset_sanma(&unseen2, &winner2, 2, 1),
+            (1 << 0) | (1 << 3)
+        );
+        assert_eq!(
+            feasible_ura_bitset_sanma(&unseen2, &winner2, 2, 2),
+            (1 << 3) | (1 << 6)
+        );
+    }
+
+    #[test]
+    fn evaluate_win_dominance_sanma_tsumozon_40k_s3_and_kita_ura_certification() {
+        let policy = MatchPolicy::ordinal_standard();
+
+        // South-3 All-Last: dealer = seat 2, winner = seat 0 (child), scores [29_000, 38_000, 38_000].
+        // Child mangan tsumo in Sanma pays 4000/2000 = +6_000 (NOT +8_000 like 4P!):
+        // seat 0 -> 35_000, seat 1 -> 36_000, seat 2 (dealer) -> 34_000 -> max score 36_000 < 40_000 -> West extension!
+        let mut unseen = [0u8; TILE_KINDS];
+        unseen[29] = 1; // West -> North
+        unseen[31] = 3; // blank
+        let winner_kinds = [0u8; TILE_KINDS];
+        let mut q = WinQuerySanma {
+            round_wind: 1,
+            hand_number: 3,
+            dealer_seat: 2,
+            repeat_counter: 0,
+            deposit_sticks: 0,
+            seat_points: [29_000, 38_000, 38_000],
+            winning_seat: 0,
+            discard_seat: 0,
+            self_draw: true,
+            base_han: 5, // Mangan
+            base_fu: 30,
+            yakuman: false,
+            yakuman_factor: 1,
+            has_ura: false,
+            indicator_count: 1,
+            winner_kita_count: 3,
+            unseen_kinds: unseen,
+            winner_kinds,
+        };
+        let post_mangan = apply_single_win_sanma(&q, 5, 30, false, 1, &policy);
+        assert_eq!(post_mangan, [35_000, 36_000, 34_000]);
+        assert!(!match_ends_on_win_sanma(1, 3, 2, false, &post_mangan, &policy));
+        assert_eq!(
+            evaluate_win_dominance_sanma(&q, &policy),
+            RankCertificate::UNCERTIFIED
+        );
+
+        // Now seat 1 has 42_000 and seat 2 (dealer) has 42_000, seat 0 has 21_000 (3rd).
+        // Base 4 han 30 fu child tsumo (2000/3900 = +5900 -> 26_900, 40_000, 38_100 -> max 40_000, 3rd guaranteed!).
+        // With `has_ura=true` and `winner_kita_count=3`, if West flips North (+3 ura -> 7 han haneman 3000/6000 = +9000 -> 30_000, 39_000, 36_000),
+        // max score drops below 40_000 -> enters West (not guaranteed last!).
+        q.seat_points = [21_000, 42_000, 42_000];
+        q.base_han = 4;
+        q.has_ura = false;
+        let cert_no_ura = evaluate_win_dominance_sanma(&q, &policy);
+        assert_eq!(cert_no_ura.dominance, TerminalDominance::GuaranteedLast);
+        assert_eq!((cert_no_ura.min_place, cert_no_ura.max_place), (2, 2));
+
+        // Enabling ura with 3 Kitas detects the West->North Haneman jump that drops seat 1 below 40k!
+        q.has_ura = true;
+        assert_eq!(
+            evaluate_win_dominance_sanma(&q, &policy),
+            RankCertificate::UNCERTIFIED
+        );
+
+        // Now seat 0 has 36_000, seat 1 has 34_000, seat 2 has 35_000, 5 han tsumo -> [42_000, 32_000, 31_000] -> GuaranteedFirst!
+        q.seat_points = [36_000, 34_000, 35_000];
+        q.base_han = 5;
+        let cert_first = evaluate_win_dominance_sanma(&q, &policy);
+        assert_eq!(cert_first.dominance, TerminalDominance::GuaranteedFirst);
+        assert_eq!((cert_first.min_place, cert_first.max_place), (0, 0));
     }
 }
