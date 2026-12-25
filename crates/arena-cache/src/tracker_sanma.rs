@@ -11,9 +11,7 @@ use crate::features_v6_sanma::{
     seat_draws_left_sanma, seat_ranks_3p,
 };
 use crate::observation::{DecisionPhase, DiscardOrigin, RiichiState};
-use crate::sanma_obs::{
-    InventorySanma, MeldKindSanma, PublicEventSanma, PublicObservationSanma,
-};
+use crate::sanma_obs::{InventorySanma, MeldKindSanma, PublicEventSanma, PublicObservationSanma};
 use crate::sanma_schema::{
     EVENT_SANMA_DIM, GLOBAL_CTX_SANMA_DIM, GLOBAL_CTX_SANMA_V62_DIM, OPP_COUNT_3P,
     OPP_CTX_SANMA_DIM, OPP_CTX_SANMA_V62_DIM, SANMA27_COUNT, SANMA27_NORTH, SEAT_COUNT_3P,
@@ -72,9 +70,10 @@ fn is_transient_declaration(ev: &PublicEventSanma) -> bool {
 /// Incremental per-kyoku Sanma V6.2 public-state & event-payload tracker.
 ///
 /// Supports two usage patterns:
-/// 1. **Streaming / RL (`push_event` + `extract_v62_with_pending`)**: feed each committed
-///    `PublicEventSanma` once in `O(1)` as the hand progresses, and pass any transient
-///    `KanDeclared` / `KitaDeclared` during `CallResponse` windows without mutating committed state.
+/// 1. **Streaming / RL (`push_event` + `extract_v62_with_trailing` / `extract_v62_into`)**: feed each
+///    committed `PublicEventSanma` once in `O(1)` as the hand progresses, and pass any transient
+///    `KanDeclared` / `KitaDeclared` via `trailing_events` during `CallResponse` windows without
+///    mutating committed state (works even when `obs.events` is kept empty).
 /// 2. **Observation sync (`extract_v62_from_obs`)**: incrementally consumes newly appended events
 ///    from `obs.events` (automatically handling trailing transient declarations or kyoku resets).
 #[derive(Clone, Debug)]
@@ -111,7 +110,9 @@ pub struct KyokuTrackerSanma {
     last_hand: [Option<usize>; SEAT_COUNT_3P],
     last_meld_discard: [Option<usize>; SEAT_COUNT_3P],
     streak: [u16; SEAT_COUNT_3P],
-    recent_tsumo: [Vec<bool>; SEAT_COUNT_3P],
+    recent_tsumo: [[bool; 6]; SEAT_COUNT_3P],
+    recent_tsumo_len: [u8; SEAT_COUNT_3P],
+    recent_tsumo_head: [u8; SEAT_COUNT_3P],
     first_meld_g: [u16; SEAT_COUNT_3P],
     last_meld_g: [u16; SEAT_COUNT_3P],
     disc_since_meld: [u16; SEAT_COUNT_3P],
@@ -166,7 +167,9 @@ impl KyokuTrackerSanma {
             last_hand: [None; SEAT_COUNT_3P],
             last_meld_discard: [None; SEAT_COUNT_3P],
             streak: [0; SEAT_COUNT_3P],
-            recent_tsumo: Default::default(),
+            recent_tsumo: [[false; 6]; SEAT_COUNT_3P],
+            recent_tsumo_len: [0; SEAT_COUNT_3P],
+            recent_tsumo_head: [0; SEAT_COUNT_3P],
             first_meld_g: [0; SEAT_COUNT_3P],
             last_meld_g: [0; SEAT_COUNT_3P],
             disc_since_meld: [0; SEAT_COUNT_3P],
@@ -184,8 +187,56 @@ impl KyokuTrackerSanma {
         }
     }
 
+    /// Reset all per-kyoku accumulators in place while retaining `committed_events` / `ev_rows`
+    /// heap capacity (zero reallocations across kyoku boundaries).
     pub fn reset(&mut self, rule_kita_ron_allowed: bool) {
-        *self = Self::new(rule_kita_ron_allowed);
+        self.rule_kita_ron_allowed = rule_kita_ron_allowed;
+        self.committed_events.clear();
+        self.ev_rows.clear();
+        self.disc_cnt = [0; SEAT_COUNT_3P];
+        self.global_discards = 0;
+        self.river_cnt = [[0; SANMA27_COUNT]; SEAT_COUNT_3P];
+        self.hand_cut = [[false; SANMA27_COUNT]; SEAT_COUNT_3P];
+        self.draw_cut = [[false; SANMA27_COUNT]; SEAT_COUNT_3P];
+        self.earliest_p = [[None; SANMA27_COUNT]; SEAT_COUNT_3P];
+        self.latest_p = [[None; SANMA27_COUNT]; SEAT_COUNT_3P];
+        self.earliest_g = [[None; SANMA27_COUNT]; SEAT_COUNT_3P];
+        self.latest_g = [[None; SANMA27_COUNT]; SEAT_COUNT_3P];
+        self.after_own_riichi = [[false; SANMA27_COUNT]; SEAT_COUNT_3P];
+        self.passed_after_riichi = [[false; SANMA27_COUNT]; SEAT_COUNT_3P];
+        self.since_last = [[false; SANMA27_COUNT]; SEAT_COUNT_3P];
+        self.passed_hand_chg = [[false; SANMA27_COUNT]; SEAT_COUNT_3P];
+        self.passed_pre_riichi = [[false; SANMA27_COUNT]; SEAT_COUNT_3P];
+        self.before_first_meld = [[false; SANMA27_COUNT]; SEAT_COUNT_3P];
+        self.after_first_meld = [[false; SANMA27_COUNT]; SEAT_COUNT_3P];
+        self.after_last_meld = [[false; SANMA27_COUNT]; SEAT_COUNT_3P];
+        self.before_first_kita = [[false; SANMA27_COUNT]; SEAT_COUNT_3P];
+        self.after_first_kita = [[false; SANMA27_COUNT]; SEAT_COUNT_3P];
+        self.after_last_kita = [[false; SANMA27_COUNT]; SEAT_COUNT_3P];
+        self.post_kita_hand_cut = [[false; SANMA27_COUNT]; SEAT_COUNT_3P];
+        self.riichi_at = [None; SEAT_COUNT_3P];
+        self.riichi_tile = [None; SEAT_COUNT_3P];
+        self.riichi_tsumogiri = [false; SEAT_COUNT_3P];
+        self.last_hand = [None; SEAT_COUNT_3P];
+        self.last_meld_discard = [None; SEAT_COUNT_3P];
+        self.streak = [0; SEAT_COUNT_3P];
+        self.recent_tsumo = [[false; 6]; SEAT_COUNT_3P];
+        self.recent_tsumo_len = [0; SEAT_COUNT_3P];
+        self.recent_tsumo_head = [0; SEAT_COUNT_3P];
+        self.first_meld_g = [0; SEAT_COUNT_3P];
+        self.last_meld_g = [0; SEAT_COUNT_3P];
+        self.disc_since_meld = [0; SEAT_COUNT_3P];
+        self.has_meld = [false; SEAT_COUNT_3P];
+        self.first_kita_g = [0; SEAT_COUNT_3P];
+        self.last_kita_g = [0; SEAT_COUNT_3P];
+        self.disc_since_kita = [0; SEAT_COUNT_3P];
+        self.has_kita = [false; SEAT_COUNT_3P];
+        self.post_kita_pending = [false; SEAT_COUNT_3P];
+        self.last_meld_was_open_pending_discard = [false; SEAT_COUNT_3P];
+        self.pending_pon_kuikae = [None; SEAT_COUNT_3P];
+        self.river_red5 = [[false; 2]; SEAT_COUNT_3P];
+        self.river_red5_hand = [[false; 2]; SEAT_COUNT_3P];
+        self.pending_discard_pass = None;
     }
 
     #[inline]
@@ -221,9 +272,10 @@ impl KyokuTrackerSanma {
 
     /// Incrementally ingest one committed public Sanma event in `O(1)`.
     ///
-    /// Transient `KanDeclared` / `KitaDeclared` events should normally be supplied via
-    /// `pending_decl` at extraction time; if passed to `push_event`, they are recorded into
-    /// `ev_rows` without mutating committed meld/kita accumulators.
+    /// Live transient `KanDeclared` / `KitaDeclared` events during a `CallResponse` window should
+    /// be supplied via `trailing_events` in [`Self::extract_v62_with_trailing`] / [`Self::extract_v62_into`]
+    /// rather than pushed here; historical declarations retained inside a replay log remain
+    /// accumulator no-ops (matching `build_v62_sanma_features`) while flushing any prior discard pass.
     pub fn push_event(&mut self, ev: &PublicEventSanma) {
         if is_turn_advancing(ev) {
             self.flush_pending_discard_pass();
@@ -289,9 +341,16 @@ impl KyokuTrackerSanma {
                 self.latest_g[s][t] = Some(g_turn);
 
                 if self.riichi_at[s].is_none() {
-                    self.recent_tsumo[s].push(*origin == DiscardOrigin::Draw);
-                    if self.recent_tsumo[s].len() > 6 {
-                        self.recent_tsumo[s].remove(0);
+                    let is_draw = *origin == DiscardOrigin::Draw;
+                    let len = usize::from(self.recent_tsumo_len[s]);
+                    if len < 6 {
+                        let idx = (usize::from(self.recent_tsumo_head[s]) + len) % 6;
+                        self.recent_tsumo[s][idx] = is_draw;
+                        self.recent_tsumo_len[s] += 1;
+                    } else {
+                        let head = usize::from(self.recent_tsumo_head[s]);
+                        self.recent_tsumo[s][head] = is_draw;
+                        self.recent_tsumo_head[s] = ((head + 1) % 6) as u8;
                     }
                 } else {
                     self.after_own_riichi[s][t] = true;
@@ -404,11 +463,12 @@ impl KyokuTrackerSanma {
         window: usize,
     ) -> Result<DefenseFeaturesV62Sanma> {
         // Split `obs.events` into committed prefix vs optional trailing transient declaration slice.
-        let transient_start = obs
-            .events
-            .iter()
-            .position(is_transient_declaration)
-            .unwrap_or(obs.events.len());
+        // Only split when the LAST turn-advancing event is a transient declaration so historical
+        // `KanDeclared`/`KitaDeclared` entries preceding later committed events stay in `committed_slice`.
+        let transient_start = match crate::sanma_obs::last_turn_event_index(&obs.events) {
+            Some(idx) if is_transient_declaration(&obs.events[idx]) => idx,
+            _ => obs.events.len(),
+        };
         let committed_slice = &obs.events[..transient_start];
         let trailing_slice = &obs.events[transient_start..];
 
@@ -433,7 +493,29 @@ impl KyokuTrackerSanma {
         window: usize,
         trailing_events: &[PublicEventSanma],
     ) -> Result<DefenseFeaturesV62Sanma> {
-        let inv: InventorySanma = obs.validate()?;
+        let mut out = DefenseFeaturesV62Sanma {
+            tiles: Vec::with_capacity(OPP_COUNT_3P * SANMA27_COUNT * TILE_SANMA_DIM),
+            global_ctx: [0.0f32; GLOBAL_CTX_SANMA_V62_DIM],
+            opp_ctx: [[0.0f32; OPP_CTX_SANMA_V62_DIM]; OPP_COUNT_3P],
+            events: Vec::with_capacity((self.ev_rows.len() + trailing_events.len()).min(window)),
+            unknown_red: [false; 2],
+            opp_hist: [[0.0f32; OPP_HIST_DIM]; OPP_COUNT_3P],
+            candidates: Vec::new(),
+            window,
+        };
+        self.extract_v62_into(obs, window, trailing_events, &mut out)?;
+        Ok(out)
+    }
+
+    /// Zero-reallocation reusable-buffer extraction of V6.2 features for high-throughput RL rollouts.
+    pub fn extract_v62_into(
+        &self,
+        obs: &PublicObservationSanma,
+        window: usize,
+        trailing_events: &[PublicEventSanma],
+        out: &mut DefenseFeaturesV62Sanma,
+    ) -> Result<()> {
+        let inv: InventorySanma = obs.validate_with_trailing(trailing_events)?;
 
         let mut own_hand_cnt = [0u8; SANMA27_COUNT];
         let mut own_hand_red5 = [false; 2];
@@ -461,7 +543,7 @@ impl KyokuTrackerSanma {
         // triggered by that discard (no turn-advancing trailing declaration after it).
         let apply_pending_discard = self
             .pending_discard_pass
-            .filter(|_| !(obs.phase == DecisionPhase::CallResponse && !trailing_has_turn));
+            .filter(|_| obs.phase != DecisionPhase::CallResponse || trailing_has_turn);
 
         let eff_since_last = |s: usize, t: usize| -> bool {
             self.since_last[s][t]
@@ -479,17 +561,21 @@ impl KyokuTrackerSanma {
                 )
         };
 
-        // Slice event window without copying dropped events.
+        // Slice event window into reusable output buffer without copying dropped events.
         let total_ev = self.ev_rows.len() + trailing_events.len();
         let keep_from = total_ev.saturating_sub(window);
-        let mut ev_rows = Vec::with_capacity(total_ev.min(window));
+        out.events.clear();
+        let needed_ev = total_ev.min(window);
+        if out.events.capacity() < needed_ev {
+            out.events.reserve(needed_ev - out.events.capacity());
+        }
         if keep_from < self.ev_rows.len() {
-            ev_rows.extend_from_slice(&self.ev_rows[keep_from..]);
+            out.events.extend_from_slice(&self.ev_rows[keep_from..]);
         }
         for (i, ev) in trailing_events.iter().enumerate() {
             let idx = self.ev_rows.len() + i;
             if idx >= keep_from {
-                ev_rows.push(event_payload_v6_sanma(ev, false));
+                out.events.push(event_payload_v6_sanma(ev, false));
             }
         }
 
@@ -632,7 +718,7 @@ impl KyokuTrackerSanma {
         global_ctx[28] = (obs.seats[0].melds.len() as f32) / 4.0;
         global_ctx[29] = f32::from(open_melds[0] > 0);
         global_ctx[30] = f32::from(obs.dealer.index() == 0);
-        global_ctx[31] = ((scores[0] - 35_000) as f32 / 35_000.0).clamp(-2.0, 2.5);
+        global_ctx[31] = ((i64::from(scores[0]) - 35_000) as f32 / 35_000.0).clamp(-2.0, 2.5);
         global_ctx[32 + ranks[0]] = 1.0;
         global_ctx[35] = (f32::from(self.disc_cnt[0]) / 20.0).min(2.0);
         global_ctx[36] = f32::from(self.streak[0].min(8)) / 8.0;
@@ -656,9 +742,10 @@ impl KyokuTrackerSanma {
         global_ctx[GLOBAL_CTX_SANMA_DIM + 3] =
             (f32::from(own_hand_dora + u16::from(meld_vis_dora[0]) + own_kita_dora) / 12.0)
                 .min(2.0);
-        global_ctx[GLOBAL_CTX_SANMA_DIM + 4] = ((12_000 - scores[0]) as f32 / 12_000.0).clamp(0.0, 1.5);
+        global_ctx[GLOBAL_CTX_SANMA_DIM + 4] =
+            ((12_000 - i64::from(scores[0])) as f32 / 12_000.0).clamp(0.0, 1.5);
         global_ctx[GLOBAL_CTX_SANMA_DIM + 5] =
-            ((40_000 - scores[0]) as f32 / 20_000.0).clamp(-2.0, 2.5);
+            ((40_000 - i64::from(scores[0])) as f32 / 20_000.0).clamp(-2.0, 2.5);
         global_ctx[GLOBAL_CTX_SANMA_DIM + 6] =
             f32::from(seat_draws_left_sanma(obs.live_wall_remaining, actor_rel, 0)) / 19.0;
         global_ctx[GLOBAL_CTX_SANMA_DIM + 7] =
@@ -672,9 +759,12 @@ impl KyokuTrackerSanma {
             None
         };
 
-        // 2. opp_ctx [2, 48] & tiles [2, 27, 96]
+        // 2. opp_ctx [2, 48] & tiles [2, 27, 96] (reuse `out.tiles` buffer in place)
         let mut opp_ctx = [[0.0f32; OPP_CTX_SANMA_V62_DIM]; OPP_COUNT_3P];
-        let mut tiles = vec![0.0f32; OPP_COUNT_3P * SANMA27_COUNT * TILE_SANMA_DIM];
+        let tiles_len = OPP_COUNT_3P * SANMA27_COUNT * TILE_SANMA_DIM;
+        out.tiles.clear();
+        out.tiles.resize(tiles_len, 0.0f32);
+        let tiles = &mut out.tiles;
 
         for (oi, oc) in opp_ctx.iter_mut().enumerate() {
             let s = oi + 1;
@@ -702,42 +792,48 @@ impl KyokuTrackerSanma {
             oc[10] = (other_r as f32) / 2.0;
             oc[11] = f32::from(meld_honours[s]);
             oc[12] = f32::from(self.riichi_tsumogiri[s]);
-            if !self.recent_tsumo[s].is_empty() {
-                let hits = self.recent_tsumo[s].iter().filter(|&&b| b).count();
-                oc[13] = (hits as f32) / (self.recent_tsumo[s].len() as f32);
-                oc[14] = (self.recent_tsumo[s].len() as f32) / 6.0;
+            let rlen = usize::from(self.recent_tsumo_len[s]);
+            if rlen > 0 {
+                let mut hits = 0usize;
+                let head = usize::from(self.recent_tsumo_head[s]);
+                for k in 0..rlen {
+                    if self.recent_tsumo[s][(head + k) % 6] {
+                        hits += 1;
+                    }
+                }
+                oc[13] = (hits as f32) / (rlen as f32);
+                oc[14] = (rlen as f32) / 6.0;
             }
-            oc[15] = ((scores[s] - 35_000) as f32 / 35_000.0).clamp(-2.0, 2.5);
-            let diff_self = scores[s] - scores[0];
+            oc[15] = ((i64::from(scores[s]) - 35_000) as f32 / 35_000.0).clamp(-2.0, 2.5);
+            let diff_self = i64::from(scores[s]) - i64::from(scores[0]);
             oc[16] = (diff_self as f32 / 25_000.0).clamp(-2.0, 2.0);
             oc[17] = (diff_self as f32 / 4000.0).tanh();
             let rs = ranks[s];
             oc[18 + rs] = 1.0;
             let gap_above = if rs == 0 {
-                0
+                0i64
             } else {
-                ordered_scores[rs - 1] - scores[s]
+                i64::from(ordered_scores[rs - 1]) - i64::from(scores[s])
             };
             let gap_below = if rs == 2 {
-                0
+                0i64
             } else {
-                scores[s] - ordered_scores[rs + 1]
+                i64::from(scores[s]) - i64::from(ordered_scores[rs + 1])
             };
-            let gap_1st = ordered_scores[0] - scores[s];
-            let gap_3rd = scores[s] - ordered_scores[2];
+            let gap_1st = i64::from(ordered_scores[0]) - i64::from(scores[s]);
+            let gap_3rd = i64::from(scores[s]) - i64::from(ordered_scores[2]);
             oc[21] = (gap_above as f32 / 20_000.0).clamp(0.0, 2.0);
-            oc[22] = (((gap_above - pot_bonus).max(0)) as f32 / 4000.0).tanh();
+            oc[22] = (((gap_above - i64::from(pot_bonus)).max(0)) as f32 / 4000.0).tanh();
             oc[23] = (gap_below as f32 / 20_000.0).clamp(0.0, 2.0);
             oc[24] = (gap_below as f32 / 4000.0).tanh();
             oc[25] = (gap_1st as f32 / 25_000.0).clamp(0.0, 2.0);
             oc[26] = (gap_3rd as f32 / 25_000.0).clamp(0.0, 2.0);
-            oc[27] = f32::from(
-                is_all_last && obs.dealer.index() == s && rs == 0 && scores[s] >= 40_000,
-            );
+            oc[27] =
+                f32::from(is_all_last && obs.dealer.index() == s && rs == 0 && scores[s] >= 40_000);
             oc[28] = (usize::from(meld_red5[s][0]) + usize::from(meld_red5[s][1])) as f32 / 2.0;
-            oc[29] =
-                (usize::from(self.river_red5[s][0]) + usize::from(self.river_red5[s][1])) as f32
-                    / 2.0;
+            oc[29] = (usize::from(self.river_red5[s][0]) + usize::from(self.river_red5[s][1]))
+                as f32
+                / 2.0;
             oc[30] = (f32::from(meld_vis_dora[s]) / 8.0).min(2.0);
             let kita_dora_han = seat
                 .kita_count
@@ -752,16 +848,21 @@ impl KyokuTrackerSanma {
             oc[38] = (f32::from(self.last_kita_g[s]) / 55.0).min(2.0);
             oc[39] = (f32::from(self.disc_since_kita[s]) / 20.0).min(2.0);
 
-            oc[OPP_CTX_SANMA_DIM] = ((12_000 - scores[s]) as f32 / 12_000.0).clamp(0.0, 1.5);
-            oc[OPP_CTX_SANMA_DIM + 1] = ((40_000 - scores[s]) as f32 / 20_000.0).clamp(-2.0, 2.5);
+            oc[OPP_CTX_SANMA_DIM] =
+                ((12_000 - i64::from(scores[s])) as f32 / 12_000.0).clamp(0.0, 1.5);
+            oc[OPP_CTX_SANMA_DIM + 1] =
+                ((40_000 - i64::from(scores[s])) as f32 / 20_000.0).clamp(-2.0, 2.5);
             oc[OPP_CTX_SANMA_DIM + 2] = f32::from(self.river_cnt[s][nt] > 0);
             oc[OPP_CTX_SANMA_DIM + 3] = f32::from(self.after_own_riichi[s][nt]);
             oc[OPP_CTX_SANMA_DIM + 4] = (f32::from(self.streak[s]) / 18.0).min(1.5);
-            oc[OPP_CTX_SANMA_DIM + 5] =
-                f32::from(seat_draws_left_sanma(obs.live_wall_remaining, actor_rel, s as u8))
-                    / 19.0;
+            oc[OPP_CTX_SANMA_DIM + 5] = f32::from(seat_draws_left_sanma(
+                obs.live_wall_remaining,
+                actor_rel,
+                s as u8,
+            )) / 19.0;
             oc[OPP_CTX_SANMA_DIM + 6] =
-                ((scores[s] - scores[other_opp]) as f32 / 25_000.0).clamp(-2.0, 2.0);
+                ((i64::from(scores[s]) - i64::from(scores[other_opp])) as f32 / 25_000.0)
+                    .clamp(-2.0, 2.0);
             oc[OPP_CTX_SANMA_DIM + 7] = f32::from(pending_kita_actor == Some(s));
 
             let meld_tiles_sum: f32 = meld_suits[s]
@@ -923,16 +1024,14 @@ impl KyokuTrackerSanma {
             None => [[0.0f32; OPP_HIST_DIM]; OPP_COUNT_3P],
         };
 
-        Ok(DefenseFeaturesV62Sanma {
-            tiles,
-            global_ctx,
-            opp_ctx,
-            events: ev_rows,
-            unknown_red: inv.unknown_red,
-            opp_hist,
-            candidates: obs.candidates.clone(),
-            window,
-        })
+        out.global_ctx = global_ctx;
+        out.opp_ctx = opp_ctx;
+        out.unknown_red = inv.unknown_red;
+        out.opp_hist = opp_hist;
+        out.candidates.clear();
+        out.candidates.extend_from_slice(&obs.candidates);
+        out.window = window;
+        Ok(())
     }
 }
 
@@ -941,7 +1040,7 @@ mod tests {
     use super::*;
     use crate::features_v6_sanma::build_v62_sanma_features;
     use crate::sanma_obs::{PublicDiscardSanma, PublicMeldSanma, PublicSeatSanma};
-    use crate::sanma_schema::RelativeSeat3;
+    use crate::sanma_schema::{RelativeSeat3, Tile27};
 
     fn f29(idx: u8) -> TileFace29 {
         TileFace29::new(idx).expect("valid face29")
@@ -960,8 +1059,19 @@ mod tests {
         PublicObservationSanma {
             seats: [mk_seat(0), mk_seat(1), mk_seat(2)],
             own_hand: vec![
-                f29(0), f29(1), f29(2), f29(3), f29(27), f29(5), f29(9), f29(10), f29(11), f29(18),
-                f29(19), f29(20), f29(24),
+                f29(0),
+                f29(1),
+                f29(2),
+                f29(3),
+                f29(27),
+                f29(5),
+                f29(9),
+                f29(10),
+                f29(11),
+                f29(18),
+                f29(19),
+                f29(20),
+                f29(24),
             ],
             current_draw: None,
             round_wind: 0,
@@ -1187,17 +1297,16 @@ mod tests {
 
     #[test]
     fn kyoku_tracker_sanma_bit_exact_on_exported_bkr_v62_rows() {
+        use crate::labels::Split;
         use crate::sanma_bkr_export::{
             SanmaExportOptions, SanmaExportStats, export_bkr_sanma_rows,
         };
         use crate::sanma_schema::{COMPACT27_TO_SANMA27, SANMA27_TO_COMPACT27};
-        use crate::labels::Split;
         use arena_replay::bkr::{BkrRecorderConfig, tenhou_xml_to_bkr_sanma_hanchan_aka};
 
         // Sanity-check Sanma27 <-> Compact27 bijection.
-        for s27 in 0..SANMA27_COUNT {
-            let c27 = SANMA27_TO_COMPACT27[s27] as usize;
-            assert_eq!(COMPACT27_TO_SANMA27[c27] as usize, s27);
+        for (s27, &c27) in SANMA27_TO_COMPACT27.iter().enumerate() {
+            assert_eq!(COMPACT27_TO_SANMA27[usize::from(c27)] as usize, s27);
         }
 
         let xmls = [
@@ -1242,8 +1351,8 @@ mod tests {
                 tenhou_xml_to_bkr_sanma_hanchan_aka(xml, BkrRecorderConfig::compact_selfplay())
                     .unwrap();
             let mut stats = SanmaExportStats::default();
-            let rows = export_bkr_sanma_rows(&format!("trk-v62-{gi}"), &doc, opts, &mut stats)
-                .unwrap();
+            let rows =
+                export_bkr_sanma_rows(&format!("trk-v62-{gi}"), &doc, opts, &mut stats).unwrap();
             assert!(!rows.is_empty());
 
             // Maintain one persistent KyokuTrackerSanma per viewer seat across all emitted rows!
@@ -1269,12 +1378,28 @@ mod tests {
                     .features_v62
                     .as_ref()
                     .expect("schema_version=3 row must include features_v62");
-                assert_eq!(inc.global_ctx, ref_v62.global_ctx, "global_ctx on {}", row.decision_id);
-                assert_eq!(inc.opp_ctx, ref_v62.opp_ctx, "opp_ctx on {}", row.decision_id);
+                assert_eq!(
+                    inc.global_ctx, ref_v62.global_ctx,
+                    "global_ctx on {}",
+                    row.decision_id
+                );
+                assert_eq!(
+                    inc.opp_ctx, ref_v62.opp_ctx,
+                    "opp_ctx on {}",
+                    row.decision_id
+                );
                 assert_eq!(inc.tiles, ref_v62.tiles, "tiles on {}", row.decision_id);
                 assert_eq!(inc.events, ref_v62.events, "events on {}", row.decision_id);
-                assert_eq!(inc.unknown_red, ref_v62.unknown_red, "unknown_red on {}", row.decision_id);
-                assert_eq!(inc.opp_hist, ref_v62.opp_hist, "opp_hist on {}", row.decision_id);
+                assert_eq!(
+                    inc.unknown_red, ref_v62.unknown_red,
+                    "unknown_red on {}",
+                    row.decision_id
+                );
+                assert_eq!(
+                    inc.opp_hist, ref_v62.opp_hist,
+                    "opp_hist on {}",
+                    row.decision_id
+                );
 
                 // Also test truncated window extraction without polluting incremental cursor!
                 assert_bit_exact(&mut trackers[viewer], &row.observation, 4);
@@ -1282,5 +1407,97 @@ mod tests {
             }
         }
         assert!(total_checked >= 12);
+    }
+
+    #[test]
+    fn kyoku_tracker_sanma_handles_historical_transient_decls_and_empty_obs_streaming() {
+        // 1) Historical `KitaDeclared` retained before later committed `Kita` + `Discard`:
+        //    must stay bit-exact with `build_v62_sanma_features` (regression for H-5).
+        let mut obs = base_obs();
+        obs.live_wall_remaining -= 2; // 1 initial draw + 1 rinshan draw for seat 1
+        obs.seats[1].kita_count = 1;
+        obs.seats[1].discards.push(PublicDiscardSanma {
+            face: f29(4), // 5p
+            origin: DiscardOrigin::Hand,
+            declares_riichi: false,
+            claimed: false,
+        });
+        obs.events.push(PublicEventSanma::Draw {
+            actor: RelativeSeat3::SHIMOCHA,
+        });
+        obs.events.push(PublicEventSanma::KitaDeclared {
+            actor: RelativeSeat3::SHIMOCHA,
+        });
+        obs.events.push(PublicEventSanma::Kita {
+            actor: RelativeSeat3::SHIMOCHA,
+        });
+        obs.events.push(PublicEventSanma::Draw {
+            actor: RelativeSeat3::SHIMOCHA,
+        });
+        obs.events.push(PublicEventSanma::Discard {
+            actor: RelativeSeat3::SHIMOCHA,
+            face: f29(4),
+            origin: DiscardOrigin::Hand,
+            declares_riichi: false,
+        });
+        let mut tracker = KyokuTrackerSanma::new(true);
+        assert_bit_exact(&mut tracker, &obs, 160);
+        // Verify discard_after_kita bit (col 83) is set on the trailing Discard row.
+        let feat = tracker.extract_v62_from_obs(&obs, 160).unwrap();
+        assert_eq!(feat.events.last().unwrap()[83], 1.0);
+
+        // 2) Pure streaming RL mode (`obs.events` empty, transient `KitaDeclared` passed only via
+        //    `trailing_events`) + reusable `extract_v62_into` buffer (regression for H-6).
+        let mut stream_obs = base_obs();
+        stream_obs.phase = DecisionPhase::CallResponse;
+        stream_obs.actor = RelativeSeat3::SHIMOCHA;
+        stream_obs.live_wall_remaining -= 1; // Shimocha drew a tile, now declaring Kita (14 -> 13 concealed + 1 pending Kita)
+        // Own hand stays 13; Shimocha has 13 concealed + 1 pending Kita = 14 tiles accounted for.
+        let mut ref_obs = stream_obs.clone();
+        ref_obs.events.push(PublicEventSanma::Draw {
+            actor: RelativeSeat3::SHIMOCHA,
+        });
+        ref_obs.events.push(PublicEventSanma::KitaDeclared {
+            actor: RelativeSeat3::SHIMOCHA,
+        });
+
+        let mut stream_tracker = KyokuTrackerSanma::new(true);
+        stream_tracker.push_event(&PublicEventSanma::Draw {
+            actor: RelativeSeat3::SHIMOCHA,
+        });
+        // `stream_obs.events` stays EMPTY!
+        let mut reused = stream_tracker
+            .extract_v62_with_trailing(
+                &stream_obs,
+                160,
+                &[PublicEventSanma::KitaDeclared {
+                    actor: RelativeSeat3::SHIMOCHA,
+                }],
+            )
+            .expect("streaming validate_with_trailing must pass with empty obs.events");
+        let ref_feat = build_v62_sanma_features(&ref_obs, 160).unwrap();
+        assert_eq!(reused.global_ctx, ref_feat.global_ctx);
+        assert_eq!(reused.opp_ctx, ref_feat.opp_ctx);
+        assert_eq!(reused.tiles, ref_feat.tiles);
+        assert_eq!(reused.events, ref_feat.events);
+        assert_eq!(reused.unknown_red, ref_feat.unknown_red);
+
+        // Re-extract into existing buffer (zero reallocation check).
+        stream_tracker
+            .extract_v62_into(
+                &stream_obs,
+                160,
+                &[PublicEventSanma::KitaDeclared {
+                    actor: RelativeSeat3::SHIMOCHA,
+                }],
+                &mut reused,
+            )
+            .unwrap();
+        assert_eq!(reused.tiles, ref_feat.tiles);
+
+        // 3) Serde deserialization rejects out-of-range Tile27 / TileFace29 / RelativeSeat3.
+        assert!(serde_json::from_str::<Tile27>("27").is_err());
+        assert!(serde_json::from_str::<TileFace29>("29").is_err());
+        assert!(serde_json::from_str::<RelativeSeat3>("3").is_err());
     }
 }

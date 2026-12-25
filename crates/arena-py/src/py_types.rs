@@ -899,6 +899,9 @@ impl PyGameRule {
         split_tie_uma=false,
         allow_riichi_without_next_draw=false,
         double_wind_4fu=true,
+        allows_ron_on_kita=true,
+        kita_ron_kokushi_only=false,
+        kita_breaks_ippatsu_immediately=true,
     ))]
     pub fn py_new(
         allows_ron_on_ankan_for_kokushi_musou: bool,
@@ -935,6 +938,9 @@ impl PyGameRule {
         split_tie_uma: bool,
         allow_riichi_without_next_draw: bool,
         double_wind_4fu: bool,
+        allows_ron_on_kita: bool,
+        kita_ron_kokushi_only: bool,
+        kita_breaks_ippatsu_immediately: bool,
     ) -> PyResult<Self> {
         let mut uma_arr = [20_000, 10_000, -10_000, -20_000];
         if let Some(u) = uma {
@@ -982,6 +988,9 @@ impl PyGameRule {
                 split_tie_uma,
                 allow_riichi_without_next_draw,
                 double_wind_4fu,
+                allows_ron_on_kita,
+                kita_ron_kokushi_only,
+                kita_breaks_ippatsu_immediately,
             },
         })
     }
@@ -1361,6 +1370,30 @@ impl PyGameRule {
     #[setter]
     fn set_double_wind_4fu(&mut self, v: bool) {
         self.inner.double_wind_4fu = v;
+    }
+    #[getter]
+    fn allows_ron_on_kita(&self) -> bool {
+        self.inner.allows_ron_on_kita
+    }
+    #[setter]
+    fn set_allows_ron_on_kita(&mut self, v: bool) {
+        self.inner.allows_ron_on_kita = v;
+    }
+    #[getter]
+    fn kita_ron_kokushi_only(&self) -> bool {
+        self.inner.kita_ron_kokushi_only
+    }
+    #[setter]
+    fn set_kita_ron_kokushi_only(&mut self, v: bool) {
+        self.inner.kita_ron_kokushi_only = v;
+    }
+    #[getter]
+    fn kita_breaks_ippatsu_immediately(&self) -> bool {
+        self.inner.kita_breaks_ippatsu_immediately
+    }
+    #[setter]
+    fn set_kita_breaks_ippatsu_immediately(&mut self, v: bool) {
+        self.inner.kita_breaks_ippatsu_immediately = v;
     }
 
     fn __repr__(&self) -> String {

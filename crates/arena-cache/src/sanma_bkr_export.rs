@@ -16,9 +16,8 @@ use crate::sanma_obs::{
     PublicSeatSanma,
 };
 use crate::sanma_schema::{
-    CandidateKeySanma, DEFAULT_WINDOW_SANMA, GLOBAL_CTX_SANMA_DIM, OPP_COUNT_3P,
-    OPP_CTX_SANMA_DIM, PREFIX_SANMA_DIM, RelativeSeat3, SANMA27_COUNT, SEAT_COUNT_3P, Tile27,
-    TileFace29,
+    CandidateKeySanma, DEFAULT_WINDOW_SANMA, GLOBAL_CTX_SANMA_DIM, OPP_COUNT_3P, OPP_CTX_SANMA_DIM,
+    PREFIX_SANMA_DIM, RelativeSeat3, SANMA27_COUNT, SEAT_COUNT_3P, Tile27, TileFace29,
 };
 use crate::schema::{CacheError, Result};
 use crate::style_tally::{StyleTallyTrackerSanma, TALLY_SANMA_DIM, TALLY_SANMA_V3_DIM};
@@ -224,7 +223,11 @@ pub fn solve_pps_probabilities(weights: &[f64], limit: usize) -> Vec<f64> {
 }
 
 /// Deterministic chronological systematic PPS sample of exact size `limit` with exact `ipw = 1/p_i`.
-pub fn sample_systematic_pps(weights: &[f64], limit: usize, seed_key: u64) -> (Vec<bool>, Vec<f32>) {
+pub fn sample_systematic_pps(
+    weights: &[f64],
+    limit: usize,
+    seed_key: u64,
+) -> (Vec<bool>, Vec<f32>) {
     let n = weights.len();
     if limit == 0 {
         return (vec![false; n], vec![1.0; n]);
@@ -650,8 +653,8 @@ fn build_decision_row_with_mode(
             let mut g40 = [0.0f32; GLOBAL_CTX_SANMA_DIM];
             g40.copy_from_slice(&f62.global_ctx[..GLOBAL_CTX_SANMA_DIM]);
             let mut oc40 = [[0.0f32; OPP_CTX_SANMA_DIM]; OPP_COUNT_3P];
-            for oi in 0..OPP_COUNT_3P {
-                oc40[oi].copy_from_slice(&f62.opp_ctx[oi][..OPP_CTX_SANMA_DIM]);
+            for (dst, src) in oc40.iter_mut().zip(&f62.opp_ctx) {
+                dst.copy_from_slice(&src[..OPP_CTX_SANMA_DIM]);
             }
             let f_compat = DefenseFeaturesV6Sanma {
                 tiles: f62.tiles.clone(),
@@ -1351,7 +1354,10 @@ fn export_one_sanma_kyoku(
             for &idx in &indices[..limit] {
                 mask[idx] = true;
             }
-            (mask, vec![(total_dahai as f32) / (limit as f32); total_dahai])
+            (
+                mask,
+                vec![(total_dahai as f32) / (limit as f32); total_dahai],
+            )
         }
     } else {
         (vec![true; total_dahai], vec![1.0; total_dahai])
@@ -3696,8 +3702,7 @@ mod tests {
 <T109/><D109/>
 <AGARI ba="0,1" hai="41,45,48,53,57,61,76,80,84,88,92,96,108,109" machi="109" ten="30,5200,0" yaku="1,1,2,1,54,1" doraHai="2" doraHaiUra="118" who="1" fromWho="0" sc="350,-52,340,62,350,0,0,0" owari="298,-20.2,402,30.2,350,-10.0"/>
 </mjloggm>"#;
-        let doc =
-            xml_to_bkr_sanma_hanchan_aka(xml, BkrRecorderConfig::compact_selfplay()).unwrap();
+        let doc = xml_to_bkr_sanma_hanchan_aka(xml, BkrRecorderConfig::compact_selfplay()).unwrap();
 
         // 1. Default discard_call_response_per_kyoku = 0 emits 0 discard call rows.
         let opts_off = SanmaExportOptions {
@@ -3857,9 +3862,9 @@ mod tests {
         assert_eq!(cnt.live29.len(), rows_full.len());
 
         // Check packet metadata declares V6.2 schemas
-        let meta_len = u32::from_le_bytes([dtb_full[4], dtb_full[5], dtb_full[6], dtb_full[7]]) as usize;
-        let meta: serde_json::Value =
-            serde_json::from_slice(&dtb_full[8..8 + meta_len]).unwrap();
+        let meta_len =
+            u32::from_le_bytes([dtb_full[4], dtb_full[5], dtb_full[6], dtb_full[7]]) as usize;
+        let meta: serde_json::Value = serde_json::from_slice(&dtb_full[8..8 + meta_len]).unwrap();
         assert_eq!(meta["feature_schema"], "defense-sanma-v6.2");
         assert_eq!(meta["style_schema"], "sanma-style32-v3");
         assert_eq!(meta["teacher_version"], "native-reader-sanma-v1.2");
@@ -3870,8 +3875,7 @@ mod tests {
         // On Seat 0's second discard (`e*:s0` after Kita): Seat 1 (opp 0) is in Riichi and PASSED Seat 2's committed Kita!
         let post_kita_s0 = rows_full
             .iter()
-            .filter(|r| r.decision_id.ends_with(":s0") && !r.decision_id.contains(":kita:"))
-            .last()
+            .rfind(|r| r.decision_id.ends_with(":s0") && !r.decision_id.contains(":kita:"))
             .expect("missing post-Kita discard row for seat 0");
         let f62 = post_kita_s0
             .features_v62
@@ -3879,16 +3883,28 @@ mod tests {
             .expect("full V6.2 features expected");
         // Opp 0 (seat 1) passed_after_riichi[North=23] (row[36]), since_last (row[37]), passed_hand_chg (row[38]) == 1.0!
         let n_off = 23 * 96;
-        assert_eq!(f62.tiles[n_off + 36], 1.0, "V6.2 Kita must mark passed_after_riichi[North]");
-        assert_eq!(f62.tiles[n_off + 37], 1.0, "V6.2 Kita must mark since_last[North]");
-        assert_eq!(f62.tiles[n_off + 38], 1.0, "V6.2 Kita must mark passed_hand_chg[North]");
+        assert_eq!(
+            f62.tiles[n_off + 36],
+            1.0,
+            "V6.2 Kita must mark passed_after_riichi[North]"
+        );
+        assert_eq!(
+            f62.tiles[n_off + 37],
+            1.0,
+            "V6.2 Kita must mark since_last[North]"
+        );
+        assert_eq!(
+            f62.tiles[n_off + 38],
+            1.0,
+            "V6.2 Kita must mark passed_hand_chg[North]"
+        );
         // Exact header @198..205 encoding
         let hdr = crate::dtb5_sanma::encode_header_v5_sanma_versioned(post_kita_s0, true).unwrap();
         let sc0 = i16::from_le_bytes([hdr[198], hdr[199]]);
         let sc1 = i16::from_le_bytes([hdr[200], hdr[201]]);
         let sc2 = i16::from_le_bytes([hdr[202], hdr[203]]);
         assert_eq!([sc0, sc1, sc2], [350, 340, 350]);
-        assert_eq!(hdr[204], 0 | (1 << 2) | (1 << 3)); // actor_rel=0, has_v62_scores, is_v62_schema
+        assert_eq!(hdr[204], (1 << 2) | (1 << 3)); // actor_rel=0, has_v62_scores, is_v62_schema
 
         // Pending KitaDeclared CallResponse row: opp_ctx[oi][47] == 1.0 strictly for the declarer!
         let kita_row = rows_full
@@ -3900,7 +3916,11 @@ mod tests {
         assert_eq!(kf62.opp_ctx[0][47], 0.0);
         assert_eq!(kf62.opp_ctx[1][47], 1.0);
         let khdr = crate::dtb5_sanma::encode_header_v5_sanma_versioned(kita_row, true).unwrap();
-        assert_eq!(khdr[204] & 0x3, 2, "actor_rel for Seat 2 relative to viewer 0 must be 2");
+        assert_eq!(
+            khdr[204] & 0x3,
+            2,
+            "actor_rel for Seat 2 relative to viewer 0 must be 2"
+        );
 
         // 2. Verify systematic PPS importance sampling exact inclusion probabilities & Horvitz-Thompson unbiasedness!
         let weights = vec![1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 4.0, 4.0, 4.0, 4.0];
@@ -3912,7 +3932,8 @@ mod tests {
         let trials = 20_000usize;
         let mut ht_sum = vec![0.0f64; weights.len()];
         for t in 0..trials {
-            let (keep, ipws) = sample_systematic_pps(&weights, limit, (t as u64).wrapping_mul(1337) ^ 0xCAFE);
+            let (keep, ipws) =
+                sample_systematic_pps(&weights, limit, (t as u64).wrapping_mul(1337) ^ 0xCAFE);
             let n_kept = keep.iter().filter(|&&b| b).count();
             assert_eq!(n_kept, limit, "systematic PPS must keep exact limit");
             for i in 0..weights.len() {

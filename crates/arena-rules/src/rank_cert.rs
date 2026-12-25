@@ -78,6 +78,79 @@ impl MatchPolicy {
     }
 }
 
+/// Explicit three-player Sanma match-level rules (decoupled from the 4P M-League heuristic).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SanmaMatchPolicy {
+    pub round_up_mangan: bool,
+    pub bust_ends_match: bool,
+    pub dealer_top_stop: bool,
+    pub west_extension: bool,
+    pub shared_ties: bool,
+    pub kazoe_yakuman: bool,
+    pub is_tonpuu: bool,
+    pub target_return_points: i32,
+    pub honba_per_payer: u32,
+    pub ordinal_weight: f32,
+}
+
+impl SanmaMatchPolicy {
+    /// Standard Tenhou Sanma Hanchan (`35k/40k`, 200-pt honba = 100/payer, Tobi, Agariyame, West extension, pure ordinal).
+    pub const fn tenhou_ordinal() -> Self {
+        Self {
+            round_up_mangan: false,
+            bust_ends_match: true,
+            dealer_top_stop: true,
+            west_extension: true,
+            shared_ties: false,
+            kazoe_yakuman: true,
+            is_tonpuu: false,
+            target_return_points: SANMA_TARGET_RETURN_POINTS,
+            honba_per_payer: HONBA_UNIT,
+            ordinal_weight: 1.0,
+        }
+    }
+
+    /// Standard Tenhou Sanma Hanchan with blended proxy Pt objective (`ordinal_weight = 0.5`).
+    pub const fn tenhou_proxy() -> Self {
+        Self {
+            ordinal_weight: 0.5,
+            ..Self::tenhou_ordinal()
+        }
+    }
+
+    /// Standard Mahjong Soul Sanma Hanchan (`35k/40k`, 200-pt honba, Tobi, Agariyame, West extension).
+    pub const fn mjsoul_ordinal() -> Self {
+        Self::tenhou_ordinal()
+    }
+
+    /// Convert a legacy 4P `MatchPolicy` into a Sanma policy without triggering the 4P M-League
+    /// West-round short-circuit bug.
+    pub const fn from_match_policy(policy: &MatchPolicy) -> Self {
+        let shared = policy.uses_shared_ties();
+        Self {
+            round_up_mangan: policy.round_up_mangan,
+            bust_ends_match: policy.bust_ends_match,
+            dealer_top_stop: policy.dealer_top_stop,
+            west_extension: !shared,
+            shared_ties: shared,
+            kazoe_yakuman: !shared,
+            is_tonpuu: false,
+            target_return_points: SANMA_TARGET_RETURN_POINTS,
+            honba_per_payer: HONBA_UNIT,
+            ordinal_weight: policy.ordinal_weight,
+        }
+    }
+
+    #[inline]
+    pub const fn max_non_yakuman_han(self) -> u8 {
+        if self.kazoe_yakuman {
+            MAX_HAN_STANDARD
+        } else {
+            MAX_HAN_LEAGUE
+        }
+    }
+}
+
 /// Certification status for a candidate winning declaration.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(i8)]
@@ -326,7 +399,7 @@ pub fn apply_single_win(
             gained = gained.saturating_add(payment);
         }
         points[winner] = points[winner].saturating_add(gained);
-    } else {
+    } else if discarder != winner {
         points[discarder] = points[discarder].saturating_sub(pay_ron);
         points[winner] = points[winner].saturating_add(pay_ron);
     }
@@ -480,11 +553,6 @@ pub fn evaluate_win_dominance(query: &WinQuery, policy: &MatchPolicy) -> RankCer
         };
     }
 
-    let total_unseen: usize = query.unseen_kinds.iter().map(|&c| usize::from(c)).sum();
-    if total_unseen < query.indicator_count {
-        return RankCertificate::UNCERTIFIED;
-    }
-
     let mut ura_mask = feasible_ura_bitset(
         &query.unseen_kinds,
         &query.winner_kinds,
@@ -496,10 +564,16 @@ pub fn evaluate_win_dominance(query: &WinQuery, policy: &MatchPolicy) -> RankCer
 
     let mut min_place = i8::MAX;
     let mut max_place = i8::MIN;
+    let mut seen_han_mask = 0u32;
     while ura_mask != 0 {
         let ura_hits = ura_mask.trailing_zeros() as u8;
         ura_mask &= ura_mask - 1;
         let total_han = query.base_han.saturating_add(ura_hits).min(max_han);
+        let bit = 1u32 << u32::from(total_han);
+        if (seen_han_mask & bit) != 0 {
+            continue;
+        }
+        seen_han_mask |= bit;
         let Some((lo, hi)) = evaluate_single(total_han, false) else {
             return RankCertificate::UNCERTIFIED;
         };
@@ -518,13 +592,19 @@ pub fn evaluate_win_dominance(query: &WinQuery, policy: &MatchPolicy) -> RankCer
 /// Public state and winning-hand parameters required to evaluate terminal dominance in 3-player Sanma.
 #[derive(Clone, Copy, Debug)]
 pub struct WinQuerySanma {
+    /// Round wind (`0` = East, `1` = South, `2` = West, `3` = North).
     pub round_wind: u8,
+    /// **1-based** hand number within the round (`1..=3`: e.g. South-3 All-Last is `round_wind = 1, hand_number = 3`).
+    /// Passing `0` invokes the legacy `starting_east == 0` shorthand `(dealer_seat % 3) + 1`.
     pub hand_number: u8,
+    /// Current dealer seat (`0..=2`).
     pub dealer_seat: usize,
     pub repeat_counter: u32,
     pub deposit_sticks: u32,
     pub seat_points: [i32; SANMA_NUM_SEATS],
+    /// Winning seat (`0..=2`).
     pub winning_seat: usize,
+    /// Discarding seat (`0..=2`); ignored when `self_draw == true`, must differ from `winning_seat` on Ron.
     pub discard_seat: usize,
     pub self_draw: bool,
     pub base_han: u8,
@@ -539,7 +619,8 @@ pub struct WinQuerySanma {
     pub winner_kita_count: u8,
     /// Unseen tile counts in 34-tile indexing (`1..=7` are ignored for Sanma).
     pub unseen_kinds: [u8; TILE_KINDS],
-    /// Winner hand + meld tile counts in 34-tile indexing (excluding extracted Kitas).
+    /// Winner hand + meld tile counts in 34-tile indexing (**MUST exclude extracted Kitas**,
+    /// which are accounted for separately via `winner_kita_count`).
     pub winner_kinds: [u8; TILE_KINDS],
 }
 
@@ -598,8 +679,11 @@ pub fn feasible_ura_bitset_sanma(
     if indicator_count == 0 {
         return 1;
     }
+    if indicator_count > MAX_INDICATOR_PAIRS {
+        return 0;
+    }
 
-    let draws = indicator_count.min(MAX_INDICATOR_PAIRS);
+    let draws = indicator_count;
     let mut value_counts = [0usize; 5];
     let mut total_unseen = 0usize;
 
@@ -636,14 +720,15 @@ pub fn feasible_ura_bitset_sanma(
     dp[draws]
 }
 
-/// Applies standard three-player Sanma (tsumo-loss + 200-pt honba) single-winner settlement.
-pub fn apply_single_win_sanma(
+/// Applies three-player Sanma (tsumo-loss + configurable honba) single-winner settlement
+/// using an explicit [`SanmaMatchPolicy`].
+pub fn apply_single_win_sanma_with_policy(
     query: &WinQuerySanma,
     han: u8,
     fu: u8,
     yakuman: bool,
     yakuman_factor: u8,
-    policy: &MatchPolicy,
+    policy: &SanmaMatchPolicy,
 ) -> [i32; SANMA_NUM_SEATS] {
     let mut points = query.seat_points;
     let winner = query.winning_seat % SANMA_NUM_SEATS;
@@ -654,8 +739,9 @@ pub fn apply_single_win_sanma(
     let (pay_ron, pay_tsumo_oya, pay_tsumo_ko) = if yakuman {
         let mult = i32::from(yakuman_factor.max(1));
         let repeat = u32_to_i32_sat(query.repeat_counter);
-        let honba_each = repeat.saturating_mul(100);
-        let honba_ron = repeat.saturating_mul(200);
+        let honba_unit = u32_to_i32_sat(policy.honba_per_payer);
+        let honba_each = repeat.saturating_mul(honba_unit);
+        let honba_ron = honba_each.saturating_mul(2);
         if is_dealer {
             let ko = 16_000_i32.saturating_mul(mult).saturating_add(honba_each);
             let ron = 48_000_i32.saturating_mul(mult).saturating_add(honba_ron);
@@ -667,7 +753,7 @@ pub fn apply_single_win_sanma(
             (ron, oya, ko)
         }
     } else {
-        let capped_han = han.min(max_non_yakuman_han(policy));
+        let capped_han = han.min(policy.max_non_yakuman_han());
         let score: Score = calculate_score_with_options(
             capped_han,
             fu,
@@ -676,7 +762,7 @@ pub fn apply_single_win_sanma(
             query.repeat_counter,
             SANMA_NUM_PLAYERS_U8,
             policy.round_up_mangan,
-            HONBA_UNIT,
+            policy.honba_per_payer,
         );
         (
             u32_to_i32_sat(score.pay_ron),
@@ -700,7 +786,7 @@ pub fn apply_single_win_sanma(
             gained = gained.saturating_add(payment);
         }
         points[winner] = points[winner].saturating_add(gained);
-    } else {
+    } else if discarder != winner {
         points[discarder] = points[discarder].saturating_sub(pay_ron);
         points[winner] = points[winner].saturating_add(pay_ron);
     }
@@ -708,6 +794,77 @@ pub fn apply_single_win_sanma(
     let deposit_bonus = u32_to_i32_sat(query.deposit_sticks).saturating_mul(RIICHI_DEPOSIT_POINTS);
     points[winner] = points[winner].saturating_add(deposit_bonus);
     points
+}
+
+/// Applies standard three-player Sanma (tsumo-loss + 200-pt honba) single-winner settlement.
+pub fn apply_single_win_sanma(
+    query: &WinQuerySanma,
+    han: u8,
+    fu: u8,
+    yakuman: bool,
+    yakuman_factor: u8,
+    policy: &MatchPolicy,
+) -> [i32; SANMA_NUM_SEATS] {
+    apply_single_win_sanma_with_policy(
+        query,
+        han,
+        fu,
+        yakuman,
+        yakuman_factor,
+        &SanmaMatchPolicy::from_match_policy(policy),
+    )
+}
+
+/// Determines whether a three-player Sanma match immediately concludes after settling a win
+/// using an explicit [`SanmaMatchPolicy`] (supports Hanchan `S3` / Tonpuu `E3`, custom return
+/// score, optional West sudden death, bust-out, and dealer top-stop).
+pub fn match_ends_on_win_sanma_with_policy(
+    round_wind: u8,
+    hand_number: u8,
+    dealer_seat: usize,
+    dealer_won: bool,
+    updated_points: &[i32; SANMA_NUM_SEATS],
+    policy: &SanmaMatchPolicy,
+) -> bool {
+    if policy.bust_ends_match && updated_points.iter().any(|&pts| pts < 0) {
+        return true;
+    }
+
+    let dealer = dealer_seat % SANMA_NUM_SEATS;
+    let eff_hand = effective_hand_number_sanma(dealer, hand_number);
+    let last_wind: u8 = if policy.is_tonpuu { 0 } else { 1 };
+    let is_all_last = round_wind == last_wind && eff_hand >= 3;
+    let in_extension = round_wind > last_wind;
+
+    if !policy.west_extension {
+        if dealer_won {
+            if !(in_extension || is_all_last) || !policy.dealer_top_stop {
+                return false;
+            }
+            let start_east = starting_east_seat_sanma(dealer, eff_hand);
+            return updated_points[dealer] >= policy.target_return_points
+                && seat_place_tiebreak_sanma(updated_points, dealer, start_east) == 0;
+        }
+        return in_extension || is_all_last;
+    }
+
+    if dealer_won {
+        if !(in_extension || is_all_last) || !policy.dealer_top_stop {
+            return false;
+        }
+        let start_east = starting_east_seat_sanma(dealer, eff_hand);
+        updated_points[dealer] >= policy.target_return_points
+            && seat_place_tiebreak_sanma(updated_points, dealer, start_east) == 0
+    } else {
+        let next_wind = if eff_hand >= 3 {
+            round_wind.saturating_add(1)
+        } else {
+            round_wind
+        };
+        let max_score = updated_points.iter().copied().max().unwrap_or(i32::MIN);
+        let ext_wind = last_wind.saturating_add(1);
+        next_wind >= ext_wind && (max_score >= policy.target_return_points || next_wind > ext_wind)
+    }
 }
 
 /// Determines whether a three-player Sanma hanchan immediately concludes after settling a win
@@ -720,44 +877,24 @@ pub fn match_ends_on_win_sanma(
     updated_points: &[i32; SANMA_NUM_SEATS],
     policy: &MatchPolicy,
 ) -> bool {
-    if policy.bust_ends_match && updated_points.iter().any(|&pts| pts < 0) {
-        return true;
-    }
-
-    let dealer = dealer_seat % SANMA_NUM_SEATS;
-    let eff_hand = effective_hand_number_sanma(dealer, hand_number);
-    let is_south3 = round_wind == 1 && eff_hand >= 3;
-
-    if policy.uses_shared_ties() {
-        return is_south3 && !dealer_won;
-    }
-
-    if dealer_won {
-        if !(round_wind > 1 || is_south3) || !policy.dealer_top_stop {
-            return false;
-        }
-        let start_east = starting_east_seat_sanma(dealer, eff_hand);
-        updated_points[dealer] >= SANMA_TARGET_RETURN_POINTS
-            && seat_place_tiebreak_sanma(updated_points, dealer, start_east) == 0
-    } else {
-        let next_wind = if eff_hand >= 3 {
-            round_wind.saturating_add(1)
-        } else {
-            round_wind
-        };
-        let max_score = updated_points.iter().copied().max().unwrap_or(i32::MIN);
-        next_wind >= 2 && (max_score >= SANMA_TARGET_RETURN_POINTS || next_wind > 2)
-    }
+    match_ends_on_win_sanma_with_policy(
+        round_wind,
+        hand_number,
+        dealer_seat,
+        dealer_won,
+        updated_points,
+        &SanmaMatchPolicy::from_match_policy(policy),
+    )
 }
 
-fn rank_interval_sanma(
+fn rank_interval_sanma_with_policy(
     seat_points: &[i32; SANMA_NUM_SEATS],
     seat: usize,
     starting_east: usize,
-    policy: &MatchPolicy,
+    policy: &SanmaMatchPolicy,
 ) -> (i8, i8) {
     let target = seat % SANMA_NUM_SEATS;
-    if policy.uses_shared_ties() {
+    if policy.shared_ties {
         let mine = seat_points[target];
         let mut strictly_above = 0_i8;
         let mut at_least = 0_i8;
@@ -780,11 +917,11 @@ fn rank_interval_sanma(
 }
 
 #[inline]
-fn classify_dominance_sanma(
+fn classify_dominance_sanma_with_policy(
     min_place: i8,
     max_place: i8,
     self_draw: bool,
-    policy: &MatchPolicy,
+    policy: &SanmaMatchPolicy,
 ) -> TerminalDominance {
     if !self_draw {
         return TerminalDominance::TerminalUndominated;
@@ -799,19 +936,26 @@ fn classify_dominance_sanma(
 }
 
 /// Evaluates terminal placement dominance across all feasible Sanma ura-dora outcomes
-/// (including `1m <-> 9m` wrapping and `West -> North` Kita ura-dora amplification).
-pub fn evaluate_win_dominance_sanma(
+/// using an explicit [`SanmaMatchPolicy`].
+pub fn evaluate_win_dominance_sanma_with_policy(
     query: &WinQuerySanma,
-    policy: &MatchPolicy,
+    policy: &SanmaMatchPolicy,
 ) -> RankCertificate {
-    let winner = query.winning_seat % SANMA_NUM_SEATS;
-    let dealer = query.dealer_seat % SANMA_NUM_SEATS;
+    if query.winning_seat >= SANMA_NUM_SEATS
+        || query.dealer_seat >= SANMA_NUM_SEATS
+        || (!query.self_draw
+            && (query.discard_seat >= SANMA_NUM_SEATS || query.winning_seat == query.discard_seat))
+    {
+        return RankCertificate::UNCERTIFIED;
+    }
+    let winner = query.winning_seat;
+    let dealer = query.dealer_seat;
     let dealer_won = winner == dealer;
     let start_east = starting_east_seat_sanma(dealer, query.hand_number);
-    let max_han = max_non_yakuman_han(policy);
+    let max_han = policy.max_non_yakuman_han();
 
     let evaluate_single = |han: u8, yakuman: bool| -> Option<(i8, i8)> {
-        let updated = apply_single_win_sanma(
+        let updated = apply_single_win_sanma_with_policy(
             query,
             han,
             query.base_fu,
@@ -819,7 +963,7 @@ pub fn evaluate_win_dominance_sanma(
             query.yakuman_factor,
             policy,
         );
-        if !match_ends_on_win_sanma(
+        if !match_ends_on_win_sanma_with_policy(
             query.round_wind,
             query.hand_number,
             dealer,
@@ -829,7 +973,9 @@ pub fn evaluate_win_dominance_sanma(
         ) {
             return None;
         }
-        Some(rank_interval_sanma(&updated, winner, start_east, policy))
+        Some(rank_interval_sanma_with_policy(
+            &updated, winner, start_east, policy,
+        ))
     };
 
     if !query.has_ura || query.yakuman || query.indicator_count == 0 || query.base_han >= max_han {
@@ -837,30 +983,19 @@ pub fn evaluate_win_dominance_sanma(
             return RankCertificate::UNCERTIFIED;
         };
         return RankCertificate {
-            dominance: classify_dominance_sanma(min_place, max_place, query.self_draw, policy),
+            dominance: classify_dominance_sanma_with_policy(
+                min_place,
+                max_place,
+                query.self_draw,
+                policy,
+            ),
             min_place,
             max_place,
             self_draw: query.self_draw,
         };
     }
 
-    if query.self_draw && evaluate_single(query.base_han, false) == Some((0, 0)) {
-        return RankCertificate {
-            dominance: TerminalDominance::GuaranteedFirst,
-            min_place: 0,
-            max_place: 0,
-            self_draw: true,
-        };
-    }
-
-    let total_unseen: usize = query
-        .unseen_kinds
-        .iter()
-        .enumerate()
-        .filter(|(k, _)| !(1..=7).contains(k))
-        .map(|(_, &c)| usize::from(c))
-        .sum();
-    if total_unseen < query.indicator_count {
+    if query.indicator_count > MAX_INDICATOR_PAIRS {
         return RankCertificate::UNCERTIFIED;
     }
 
@@ -874,12 +1009,27 @@ pub fn evaluate_win_dominance_sanma(
         return RankCertificate::UNCERTIFIED;
     }
 
+    if query.self_draw && evaluate_single(query.base_han, false) == Some((0, 0)) {
+        return RankCertificate {
+            dominance: TerminalDominance::GuaranteedFirst,
+            min_place: 0,
+            max_place: 0,
+            self_draw: true,
+        };
+    }
+
     let mut min_place = i8::MAX;
     let mut max_place = i8::MIN;
+    let mut seen_han_mask = 0u32;
     while ura_mask != 0 {
         let ura_hits = ura_mask.trailing_zeros() as u8;
         ura_mask &= ura_mask - 1;
         let total_han = query.base_han.saturating_add(ura_hits).min(max_han);
+        let bit = 1u32 << u32::from(total_han);
+        if (seen_han_mask & bit) != 0 {
+            continue;
+        }
+        seen_han_mask |= bit;
         let Some((lo, hi)) = evaluate_single(total_han, false) else {
             return RankCertificate::UNCERTIFIED;
         };
@@ -888,11 +1038,25 @@ pub fn evaluate_win_dominance_sanma(
     }
 
     RankCertificate {
-        dominance: classify_dominance_sanma(min_place, max_place, query.self_draw, policy),
+        dominance: classify_dominance_sanma_with_policy(
+            min_place,
+            max_place,
+            query.self_draw,
+            policy,
+        ),
         min_place,
         max_place,
         self_draw: query.self_draw,
     }
+}
+
+/// Evaluates terminal placement dominance across all feasible Sanma ura-dora outcomes
+/// (including `1m <-> 9m` wrapping and `West -> North` Kita ura-dora amplification).
+pub fn evaluate_win_dominance_sanma(
+    query: &WinQuerySanma,
+    policy: &MatchPolicy,
+) -> RankCertificate {
+    evaluate_win_dominance_sanma_with_policy(query, &SanmaMatchPolicy::from_match_policy(policy))
 }
 
 /// Adjusts `logits[pivot_idx]` by at most the minimal 1-ULP margin above the maximum
@@ -2005,7 +2169,14 @@ mod tests {
         };
         let post_mangan = apply_single_win_sanma(&q, 5, 30, false, 1, &policy);
         assert_eq!(post_mangan, [35_000, 36_000, 34_000]);
-        assert!(!match_ends_on_win_sanma(1, 3, 2, false, &post_mangan, &policy));
+        assert!(!match_ends_on_win_sanma(
+            1,
+            3,
+            2,
+            false,
+            &post_mangan,
+            &policy
+        ));
         assert_eq!(
             evaluate_win_dominance_sanma(&q, &policy),
             RankCertificate::UNCERTIFIED
@@ -2035,5 +2206,58 @@ mod tests {
         let cert_first = evaluate_win_dominance_sanma(&q, &policy);
         assert_eq!(cert_first.dominance, TerminalDominance::GuaranteedFirst);
         assert_eq!((cert_first.min_place, cert_first.max_place), (0, 0));
+
+        // Guard rails: indicator_count > MAX_INDICATOR_PAIRS, invalid seat, Ron winner == discarder, and extreme honba.
+        let mut q_bad = q;
+        q_bad.has_ura = true;
+        q_bad.base_han = 3;
+        q_bad.indicator_count = MAX_INDICATOR_PAIRS + 1;
+        assert_eq!(
+            evaluate_win_dominance_sanma(&q_bad, &policy),
+            RankCertificate::UNCERTIFIED
+        );
+        assert_eq!(feasible_ura_bitset_sanma(&unseen, &winner_kinds, 0, 6), 0);
+
+        let mut q_oob = q;
+        q_oob.winning_seat = 3;
+        assert_eq!(
+            evaluate_win_dominance_sanma(&q_oob, &policy),
+            RankCertificate::UNCERTIFIED
+        );
+
+        let mut q_self_ron = q;
+        q_self_ron.self_draw = false;
+        q_self_ron.discard_seat = q_self_ron.winning_seat;
+        assert_eq!(
+            evaluate_win_dominance_sanma(&q_self_ron, &policy),
+            RankCertificate::UNCERTIFIED
+        );
+
+        let mut q_huge_honba = q;
+        q_huge_honba.repeat_counter = u32::MAX;
+        let settled_huge = apply_single_win_sanma(&q_huge_honba, 3, 30, false, 1, &policy);
+        assert!(settled_huge[0] >= q_huge_honba.seat_points[0]);
+
+        // SanmaMatchPolicy West-round termination when west_extension = false and Tonpuu support.
+        let mut no_west = SanmaMatchPolicy::tenhou_ordinal();
+        no_west.west_extension = false;
+        assert!(match_ends_on_win_sanma_with_policy(
+            2,
+            1,
+            0,
+            false,
+            &[35_000, 35_000, 35_000],
+            &no_west
+        ));
+        let mut tonpuu = SanmaMatchPolicy::tenhou_ordinal();
+        tonpuu.is_tonpuu = true;
+        assert!(match_ends_on_win_sanma_with_policy(
+            0,
+            3,
+            2,
+            false,
+            &[42_000, 33_000, 30_000],
+            &tonpuu
+        ));
     }
 }

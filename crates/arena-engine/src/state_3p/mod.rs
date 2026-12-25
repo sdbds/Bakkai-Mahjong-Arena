@@ -749,6 +749,10 @@ impl GameState3P {
                     let p_wind = (w_pid + NP as u8 - self.oya) % NP as u8;
                     // Chankan yaku applies to kakan/ankan, but NOT to kita (BaBei).
                     // MjSoul allows ron on kita tiles but does not award chankan yaku.
+                    let is_kita_ron = self
+                        .pending_kan
+                        .as_ref()
+                        .is_some_and(|(_, act)| act.action_type == ActionType::Kita);
                     let is_chankan = self
                         .pending_kan
                         .as_ref()
@@ -766,9 +770,12 @@ impl GameState3P {
                         tsumo: false,
                         riichi: self.players[w_pid as usize].riichi_declared,
                         double_riichi: self.players[w_pid as usize].double_riichi_declared,
-                        ippatsu: self.players[w_pid as usize].ippatsu_cycle,
+                        ippatsu: self.players[w_pid as usize].ippatsu_cycle
+                            && !(is_kita_ron && self.rule.kita_breaks_ippatsu_immediately),
                         haitei: false,
-                        houtei: self.wall.drawable_count == 0 && !self.is_rinshan_flag,
+                        houtei: self.wall.drawable_count == 0
+                            && !self.is_rinshan_flag
+                            && self.pending_kan.is_none(),
                         rinshan: false,
                         chankan: is_chankan,
                         tsumo_first_turn: false,
@@ -1114,6 +1121,9 @@ impl GameState3P {
             let (legals, missed_agari) = self._get_claim_actions_for_player(i, pid, tile);
             if missed_agari {
                 self.players[i as usize].missed_agari_doujun = true;
+                if self.players[i as usize].riichi_declared {
+                    self.players[i as usize].missed_agari_riichi = true;
+                }
             }
             if !legals.is_empty() {
                 has_claims = true;

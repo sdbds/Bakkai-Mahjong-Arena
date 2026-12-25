@@ -2096,6 +2096,25 @@ pub fn fast_score_14_3p(
     extra_dora_han: u8,
     kita_count: u8,
 ) -> FastScoreOutcome {
+    if win_kind >= 34 || (1..=7).contains(&win_kind) {
+        return FastScoreOutcome::default();
+    }
+    let meld_norths: u8 = melds
+        .iter()
+        .filter(|m| m.tile_kind == 30)
+        .map(|m| match m.kind {
+            1 => 3u8,
+            2..=4 => 4u8,
+            _ => 0u8,
+        })
+        .fold(0u8, u8::saturating_add);
+    let total_norths = counts13[30]
+        .saturating_add(u8::from(win_kind == 30))
+        .saturating_add(meld_norths)
+        .saturating_add(kita_count);
+    if total_norths > 4 {
+        return FastScoreOutcome::default();
+    }
     let kita_dora = kita_count.saturating_mul(1u8.saturating_add(dora_per_kind[30]));
     fast_score_14_with_bonus_np(
         luts,
@@ -2145,8 +2164,13 @@ pub fn fast_score_14_with_bonus_np(
     num_players: u8,
 ) -> FastScoreOutcome {
     let w = usize::from(win_kind);
-    // R5-P2-3 fix: guard against `win_kind >= 34` or 5th-copy base-5 overflow (`counts13[w] >= 4`).
-    if w >= 34 || counts13[w] >= 4 {
+    // R5-P2-3 fix: guard against invalid wind/tile indices, absent 3P Manzu (`2m..8m`), or 5th-copy base-5 overflow.
+    if w >= 34
+        || (num_players == 3 && (1..=7).contains(&w))
+        || player_wind >= 4
+        || round_wind >= 4
+        || counts13[w] >= 4
+    {
         return FastScoreOutcome::default();
     }
     let mut c14 = *counts13;
@@ -2208,6 +2232,9 @@ pub fn fast_score_14_with_bonus_np(
         match m.kind {
             0 => {
                 // Chi
+                if tk >= 27 || tk % 9 > 6 {
+                    return FastScoreOutcome::default();
+                }
                 any_meld_chi = true;
                 flat[tk] += 1;
                 flat[tk + 1] += 1;
@@ -2220,6 +2247,9 @@ pub fn fast_score_14_with_bonus_np(
             }
             1 => {
                 // Pon
+                if tk >= 34 {
+                    return FastScoreOutcome::default();
+                }
                 flat[tk] += 3;
                 meld_pung_34 |= 1u64 << tk;
                 let term = (YAOCHU_MASK_34 & (1u64 << tk)) != 0;
@@ -2230,6 +2260,9 @@ pub fn fast_score_14_with_bonus_np(
             }
             2 | 4 => {
                 // KanOpen | KanAdded
+                if tk >= 34 {
+                    return FastScoreOutcome::default();
+                }
                 n_kan += 1;
                 flat[tk] += 4;
                 meld_pung_34 |= 1u64 << tk;
@@ -2241,6 +2274,9 @@ pub fn fast_score_14_with_bonus_np(
             }
             3 => {
                 // KanClosed
+                if tk >= 34 {
+                    return FastScoreOutcome::default();
+                }
                 n_kan += 1;
                 n_closed_kan += 1;
                 flat[tk] += 4;
@@ -2309,7 +2345,8 @@ pub fn fast_score_14_with_bonus_np(
         }
         // Chuuren poutou: closed, no melds/ankan, single suit with >= [3,1,1,1,1,1,1,1,3]
         if n_meld == 0 && (present_mask & HONOR_MASK_34) == 0 {
-            for s in 0..3 {
+            let start_suit = usize::from(num_players == 3);
+            for s in start_suit..3 {
                 let sl = &c14[s * 9..s * 9 + 9];
                 if sl.iter().sum::<u8>() == 14
                     && sl[0] >= 3
@@ -2363,8 +2400,9 @@ pub fn fast_score_14_with_bonus_np(
     let dora_han: u8 = flat
         .iter()
         .enumerate()
-        .map(|(k, &cnt)| cnt * dora_per_kind[k])
-        .sum::<u8>()
+        .fold(0u8, |acc, (k, &cnt)| {
+            acc.saturating_add(cnt.saturating_mul(dora_per_kind[k]))
+        })
         .saturating_add(concealed_reds)
         .saturating_add(meld_reds)
         .saturating_add(u8::from(win_is_red))
@@ -2553,22 +2591,24 @@ pub fn fast_score_14_with_bonus_np(
                     let mut base_yaku = std_fixed_mask;
                     let mut base_han = std_fixed_han;
 
-                    // Sanshoku doujun
-                    let mut sanshoku_chow = false;
-                    for r in 0..7 {
-                        let pat = (1u32 << r) | (1u32 << (9 + r)) | (1u32 << (18 + r));
-                        if (all_chow & pat) == pat {
-                            sanshoku_chow = true;
-                            break;
+                    // Sanshoku doujun (impossible in 3P Sanma without 2m..8m)
+                    if num_players != 3 {
+                        let mut sanshoku_chow = false;
+                        for r in 0..7 {
+                            let pat = (1u32 << r) | (1u32 << (9 + r)) | (1u32 << (18 + r));
+                            if (all_chow & pat) == pat {
+                                sanshoku_chow = true;
+                                break;
+                            }
+                        }
+                        if sanshoku_chow {
+                            base_yaku |= 1u64 << 11;
+                            base_han += if is_menzen { 2 } else { 1 };
                         }
                     }
-                    if sanshoku_chow {
-                        base_yaku |= 1u64 << 11;
-                        base_han += if is_menzen { 2 } else { 1 };
-                    }
 
-                    // Ittsu
-                    let ittsu = ((all_chow & 0b1001001) == 0b1001001)
+                    // Ittsu (suit 0 impossible in 3P Sanma)
+                    let ittsu = (num_players != 3 && (all_chow & 0b1001001) == 0b1001001)
                         || (((all_chow >> 9) & 0b1001001) == 0b1001001)
                         || (((all_chow >> 18) & 0b1001001) == 0b1001001);
                     if ittsu {
@@ -2592,13 +2632,23 @@ pub fn fast_score_14_with_bonus_np(
                         base_han += 2;
                     }
 
-                    // Sanshoku doukou
+                    // Sanshoku doukou (in 3P Sanma only r in {0, 8} can exist across all 3 suits)
                     let mut sanshoku_pung = false;
-                    for r in 0..9 {
-                        let pat = (1u64 << r) | (1u64 << (9 + r)) | (1u64 << (18 + r));
-                        if (all_pung & pat) == pat {
-                            sanshoku_pung = true;
-                            break;
+                    if num_players == 3 {
+                        for r in [0usize, 8] {
+                            let pat = (1u64 << r) | (1u64 << (9 + r)) | (1u64 << (18 + r));
+                            if (all_pung & pat) == pat {
+                                sanshoku_pung = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        for r in 0..9 {
+                            let pat = (1u64 << r) | (1u64 << (9 + r)) | (1u64 << (18 + r));
+                            if (all_pung & pat) == pat {
+                                sanshoku_pung = true;
+                                break;
+                            }
                         }
                     }
                     if sanshoku_pung {
@@ -2729,6 +2779,9 @@ pub fn fast_score_14_with_bonus_np(
                         };
 
                         let total_han = y_han.saturating_add(dora_han);
+                        if best_han >= 5 && total_han < best_han {
+                            continue;
+                        }
                         let pts = crate::score::calculate_score(
                             total_han.min(13),
                             fu as u8,
@@ -2783,6 +2836,9 @@ impl BestScoreAcc {
         num_players: u8,
         y_mask: u64,
     ) {
+        if self.han >= 5 && total_han < self.han {
+            return;
+        }
         let pts = crate::score::calculate_score(
             total_han.min(13),
             fu as u8,
@@ -2919,6 +2975,26 @@ pub fn fast_score_14_tsumo_ron_pair_3p(
     FastScoreOutcome,
     FastScoreOutcome,
 ) {
+    let zero = FastScoreOutcome::default();
+    if win_kind >= 34 || (1..=7).contains(&win_kind) {
+        return (zero, zero, zero, zero);
+    }
+    let meld_norths: u8 = melds
+        .iter()
+        .filter(|m| m.tile_kind == 30)
+        .map(|m| match m.kind {
+            1 => 3u8,
+            2..=4 => 4u8,
+            _ => 0u8,
+        })
+        .fold(0u8, u8::saturating_add);
+    let total_norths = counts13[30]
+        .saturating_add(u8::from(win_kind == 30))
+        .saturating_add(meld_norths)
+        .saturating_add(kita_count);
+    if total_norths > 4 {
+        return (zero, zero, zero, zero);
+    }
     let kita_dora = kita_count.saturating_mul(1u8.saturating_add(dora_per_kind[30]));
     fast_score_14_tsumo_ron_pair_np(
         luts,
@@ -2976,7 +3052,12 @@ pub fn fast_score_14_tsumo_ron_pair_np(
 ) {
     let zero = FastScoreOutcome::default();
     let w = usize::from(win_kind);
-    if w >= 34 || counts13[w] >= 4 {
+    if w >= 34
+        || (num_players == 3 && (1..=7).contains(&w))
+        || player_wind >= 4
+        || round_wind >= 4
+        || counts13[w] >= 4
+    {
         return (zero, zero, zero, zero);
     }
     let mut c14 = *counts13;
@@ -3036,6 +3117,9 @@ pub fn fast_score_14_tsumo_ron_pair_np(
         let tk = usize::from(m.tile_kind);
         match m.kind {
             0 => {
+                if tk >= 27 || tk % 9 > 6 {
+                    return (zero, zero, zero, zero);
+                }
                 any_meld_chi = true;
                 flat[tk] += 1;
                 flat[tk + 1] += 1;
@@ -3047,6 +3131,9 @@ pub fn fast_score_14_tsumo_ron_pair_np(
                 }
             }
             1 => {
+                if tk >= 34 {
+                    return (zero, zero, zero, zero);
+                }
                 flat[tk] += 3;
                 meld_pung_34 |= 1u64 << tk;
                 let term = (YAOCHU_MASK_34 & (1u64 << tk)) != 0;
@@ -3056,6 +3143,9 @@ pub fn fast_score_14_tsumo_ron_pair_np(
                 meld_base_fu += if term { 4 } else { 2 };
             }
             2 | 4 => {
+                if tk >= 34 {
+                    return (zero, zero, zero, zero);
+                }
                 n_kan += 1;
                 flat[tk] += 4;
                 meld_pung_34 |= 1u64 << tk;
@@ -3066,6 +3156,9 @@ pub fn fast_score_14_tsumo_ron_pair_np(
                 meld_base_fu += if term { 16 } else { 8 };
             }
             3 => {
+                if tk >= 34 {
+                    return (zero, zero, zero, zero);
+                }
                 n_kan += 1;
                 n_closed_kan += 1;
                 flat[tk] += 4;
@@ -3134,7 +3227,8 @@ pub fn fast_score_14_tsumo_ron_pair_np(
             common_yk |= 1u64 << 28;
         }
         if n_meld == 0 && (present_mask & HONOR_MASK_34) == 0 {
-            for s in 0..3 {
+            let start_suit = usize::from(num_players == 3);
+            for s in start_suit..3 {
                 let sl = &c14[s * 9..s * 9 + 9];
                 if sl.iter().sum::<u8>() == 14
                     && sl[0] >= 3
@@ -3212,8 +3306,9 @@ pub fn fast_score_14_tsumo_ron_pair_np(
     let dora_han: u8 = flat
         .iter()
         .enumerate()
-        .map(|(k, &cnt)| cnt * dora_per_kind[k])
-        .sum::<u8>()
+        .fold(0u8, |acc, (k, &cnt)| {
+            acc.saturating_add(cnt.saturating_mul(dora_per_kind[k]))
+        })
         .saturating_add(concealed_reds)
         .saturating_add(meld_reds)
         .saturating_add(u8::from(win_is_red))
@@ -3434,20 +3529,22 @@ pub fn fast_score_14_tsumo_ron_pair_np(
                     let mut base_yaku = std_fixed_mask;
                     let mut base_han = std_fixed_han;
 
-                    let mut sanshoku_chow = false;
-                    for r in 0..7 {
-                        let pat = (1u32 << r) | (1u32 << (9 + r)) | (1u32 << (18 + r));
-                        if (all_chow & pat) == pat {
-                            sanshoku_chow = true;
-                            break;
+                    if num_players != 3 {
+                        let mut sanshoku_chow = false;
+                        for r in 0..7 {
+                            let pat = (1u32 << r) | (1u32 << (9 + r)) | (1u32 << (18 + r));
+                            if (all_chow & pat) == pat {
+                                sanshoku_chow = true;
+                                break;
+                            }
+                        }
+                        if sanshoku_chow {
+                            base_yaku |= 1u64 << 11;
+                            base_han += if is_menzen { 2 } else { 1 };
                         }
                     }
-                    if sanshoku_chow {
-                        base_yaku |= 1u64 << 11;
-                        base_han += if is_menzen { 2 } else { 1 };
-                    }
 
-                    let ittsu = ((all_chow & 0b1001001) == 0b1001001)
+                    let ittsu = (num_players != 3 && (all_chow & 0b1001001) == 0b1001001)
                         || (((all_chow >> 9) & 0b1001001) == 0b1001001)
                         || (((all_chow >> 18) & 0b1001001) == 0b1001001);
                     if ittsu {
@@ -3471,11 +3568,21 @@ pub fn fast_score_14_tsumo_ron_pair_np(
                     }
 
                     let mut sanshoku_pung = false;
-                    for r in 0..9 {
-                        let pat = (1u64 << r) | (1u64 << (9 + r)) | (1u64 << (18 + r));
-                        if (all_pung & pat) == pat {
-                            sanshoku_pung = true;
-                            break;
+                    if num_players == 3 {
+                        for r in [0usize, 8] {
+                            let pat = (1u64 << r) | (1u64 << (9 + r)) | (1u64 << (18 + r));
+                            if (all_pung & pat) == pat {
+                                sanshoku_pung = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        for r in 0..9 {
+                            let pat = (1u64 << r) | (1u64 << (9 + r)) | (1u64 << (18 + r));
+                            if (all_pung & pat) == pat {
+                                sanshoku_pung = true;
+                                break;
+                            }
                         }
                     }
                     if sanshoku_pung {
@@ -3727,7 +3834,12 @@ impl MahjaxLuts {
                 if base_no >= 1_000 && base_yes >= 1_000 {
                     continue;
                 }
-                for add in 0..=(need - used) {
+                let max_add = if s == 0 {
+                    (need - used).min(2)
+                } else {
+                    need - used
+                };
+                for add in 0..=max_add {
                     let c_no = no[s][add];
                     let c_yes = yes[s][add];
                     let tot = used + add;
@@ -3815,7 +3927,27 @@ impl MahjaxLuts {
         false
     }
 
+    /// O(1) tenpai check for 4P (`is_3p = false`) or 3P (`is_3p = true`) on a `3*(4-n_meld)+1` hand
+    /// using full `owned` counts (concealed + melds + extracted Kitas) so 5th-copy pseudo-waits are excluded.
+    #[inline]
+    pub fn is_tenpai_with_owned(
+        &self,
+        counts: &[u8; 34],
+        codes: &[u32; 4],
+        n_meld: usize,
+        owned: &[u8; 34],
+        is_3p: bool,
+    ) -> bool {
+        let mask = if is_3p {
+            self.wait_mask_34_3p(counts, codes, n_meld, owned)
+        } else {
+            self.wait_mask_34(counts, codes, n_meld, owned)
+        };
+        mask != 0
+    }
+
     /// O(1) tenpai check for 4P (`is_3p = false`) or 3P (`is_3p = true`) on a `3*(4-n_meld)+1` hand.
+    /// For hands with open melds or Kitas, prefer [`Self::is_tenpai_with_owned`] to exclude 5th-copy pseudo-waits.
     #[inline]
     pub fn is_tenpai(
         &self,
@@ -3824,16 +3956,11 @@ impl MahjaxLuts {
         n_meld: usize,
         is_3p: bool,
     ) -> bool {
-        let mask = if is_3p {
-            self.wait_mask_34_3p(counts, codes, n_meld, counts)
-        } else {
-            self.wait_mask_34(counts, codes, n_meld, counts)
-        };
-        mask != 0
+        self.is_tenpai_with_owned(counts, codes, n_meld, counts, is_3p)
     }
 
-    /// 3-player Sanma structural 34-bit `wait_mask`, excluding `2m..8m` (`SANMA_ABSENT_MASK34`).
-    #[inline]
+    /// Dedicated 3-player Sanma structural 34-bit `wait_mask`, excluding `2m..8m` (`SANMA_ABSENT_MASK34`)
+    /// and avoiding 244 KiB `hand_lut` probes on Manzu (`suit 0` contains only isolated `1m` and `9m`).
     pub fn wait_mask_34_3p(
         &self,
         counts: &[u8; 34],
@@ -3841,7 +3968,172 @@ impl MahjaxLuts {
         n_meld: usize,
         owned: &[u8; 34],
     ) -> u64 {
-        self.wait_mask_34(counts, codes, n_meld, owned) & !crate::bitpack::SANMA_ABSENT_MASK34
+        let mut mask = 0u64;
+
+        // 1. Standard (4 - n_meld) melds + 1 pair waits.
+        let mut suit_rem = [0u8; 4];
+        suit_rem[0] = (counts[0] + counts[8]) % 3;
+        suit_rem[1] = counts[9..18].iter().sum::<u8>() % 3;
+        suit_rem[2] = counts[18..27].iter().sum::<u8>() % 3;
+        suit_rem[3] = counts[27..34].iter().sum::<u8>() % 3;
+
+        let mut base_suit_ok = [false; 4];
+        {
+            let c0 = counts[0];
+            let c8 = counts[8];
+            let m_bad = c0 == 1 || c0 == 4 || c8 == 1 || c8 == 4;
+            let m_pairs = u8::from(c0 == 2) + u8::from(c8 == 2);
+            base_suit_ok[0] = !m_bad
+                && ((suit_rem[0] == 0 && m_pairs == 0) || (suit_rem[0] == 2 && m_pairs == 1));
+        }
+        base_suit_ok[1] = suit_rem[1] != 1 && self.is_valid_suit(codes[1]);
+        base_suit_ok[2] = suit_rem[2] != 1 && self.is_valid_suit(codes[2]);
+        {
+            let mut h_pairs = 0u8;
+            let mut h_bad = false;
+            for &c in &counts[27..34] {
+                if c == 1 || c == 4 {
+                    h_bad = true;
+                } else if c == 2 {
+                    h_pairs += 1;
+                }
+            }
+            base_suit_ok[3] = !h_bad
+                && ((suit_rem[3] == 0 && h_pairs == 0) || (suit_rem[3] == 2 && h_pairs == 1));
+        }
+
+        for target_s in 0..4 {
+            let new_rem = (suit_rem[target_s] + 1) % 3;
+            if new_rem == 1 {
+                continue;
+            }
+            let mut others_ok = true;
+            let mut pair_count = u8::from(new_rem == 2);
+            for other_s in 0..4 {
+                if other_s != target_s {
+                    if !base_suit_ok[other_s] {
+                        others_ok = false;
+                        break;
+                    }
+                    if suit_rem[other_s] == 2 {
+                        pair_count += 1;
+                    }
+                }
+            }
+            if !others_ok || pair_count != 1 {
+                continue;
+            }
+            match target_s {
+                0 => {
+                    let want_pairs = u8::from(new_rem == 2);
+                    for &k in &[0usize, 8usize] {
+                        if owned[k] >= 4 || counts[k] >= 4 {
+                            continue;
+                        }
+                        let nc0 = counts[0] + u8::from(k == 0);
+                        let nc8 = counts[8] + u8::from(k == 8);
+                        if nc0 == 1 || nc0 == 4 || nc8 == 1 || nc8 == 4 {
+                            continue;
+                        }
+                        let mp = u8::from(nc0 == 2) + u8::from(nc8 == 2);
+                        if mp == want_pairs {
+                            mask |= 1u64 << k;
+                        }
+                    }
+                }
+                1 | 2 => {
+                    let start = target_s * 9;
+                    for (r, &pow) in POW9.iter().enumerate() {
+                        let k = start + r;
+                        if owned[k] >= 4 || counts[k] >= 4 {
+                            continue;
+                        }
+                        if self.is_valid_suit(codes[target_s] + pow) {
+                            mask |= 1u64 << k;
+                        }
+                    }
+                }
+                _ => {
+                    let want_pairs = u8::from(new_rem == 2);
+                    for r in 0..7 {
+                        let k = 27 + r;
+                        if owned[k] >= 4 || counts[k] >= 4 {
+                            continue;
+                        }
+                        let mut h_pairs = 0u8;
+                        let mut h_ok = true;
+                        for hr in 0..7 {
+                            let nc = counts[27 + hr] + u8::from(hr == r);
+                            if nc == 1 || nc == 4 {
+                                h_ok = false;
+                                break;
+                            }
+                            if nc == 2 {
+                                h_pairs += 1;
+                            }
+                        }
+                        if h_ok && h_pairs == want_pairs {
+                            mask |= 1u64 << k;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Closed special families (`n_meld == 0`): Chiitoitsu and Kokushi Musou.
+        if n_meld == 0 {
+            let mut pairs = 0u8;
+            let mut single_tile = 0xFFusize;
+            let mut valid_chiitoi = true;
+            for (k, &c) in counts.iter().enumerate() {
+                if (1..=7).contains(&k) {
+                    continue;
+                }
+                if c == 2 {
+                    pairs += 1;
+                } else if c == 1 {
+                    if single_tile == 0xFF {
+                        single_tile = k;
+                    } else {
+                        valid_chiitoi = false;
+                        break;
+                    }
+                } else if c != 0 {
+                    valid_chiitoi = false;
+                    break;
+                }
+            }
+            if valid_chiitoi && pairs == 6 && single_tile < 34 && owned[single_tile] < 4 {
+                mask |= 1u64 << single_tile;
+            }
+
+            let yaochu_sum: u8 = YAOCHU_INDICES.iter().map(|&k| counts[k]).sum();
+            if yaochu_sum == 13 {
+                let mut missing = 0xFFusize;
+                let mut missing_cnt = 0u8;
+                let mut has_pair = false;
+                for &k in &YAOCHU_INDICES {
+                    let c = counts[k];
+                    if c == 0 {
+                        missing = k;
+                        missing_cnt += 1;
+                    } else if c == 2 {
+                        has_pair = true;
+                    }
+                }
+                if missing_cnt == 0 {
+                    for &k in &YAOCHU_INDICES {
+                        if owned[k] < 4 {
+                            mask |= 1u64 << k;
+                        }
+                    }
+                } else if missing_cnt == 1 && has_pair && owned[missing] < 4 {
+                    mask |= 1u64 << missing;
+                }
+            }
+        }
+
+        mask & !crate::bitpack::SANMA_ABSENT_MASK34
     }
 
     /// Exact post-riichi Ankan legality check (wait-set invariance + mentsu-structure preservation / no okuri-kan).
@@ -3972,7 +4264,7 @@ pub fn calculate_shanten_3p(hand_tiles: &[u32]) -> i32 {
     let mut total = 0usize;
     for &t in hand_tiles {
         let k = (t / 4) as usize;
-        if k < 34 && counts[k] < 4 {
+        if k < 34 && !(1..=7).contains(&k) && counts[k] < 4 {
             counts[k] += 1;
             total += 1;
         }
@@ -4601,7 +4893,9 @@ mod shanten_cache_and_pair_tests {
         // Include hands rich in 1m/9m where 4P shanten_cache would falsely treat 1m+2m/3m sequences.
         let mut state: u64 = 0x5A17_A391_C0DE_BEEF;
         let mut next = || {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             state
         };
         for case in 0..64 {
@@ -4671,8 +4965,14 @@ mod shanten_cache_and_pair_tests {
                             c3[add_t] += 1;
                             codes3[(add_t / 9).min(3)] += POW34[add_t];
                             let expected = lut.shanten_3p(&c3, &codes3, n_meld);
-                            assert_eq!(cache.shanten_after_swap(lut, &c, &codes, t, add_t), expected);
-                            assert_eq!(subbed.shanten_after_add(lut, &c2, &codes2, add_t), expected);
+                            assert_eq!(
+                                cache.shanten_after_swap(lut, &c, &codes, t, add_t),
+                                expected
+                            );
+                            assert_eq!(
+                                subbed.shanten_after_add(lut, &c2, &codes2, add_t),
+                                expected
+                            );
                         }
                     }
                 }
@@ -4696,7 +4996,7 @@ mod shanten_cache_and_pair_tests {
         c13[25] = 1; // 78s waiting on 6s(23) or 9s(26)
         let codes13 = encode34(&c13);
         let melds = [CompactMeld {
-            kind: 1, // Pon
+            kind: 1,       // Pon
             tile_kind: 10, // 2p
             has_red: false,
             non_green_or_red5s: true,
@@ -4716,8 +5016,24 @@ mod shanten_cache_and_pair_tests {
         closed[10] = 3;
         let closed_codes = encode34(&closed);
         let with_kita = fast_score_14_3p(
-            lut, &closed, &closed_codes, 0, false, &[], 23, false, &dora, true, false, false, 1,
-            0, true, 0, 0, 2,
+            lut,
+            &closed,
+            &closed_codes,
+            0,
+            false,
+            &[],
+            23,
+            false,
+            &dora,
+            true,
+            false,
+            false,
+            1,
+            0,
+            true,
+            0,
+            0,
+            2,
         );
         assert!(with_kita.is_win);
         // Menzen tsumo (1) + 2 Kitas * (1 base + 1 North dora) = 5 han.
@@ -4742,5 +5058,165 @@ mod shanten_cache_and_pair_tests {
         // Hand containing 2m (tile id 4) is rejected in 3P mode.
         let invalid_hand: Vec<u8> = vec![36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 0, 4];
         assert!(check_riichi_candidates_3p(&invalid_hand).is_empty());
+    }
+
+    #[test]
+    fn fast_score_14_3p_rejects_impossible_five_norths_and_absent_manzu() {
+        let lut = luts();
+        // 2 Norths in hand + 2 extracted Kitas + winning on a 5th North is physically impossible!
+        let mut c13 = [0u8; 34];
+        c13[30] = 2; // North pair
+        c13[10] = 2; // 2p pair
+        c13[12] = 1;
+        c13[13] = 1;
+        c13[14] = 1; // 456p
+        c13[18] = 1;
+        c13[19] = 1;
+        c13[20] = 1; // 123s
+        c13[21] = 1;
+        c13[22] = 1;
+        c13[23] = 1; // 456s
+        let codes13 = encode34(&c13);
+        let dora = [0u8; 34];
+
+        let five_norths = fast_score_14_3p(
+            lut,
+            &c13,
+            &codes13,
+            0,
+            false,
+            &[],
+            30,
+            false,
+            &dora,
+            true,
+            false,
+            false,
+            1,
+            0,
+            true,
+            0,
+            0,
+            2,
+        );
+        assert!(!five_norths.is_win);
+        let pair_five = fast_score_14_tsumo_ron_pair_3p(
+            lut,
+            &c13,
+            &codes13,
+            0,
+            false,
+            &[],
+            30,
+            false,
+            &dora,
+            false,
+            false,
+            1,
+            0,
+            true,
+            0,
+            0,
+            true,
+            false,
+            2,
+        );
+        assert!(!pair_five.0.is_win && !pair_five.1.is_win);
+
+        // With kita_count = 1 (total 4 Norths: 2 concealed + 1 win + 1 Kita), Tsumo IS legal!
+        let four_norths = fast_score_14_3p(
+            lut,
+            &c13,
+            &codes13,
+            0,
+            false,
+            &[],
+            30,
+            false,
+            &dora,
+            true,
+            false,
+            false,
+            1,
+            0,
+            true,
+            0,
+            0,
+            1,
+        );
+        assert!(four_norths.is_win);
+
+        // Winning on absent 2m..8m is always rejected in 3P.
+        let absent_win = fast_score_14_3p(
+            lut,
+            &c13,
+            &codes13,
+            0,
+            false,
+            &[],
+            4,
+            false,
+            &dora,
+            true,
+            false,
+            false,
+            1,
+            0,
+            true,
+            0,
+            0,
+            0,
+        );
+        assert!(!absent_win.is_win);
+    }
+
+    #[test]
+    fn is_tenpai_with_owned_rejects_fifth_copy_pseudo_waits_and_wait_mask_34_3p_matches_4p_filtered()
+     {
+        let lut = luts();
+        // Open Pon of 1p + concealed 1p + 456p + 789p + 123s: all 4 copies of 1p are owned!
+        let mut c10 = [0u8; 34];
+        c10[9] = 1;
+        c10[12] = 1;
+        c10[13] = 1;
+        c10[14] = 1;
+        c10[15] = 1;
+        c10[16] = 1;
+        c10[17] = 1;
+        c10[18] = 1;
+        c10[19] = 1;
+        c10[20] = 1;
+        let codes10 = encode34(&c10);
+        let mut owned = c10;
+        owned[9] += 3; // open 1p Pon
+        assert!(!lut.is_tenpai_with_owned(&c10, &codes10, 1, &owned, true));
+        assert!(!lut.is_tenpai_with_owned(&c10, &codes10, 1, &owned, false));
+
+        // Exhaustive parity between specialized `wait_mask_34_3p` and `wait_mask_34 & !SANMA_ABSENT_MASK34`
+        // across Manzu-heavy, Chiitoi, Kokushi, and open hands.
+        let mut rng = 0x5A17_93E1_2B4Cu64;
+        let valid_kinds: Vec<usize> = (0..34).filter(|k| !(1..=7).contains(k)).collect();
+        for n_meld in 0..=3usize {
+            let tiles_needed = 3 * (4 - n_meld) + 1;
+            for _ in 0..200 {
+                let mut c = [0u8; 34];
+                let mut placed = 0usize;
+                while placed < tiles_needed {
+                    rng = rng
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let k = valid_kinds[(rng >> 33) as usize % valid_kinds.len()];
+                    if c[k] < 4 {
+                        c[k] += 1;
+                        placed += 1;
+                    }
+                }
+                let codes = encode34(&c);
+                let fast = lut.wait_mask_34_3p(&c, &codes, n_meld, &c);
+                let ref_mask =
+                    lut.wait_mask_34(&c, &codes, n_meld, &c) & !crate::bitpack::SANMA_ABSENT_MASK34;
+                assert_eq!(fast, ref_mask);
+            }
+        }
     }
 }

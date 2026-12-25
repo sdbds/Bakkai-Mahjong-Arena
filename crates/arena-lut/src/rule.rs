@@ -8,6 +8,9 @@ const fn default_true() -> bool {
 const fn is_true(v: &bool) -> bool {
     *v
 }
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
 const fn default_one() -> u8 {
     1
 }
@@ -114,6 +117,18 @@ pub struct GameRule {
     /// `false` = 2 fu in M-League / WRC).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub double_wind_4fu: bool,
+    /// Allow opponents to declare Ron on a Sanma Kita (North extraction).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub allows_ron_on_kita: bool,
+    /// When `allows_ron_on_kita` is `true`, restrict Kita Ron strictly to Kokushi Musou
+    /// (`false` in Tenhou / Majsoul where any valid 1-han hand may Ron Kita).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub kita_ron_kokushi_only: bool,
+    /// Clear all players' Ippatsu cycle immediately when Kita is declared, BEFORE checking
+    /// Kita Ron claims (`true` in Tenhou Sanma; `false` in Mahjong Soul Sanma where Kita Ron
+    /// still preserves Ippatsu until Kita commits unrobbed).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub kita_breaks_ippatsu_immediately: bool,
 }
 
 #[expect(
@@ -178,6 +193,9 @@ impl GameRule {
             split_tie_uma: false,
             allow_riichi_without_next_draw: false,
             double_wind_4fu: true,
+            allows_ron_on_kita: true,
+            kita_ron_kokushi_only: false,
+            kita_breaks_ippatsu_immediately: true,
         }
     }
 
@@ -193,6 +211,7 @@ impl GameRule {
             kuikae_forbidden: true,
             dealer_first_discard_is_tedashi: true,
             uma: [15_000, 5_000, -5_000, -15_000],
+            kita_breaks_ippatsu_immediately: false,
             ..Self::default_tenhou()
         }
     }
@@ -233,6 +252,9 @@ impl GameRule {
             split_tie_uma: true,
             allow_riichi_without_next_draw: true,
             double_wind_4fu: false,
+            allows_ron_on_kita: true,
+            kita_ron_kokushi_only: false,
+            kita_breaks_ippatsu_immediately: true,
         }
     }
 

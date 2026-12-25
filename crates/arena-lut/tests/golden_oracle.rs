@@ -496,7 +496,20 @@ fn double_wind_pair_2fu_vs_4fu_and_legacy_bitpack() {
             .double_wind_4fu
     );
 
-    let future_flags = flags | (1u32 << 26);
+    // Bits 26..28 encode Sanma Kita-Ron / Kita-Ippatsu flags (inverted polarity on default-true bits 26, 28);
+    // legacy zero bits unpack to Tenhou Sanma defaults, while bit 29+ are reserved future bits.
+    let unpacked_legacy = arena_lut::bitpack::unpack_game_rule(&packed).unwrap();
+    assert!(unpacked_legacy.allows_ron_on_kita);
+    assert!(!unpacked_legacy.kita_ron_kokushi_only);
+    assert!(unpacked_legacy.kita_breaks_ippatsu_immediately);
+
+    let mjs_sanma = GameRule::default_sanma_mjsoul();
+    let packed_mjs = arena_lut::bitpack::pack_game_rule(&mjs_sanma);
+    let unpacked_mjs = arena_lut::bitpack::unpack_game_rule(&packed_mjs).unwrap();
+    assert_eq!(unpacked_mjs, mjs_sanma);
+    assert!(!unpacked_mjs.kita_breaks_ippatsu_immediately);
+
+    let future_flags = flags | (1u32 << 29);
     packed[0..4].copy_from_slice(&future_flags.to_le_bytes());
     assert!(arena_lut::bitpack::unpack_game_rule(&packed).is_err());
 }

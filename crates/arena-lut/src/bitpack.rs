@@ -1353,6 +1353,9 @@ pub fn pack_game_rule(rule: &GameRule) -> [u8; 40] {
         rule.split_tie_uma,                         // 23
         rule.allow_riichi_without_next_draw,        // 24
         !rule.double_wind_4fu,                      // 25 (inverted: 0 = legacy 4 fu, 1 = 2 fu)
+        !rule.allows_ron_on_kita,                   // 26 (inverted: 0 = true, 1 = false)
+        rule.kita_ron_kokushi_only,                 // 27 (0 = any yaku, 1 = kokushi only)
+        !rule.kita_breaks_ippatsu_immediately, // 28 (inverted: 0 = Tenhou immediate break, 1 = Majsoul)
     ];
     for (bit, &b) in bools.iter().enumerate() {
         if b {
@@ -1378,7 +1381,7 @@ pub fn pack_game_rule(rule: &GameRule) -> [u8; 40] {
 /// Unpack a 40-byte binary block back into `GameRule`.
 pub fn unpack_game_rule(bytes: &[u8; 40]) -> Result<GameRule, &'static str> {
     let flags = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    if (flags >> 26) != 0 {
+    if (flags >> 29) != 0 {
         return Err("unsupported future GameRule flag bits");
     }
     let aka_man = bytes[4];
@@ -1420,6 +1423,9 @@ pub fn unpack_game_rule(bytes: &[u8; 40]) -> Result<GameRule, &'static str> {
         split_tie_uma: bit(23),
         allow_riichi_without_next_draw: bit(24),
         double_wind_4fu: !bit(25),
+        allows_ron_on_kita: !bit(26),
+        kita_ron_kokushi_only: bit(27),
+        kita_breaks_ippatsu_immediately: !bit(28),
         aka_man,
         aka_pin,
         aka_sou,

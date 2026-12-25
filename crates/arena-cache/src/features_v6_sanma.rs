@@ -237,11 +237,7 @@ fn build_v6_sanma_core(
     obs: &PublicObservationSanma,
     window: usize,
     v62: bool,
-) -> Result<(
-    DefenseFeaturesV6Sanma,
-    [f32; 8],
-    [[f32; 8]; OPP_COUNT_3P],
-)> {
+) -> Result<(DefenseFeaturesV6Sanma, [f32; 8], [[f32; 8]; OPP_COUNT_3P])> {
     let inv: InventorySanma = obs.validate()?;
 
     let mut own_hand_cnt = [0u8; SANMA27_COUNT];
@@ -693,7 +689,7 @@ fn build_v6_sanma_core(
     g[28] = (obs.seats[0].melds.len() as f32) / 4.0;
     g[29] = f32::from(open_melds[0] > 0);
     g[30] = f32::from(obs.dealer.index() == 0);
-    g[31] = ((scores[0] - 35_000) as f32 / 35_000.0).clamp(-2.0, 2.5);
+    g[31] = ((i64::from(scores[0]) - 35_000) as f32 / 35_000.0).clamp(-2.0, 2.5);
     g[32 + ranks[0]] = 1.0;
     g[35] = (f32::from(disc_cnt[0]) / 20.0).min(2.0);
     g[36] = f32::from(streak[0].min(8)) / 8.0;
@@ -735,26 +731,26 @@ fn build_v6_sanma_core(
             oc[13] = (hits as f32) / (recent_tsumo[s].len() as f32);
             oc[14] = (recent_tsumo[s].len() as f32) / 6.0;
         }
-        oc[15] = ((scores[s] - 35_000) as f32 / 35_000.0).clamp(-2.0, 2.5);
-        let diff_self = scores[s] - scores[0];
+        oc[15] = ((i64::from(scores[s]) - 35_000) as f32 / 35_000.0).clamp(-2.0, 2.5);
+        let diff_self = i64::from(scores[s]) - i64::from(scores[0]);
         oc[16] = (diff_self as f32 / 25_000.0).clamp(-2.0, 2.0);
         oc[17] = (diff_self as f32 / 4000.0).tanh();
         let rs = ranks[s];
         oc[18 + rs] = 1.0;
         let gap_above = if rs == 0 {
-            0
+            0i64
         } else {
-            ordered_scores[rs - 1] - scores[s]
+            i64::from(ordered_scores[rs - 1]) - i64::from(scores[s])
         };
         let gap_below = if rs == 2 {
-            0
+            0i64
         } else {
-            scores[s] - ordered_scores[rs + 1]
+            i64::from(scores[s]) - i64::from(ordered_scores[rs + 1])
         };
-        let gap_1st = ordered_scores[0] - scores[s];
-        let gap_3rd = scores[s] - ordered_scores[2];
+        let gap_1st = i64::from(ordered_scores[0]) - i64::from(scores[s]);
+        let gap_3rd = i64::from(scores[s]) - i64::from(ordered_scores[2]);
         oc[21] = (gap_above as f32 / 20_000.0).clamp(0.0, 2.0);
-        oc[22] = (((gap_above - pot_bonus).max(0)) as f32 / 4000.0).tanh();
+        oc[22] = (((gap_above - i64::from(pot_bonus)).max(0)) as f32 / 4000.0).tanh();
         oc[23] = (gap_below as f32 / 20_000.0).clamp(0.0, 2.0);
         oc[24] = (gap_below as f32 / 4000.0).tanh();
         oc[25] = (gap_1st as f32 / 25_000.0).clamp(0.0, 2.0);
@@ -947,17 +943,16 @@ fn build_v6_sanma_core(
             own_hand_dora += u16::from(own_hand_cnt[t]) * u16::from(dora_cnt[t]);
         }
         let nt = usize::from(SANMA27_NORTH);
-        let own_kita_dora = u16::from(obs.seats[0].kita_count)
-            * u16::from(1u8.saturating_add(dora_cnt[nt]));
+        let own_kita_dora =
+            u16::from(obs.seats[0].kita_count) * u16::from(1u8.saturating_add(dora_cnt[nt]));
         let actor_rel = obs.actor.raw();
         g_ext[0] = (f32::from(unseen_dora) / 12.0).min(2.0);
         g_ext[1] = f32::from(inv.unknown[nt]) / 4.0;
         g_ext[2] = f32::from(dora_cnt[nt]) / 4.0;
-        g_ext[3] =
-            (f32::from(own_hand_dora + u16::from(meld_vis_dora[0]) + own_kita_dora) / 12.0)
-                .min(2.0);
-        g_ext[4] = ((12_000 - scores[0]) as f32 / 12_000.0).clamp(0.0, 1.5);
-        g_ext[5] = ((40_000 - scores[0]) as f32 / 20_000.0).clamp(-2.0, 2.5);
+        g_ext[3] = (f32::from(own_hand_dora + u16::from(meld_vis_dora[0]) + own_kita_dora) / 12.0)
+            .min(2.0);
+        g_ext[4] = ((12_000 - i64::from(scores[0])) as f32 / 12_000.0).clamp(0.0, 1.5);
+        g_ext[5] = ((40_000 - i64::from(scores[0])) as f32 / 20_000.0).clamp(-2.0, 2.5);
         g_ext[6] = f32::from(seat_draws_left_sanma(obs.live_wall_remaining, actor_rel, 0)) / 19.0;
         g_ext[7] = f32::from(river_cnt[1][nt] > 0 || river_cnt[2][nt] > 0);
 
@@ -969,19 +964,22 @@ fn build_v6_sanma_core(
         } else {
             None
         };
-        for oi in 0..OPP_COUNT_3P {
+        for (oi, ext) in oc_ext.iter_mut().enumerate() {
             let s = oi + 1;
             let other_opp = 3 - s;
-            oc_ext[oi][0] = ((12_000 - scores[s]) as f32 / 12_000.0).clamp(0.0, 1.5);
-            oc_ext[oi][1] = ((40_000 - scores[s]) as f32 / 20_000.0).clamp(-2.0, 2.5);
-            oc_ext[oi][2] = f32::from(river_cnt[s][nt] > 0);
-            oc_ext[oi][3] = f32::from(after_own_riichi[s][nt]);
-            oc_ext[oi][4] = (f32::from(streak[s]) / 18.0).min(1.5);
-            oc_ext[oi][5] =
-                f32::from(seat_draws_left_sanma(obs.live_wall_remaining, actor_rel, s as u8))
-                    / 19.0;
-            oc_ext[oi][6] = ((scores[s] - scores[other_opp]) as f32 / 25_000.0).clamp(-2.0, 2.0);
-            oc_ext[oi][7] = f32::from(pending_kita_actor == Some(s));
+            ext[0] = ((12_000 - i64::from(scores[s])) as f32 / 12_000.0).clamp(0.0, 1.5);
+            ext[1] = ((40_000 - i64::from(scores[s])) as f32 / 20_000.0).clamp(-2.0, 2.5);
+            ext[2] = f32::from(river_cnt[s][nt] > 0);
+            ext[3] = f32::from(after_own_riichi[s][nt]);
+            ext[4] = (f32::from(streak[s]) / 18.0).min(1.5);
+            ext[5] = f32::from(seat_draws_left_sanma(
+                obs.live_wall_remaining,
+                actor_rel,
+                s as u8,
+            )) / 19.0;
+            ext[6] = ((i64::from(scores[s]) - i64::from(scores[other_opp])) as f32 / 25_000.0)
+                .clamp(-2.0, 2.0);
+            ext[7] = f32::from(pending_kita_actor == Some(s));
         }
     }
 
@@ -1005,7 +1003,7 @@ fn build_v6_sanma_core(
 /// Lightweight scalar-only feature builder for `DTB5S` export (`encode_header_v5_sanma`).
 ///
 /// Runs full `obs.validate()` and computes the exact scalar `global_ctx` / `opp_ctx` / `unknown_red` /
-/// `opp_hist` fields serialized into the 180-byte `HEADER_V5_SANMA`, skipping ~60 KB/row of dead
+/// `opp_hist` fields serialized into the 208-byte `HEADER_V5_SANMA`, skipping ~60 KB/row of dead
 /// `tiles` (`[2, 27, 96]`), `events` (`[T, 84]`), `prefix_summary` (`[326]`), and event replay work.
 pub fn build_v6_sanma_header_features(
     obs: &PublicObservationSanma,
@@ -1038,7 +1036,7 @@ fn build_v6_sanma_header_features_versioned(
     let mut g = [0.0f32; GLOBAL_CTX_SANMA_DIM];
     g[9] = f32::from(under_40k_all_last);
     g[12] = (pot_bonus.clamp(0, 10_000) as f32) / 5000.0;
-    g[31] = ((scores[0] - 35_000) as f32 / 35_000.0).clamp(-2.0, 2.5);
+    g[31] = ((i64::from(scores[0]) - 35_000) as f32 / 35_000.0).clamp(-2.0, 2.5);
     g[32 + ranks[0]] = 1.0;
     g[38] = f32::from(inv.pending_kita_count > 0);
     g[39] = f32::from(inv.pending_kan_present);
@@ -1046,26 +1044,26 @@ fn build_v6_sanma_header_features_versioned(
     let mut opp_ctx = [[0.0f32; OPP_CTX_SANMA_DIM]; OPP_COUNT_3P];
     for (oi, oc) in opp_ctx.iter_mut().enumerate() {
         let s = oi + 1;
-        oc[15] = ((scores[s] - 35_000) as f32 / 35_000.0).clamp(-2.0, 2.5);
-        let diff_self = scores[s] - scores[0];
+        oc[15] = ((i64::from(scores[s]) - 35_000) as f32 / 35_000.0).clamp(-2.0, 2.5);
+        let diff_self = i64::from(scores[s]) - i64::from(scores[0]);
         oc[16] = (diff_self as f32 / 25_000.0).clamp(-2.0, 2.0);
         oc[17] = (diff_self as f32 / 4000.0).tanh();
         let rs = ranks[s];
         oc[18 + rs] = 1.0;
         let gap_above = if rs == 0 {
-            0
+            0i64
         } else {
-            ordered_scores[rs - 1] - scores[s]
+            i64::from(ordered_scores[rs - 1]) - i64::from(scores[s])
         };
         let gap_below = if rs == 2 {
-            0
+            0i64
         } else {
-            scores[s] - ordered_scores[rs + 1]
+            i64::from(scores[s]) - i64::from(ordered_scores[rs + 1])
         };
-        let gap_1st = ordered_scores[0] - scores[s];
-        let gap_3rd = scores[s] - ordered_scores[2];
+        let gap_1st = i64::from(ordered_scores[0]) - i64::from(scores[s]);
+        let gap_3rd = i64::from(scores[s]) - i64::from(ordered_scores[2]);
         oc[21] = (gap_above as f32 / 20_000.0).clamp(0.0, 2.0);
-        oc[22] = (((gap_above - pot_bonus).max(0)) as f32 / 4000.0).tanh();
+        oc[22] = (((gap_above - i64::from(pot_bonus)).max(0)) as f32 / 4000.0).tanh();
         oc[23] = (gap_below as f32 / 20_000.0).clamp(0.0, 2.0);
         oc[24] = (gap_below as f32 / 4000.0).tanh();
         oc[25] = (gap_1st as f32 / 25_000.0).clamp(0.0, 2.0);

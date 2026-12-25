@@ -1,4 +1,4 @@
-//! 3-player Sanma deterministic wall state (108 tiles, 9-stack / 18-tile dead wall).
+//! 3-player Sanma deterministic wall state (108 tiles, 7-stack / 14-tile dead wall, 55 live draws).
 
 use arena_lut::types::{TILES_4P, is_sanma_excluded_tile};
 use rand::prelude::*;

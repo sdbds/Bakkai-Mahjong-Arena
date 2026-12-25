@@ -139,6 +139,18 @@ pub struct InventorySanma {
 
 impl InventorySanma {
     pub fn from_public(obs: &PublicObservationSanma) -> Result<Self> {
+        Self::from_public_with_trailing(obs, None)
+    }
+
+    /// Validate public Sanma inventory and 108-tile conservation.
+    ///
+    /// When `trailing_events` is `Some(slice)` (streaming RL mode where transient declarations are
+    /// passed separately from `obs.events`), pending `KanDeclared`/`KitaDeclared` status is derived
+    /// exclusively from `trailing_events` instead of `obs.events`.
+    pub fn from_public_with_trailing(
+        obs: &PublicObservationSanma,
+        trailing_events: Option<&[PublicEventSanma]>,
+    ) -> Result<Self> {
         require(obs.round_wind <= 2, "Sanma round_wind must be in 0..=2")?;
         require((1..=3).contains(&obs.kyoku), "Sanma kyoku must be in 1..=3")?;
         require(
@@ -221,11 +233,12 @@ impl InventorySanma {
             mark(f)?;
         }
 
-        // Handle pending CallResponse declarations (skip trailing Dora / Riichi metadata events)
+        // Handle pending CallResponse declarations (skip trailing Dora / Riichi metadata events).
+        let pending_src = trailing_events.unwrap_or(&obs.events);
         let mut pending_kita_count = 0u8;
         let mut pending_kan_present = false;
         if obs.phase == DecisionPhase::CallResponse
-            && let Some(last) = last_turn_event_index(&obs.events).and_then(|i| obs.events.get(i))
+            && let Some(last) = last_turn_event_index(pending_src).and_then(|i| pending_src.get(i))
         {
             match last {
                 PublicEventSanma::KitaDeclared { .. } => {
@@ -294,6 +307,13 @@ impl InventorySanma {
 impl PublicObservationSanma {
     pub fn validate(&self) -> Result<InventorySanma> {
         InventorySanma::from_public(self)
+    }
+
+    pub fn validate_with_trailing(
+        &self,
+        trailing_events: &[PublicEventSanma],
+    ) -> Result<InventorySanma> {
+        InventorySanma::from_public_with_trailing(self, Some(trailing_events))
     }
 
     pub fn tile_type_from_u8(raw: u8) -> Result<Tile27> {

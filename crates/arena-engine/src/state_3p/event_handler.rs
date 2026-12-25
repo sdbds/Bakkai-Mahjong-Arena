@@ -714,30 +714,33 @@ impl GameState3PEventHandler for GameState3P {
                 self.drawn_tile = None;
                 self.is_rinshan_flag = false;
                 self.is_after_kan = true;
+                self.is_first_turn = false;
+                if self.rule.kita_breaks_ippatsu_immediately {
+                    for p in &mut self.players {
+                        p.ippatsu_cycle = false;
+                    }
+                }
                 self.current_claims.clear();
                 self.active_players.clear();
                 if let Some(tile) = kita_tile {
                     let mut claim_active = Vec::new();
-                    for i in 0..np {
-                        if i == actor as u8 {
-                            continue;
-                        }
-                        // For kita, only ron is possible (no pon/kan)
-                        let (legals, missed) =
-                            self._get_claim_actions_for_player(i, actor as u8, tile);
-                        if missed {
-                            self.players[i as usize].missed_agari_doujun = true;
-                            if self.players[i as usize].riichi_declared {
-                                self.players[i as usize].missed_agari_riichi = true;
+                    if self.rule.allows_ron_on_kita {
+                        for i in 0..np {
+                            if i == actor as u8 {
+                                continue;
                             }
-                        }
-                        let ron_only: Vec<_> = legals
-                            .into_iter()
-                            .filter(|a| a.action_type == ActionType::Ron)
-                            .collect();
-                        if !ron_only.is_empty() {
-                            claim_active.push(i);
-                            self.current_claims.insert(i, ron_only);
+                            // Unified with live `handle_kita`: obeys `allows_ron_on_kita`,
+                            // `kita_ron_kokushi_only`, `kita_breaks_ippatsu_immediately`, and `houtei: false`.
+                            let (claim, missed) = self.kita_ron_claim(i, tile);
+                            if let Some(ron) = claim {
+                                claim_active.push(i);
+                                self.current_claims.insert(i, vec![ron]);
+                            } else if missed {
+                                self.players[i as usize].missed_agari_doujun = true;
+                                if self.players[i as usize].riichi_declared {
+                                    self.players[i as usize].missed_agari_riichi = true;
+                                }
+                            }
                         }
                     }
                     if !claim_active.is_empty() {
@@ -1326,8 +1329,22 @@ mod tests {
         assert!(st.players[2].double_riichi_declared);
         assert!(!st.is_first_turn);
 
-        // H13: robbed 3P Kita preserves ippatsu_cycle during WaitResponse and clears on Dora.
-        let mut sk = GameState3P::new(0, false, Some(912), 0, GameRule::default_sanma_tenhou());
+        // H13: unified Kita Ippatsu rule — Mahjong Soul preserves ippatsu during robbed Kita WaitResponse
+        // and clears on Dora, while Tenhou Sanma breaks ippatsu immediately on Kita declaration.
+        let mut sk_tenhou =
+            GameState3P::new(0, false, Some(912), 0, GameRule::default_sanma_tenhou());
+        sk_tenhou.players[0].hand = vec![120, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84];
+        sk_tenhou.players[0].sync_cache();
+        sk_tenhou.players[1].hand = vec![121, 36, 40, 44, 48, 52, 56, 72, 76, 80, 124, 125, 126];
+        sk_tenhou.players[1].sync_cache();
+        sk_tenhou.players[1].riichi_declared = true;
+        sk_tenhou.players[1].ippatsu_cycle = true;
+        sk_tenhou.apply_mjai_event(MjaiEvent::Kita { actor: 0 });
+        assert_eq!(sk_tenhou.phase, Phase::WaitResponse);
+        assert!(!sk_tenhou.players[1].ippatsu_cycle);
+        assert!(!sk_tenhou.is_first_turn);
+
+        let mut sk = GameState3P::new(0, false, Some(912), 0, GameRule::default_sanma_mjsoul());
         sk.players[0].hand = vec![120, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84];
         sk.players[0].sync_cache();
         sk.players[1].hand = vec![121, 36, 40, 44, 48, 52, 56, 72, 76, 80, 124, 125, 126];

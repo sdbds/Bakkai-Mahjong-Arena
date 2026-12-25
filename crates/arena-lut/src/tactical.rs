@@ -21,14 +21,6 @@ const IS_SIMPLE_34: [bool; 34] = [
     false, false, false, false, false, false, false, // honors
 ];
 
-const YAOCHU_MASK_34: u64 = (1u64 << 0)
-    | (1u64 << 8)
-    | (1u64 << 9)
-    | (1u64 << 17)
-    | (1u64 << 18)
-    | (1u64 << 26)
-    | (0x7Fu64 << 27);
-
 /// Compact meld description using face37 (`0..33` normal, `34=5mr, 35=5pr, 36=5sr`), matching Python trackers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TacticalMeld {
@@ -255,46 +247,9 @@ pub fn exact_ukeire_4p_owned(
         return (uk, wmask);
     }
 
-    // Build candidate draw bitmask (radius-2 neighbors in suits, self in honors, plus all yaochu
-    // whenever kokushi shanten is at least as good as `cur_sh`).
-    let mut cand_mask = 0u64;
-    let mut yaochuu_kinds = 0u8;
-    let mut has_yaochuu_pair = false;
-    for (t, &cnt) in counts34.iter().enumerate() {
-        if cnt == 0 {
-            continue;
-        }
-        if t < 27 {
-            let r = t % 9;
-            let b = t - r;
-            let lo = r.saturating_sub(2);
-            let hi = (r + 2).min(8);
-            for nr in lo..=hi {
-                cand_mask |= 1u64 << (b + nr);
-            }
-        } else {
-            cand_mask |= 1u64 << t;
-        }
-        if (YAOCHU_MASK_34 & (1u64 << t)) != 0 {
-            yaochuu_kinds += 1;
-            if cnt >= 2 {
-                has_yaochuu_pair = true;
-            }
-        }
-    }
-    if n_meld == 0 {
-        let kokushi_sh = 13i8 - (yaochuu_kinds as i8) - i8::from(has_yaochuu_pair);
-        if kokushi_sh <= cur_sh {
-            cand_mask |= YAOCHU_MASK_34;
-        }
-    }
-
     let cache = lut.shanten_cache(counts34, codes, n_meld);
     let mut uk = 0u32;
-    let mut rem_mask = cand_mask;
-    while rem_mask != 0 {
-        let dt = rem_mask.trailing_zeros() as usize;
-        rem_mask &= rem_mask - 1;
+    for dt in 0..34 {
         let rem = unseen34[dt];
         if rem == 0 || counts34[dt] >= 4 || owned34[dt] >= 4 {
             continue;
@@ -341,46 +296,12 @@ pub fn exact_ukeire_3p_owned(
         return (uk, wmask);
     }
 
-    let mut cand_mask = 0u64;
-    let mut yaochuu_kinds = 0u8;
-    let mut has_yaochuu_pair = false;
-    for (t, &cnt) in counts34.iter().enumerate() {
-        if cnt == 0 || (1..=7).contains(&t) {
-            continue;
-        }
-        if (9..27).contains(&t) {
-            let r = t % 9;
-            let b = t - r;
-            let lo = r.saturating_sub(2);
-            let hi = (r + 2).min(8);
-            for nr in lo..=hi {
-                cand_mask |= 1u64 << (b + nr);
-            }
-        } else {
-            // `1m` (0), `9m` (8), and honors (`27..34`) only improve via identical copies.
-            cand_mask |= 1u64 << t;
-        }
-        if (YAOCHU_MASK_34 & (1u64 << t)) != 0 {
-            yaochuu_kinds += 1;
-            if cnt >= 2 {
-                has_yaochuu_pair = true;
-            }
-        }
-    }
-    if n_meld == 0 {
-        let kokushi_sh = 13i8 - (yaochuu_kinds as i8) - i8::from(has_yaochuu_pair);
-        if kokushi_sh <= cur_sh {
-            cand_mask |= YAOCHU_MASK_34;
-        }
-    }
-    cand_mask &= !crate::bitpack::SANMA_ABSENT_MASK34;
-
     let cache = lut.shanten_cache_3p(counts34, codes, n_meld);
     let mut uk = 0u32;
-    let mut rem_mask = cand_mask;
-    while rem_mask != 0 {
-        let dt = rem_mask.trailing_zeros() as usize;
-        rem_mask &= rem_mask - 1;
+    for dt in 0..34 {
+        if (1..=7).contains(&dt) {
+            continue;
+        }
         let rem = unseen34[dt];
         if rem == 0 || counts34[dt] >= 4 || owned34[dt] >= 4 {
             continue;
@@ -423,8 +344,12 @@ pub fn batch_shanten_3p(counts_b34: &[u8], n_melds: Option<&[u8]>) -> Vec<i8> {
     let lut = luts();
     let compute = |i: usize| -> i8 {
         let mut c = [0u8; 34];
-        for (dst, &src) in c.iter_mut().zip(&counts_b34[i * 34..(i + 1) * 34]) {
-            *dst = src.min(4);
+        for (k, (dst, &src)) in c
+            .iter_mut()
+            .zip(&counts_b34[i * 34..(i + 1) * 34])
+            .enumerate()
+        {
+            *dst = if (1..=7).contains(&k) { 0 } else { src.min(4) };
         }
         let codes = encode34(&c);
         let nm = n_melds
@@ -750,7 +675,8 @@ pub fn compute_deep_self_features(inp: &DeepSelfInput) -> ([[f32; 34]; 12], [f32
                     aka_after[2] = false;
                 }
 
-                let wmask = lut.wait_mask_34(&c_work, &codes_work, n_meld, &c_work);
+                let owned_after = add_melds_to_owned(&c_work, &inp.own_melds);
+                let wmask = lut.wait_mask_34(&c_work, &codes_work, n_meld, &owned_after);
                 let mut live_w = 0u32;
                 let n_waits = wmask.count_ones();
                 let is_furi = (wmask & inp.own_river_mask34) != 0 || ((wmask >> t) & 1) != 0;
@@ -826,25 +752,29 @@ pub fn compute_deep_self_features(inp: &DeepSelfInput) -> ([[f32; 34]; 12], [f32
                 // 2-step good-wait ukeire for 1-shanten hands (O(1) Base-5 LUT!)
                 c_work[t] -= 1;
                 codes_work[st] -= POW34[t];
+                let mut owned_work = add_melds_to_owned(&c_work, &inp.own_melds);
+                let sh_cache_1 = lut.shanten_cache(&c_work, &codes_work, n_meld);
                 let mut good_2step = 0.0f32;
                 for draw_t in 0..34 {
                     let rem = inp.unseen34[draw_t];
-                    if rem == 0 || c_work[draw_t] >= 4 {
+                    if rem == 0 || c_work[draw_t] >= 4 || owned_work[draw_t] >= 4 {
                         continue;
                     }
-                    c_work[draw_t] += 1;
-                    let sd = (draw_t / 9).min(3);
-                    codes_work[sd] += POW34[draw_t];
-                    if lut.shanten(&c_work, &codes_work, n_meld) == 0 {
+                    if sh_cache_1.shanten_after_add(lut, &c_work, &codes_work, draw_t) == 0 {
+                        c_work[draw_t] += 1;
+                        owned_work[draw_t] += 1;
+                        let sd = (draw_t / 9).min(3);
+                        codes_work[sd] += POW34[draw_t];
                         let mut best_w2 = 0u32;
                         for t2 in 0..34 {
                             if c_work[t2] == 0 {
                                 continue;
                             }
                             c_work[t2] -= 1;
+                            owned_work[t2] -= 1;
                             let s2 = (t2 / 9).min(3);
                             codes_work[s2] -= POW34[t2];
-                            let wm2 = lut.wait_mask_34(&c_work, &codes_work, n_meld, &c_work);
+                            let wm2 = lut.wait_mask_34(&c_work, &codes_work, n_meld, &owned_work);
                             if wm2 != 0 {
                                 let mut lw2 = 0u32;
                                 let mut r2 = wm2;
@@ -856,6 +786,7 @@ pub fn compute_deep_self_features(inp: &DeepSelfInput) -> ([[f32; 34]; 12], [f32
                                 best_w2 = best_w2.max(lw2);
                             }
                             c_work[t2] += 1;
+                            owned_work[t2] += 1;
                             codes_work[s2] += POW34[t2];
                         }
                         if best_w2 >= 5 {
@@ -863,9 +794,10 @@ pub fn compute_deep_self_features(inp: &DeepSelfInput) -> ([[f32; 34]; 12], [f32
                         } else if best_w2 >= 1 {
                             good_2step += f32::from(rem) * 0.35;
                         }
+                        c_work[draw_t] -= 1;
+                        owned_work[draw_t] -= 1;
+                        codes_work[sd] -= POW34[draw_t];
                     }
-                    c_work[draw_t] -= 1;
-                    codes_work[sd] -= POW34[draw_t];
                 }
                 tile_f[0][t] = (good_2step / 28.0).min(1.0);
                 c_work[t] += 1;
@@ -876,7 +808,8 @@ pub fn compute_deep_self_features(inp: &DeepSelfInput) -> ([[f32; 34]; 12], [f32
         // 13-tile standing hand (call response window)
         best_post_sh = inp.cur_sh.max(0);
         if inp.cur_sh == 0 {
-            let wmask = lut.wait_mask_34(&inp.counts34, &base_codes, n_meld, &inp.counts34);
+            let owned_stand = add_melds_to_owned(&inp.counts34, &inp.own_melds);
+            let wmask = lut.wait_mask_34(&inp.counts34, &base_codes, n_meld, &owned_stand);
             let mut lw = 0u32;
             let mut rem = wmask;
             while rem != 0 {
@@ -1175,7 +1108,7 @@ fn eval_standing_hand(
                     out.han
                 };
                 let sc = calculate_score(eff_han, out.fu as u8, is_oya, cond.tsumo, 0, 4);
-                max_pts = max_pts.max(sc.pay_ron);
+                max_pts = max_pts.max(sc.total);
             }
         }
     }
@@ -1816,5 +1749,81 @@ mod tests {
         let (shs, uks) = batch_ukeire_3p(&counts, &unseen, Some(&[0]));
         assert_eq!(shs, vec![cur_sh]);
         assert_eq!(uks, vec![brute_uk as u16]);
+    }
+
+    #[test]
+    fn exact_ukeire_3p_and_4p_do_not_drop_chiitoi_or_locked_quad_draws() {
+        let lut = luts();
+        // 1) Chiitoitsu 1-triplet + 5-pairs (kinds = 6 < 7): any of the 21 absent valid 3P kinds (84 tiles)
+        // drops shanten 1 -> 0!
+        let mut chiitoi = [0u8; 34];
+        chiitoi[0] = 3; // 1m x3
+        chiitoi[8] = 2; // 9m x2
+        chiitoi[27] = 2;
+        chiitoi[28] = 2;
+        chiitoi[29] = 2;
+        chiitoi[30] = 2;
+        let c_codes = encode34(&chiitoi);
+        let mut unseen_3p = [0u8; 34];
+        let mut unseen_4p = [0u8; 34];
+        for i in 0..34 {
+            unseen_4p[i] = 4 - chiitoi[i];
+            unseen_3p[i] = if (1..=7).contains(&i) {
+                0
+            } else {
+                4 - chiitoi[i]
+            };
+        }
+        assert_eq!(lut.shanten_3p(&chiitoi, &c_codes, 0), 1);
+        let (uk3, _) = exact_ukeire_3p(&chiitoi, &c_codes, 0, 1, &unseen_3p);
+        assert_eq!(uk3, 84);
+        assert_eq!(lut.shanten(&chiitoi, &c_codes, 0), 1);
+        let (uk4, _) = exact_ukeire_4p(&chiitoi, &c_codes, 0, 1, &unseen_4p);
+        assert_eq!(uk4, 112);
+
+        // 2) Locked quad 1m x4 with 3 open melds (n_meld = 3): any other valid tile supplies the tanki pair!
+        let mut quad3 = [0u8; 34];
+        quad3[0] = 4;
+        let q_codes = encode34(&quad3);
+        let mut u3_quad = [4u8; 34];
+        u3_quad[0] = 0;
+        for u in &mut u3_quad[1..=7] {
+            *u = 0;
+        }
+        assert_eq!(lut.shanten_3p(&quad3, &q_codes, 3), 1);
+        let (uk_q3, _) = exact_ukeire_3p(&quad3, &q_codes, 3, 1, &u3_quad);
+        assert_eq!(uk_q3, 104);
+
+        // 3) Closed 1m x4 + 1p x3 + 9p x3 + 1s x3 (cur_sh = 1): any non-1m valid Sanma tile drops shanten -> 0.
+        let mut closed_q = [0u8; 34];
+        closed_q[0] = 4;
+        closed_q[9] = 3;
+        closed_q[17] = 3;
+        closed_q[18] = 3;
+        let cq_codes = encode34(&closed_q);
+        let mut cq_unseen = [0u8; 34];
+        for i in 0..34 {
+            cq_unseen[i] = if (1..=7).contains(&i) {
+                0
+            } else {
+                4 - closed_q[i]
+            };
+        }
+        let mut brute = 0u32;
+        for dt in 0..34 {
+            if (1..=7).contains(&dt) || cq_unseen[dt] == 0 || closed_q[dt] >= 4 {
+                continue;
+            }
+            let mut c2 = closed_q;
+            let mut cd2 = cq_codes;
+            c2[dt] += 1;
+            cd2[(dt / 9).min(3)] += POW34[dt];
+            if lut.shanten_3p(&c2, &cd2, 0) < 1 {
+                brute += u32::from(cq_unseen[dt]);
+            }
+        }
+        assert_eq!(brute, 92);
+        let (uk_cq, _) = exact_ukeire_3p(&closed_q, &cq_codes, 0, 1, &cq_unseen);
+        assert_eq!(uk_cq, 92);
     }
 }

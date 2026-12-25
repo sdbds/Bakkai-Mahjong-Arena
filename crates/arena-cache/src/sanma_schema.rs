@@ -75,7 +75,16 @@ pub const COMPACT27_TO_SANMA27: [u8; SANMA27_COUNT] = [
 /// Bounded native Sanma tile type (`0..27`):
 /// `0..9=1p..9p`, `9..18=1s..9s`, `18=1m`, `19=9m`, `20..24=E,S,W,N`, `24..27=P,F,C`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u8")]
 pub struct Tile27(u8);
+
+impl TryFrom<u8> for Tile27 {
+    type Error = CacheError;
+
+    fn try_from(raw: u8) -> Result<Self> {
+        Self::new(raw)
+    }
+}
 
 impl Tile27 {
     pub const NORTH: Self = Self(SANMA27_NORTH);
@@ -114,7 +123,16 @@ impl Tile27 {
 
 /// Bounded native Sanma tile face (`0..29`): `0..27` ordinary, `27 = 0p`, `28 = 0s`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u8")]
 pub struct TileFace29(u8);
+
+impl TryFrom<u8> for TileFace29 {
+    type Error = CacheError;
+
+    fn try_from(raw: u8) -> Result<Self> {
+        Self::new(raw)
+    }
+}
 
 impl TileFace29 {
     pub const NORTH: Self = Self(SANMA27_NORTH);
@@ -178,7 +196,16 @@ impl TileFace29 {
 
 /// Bounded 3-player relative seat (`0 = viewer`, `1 = shimocha/right`, `2 = kamicha/left`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u8")]
 pub struct RelativeSeat3(u8);
+
+impl TryFrom<u8> for RelativeSeat3 {
+    type Error = CacheError;
+
+    fn try_from(raw: u8) -> Result<Self> {
+        Self::new(raw)
+    }
+}
 
 impl RelativeSeat3 {
     pub const SELF: Self = Self(0);

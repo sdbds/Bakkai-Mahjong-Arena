@@ -62,16 +62,17 @@ pub fn calculate_score_with_options(
         }
     };
 
+    let honba_per_payer = honba.saturating_mul(honba_unit);
+    let honba_total = honba_per_payer.saturating_mul(np - 1);
     if is_tsumo {
         if !is_oya {
-            s.pay_tsumo_oya += honba * honba_unit;
+            s.pay_tsumo_oya = s.pay_tsumo_oya.saturating_add(honba_per_payer);
         }
-        s.pay_tsumo_ko += honba * honba_unit;
-        s.total += honba * honba_unit * (np - 1);
+        s.pay_tsumo_ko = s.pay_tsumo_ko.saturating_add(honba_per_payer);
+        s.total = s.total.saturating_add(honba_total);
     } else {
-        let honba_ron = honba * honba_unit * (np - 1);
-        s.pay_ron += honba_ron;
-        s.total += honba_ron;
+        s.pay_ron = s.pay_ron.saturating_add(honba_total);
+        s.total = s.total.saturating_add(honba_total);
     }
     s
 }

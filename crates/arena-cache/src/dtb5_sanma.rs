@@ -241,8 +241,8 @@ pub fn encode_header_v5_sanma_versioned(
     if v62 {
         // @198..204: viewer-relative exact scores / 100 as 3 × i16 LE
         for s in 0..3 {
-            let sc = (obs.seats[s].score / 100).clamp(i32::from(i16::MIN), i32::from(i16::MAX))
-                as i16;
+            let sc =
+                (obs.seats[s].score / 100).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
             h[198 + s * 2..200 + s * 2].copy_from_slice(&sc.to_le_bytes());
         }
         // @204: (actor_rel & 0x3) | (1 << 2: has_v62_scores) | (1 << 3: is_v62_schema)

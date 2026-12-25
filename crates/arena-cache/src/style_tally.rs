@@ -664,9 +664,8 @@ impl StyleTallySanma {
         row[20] = rate(u64::from(self.late_kitas), kitas); // late_kita_ratio (turn >= 6)
         row[21] = rate(u64::from(self.facing_high_kita_pushes), pressure); // high_kita_push_rate
         // Sanma unclipped point scale (`/ 16000.0`; V1 recovers `/ 8000` via `(x * 2).clamp(0, 1)`):
-        row[9] =
-            (self.base.win_pt_sum.max(0) as f64 / (wins.max(1) as f64 * 16000.0)).clamp(0.0, 1.0)
-                as f32;
+        row[9] = (self.base.win_pt_sum.max(0) as f64 / (wins.max(1) as f64 * 16000.0))
+            .clamp(0.0, 1.0) as f32;
         row[10] = (self.base.deal_in_pt_sum.max(0) as f64 / (deal_ins.max(1) as f64 * 16000.0))
             .clamp(0.0, 1.0) as f32;
         // Sanma V2 exact log-denominator channels (`22, 23, 24, 25, 27, 30, 31`):
@@ -1102,7 +1101,11 @@ mod tests {
             decomp: [arena_lut::bitpack::DecompPack32(0); 4],
             deltas: [8000, -8000, 0, 0],
         });
-        tr.observe_word(EventWord32::pack(arena_replay::EventOpcode::Hora, 0, 0, 0), &[sw_dama], &st);
+        tr.observe_word(
+            EventWord32::pack(arena_replay::EventOpcode::Hora, 0, 0, 0),
+            &[sw_dama],
+            &st,
+        );
         tr.on_kyoku_end(&[43000, 27000, 35000, 0]);
 
         // Hand 2: Seat 1 declares Riichi; Seat 2 extracts Kita (North tid=120 -> t34=30);
@@ -1112,11 +1115,18 @@ mod tests {
         tr.observe_word(EventWord32::riichi_accepted(1), &[], &st);
         tr.observe_word(EventWord32::kita(2, 120, false, 0), &[], &st);
         tr.observe_word(EventWord32::dahai(0, 121, false, false, 0, 0, 0), &[], &st);
-        assert_eq!(tr.tallies[0].base.pushes, 0, "discarding North after opponent Kita vs Riichi must be safe fold in v3");
+        assert_eq!(
+            tr.tallies[0].base.pushes, 0,
+            "discarding North after opponent Kita vs Riichi must be safe fold in v3"
+        );
         assert_eq!(tr.tallies[0].base.folds, 1);
 
         // Seat 2 calls Pon, then wins 3 han 60 fu (NOT Mangan -> mangan_plus_wins stays 0, open_wins = 1).
-        tr.observe_word(EventWord32::pack(arena_replay::EventOpcode::Pon, 2, 0, 0), &[], &st);
+        tr.observe_word(
+            EventWord32::pack(arena_replay::EventOpcode::Pon, 2, 0, 0),
+            &[],
+            &st,
+        );
         let sw_open = KyokuSettlement::Win(SettlementWin {
             winner: 2,
             target: 0,
@@ -1134,7 +1144,11 @@ mod tests {
             decomp: [arena_lut::bitpack::DecompPack32(0); 4],
             deltas: [-3900, 0, 3900, 0],
         });
-        tr.observe_word(EventWord32::pack(arena_replay::EventOpcode::Hora, 2, 0, 0), &[sw_open], &st);
+        tr.observe_word(
+            EventWord32::pack(arena_replay::EventOpcode::Hora, 2, 0, 0),
+            &[sw_open],
+            &st,
+        );
 
         let t0 = tr.tallies[0];
         assert_eq!(t0.dama_wins, 1);
