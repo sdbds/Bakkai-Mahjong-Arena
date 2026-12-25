@@ -20,6 +20,7 @@ from typing import Any, Iterator
 import unicodedata
 
 from .mlai_roster import (
+    FOUNDATION_CF_MATCH_SUFFIXES,
     OFFICIAL_MLAI_BOTS,
     OFFICIAL_MLAI_BY_ID,
     is_reserved_official_bot_id,
@@ -68,6 +69,46 @@ def _style_agg_select_sql(alias: str = "") -> str:
         fn = "MAX" if col == "max_win_pts" else "SUM"
         parts.append(f"COALESCE({fn}({pfx}{col}), 0) AS {col}")
     return ",\n                    ".join(parts)
+
+
+def _cf_single_bot_sql(bot_col: str, match_col: str) -> str:
+    """Allow normal matches for any bot, and each foundation bot's OWN counterfactual
+    matches only for that foundation bot (isolating pros and distinct foundations).
+    """
+    not_cf = " AND ".join(
+        f"{match_col} NOT LIKE '%{suf}%'" for _bid, suf in FOUNDATION_CF_MATCH_SUFFIXES
+    )
+    own_cf = " OR ".join(
+        f"({bot_col} = '{bid}' AND {match_col} LIKE '%{suf}%')"
+        for bid, suf in FOUNDATION_CF_MATCH_SUFFIXES
+    )
+    return f"(({not_cf}) OR {own_cf})"
+
+
+def _cf_pair_bots_sql(bot_a_expr: str, bot_b_expr: str, match_col: str) -> str:
+    """For pairwise H2H / direct Ron queries, allow normal matches for any pair and
+    allow foundation F's counterfactual matches only when F is one of the two bots.
+    """
+    not_cf = " AND ".join(
+        f"{match_col} NOT LIKE '%{suf}%'" for _bid, suf in FOUNDATION_CF_MATCH_SUFFIXES
+    )
+    own_cf = " OR ".join(
+        f"(({bot_a_expr} = '{bid}' OR {bot_b_expr} = '{bid}') AND {match_col} LIKE '%{suf}%')"
+        for bid, suf in FOUNDATION_CF_MATCH_SUFFIXES
+    )
+    return f"(({not_cf}) OR {own_cf})"
+
+
+def _cf_pair_filter_for_ids(self_id: str, opp_id: str, match_col: str) -> str:
+    """Return an AND-prefixed SQL filter excluding counterfactual match families
+    whose owning foundation bot is neither `self_id` nor `opp_id`.
+    """
+    excluded = [
+        f"{match_col} NOT LIKE '%{suf}%'"
+        for bid, suf in FOUNDATION_CF_MATCH_SUFFIXES
+        if self_id != bid and opp_id != bid
+    ]
+    return (" AND " + " AND ".join(excluded)) if excluded else ""
 
 
 def _style_stats_from_row(row: sqlite3.Row) -> MatchSeatStyleStats:
@@ -3027,7 +3068,7 @@ class ArenaStore:
         if exists is None:
             return None
         row = conn.execute(
-            """
+            f"""
             SELECT
                 COUNT(*) AS matches_analyzed,
                 COALESCE(SUM(kyokus), 0) AS kyokus,
@@ -3047,7 +3088,7 @@ class ArenaStore:
                 SELECT *
                 FROM bot_match_styles
                 WHERE bot_id = ? AND mode = ?
-                  AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
+                  AND {_cf_single_bot_sql("bot_id", "match_id")}
                 ORDER BY ended_at_ms DESC, match_id DESC
                 LIMIT ?
             )
@@ -3100,7 +3141,7 @@ class ArenaStore:
         if hit:
             return cached
         rows = conn.execute(
-            """
+            f"""
             WITH ranked AS (
                 SELECT
                     s.bot_id, s.kyokus, s.discards, s.open_hands, s.deal_ins,
@@ -3112,7 +3153,7 @@ class ArenaStore:
                 JOIN bots b ON b.bot_id = s.bot_id
                 WHERE s.mode = ?
                   AND COALESCE(b.is_disabled, 0) = 0
-                  AND (s.bot_id = 'pro_00' OR s.match_id NOT LIKE '%-avg-s%')
+                  AND {_cf_single_bot_sql("s.bot_id", "s.match_id")}
             )
             SELECT
                 COUNT(*) AS matches_analyzed,
@@ -3177,7 +3218,7 @@ class ArenaStore:
                         ) AS rn
                     FROM bot_match_styles
                     WHERE mode = ? AND bot_id IN ({placeholders})
-                      AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
+                      AND {_cf_single_bot_sql("bot_id", "match_id")}
                 )
                 SELECT
                     bot_id,
@@ -3598,24 +3639,25 @@ class ArenaStore:
     ) -> tuple[list[dict[str, Any]], int]:
         lim = max(1, min(200, int(limit)))
         off = max(0, int(offset))
+        cf_single = _cf_single_bot_sql("bot_id", "match_id")
         if mode is not None:
             m = normalize_mode(mode)
             total = int(
                 conn.execute(
-                    "SELECT COUNT(DISTINCT match_id) FROM bot_match_participants "
-                    "WHERE bot_id = ? AND mode = ? AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')",
+                    f"SELECT COUNT(DISTINCT match_id) FROM bot_match_participants "
+                    f"WHERE bot_id = ? AND mode = ? AND {cf_single}",
                     (canon_id, m),
                 ).fetchone()[0]
             )
             rows = conn.execute(
-                """
+                f"""
                 SELECT m.*, pm.bot_seat_idx
                 FROM matches m
                 JOIN (
                     SELECT match_id, MAX(ended_at_ms) AS ended_at_ms, MIN(seat) AS bot_seat_idx
                     FROM bot_match_participants
                     WHERE bot_id = ? AND mode = ?
-                      AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
+                      AND {cf_single}
                     GROUP BY match_id
                     ORDER BY ended_at_ms DESC, match_id DESC
                     LIMIT ? OFFSET ?
@@ -3627,20 +3669,20 @@ class ArenaStore:
         else:
             total = int(
                 conn.execute(
-                    "SELECT COUNT(DISTINCT match_id) FROM bot_match_participants "
-                    "WHERE bot_id = ? AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')",
+                    f"SELECT COUNT(DISTINCT match_id) FROM bot_match_participants "
+                    f"WHERE bot_id = ? AND {cf_single}",
                     (canon_id,),
                 ).fetchone()[0]
             )
             rows = conn.execute(
-                """
+                f"""
                 SELECT m.*, pm.bot_seat_idx
                 FROM matches m
                 JOIN (
                     SELECT match_id, MAX(ended_at_ms) AS ended_at_ms, MIN(seat) AS bot_seat_idx
                     FROM bot_match_participants
                     WHERE bot_id = ?
-                      AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
+                      AND {cf_single}
                     GROUP BY match_id
                     ORDER BY ended_at_ms DESC, match_id DESC
                     LIMIT ? OFFSET ?
@@ -3691,11 +3733,11 @@ class ArenaStore:
         m = normalize_mode(mode)
         lim = max(1, min(500, int(limit)))
         rows = conn.execute(
-            """
+            f"""
             SELECT match_id, ended_at_ms, rank, score, payoff_pt, ordinal_after, ordinal_delta
             FROM bot_match_participants p
             WHERE bot_id = ? AND mode = ?
-              AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
+              AND {_cf_single_bot_sql("bot_id", "match_id")}
               AND seat = (SELECT MIN(q.seat) FROM bot_match_participants q
                           WHERE q.match_id = p.match_id AND q.bot_id = p.bot_id)
             ORDER BY ended_at_ms DESC, match_id DESC
@@ -3793,10 +3835,10 @@ class ArenaStore:
             )
             career_raw, career_n = self._query_style_totals_on_conn(conn, canon_id, mode=m)
             tobi_row = conn.execute(
-                """
+                f"""
                 SELECT COUNT(*) FROM bot_match_participants
                 WHERE bot_id = ? AND mode = ? AND score < 0
-                  AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
+                  AND {_cf_single_bot_sql("bot_id", "match_id")}
                 """,
                 (canon_id, m),
             ).fetchone()
@@ -3909,20 +3951,20 @@ class ArenaStore:
                     {sel}
                 FROM bot_match_styles
                 WHERE bot_id = ? AND mode = ?
-                  AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
+                  AND {_cf_single_bot_sql("bot_id", "match_id")}
                 """,
                 (bot_id, mode),
             ).fetchone()
         else:
             sel = _style_agg_select_sql("s")
+            cf_pair = _cf_pair_filter_for_ids(bot_id, with_opponent_id, "s.match_id")
             row = conn.execute(
                 f"""
                 SELECT
                     COUNT(DISTINCT s.match_id) AS matches_cnt,
                     {sel}
                 FROM bot_match_styles s
-                WHERE s.bot_id = ? AND s.mode = ?
-                  AND (? = 'pro_00' OR ? = 'pro_00' OR s.match_id NOT LIKE '%-avg-s%')
+                WHERE s.bot_id = ? AND s.mode = ?{cf_pair}
                   AND EXISTS (
                       SELECT 1
                       FROM bot_match_participants opp
@@ -3932,7 +3974,7 @@ class ArenaStore:
                         AND opp.seat != s.seat
                   )
                 """,
-                (bot_id, mode, bot_id, with_opponent_id, with_opponent_id),
+                (bot_id, mode, with_opponent_id),
             ).fetchone()
         return _style_stats_from_row(row), int(row["matches_cnt"])
 
@@ -3983,7 +4025,7 @@ class ArenaStore:
             if self_prof is None:
                 return None
             rows = conn.execute(
-                """
+                f"""
                 SELECT
                     b.bot_id AS opp_id,
                     ob.name AS opp_name,
@@ -4010,7 +4052,7 @@ class ArenaStore:
                  AND b.bot_id != a.bot_id
                 CROSS JOIN bots ob ON ob.bot_id = b.bot_id
                 WHERE a.bot_id = ? AND a.mode = ?
-                  AND (a.bot_id = 'pro_00' OR b.bot_id = 'pro_00' OR a.match_id NOT LIKE '%-avg-s%')
+                  AND {_cf_pair_bots_sql("a.bot_id", "b.bot_id", "a.match_id")}
                 GROUP BY b.bot_id
                 ORDER BY games DESC, wins DESC, diff_raw_sum DESC, b.bot_id ASC
                 LIMIT ?
@@ -4018,26 +4060,27 @@ class ArenaStore:
                 (canon_id, m, lim),
             ).fetchall()
 
+            cf_pair_events = _cf_pair_bots_sql("loser_bot_id", "winner_bot_id", "match_id")
             fwd_rows = conn.execute(
-                """
+                f"""
                 SELECT winner_bot_id AS opp_id,
                        COALESCE(SUM(deal_in_count), 0) AS cnt,
                        COALESCE(SUM(deal_in_pts_sum), 0) AS pts
                 FROM bot_match_pair_events
                 WHERE mode = ? AND loser_bot_id = ?
-                  AND (loser_bot_id = 'pro_00' OR winner_bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
+                  AND {cf_pair_events}
                 GROUP BY winner_bot_id
                 """,
                 (m, canon_id),
             ).fetchall()
             rev_rows = conn.execute(
-                """
+                f"""
                 SELECT loser_bot_id AS opp_id,
                        COALESCE(SUM(deal_in_count), 0) AS cnt,
                        COALESCE(SUM(deal_in_pts_sum), 0) AS pts
                 FROM bot_match_pair_events
                 WHERE mode = ? AND winner_bot_id = ?
-                  AND (loser_bot_id = 'pro_00' OR winner_bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
+                  AND {cf_pair_events}
                 GROUP BY loser_bot_id
                 """,
                 (m, canon_id),
@@ -4139,9 +4182,8 @@ class ArenaStore:
             if self_prof is None or opp_prof is None:
                 return None
 
-            include_cf = self_id == "pro_00" or opp_id == "pro_00"
-            cf_a = "" if include_cf else " AND a.match_id NOT LIKE '%-avg-s%'"
-            cf_m = "" if include_cf else " AND match_id NOT LIKE '%-avg-s%'"
+            cf_a = _cf_pair_filter_for_ids(self_id, opp_id, "a.match_id")
+            cf_m = _cf_pair_filter_for_ids(self_id, opp_id, "match_id")
             agg = conn.execute(
                 f"""
                 SELECT
@@ -4357,7 +4399,7 @@ class ArenaStore:
                         AVG(CAST(rank AS REAL)) AS avg_rk
                     FROM bot_match_participants
                     WHERE mode = ? AND bot_id IN ({ph_u})
-                      AND (bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
+                      AND {_cf_single_bot_sql("bot_id", "match_id")}
                     GROUP BY bot_id, seat
                     """,
                     (m, *uniq_ids),
@@ -4445,7 +4487,7 @@ class ArenaStore:
                     WHERE a.mode = ?
                       AND a.bot_id IN ({ph})
                       AND b.bot_id IN ({ph})
-                      AND (a.bot_id = 'pro_00' OR b.bot_id = 'pro_00' OR a.match_id NOT LIKE '%-avg-s%')
+                      AND {_cf_pair_bots_sql("a.bot_id", "b.bot_id", "a.match_id")}
                     GROUP BY a.bot_id, b.bot_id
                     """,
                     (m, *uniq_ids, *uniq_ids),
@@ -4462,7 +4504,7 @@ class ArenaStore:
                     WHERE mode = ?
                       AND loser_bot_id IN ({ph})
                       AND winner_bot_id IN ({ph})
-                      AND (loser_bot_id = 'pro_00' OR winner_bot_id = 'pro_00' OR match_id NOT LIKE '%-avg-s%')
+                      AND {_cf_pair_bots_sql("loser_bot_id", "winner_bot_id", "match_id")}
                     GROUP BY loser_bot_id, winner_bot_id
                     """,
                     (m, *uniq_ids, *uniq_ids),
@@ -4659,9 +4701,9 @@ class ArenaStore:
             norm_p, start_ms, end_ms, start_iso, end_iso, available = self._resolve_period_bounds_on_conn(
                 qconn, m, period, start_date, end_date
             )
-            t_conds_p: list[str] = ["p.mode = ?", "COALESCE(b.is_disabled, 0) = 0", "(p.bot_id = 'pro_00' OR p.match_id NOT LIKE '%-avg-s%')"]
+            t_conds_p: list[str] = ["p.mode = ?", "COALESCE(b.is_disabled, 0) = 0", _cf_single_bot_sql("p.bot_id", "p.match_id")]
             t_params_p: list[Any] = [m]
-            t_conds_s: list[str] = ["s.mode = ?", "COALESCE(b.is_disabled, 0) = 0", "(s.bot_id = 'pro_00' OR s.match_id NOT LIKE '%-avg-s%')"]
+            t_conds_s: list[str] = ["s.mode = ?", "COALESCE(b.is_disabled, 0) = 0", _cf_single_bot_sql("s.bot_id", "s.match_id")]
             t_params_s: list[Any] = [m]
             if start_ms is not None:
                 t_conds_p.append("p.ended_at_ms >= ?")

@@ -29,6 +29,7 @@ class OfficialMlaiBotSpec:
 _RAW_OFFICIAL_MLAI_SPECS: tuple[tuple[str, str, str, str, str, str, bool], ...] = (
     # (bot_id, model_id, zh, zh_hant, ja_short, full_name_ja, is_foundation)
     ("pro_00", "pro_00", "分割线", "分割線", "分割線", "BAKKAI Foundation", True),
+    ("miai-h-4p", "miai-h-4p", "Miai 4P-H", "Miai 4P-H", "Miai 4P-H", "Miai 4P-H 2613", True),
     ("pro_01", "pro_01", "园田", "園田", "園田", "園田賢", False),
     ("pro_02", "pro_02", "铃木 良", "鈴木 良", "鈴木 良", "鈴木優", False),
     ("pro_03", "pro_03", "堀", "堀", "堀", "堀慎吾", False),
@@ -104,6 +105,18 @@ OFFICIAL_MLAI_BY_ID: dict[str, OfficialMlaiBotSpec] = {
     spec.bot_id: spec for spec in OFFICIAL_MLAI_BOTS
 }
 
+FOUNDATION_BOT_IDS: frozenset[str] = frozenset(
+    spec.bot_id for spec in OFFICIAL_MLAI_BOTS if spec.is_foundation
+)
+
+# Official foundation baseline bots and their counterfactual match_id suffixes
+# (`{game_code}{suffix}{seat}`, e.g. `L001...-avg-s0`, `L001...-miai-h-4p-s0`).
+FOUNDATION_CF_MATCH_SUFFIXES: tuple[tuple[str, str], ...] = (
+    ("pro_00", "-avg-s"),
+    ("miai-h-4p", "-miai-h-4p-s"),
+)
+FOUNDATION_CF_SUFFIX_BY_BOT: dict[str, str] = dict(FOUNDATION_CF_MATCH_SUFFIXES)
+
 _LEGACY_ML_PREFIX = "mleague-ml-"
 _PRO_ID_RE = re.compile(r"^pro_(\d{1,3})$", re.IGNORECASE)
 
@@ -130,6 +143,8 @@ def resolve_official_bot_id(raw_bot_id: str) -> str:
             return suffix
     if lower in ("0", "pro_0", "pro_00", "foundation", "base"):
         return "pro_00"
+    if lower in OFFICIAL_MLAI_BY_ID:
+        return lower
     m = _PRO_ID_RE.match(lower)
     if m:
         cand = f"pro_{int(m.group(1)):02d}"
@@ -157,6 +172,9 @@ __all__ = [
     "OfficialMlaiBotSpec",
     "OFFICIAL_MLAI_BOTS",
     "OFFICIAL_MLAI_BY_ID",
+    "FOUNDATION_BOT_IDS",
+    "FOUNDATION_CF_MATCH_SUFFIXES",
+    "FOUNDATION_CF_SUFFIX_BY_BOT",
     "resolve_official_bot_id",
     "is_reserved_official_bot_id",
 ]

@@ -476,9 +476,11 @@ def test_official_mlai_bots_occupy_pro_xx_slots_and_sync(tmp_path: Path) -> None
     """
     from bakkai_arena.server import OFFICIAL_MLAI_BOTS, resolve_official_bot_id
 
-    assert len(OFFICIAL_MLAI_BOTS) == 57
+    assert len(OFFICIAL_MLAI_BOTS) == 58
     assert resolve_official_bot_id("mleague-ml-pro_44") == "pro_44"
     assert resolve_official_bot_id("mleague-ml-foundation") == "pro_00"
+    assert resolve_official_bot_id("mleague-ml-miai-h-4p") == "miai-h-4p"
+    assert resolve_official_bot_id("miai-h-4p") == "miai-h-4p"
     assert resolve_official_bot_id("foundation") == "pro_00"
     assert resolve_official_bot_id("base") == "pro_00"
     assert resolve_official_bot_id("0") == "pro_00"
@@ -500,13 +502,14 @@ def test_official_mlai_bots_occupy_pro_xx_slots_and_sync(tmp_path: Path) -> None
     async def _run() -> None:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            # 1. /api/bots/official lists all 60 official bots (57 MLAI + 3 builtin anchors)
+            # 1. /api/bots/official lists all 61 official bots (58 MLAI incl. pro_00 & miai-h-4p + 3 builtin anchors)
             off = (await client.get("/api/bots/official?mode=yonma")).json()
-            assert off["count"] == 60
+            assert off["count"] == 61
             ids = [b["botId"] for b in off["bots"]]
             assert ids[0] == "pro_00"
-            assert ids[1] == "pro_01"
-            assert ids[56] == "pro_56"
+            assert ids[1] == "miai-h-4p"
+            assert ids[2] == "pro_01"
+            assert ids[57] == "pro_56"
             assert "anchor-fast-shanten" in ids
 
             # Base foundation aliases ("0", "foundation", "base") all map to canonical pro_00
@@ -526,7 +529,7 @@ def test_official_mlai_bots_occupy_pro_xx_slots_and_sync(tmp_path: Path) -> None
             assert d_direct["bot"]["names"]["ja"] == "朝倉"
             assert d_direct["developer"]["type"] == "official_mlai"
             assert d_direct["developer"]["username"] == "BAKKAI"
-            assert d_direct["developer"]["botCount"] == 60
+            assert d_direct["developer"]["botCount"] == 61
 
             # 3. Admin-guarded MLAI snapshot sync populates canonical pro_xx entries on the leaderboard
             assert (
@@ -840,16 +843,63 @@ def test_foundation_counterfactual_analytics_isolated_from_pros(tmp_path: Path) 
     imp = import_foundation_analytics_jsonl(store, jsonl_gz)
     assert imp == {"updated": 1, "missing": 0, "invalid": 0}
 
+    # Also test a second foundation sidecar (`miai_h_4p.json` -> `miai-h-4p`) to verify strict
+    # isolation between `miai-h-4p`, `pro_00`, and regular pro bots (`pro_13`, `pro_01`, `pro_02`).
+    miai_style_self = MatchSeatStyleStats(kyokus=10, discards=100, tedashi=60, wins=4, win_pts_sum=30000, riichi=3, open_hands=1).to_raw_dict()
+    miai_sidecar = {
+        "schema_version": 1,
+        "model_id": "miai-h-4p",
+        "generated_at": "2026-12-09T12:30:00Z",
+        "game": bundle["game"],
+        "by_seat": [
+            {
+                "seat": 0,
+                "model_id": "miai-h-4p",
+                "score": 44000,
+                "rank": 1,
+                "points": 64.0,
+                "kyokus": 10,
+                "seats": [
+                    {"seat": 0, "model_id": "miai-h-4p", "score": 44000, "rank": 1, "points": 64.0},
+                    {"seat": 1, "model_id": "pro_13", "score": 25000, "rank": 2, "points": 5.0},
+                    {"seat": 2, "model_id": "pro_01", "score": 18000, "rank": 3, "points": -22.0},
+                    {"seat": 3, "model_id": "pro_02", "score": 13000, "rank": 4, "points": -47.0},
+                ],
+                "seat_styles": [miai_style_self, cf_style_opp, cf_style_opp, cf_style_opp],
+                "pair_deal_ins": [[1, 0, 2, 12000], [2, 1, 1, 3900]],
+            }
+        ],
+    }
+    (gdir / "summary.json").write_text(
+        json.dumps({k: v for k, v in bundle.items() if k != "rotations"} | {"rotations": [{"rotation": 0, "sim_id": "L001_CF_01-r0"}]}),
+        encoding="utf-8",
+    )
+    (gdir / "miai_h_4p.json").write_text(json.dumps(miai_sidecar), encoding="utf-8")
+    res_miai = sync_mleague_simulations_to_store(store, sim_dir, bundle_preset="V6.8-Test")
+    assert res_miai["foundationCounterfactualsImported"] == 1
+
     async def _run() -> None:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             f0 = (await client.get("/api/bots/pro_00?mode=yonma")).json()
             assert f0["careerStats"]["kyokus"] == 8
             assert f0["careerStats"]["wins"] == 3
-            assert f0["careerStats"]["rankedPoolSize"] == 5
+            assert f0["careerStats"]["rankedPoolSize"] == 6
             assert f0["style"]["tsumogiriRate"] == pytest.approx(round(40 / 88, 4))
             assert f0["recentMatches"][0]["hasFoundationAnalytics"] is True
             assert f0["recentMatches"][0]["seats"][1]["score"] == 26000
+
+            miai = (await client.get("/api/bots/miai-h-4p?mode=yonma")).json()
+            assert miai["bot"]["isFoundation"] is True
+            assert miai["totalMatches"] == 1
+            assert miai["careerStats"]["kyokus"] == 10
+            assert miai["careerStats"]["wins"] == 4
+            assert miai["recentMatches"][0]["matchId"] == "L001_CF_01-miai-h-4p-s0"
+            miai_h2h = (await client.get("/api/bots/miai-h-4p/head-to-head?mode=yonma")).json()
+            miai_opps = {o["botId"]: o for o in miai_h2h["opponents"]}
+            assert set(miai_opps.keys()) == {"pro_13", "pro_01", "pro_02"}
+            assert miai_opps["pro_13"]["oppToSelfDealIns"] == 2
+            assert miai_opps["pro_13"]["oppToSelfDealInPts"] == 12000
 
             f0_h2h = (await client.get("/api/bots/pro_00/head-to-head?mode=yonma")).json()
             by_opp = {o["botId"]: o for o in f0_h2h["opponents"]}
@@ -874,6 +924,12 @@ def test_foundation_counterfactual_analytics_isolated_from_pros(tmp_path: Path) 
             assert p13_vs_f0["summary"]["games"] == 1
             assert p13_vs_f0["selfComparison"]["overall"]["kyokus"] == 1
             assert p13_vs_f0["selfComparison"]["headToHead"]["kyokus"] == 8
+            # Pro bot vs miai-h-4p H2H works cleanly without leaking pro_00 or polluting pro_13
+            p13_vs_miai = (await client.get("/api/bots/pro_13/head-to-head/miai-h-4p?mode=yonma")).json()
+            assert p13_vs_miai["summary"]["games"] == 1
+            assert p13_vs_miai["selfComparison"]["overall"]["kyokus"] == 1
+            assert p13_vs_miai["selfComparison"]["headToHead"]["kyokus"] == 8
+            assert p13_vs_miai["directDealIns"]["selfToOppCount"] == 2
 
         store.close()
 
